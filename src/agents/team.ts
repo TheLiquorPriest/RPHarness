@@ -35,6 +35,8 @@ import type { Message, ToolResultMessage } from "@earendil-works/pi-ai";
 import { ConversationIdle, SubmissionSettled, type ConversationId, type JsonObject, type SettledSubmissionRecord, type TaskId } from "@earendil-works/pi-durable";
 import { HEARD_SIGNAL, isParkedListenCheckpoint, isParkedSayCheckpoint, type ParkedListenCheckpoint, type ParkedSayCheckpoint, SAID_REPORTER, SAID_SIGNAL, saidDraft } from "../durable/said";
 import type { HelperReporterInput } from "../durable/helpers";
+import { same } from "../work/records";
+import type { AttachWork, Placement } from "../work/team";
 import { outsideCall } from "../durable/seat";
 import type { AgentRef, AttachMoment, BodyFields, ConsentGrant, DefinitionKeySource, Effort, Environment, JsonValue, LimitHit, Log, ModelLimits, RunAs, Sampling, Scope, SentItem, ToolCtx } from "../contract";
 import { canUseTool, filterPermittedTools, givenFor, loadGuidance, type PermissionCheck, permittedNames, purposeFields, type RightRegistry, speakPermission, startPermission } from "../files";
@@ -45,7 +47,7 @@ import { assistantMessage, promptMessages, systemMessage, userMessage } from "..
 import { type NamedText, partsOf, sentOf } from "../harness/parts";
 import { placed } from "../harness/requests";
 import type { AgentSettings } from "../harness/settings";
-import { type AgentOutcome, AgentRunner, type Budget, firstRequestTokens, madeAs, type CallTerms, type DescribeMessage, type HelperSubmit, type KeepRequest, type LoopToolCtx, type WorkMaker, type LoopToolResult, type NetCompactPlan, type ParentCall, type QuestionRules, type RunnerOptions, type RunnerTexts, type RunTrace, type ToolGate, type Work, type WorkInput, type WorkOptions } from "../loop";
+import { type AgentOutcome, AgentRunner, Budget, firstRequestTokens, madeAs, type CallTerms, type DescribeMessage, type HelperSubmit, type KeepRequest, type LoopToolCtx, type WorkMaker, type LoopToolResult, type NetCompactPlan, type ParentCall, type QuestionRules, type RunnerOptions, type RunnerTexts, type RunTrace, type ToolGate, type Work, type WorkInput, type WorkOptions } from "../loop";
 import { PlaceLine } from "../loop/line";
 import { type CompactFacts, type CompactionSettingsTerms, RunCompactor, saveBeforeCompaction } from "../sessions/compact";
 import { charsFor, promptTokens, tokensOf } from "../model/tokens";
@@ -86,6 +88,7 @@ const QUESTION_MARK = "question";
 
 /** Where the agents a call starts run, on a seat (`TeamDeps.loops`). `child`, `fork` and `kept` answer none outside a seat's tool call. */
 export interface TeamLoops {
+  attachWork?: AttachWork;
   /** A sub-agent's or an instance's loop, on a conversation of its own that the call owns. With `slot`, reuses an existing owned conversation at that slot (`scanConversations({ ownerTaskId })`). */
   child(slot?: number): Promise<WorkMaker | undefined>;
   /** A fork's loop, on a fork of its caller's conversation at the answer that made `callId`: it starts holding its caller's work up to that answer. */
@@ -99,7 +102,7 @@ export interface TeamLoops {
   /** The loop of a run of `agent` apart from any call (an agent started outside one, a writer, a judge, a compaction's save or summary, a tag check): a conversation of its own, owned by nobody, on the run's seat. */
   own(agent: AgentRef): Promise<WorkMaker>;
   /** Opens an existing helper conversation after a restart (`fresh: false`) along with its leading fixed-context messages. */
-  resume?(conversation: ConversationId): Promise<{ loop: WorkMaker; fixed: Message[] }>;
+  resume?(conversation: ConversationId, placement?: Placement): Promise<{ loop: WorkMaker; fixed: Message[] }>;
   /** Live tool tasks of `conversation` that are parked (`sleeping` in phase `parked`) with a checkpoint. */
   parkedTasks?(conversation: ConversationId): Promise<{ taskId: TaskId; callId: string; checkpoint: JsonObject }[]>;
   /** Whether `conversation` has a live generation run under way. */
@@ -436,6 +439,7 @@ interface ParkedCallCheckpoint {
 
 /** Persisted summary of a started sub-agent member on its caller's conversation (`rph.members`). */
 interface StoredMember {
+  parent?: ParentCall;
   ref: AgentRef;
   conversation: number;
   session: string;
@@ -4136,6 +4140,10 @@ export class Team implements TeamWork {
 
   /** The turn's work is over once every agent of it has ended (§13.4): waits for each member's work still going, then ends every member, and waits for what holds a kept one on a seat to end. Standing-session `wait: false` helpers outlast their starting piece and are awaited separately via `asyncOver()`. */
   async over(): Promise<void> {
+    for (const [id, release] of this.#workReleases) if (!this.#members.has(id)) {
+      release();
+      this.#workReleases.delete(id);
+    }
     for (const leave of [...this.#parkedListens.values()]) leave();
     this.#parkedListens.clear();
     while (this.#going.size > 0) await Promise.allSettled([...this.#going]);
@@ -4155,6 +4163,8 @@ export class Team implements TeamWork {
   /** A member ends: its session closes, its model's session is let go, and on a seat what holds a kept one ends. */
   #finish(member: Member): void {
     if (member.over) return;
+    this.#workReleases.get(member.ref.id)?.();
+    this.#workReleases.delete(member.ref.id);
     member.over = true;
     member.ending = false;
     this.#unkeptTasks.delete(member.ref.id);
@@ -4728,12 +4738,66 @@ export class Team implements TeamWork {
     }
   }
 
-  /** Reconstructs a helper's `Member` and `AgentRunner` over its existing Pi conversation after a restart. */
-  async #reconstructHelper(h: ParkedHelperEntry, cp: ParkedCallCheckpoint): Promise<Member | undefined> {
+  /** Bind a specific saved helper on this Team's own seat. A new opening
+   * must attach again. Only the authenticated placement callback can launch. */
+  async attachWork(parent: ConversationId, id: string) {
+    const attach = this.#d.loops.attachWork;
+    if (!attach) throw new Error("work_unavailable");
+    const { trace } = this.#d;
+    const release = await attach(parent, id, {
+      status: (route, data, limits) => {
+        const member = data as unknown as StoredMember;
+        const { supervisor, agent, run, scope } = route;
+        const budget = limits.budgetLimit;
+        if (!agent || !same(agent, member.ref) || member.kept !== true || member.over !== false ||
+          !["sub", "task"].includes(member.operation) || !Number.isSafeInteger(member.level) || member.level < 1 ||
+          !Number.isSafeInteger(member.messages) || member.messages < 0 ||
+          !member.parent?.call || member.parent.agent !== agent.parent || member.parent.run !== run || run !== trace.run ||
+          member.session !== scope.session || member.conversation !== route.conversation || this.#members.get(id)?.over ||
+          trace.scope.user !== supervisor.user || trace.scope.chat !== supervisor.chat ||
+          trace.scope.session !== supervisor.session || trace.scope.turn !== supervisor.turn || agent.job !== this.#d.job ||
+          member.level > Math.min(this.#d.settings().depth, budget.depth ?? Infinity) || this.#d.budget().reached(agent).length ||
+          budget.cost !== undefined || budget.askAt !== undefined || budget.calls === 0 || budget.atOnce === 0 ||
+          limits.lifetime !== "scoped") return;
+        return trace.hold?.held || trace.hold?.agent?.(agent, trace.scope)?.held ? "held" : "ready";
+      },
+      resume: async (route, data, placed, current, validate) => {
+        const saved = data as unknown as StoredMember;
+        const { parent, ref } = saved;
+        const conversation = route.conversation as ConversationId;
+        if (!parent || !current() || this.#outcomes.has(placed.request) || this.#d.loops.isTaken?.(conversation) ||
+          this.#members.get(id)?.runner.working) return;
+        const cp = { callId: parent.call, parent };
+        const entry: ParkedHelperEntry = { key: placed.notify.key, requestId: placed.request, conversation,
+          agent: ref, session: saved.session, cacheSession: saved.cacheSession, level: saved.level,
+          kept: saved.kept, task: saved.task, for: saved.for, operation: saved.operation, fork: saved.fork, reports: [] };
+        const member = await this.#reconstructHelper(entry, cp, { placement: placed, limits: placed.limits, current, validate });
+        if (!member || !current() || this.#d.loops.isTaken?.(conversation) || this.#outcomes.has(placed.request)) return;
+        member.messages = saved.messages;
+        const begun = this.#beginAsync(member, { resume: true }, { parent, resumed: true }, placed.request,
+          undefined, { agent: ref, callId: parent.call, signal: new AbortController().signal }, "agent_message",
+          false, trace.scope.turn ?? "", parent.agent);
+        await begun.done;
+      }
+    });
+    this.#workReleases.set(id, release);
+    return () => {
+      if (this.#workReleases.get(id) === release) this.#workReleases.delete(id);
+      release();
+    };
+  }
+
+  readonly #workReleases = new Map<string, () => void>();
+
+  /** Reconstruct over the existing Pi conversation. */
+  async #reconstructHelper(h: ParkedHelperEntry,
+    cp: Pick<ParkedCallCheckpoint, "parent" | "callId"> & { caller?: AgentRef },
+    assignment?: { placement: Placement; limits: Placement["limits"]; current(): boolean; validate(): Promise<boolean> }): Promise<Member | undefined> {
     const existing = this.#members.get(h.agent.id);
-    if (existing !== undefined) return existing;
+    if (existing !== undefined && !assignment) return existing;
+    if (assignment && (existing?.runner.working || !assignment.current())) return;
     const d = this.#d;
-    const resumed = await d.loops.resume?.(h.conversation as ConversationId);
+    const resumed = await d.loops.resume?.(h.conversation as ConversationId, assignment?.placement);
     if (resumed === undefined) return undefined;
     const playsUser = await this.#playsUser(h.agent.definition, h.agent.plays);
     const run: RunAs = {
@@ -4754,11 +4818,14 @@ export class Team implements TeamWork {
     }
     const ref = h.agent;
     if (h.operation === "reader") confineReader(ref, h.allowedPaths ?? []);
-    this.#recordHandle(ref);
-    this.#runs.set(ref.id, run);
+    if (!assignment) {
+      this.#recordHandle(ref);
+      this.#runs.set(ref.id, run);
+    }
     const held = d.hold(definition.tools);
     const permitted = filterPermittedTools(held.tools, definition, { ...(d.registry !== undefined ? { registry: d.registry } : {}), played: ref.plays !== undefined });
-    const rawTools = await worded(permitted, d.guidance.as(definition.name));
+    const allowed = (tool: { right?: string }) => !assignment || !!tool.right && assignment.limits.rightsLimit.includes(tool.right);
+    const rawTools = await worded(assignment ? permitted.filter(allowed) : permitted, d.guidance.as(definition.name));
     const terms = d.terms(means.sampling);
     const ratio = (): number => d.trace.ratioOf(ref.id) ?? ratioOn(terms, connection.label);
     const opensAt = ratio();
@@ -4768,16 +4835,24 @@ export class Team implements TeamWork {
     if (isDisposableTask) this.#unkeptTasks.add(ref.id);
     const noReader = isDisposableTask && rs.inTasks === false;
     const leafTools = noReader ? rawTools.filter((tool) => tool.name !== "task" && tool.name !== "delegate") : rawTools;
-    const canUse = (tool: { name: string; family: string; right?: string }): boolean => (!noReader || (tool.name !== "task" && tool.name !== "delegate")) && canUseTool(definition, tool, { ...(d.registry !== undefined ? { registry: d.registry } : {}), played: ref.plays !== undefined });
+    const canUse = (tool: { name: string; family: string; right?: string }): boolean => allowed(tool) && (!noReader || (tool.name !== "task" && tool.name !== "delegate")) && canUseTool(definition, tool, { ...(d.registry !== undefined ? { registry: d.registry } : {}), played: ref.plays !== undefined });
     const reachable = reachableName(leafTools, definition.outOfReach, (name) => d.hold([name]).tools[0], definition.toolStates, canUse);
     const reachesWindow = leafTools.some((tool) => tool.name === "window") || reachable("window");
     const singleShotReader = isReader && h.singleShot === true;
     const tools = singleShotReader ? [] : gateToolSchemas(leafTools, { reachesWindow, isReader, noReader });
-    const effectiveLimits = singleShotReader
+    let effectiveLimits = singleShotReader
       ? { ...limits, calls: 1 }
       : isReader && rs.maxCalls !== undefined
         ? { ...limits, calls: limits?.calls !== undefined ? Math.min(limits.calls, rs.maxCalls) : rs.maxCalls }
         : limits;
+    if (assignment) {
+      const cap = assignment.limits.budgetLimit;
+      effectiveLimits = { ...effectiveLimits };
+      for (const key of ["calls", "tokensIn", "tokensOut", "time"] as const) {
+        const value = cap[key];
+        if (value !== undefined) effectiveLimits[key] = Math.min(effectiveLimits[key] ?? Infinity, key === "time" ? value * 1000 : value);
+      }
+    }
     const doorFloor = noReader && rs.inlineTokens !== undefined && rs.inlineTokens > 0 ? rs.inlineTokens : undefined;
     const gate = d.gate(
       ref,
@@ -4791,7 +4866,7 @@ export class Team implements TeamWork {
     const ownFolder = await ownFolderOf(d.env.files, d.trace.scope, ref, tools);
     const opened = definition.opening.length === 0 ? undefined : await this.#opened(definition, ref, { task: h.task, ...(h.for !== undefined ? { purpose: h.for } : {}) }, own);
     const block = await openingOf({ guidance: d.guidance, agent: definition.name, definition, tools, ratio: opensAt, isTool: (name) => d.hold([name]).tools.length > 0, skills: means.skills, fields, log: d.env.log, ...(ownFolder !== undefined ? { own: ownFolder } : {}), ...(opened !== undefined ? { items: { given: opened, layout: own.given } } : {}), run });
-    const forkInstructions = h.fork === true ? d.runnerOf?.(cp.caller)?.forkOf(cp.callId)?.options.instructions : undefined;
+    const forkInstructions = !assignment && cp.caller && h.fork === true ? d.runnerOf?.(cp.caller)?.forkOf(cp.callId)?.options.instructions : undefined;
     const instructions = forkInstructions ?? block.text;
     const rescue = rescueOf(gate, ref);
     const agentWindow = await d.windows?.open(ref, { session: h.session, placed: { homes: [], things: [] }, ratio, rescue, again: true, ...(resumed.loop.window !== undefined ? { kept: resumed.loop.window } : {}), ...(resumed.loop.inMemory === true ? { files: true } : {}) });
@@ -4819,7 +4894,7 @@ export class Team implements TeamWork {
       reachable,
       texts: await d.texts(definition.name),
       limits: effectiveLimits,
-      turn: d.budget(),
+      turn: assignment ? new Budget("agent", assignment.limits.budgetLimit, d.budget()) : d.budget(),
       stream: rules.stream(ref),
       runEnd: rules.runEnd,
       afterMessage: rules.afterMessage,
@@ -4840,6 +4915,7 @@ export class Team implements TeamWork {
     const room = compactor !== undefined ? { ...(modelWindow !== undefined ? { window: modelWindow } : {}), reserve: compactor.terms.reserveTokens } : undefined;
     const point = agentWindow !== undefined ? agentWindow.point(room) : undefined;
     const conv = h.conversation as ConversationId;
+    if (assignment && (!await assignment.validate() || !assignment.current() || d.loops.isTaken?.(conv) || existing?.runner.working)) return;
     const runner = new AgentRunner({
       ...options,
       evidence: this.#d.evidence?.(options, resumed.loop),
@@ -4877,6 +4953,15 @@ export class Team implements TeamWork {
       ...(h.cacheSession !== undefined ? { cacheSession: h.cacheSession } : {}),
     };
     placeHolder.gate = () => this.#placeGate(member);
+    if (assignment) {
+      this.#recordHandle(ref);
+      this.#runs.set(ref.id, run);
+    }
+    if (assignment && existing) {
+      member.anchor = existing.anchor;
+      member.ended = existing.ended;
+      member.before = existing.before;
+    }
     this.#members.set(ref.id, member);
     d.gauge?.(ref, model.limits);
     return member;
@@ -4887,6 +4972,7 @@ export class Team implements TeamWork {
     const saveMember = this.#loopsOf(member.parent.agent).saveMember;
     if (member.conversation === undefined || saveMember === undefined) return;
     const data: StoredMember = {
+      ...(this.#d.loops.attachWork && { parent: member.parent }),
       ref: member.ref,
       conversation: member.conversation as number,
       session: member.session ?? "",
@@ -4903,6 +4989,8 @@ export class Team implements TeamWork {
       ...(member.name !== undefined ? { name: member.name } : {}),
     };
     await saveMember(parentConversation, member.ref.id, data as unknown as JsonObject).catch(() => undefined);
+    if (member.kept && this.#d.loops.attachWork && !this.#workReleases.has(member.ref.id))
+      await this.attachWork(parentConversation, member.ref.id);
   }
 
   /** Restores a previously created member from its caller's conversation (`rph.members`) after a restart. */

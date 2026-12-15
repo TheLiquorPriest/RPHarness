@@ -120,7 +120,7 @@ export interface SeatTelemetry {
 /** What every seat is opened with: the user's settings for pi durable's own pacing and limits, and what it is told. */
 interface SeatRunOptions {
   /** Bound by the authenticated writer opener only. Install before recovery can resume Pi. */
-  work?: { task: (seat: Seat) => AnyTask; store: string; owner: object; user: string; root: string };
+  work?: { teams?: import("../work/team").WorkTeams; task: (seat: Seat) => AnyTask; store: string; owner: object; user: string; root: string };
   activity?: SeatActivity;
   recovery?: Recovery;
   /** The session whose seat it is, where the seat is a session's own (a root session's database of no chat, a seat in memory): what the id of a question asked of a call on it names (`questionId`). A chat's database's seat is named by its chat. */
@@ -673,6 +673,9 @@ export class Seat {
   #owner: SeatOptions["owner"];
   #work?: SeatOptions["work"];
 
+  readonly #placements = new WeakMap<SeatWork, import("../work/team").Placement>();
+  get workTeams() { return this.#work?.teams; }
+
   workWriter(owner: object, store: string, user: string, root: string): boolean {
     return this.#work?.owner === owner && this.#work.store === store && this.#work.user === user &&
       (this.chat !== undefined || this.#work.root === root) && !this.closing;
@@ -965,6 +968,12 @@ export class Seat {
       }
       // A run an earlier build left, on its own model, is ended whoever would take it up: its work goes on from its record, its conversation configured to its real model when its loop is next made.
       const earlier = await this.#earlier(conversation, context);
+      if (!earlier && active.inputs[0] && await this.workTeams?.owns(conversation, active.inputs[0])) {
+        // A kept member can have neither a session key nor ABOUT. Its
+        // original placement is taken up by the attached Team after open.
+        surviving.add(conversation);
+        continue;
+      }
       // A job's first agent, and a conversation nobody owns that a key of a session, a standing session or a thread names (not a side's): taken up by the next run of its own, where the work that began it said what it is.
       const takeable = !earlier && (owner !== undefined ? kind === "rph.job" : named.has(conversation) && (await this.harness.snapshot(SIDES, String(conversation), context)) === undefined);
       const about = takeable ? await this.harness.snapshot(ABOUT, String(conversation), context) : undefined;
@@ -1160,7 +1169,9 @@ export class Seat {
    * leave it to be taken up (a turn's, a piece's, a talk's, a job's first agent's); kept, so a host
    * is shown it while it waits.
    */
-  async loop(conversation: ConversationId, start: { fresh: true; view?: Message[]; carry?: boolean } | { fresh: false; resumedTalk?: (previousRun: string) => void }, context: Context, about?: () => RunAbout | undefined, inbox?: PromptPart): Promise<WorkMaker> {
+  async loop(conversation: ConversationId, start: { fresh: true; view?: Message[]; carry?: boolean } | { fresh: false; placement?: import("../work/team").Placement; resumedTalk?: (previousRun: string) => void }, context: Context, about?: () => RunAbout | undefined, inbox?: PromptPart): Promise<WorkMaker> {
+    const placement = !start.fresh ? start.placement : undefined;
+    if (this.workTeams) await this.workTeams.require(conversation, placement);
     let view: Message[];
     let left: Message[] = [];
     let begin: Begin;
@@ -1206,6 +1217,7 @@ export class Seat {
         message.isError = true;
       }
       const loop = new SeatWork(this, conversation, options, tools, view, calls, kept, left, queued, span);
+      if (placement) this.#placements.set(loop, placement);
       if (inbox !== undefined) loop.inboxPart = inbox;
       if (initialCompactionHead !== undefined) loop.adoptedHead = initialCompactionHead;
       if (options.stamp !== undefined) {
@@ -2659,6 +2671,11 @@ export class Seat {
     return { status: reason === "aborted" ? "stopped" : "failed", text: "", usage, ...(reason !== "aborted" ? { failure: "harness" } : {}) } as unknown as JsonObject;
   }
 
+  async workMember(tx: Tx, parent: ConversationId, actor: string) {
+    const members = (await tx.doc(MEMBERS, parent)).members;
+    return Object.hasOwn(members, actor) ? plainJson(members[actor]) : undefined;
+  }
+
   /** Records a sub-agent member on its caller's conversation so handles survive restarts for `agent_message` and `agent_drop`. */
   async saveMember(parentConversation: ConversationId, id: string, data: JsonObject): Promise<void> {
     await this.harness.commit(async (tx) => {
@@ -3018,6 +3035,7 @@ export class Seat {
   async run(loop: SeatWork, messages: Message[] | undefined, submit?: HelperSubmit, checkpoint?: () => void): Promise<void> {
     const context = this.own;
     const conversation = loop.conversation;
+    if (this.workTeams) await this.workTeams.require(conversation, this.#placements.get(loop));
     // Re-register loop in case a previously evicted unkept conversation is explicitly continued.
     this.#loops.set(conversation, loop);
     await this.#ready.get(loop);
@@ -3078,6 +3096,7 @@ export class Seat {
         return;
       }
       const live = await this.harness.snapshot(LiveDoc, conversation, context);
+      if (this.workTeams) await this.workTeams.requireRun(conversation, this.#placements.get(loop), live?.run);
       if (live?.run !== undefined) {
         if (begin?.from === "carry" || begin?.from === "carry-view") this.#carryAtGate.set(loop, begin);
         claimedRun = live.run.inputs[0];
@@ -3546,7 +3565,7 @@ export class Seat {
   }
 
   #permission(key: RecoveryKey, loop: SeatWork, claimed: SubmissionId, rearm: Rearm, resume: () => Promise<void>) {
-    if (!this.#owns(loop, claimed)) return "unknown";
+    if (!this.#owns(loop, claimed) || this.workTeams?.accepts(key.conversation, claimed, key.task) === false) return "unknown";
     const authority = this.#authority(key);
     if (authority === "unknown") return authority;
     const until = authority === "held" ? this.#recovery?.until?.(key) : undefined;
@@ -3667,6 +3686,7 @@ export class Seat {
   /** The loops of the agents a tool call of the seat starts, for its team (`TeamDeps.loops`); `session`, the root session the work is for, which its runs apart from any call are keyed by. */
   teamLoops(session: string): TeamLoops {
     return {
+      attachWork: this.#work?.teams?.attach,
       child: async (slot) => {
         const conversation = await this.child(slot);
         return conversation !== undefined ? this.loop(conversation, { fresh: true }, this.own) : undefined;
@@ -3689,8 +3709,8 @@ export class Seat {
       kept: () => keptLoop(this),
       // An agent of the run started apart from any call, and every other run of it apart from one: a conversation of its own, keyed by the root session it is for and the agent's id, which a forget of that session finds it by.
       own: async (agent) => this.loop(await this.side(sideKey(session, agent.id)), { fresh: true }, this.own),
-      resume: async (conversation) => {
-        const [loop, fixed] = await Promise.all([this.loop(conversation, { fresh: false }, this.own), this.fixedContext(conversation, this.own)]);
+      resume: async (conversation, placement) => {
+        const [loop, fixed] = await Promise.all([this.loop(conversation, { fresh: false, placement }, this.own), this.fixedContext(conversation, this.own)]);
         return { loop, fixed };
       },
       parkedTasks: (conversation) => this.parkedTasks(conversation, this.own),
@@ -3742,7 +3762,7 @@ export class Seat {
       const savedKeys = await this.harness.snapshot(SECTION_KEYS, loop.conversation, context);
       if (savedKeys !== undefined) loop.seedOpeningKeys(savedKeys.keys);
     }
-    const agent = fresh ? undefined : await this.harness.snapshot(AgentDoc, loop.conversation, context);
+    const agent = fresh || this.#placements.has(loop) ? undefined : await this.harness.snapshot(AgentDoc, loop.conversation, context);
     const enabled = Array.isArray(agent?.tools) ? agent.tools : [];
     const offered = Array.isArray(agent?.modelTools) ? agent.modelTools : [];
     const ownNames = new Set(loop.tools.map((tool) => tool.name));
@@ -4522,6 +4542,7 @@ export class Seat {
   #stream(model: Model<Api>, options: Pick<SimpleStreamOptions, "sessionId" | "signal" | "telemetry" | "deferred"> | undefined): AssistantMessageEventStream {
     const session = options?.sessionId;
     for (const loop of this.#loops.values()) if (loop.provider === session) {
+      if (this.workTeams?.accepts(loop.conversation, this.#takenRun.get(loop.conversation)) === false) return unclaimed(model);
       if (this.#requests.has(loop)) {
         const cut = this.#cuts.get(loop);
         this.#cuts.delete(loop);

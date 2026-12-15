@@ -20,6 +20,7 @@ import { Refusal } from "./waits";
 export type Service = ReturnType<typeof createWork>;
 export interface Member {
   actor: string;
+  role?: string;
   scope: TrustedRunScope;
   conversation: ConversationId;
   key: string;
@@ -68,9 +69,9 @@ interface Link {
 }
 
 const links = family<Link>("admission");
-const custody = family<Pick<Member, "conversation" | "custody" | "scope" | "actor" | "node" | "peer" | "key" | "expires" | "owed">>("placement");
-const pinned = ({ conversation, custody, scope, actor, node, peer, key, expires, owed }: Member) =>
-  ({ conversation, custody, scope, actor, node, peer, key, expires, owed });
+const custody = family<Pick<Member, "conversation" | "custody" | "scope" | "actor" | "node" | "peer" | "key" | "expires" | "owed" | "role">>("placement");
+const pinned = ({ conversation, custody, scope, actor, node, peer, key, expires, owed, role }: Member) =>
+  ({ conversation, custody, scope, actor, node, peer, key, expires, owed, ...(role && { role }) });
 
 function matches(binding: Binding, member: Member | undefined, actor: string, now: number): member is Member {
   return !!member && binding.current() && member.actor === actor && trusted(member.scope) &&

@@ -11,6 +11,7 @@
 import type { AgentRef, TraceEvent } from "../../contract";
 import { joined } from "../../agents/attachments";
 import type { Guidance, WorkflowEntry } from "../../files/api";
+import { listOnce } from "../../files/template";
 import { skillStanding } from "../../files/definitions";
 import { SKILLS_PART, skillsLaidOut, skillsWhole } from "../../files/skills";
 import { answer, argumentsOf, fieldsOf, type OwnTool, text } from "../kit";
@@ -67,20 +68,24 @@ export function workflowTool(deps: BaseToolsDeps, own: WorkflowDeps): OwnTool {
       const phase = text(given, "phase")?.trim() || undefined;
       const agent = ctx.agent;
       const words = await linesOf(guidance, WORKFLOW_PART);
-      const names = async (): Promise<string[]> => (await guidance.workflows()).map((workflow) => workflow.name);
+      const inForce = async () => {
+        const names = (await guidance.workflows()).map((workflow) => workflow.name);
+        return { names: listOnce(names), workflow_count: names.length };
+      };
       // What it keeps of the agent's run, a document of its conversation (`KeptDocs.workflow`), written once at the end of the call.
       const kept = ctx.kept?.workflow.now(ctx) ?? { loaded: [], skills: [] };
       const next = { ...(kept.chosen !== undefined ? { chosen: kept.chosen } : {}), loaded: [...kept.loaded], skills: [...kept.skills] };
       const chosen = kept.chosen;
       const target = named ?? chosen;
       // Asked nothing, it does nothing, whether a workflow was chosen or not.
-      if (named === undefined && phase === undefined) return answer(words("nothing_named", { names: await names() }), true);
-      if (target === undefined) return answer(words("none_chosen", { names: await names() }), true);
+      if (named === undefined && phase === undefined) return answer(words("nothing_named", await inForce()), true);
+      if (target === undefined) return answer(words("none_chosen", await inForce()), true);
       const workflow = await guidance.workflow(target);
-      if (workflow === undefined) return answer(words("not_found", { name: target, names: await names() }), true);
+      if (workflow === undefined) return answer(words("not_found", { name: target, ...(await inForce()) }), true);
       const phases = workflow.phases.map((p) => p.name);
+      const phaseList = { phases: listOnce(phases), phase_count: phases.length };
       const entered = phase === undefined ? undefined : workflow.phases.find((p) => p.name === phase);
-      if (phase !== undefined && entered === undefined) return answer(words("no_phase", { name: workflow.name, phase, phases }), true);
+      if (phase !== undefined && entered === undefined) return answer(words("no_phase", { name: workflow.name, phase, ...phaseList }), true);
 
       const out: (string | undefined)[] = [];
       // A name with no phase, or a workflow other than the one it follows, is a choice: the body is given, or said to be before it already.
@@ -90,11 +95,11 @@ export function workflowTool(deps: BaseToolsDeps, own: WorkflowDeps): OwnTool {
         next.chosen = workflow.name;
         if (!next.loaded.includes(workflow.name)) next.loaded.push(workflow.name);
         own.traced?.(agent, { kind: "workflow", workflow: workflow.name, by: "chosen" });
-        if (before) out.push(words("already", { name: workflow.name, ...(handed ? { handed: true } : {}), ...(phases.length > 0 ? { phases } : {}) }));
+        if (before) out.push(words("already", { name: workflow.name, ...(handed ? { handed: true } : {}), ...phaseList }));
         else {
-          out.push(words("loaded", { name: workflow.name, ...(phases.length > 0 ? { phases } : {}) }));
+          out.push(words("loaded", { name: workflow.name, ...phaseList }));
           out.push(workflow.body.replace(/^\n+/, "").trimEnd());
-          const listed = workflow.phases.flatMap((p) => words("phase_listed", { phase: p.name, line: p.line, ...(p.skills !== undefined ? { skills: p.skills } : {}) }) ?? []);
+          const listed = workflow.phases.flatMap((p) => words("phase_listed", { phase: p.name, line: p.line, ...(p.skills !== undefined ? { skills: listOnce(p.skills) } : {}) }) ?? []);
           if (listed.length > 0) out.push(listed.join("\n"));
         }
       }
@@ -110,7 +115,7 @@ export function workflowTool(deps: BaseToolsDeps, own: WorkflowDeps): OwnTool {
         const before = skills.filter(isBefore);
         for (const name of gave) if (!next.skills.includes(name)) next.skills.push(name);
         own.traced?.(agent, { kind: "workflow", workflow: workflow.name, by: "chosen", phase: entered.name, ...(gave.length > 0 ? { skills: gave } : {}) });
-        out.push(words("phase", { name: workflow.name, phase: entered.name, line: entered.line, ...(gave.length > 0 ? { skills: gave } : {}), ...(before.length > 0 ? { before } : {}) }));
+        out.push(words("phase", { name: workflow.name, phase: entered.name, line: entered.line, ...(gave.length > 0 ? { skills: listOnce(gave) } : {}), ...(before.length > 0 ? { before: listOnce(before) } : {}) }));
         if (whole.length > 0) out.push(await skillsLaidOut(guidance, { loaded: whole }));
       }
       await ctx.kept?.workflow.write(ctx, next);

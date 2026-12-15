@@ -431,7 +431,13 @@ export function shouldRemakeOpening(share: number | undefined, measured: Pick<Op
 
 /** The `notices` part's `guidance_changed` line, for an agent whose opening was made afresh after a change: what changed, by name. Empty where the part words none. */
 export function guidanceChangedLine(change: GuidanceChange, notices: LinesPart | undefined): string {
-  const fields = { ...(change.changed.length > 0 ? { changed: listOnce(change.changed) } : {}), ...(change.off.length > 0 ? { off: listOnce(change.off) } : {}), ...(change.skills === true ? { skills: true } : {}) };
+  const fields = {
+    changed_count: change.changed.length,
+    off_count: change.off.length,
+    ...(change.changed.length > 0 ? { changed: listOnce(change.changed) } : {}),
+    ...(change.off.length > 0 ? { off: listOnce(change.off) } : {}),
+    ...(change.skills === true ? { skills: true } : {}),
+  };
   return notices?.line("guidance_changed", fields)?.trimEnd() ?? "";
 }
 

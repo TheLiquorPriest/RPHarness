@@ -105,6 +105,30 @@ test("one writer writes two parts, one mended by reply_edit and one written agai
   expect(firing?.fact).toEqual({ name: "reply.parts", value: { count: 2, names: ["arrival", "turn"] } });
 });
 
+test("missing parts list the draft once in writing order as it grows, and leave it available for release", async () => {
+  const edit = (id: string) => call("reply_edit", id, { part: "harbour", old: "a", new: "b" });
+  const through = (id: string) => call("reply_release", id, { through: "harbour" });
+  const s = (open = await stage({
+    config: "reply:\n  releaseParts: true\n",
+    files: FILES,
+    answers: [
+      edit("e0"), through("r0"),
+      call("write_reply", "w1", { part: "quay", brief: "A" }), says("A"),
+      edit("e1"), through("r1"),
+      call("write_reply", "w2", { part: "boat", brief: "B" }), says("B"),
+      call("write_reply", "w3", { part: "lamp", brief: "C" }), says("C"),
+      edit("e3"), through("r3"),
+      call("reply_release", "release"), says("Done."),
+    ],
+  }));
+  const { outcome } = await s.turn(request("t1", { lead: "chief" }));
+  expect(outcome).toMatchObject({ status: "released", reply: "A\n\nB\n\nC" });
+  expect(answerTo(s, "e0")).toBe("There is no part harbour in this turn's reply draft; it has none yet.");
+  expect(answerTo(s, "r0")).toBe("There is no draft to release yet.");
+  for (const id of ["e1", "r1"]) expect(answerTo(s, id)).toBe("There is no part harbour in this turn's reply draft; its parts are quay.");
+  for (const id of ["e3", "r3"]) expect(answerTo(s, id)).toBe("There is no part harbour in this turn's reply draft; its parts are quay, boat, lamp.");
+});
+
 test("reply_edit answers why it changed nothing: a part not in the draft, a name no part can have, a passage not there or there twice, nothing asked; with text it answers short", async () => {
   const s = (open = await stage({
     files: FILES,

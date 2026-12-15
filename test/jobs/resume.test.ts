@@ -70,6 +70,7 @@ test("a job that failed is offered with its points, and goes on at another effor
   expect(jobOf(await s.harness.jobs.resume(USER, job.id, { effort: "low" })).id).toBe(job.id);
   await ended(s, "done");
   expect(await s.harness.jobs.get(USER, job.id)).toMatchObject({ state: "done", report: "Seven bells." });
+  expect(s.trace.of("tool_started").filter(({ event }) => event.callId === "c-1")).toHaveLength(1);
   const again = s.model.requests[2]!.messages;
   expect(again.some((message) => message.role === "toolResult" && message.toolCallId === "c-1")).toBe(true);
   const line = textOf(again.at(-1)!);
@@ -96,11 +97,12 @@ test("a job cancelled while a call was under way goes on with that call answered
 
   jobOf(await s.harness.jobs.resume(USER, job.id));
   await ended(s, "done");
+  expect(await s.harness.jobs.get(USER, job.id)).toMatchObject({ state: "done", report: "Seven bells." });
   const again = s.model.requests[1]!.messages;
   expect(again.some((message) => message.role === "toolResult" && message.toolCallId === "c-1" && message.isError)).toBe(true);
   const line = textOf(again.at(-1)!);
   expect(line).toContain("It was cut off when the player canceled it.");
-  expect(line).toContain("A call that was under way when the work was cut off is answered as cut off");
+  expect(line).toContain("A call that was under way when the work was cut off is answered as cut off. Its answer may have been lost after the work took effect. Check what the call changed and use any result already recorded. Repeat a change only if you can verify that it never took effect. If you cannot tell, leave that change pending and say what remains uncertain.");
   held.open();
 });
 

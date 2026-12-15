@@ -11,6 +11,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { projectRequest, requestLaid } from "../../src/durable/context";
+import { replaceAtView } from "../../src/durable/edits";
 import { SAID_SIGNAL } from "../../src/durable/said";
 import { Seat } from "../../src/durable/seat";
 import { memorySeat } from "../../src/testing/rig/seat";
@@ -252,9 +253,35 @@ test("the Pi request, transformed payload and transport have distinct coverage f
     const legacy = await service.api.coverage(actor, { ...query, request: "legacy" });
     expect(legacy.items.map((r) => r.status)).toEqual(["offered", "unknown"]);
     expect(legacy.items.at(-1)?.visibleSeq).toBeUndefined();
-    await conversation.commit((tx) => tx.appendEntry(id, { kind: "rph.input", model: [user("Steer.")] }), seat.own);
+    // The recorder's own start marker must be ordered before projection.
+    // Even data-only appends after that point still invalidate the request.
+    const invalidate = async (request: string, change: (before: typeof view) => Promise<unknown>) => {
+      const before = await conversation.context(seat.own);
+      const projection = projectRequest(before, options);
+      const current = { ...input, messages: projection.messages };
+      const start = requestHooks(service, actor, async () => ({ ...plan, request, projection }));
+      const attempt = await start(current);
+      const payload = { messages: current.messages };
+      await attempt.payload(payload);
+      await change(before);
+      await expect(attempt.check(JSON.stringify(payload))).rejects.toThrow("stale");
+      await expect(start(current)).rejects.toThrow("stale");
+      const log = await service.api.coverage(actor, { ...query, request });
+      expect(log.items.map(row => row.status)).toEqual(["offered", "admitted", "request-visible"]);
+    };
+    await invalidate("marker", () => conversation.commit(tx =>
+      tx.appendEntry(id, { kind: "rph.turn", data: { turn: "another" } }), seat.own));
+    await invalidate("steer", () => conversation.commit(tx =>
+      tx.appendEntry(id, { kind: "rph.input", model: [user("Steer.")] }), seat.own));
     await expect(retry.check()).rejects.toThrow("stale");
-    await service.api.refresh(actor, [source]);
+    const changed = user("Changed.");
+    await invalidate("edit", before => conversation.commit(tx => replaceAtView(tx, id, before,
+      requestLaid(before, options), [{ from: 1, to: 2, messages: [changed] }]), seat.own));
+    expect((await conversation.context(seat.own)).messages.at(-1)).toEqual(changed);
+    await invalidate("compact", () => conversation.commit(tx =>
+      tx.appendEntry(id, { kind: "pi.compaction", head: entry.id }), seat.own));
+    expect((await conversation.context(seat.own)).head).toBeDefined();
+    await invalidate("withdraw", () => service.api.refresh(actor, [source]));
     await expect(service.verify(actor, basis)).rejects.toThrow("stale");
     host.port.resolve = async () => ({ status: "forbidden" });
     const filtered = await service.api.coverage(actor, { ...query, scan: 1 });

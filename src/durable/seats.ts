@@ -252,6 +252,33 @@ export class Seats {
     };
   }
 
+  // RunSessions queues its write from agent_started. Keep the exact promise,
+  // even if it fails before the protected Talk reaches Pi.
+  readonly #starts = new Map<string, { write?: Promise<void> | null }>();
+
+  watchTalkStart(scope: RunScope, turn: string, conversation: ConversationId) {
+    const key = JSON.stringify([sessionKey(scope), turn, conversation]);
+    if (this.#starts.has(key)) return;
+    const slot: { write?: Promise<void> | null } = {};
+    this.#starts.set(key, slot);
+    return {
+      async ready() {
+        const write = slot.write;
+        if (!write) throw new Error("stale");
+        try { await write; }
+        catch { throw new Error("stale"); }
+        if (slot.write !== write) throw new Error("stale");
+      },
+      release: () => { if (this.#starts.get(key) === slot) this.#starts.delete(key); },
+    };
+  }
+
+  startingTalk(scope: RunScope, turn: string, conversation: ConversationId, write: Promise<void>) {
+    const slot = this.#starts.get(JSON.stringify([sessionKey(scope), turn, conversation]));
+    // A second writer cannot satisfy this start, even with the same key.
+    if (slot) slot.write = slot.write === undefined ? write : null;
+  }
+
   readonly activity?: Activity;
   recovery?: (owner: SeatOwner) => import("./recovery").Recovery;
   talkAborted?: SeatOptions["talkAborted"];
@@ -391,7 +418,7 @@ export class Seats {
    * `models`: each user's pi-ai models (the model source's `models`). `refused`: the error a hold is refused with once the harness is closing (one for new work) or has closed (any). `records`: where what is at work
    * or waits on each database is kept. `approvals`: the host's questions' port, told a question taken down. `pictures`: the harness's picture processor for each user, which each of his seats fits its calls' pictures with. `telemetry`: the host's own telemetry (`Environment.telemetry`); none, and the harness keeps its own.
    */
-  constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options), means: { activity?: Activity; models?: (user: string) => Models; records?: RunRecords; approvals?: ApprovalsPort; telemetry?: TelemetryContext; pictures?: (user: string) => ImageProcessor; refused?: (owner: SeatOwner) => Promise<Error>; onAgentConversation?: (info: { run: string; scope: RunScope; agent: AgentRef; conversation: ConversationId }) => void } = {}) {
+  constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options), means: { speech?: Pick<SeatOptions, "late" | "reverse" | "peers">; activity?: Activity; models?: (user: string) => Models; records?: RunRecords; approvals?: ApprovalsPort; telemetry?: TelemetryContext; pictures?: (user: string) => ImageProcessor; refused?: (owner: SeatOwner) => Promise<Error>; onAgentConversation?: (info: { run: string; scope: RunScope; agent: AgentRef; conversation: ConversationId }) => void } = {}) {
     this.activity = port?.readOnly ? undefined : means.activity;
     this.#pictures = means.pictures;
     this.#refused = means.refused;
@@ -402,6 +429,7 @@ export class Seats {
     this.latest = settings;
     this.#open = async options => {
       try {
+        if (means.speech) options = { ...options, late: means.speech.late, reverse: means.speech.reverse, peers: means.speech.peers };
         if (!this.#guarded) return await open(options);
         const claims = new Map<number, () => boolean>();
         const recovery = options.recovery;

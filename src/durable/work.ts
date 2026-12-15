@@ -36,6 +36,7 @@ import { createAssistantMessageEventStream, normalizeContext, type Api, type Ass
 import type { EstimateOptions } from "@earendil-works/pi-ai/utils/estimate";
 import { type AgentWork, type FoundCall, type KeptDocs, type KeptHeld, type RepeatsKept, type CallBefore, type CallEnding, type CallPass, type CallRecorded, CUT_OFF, type GateHold, type HelperSubmit, type LoopCalls, type LoopHeldTool, type LoopOptions, type PiCall, type SpentAside } from "../loop/types";
 import type { CompactionSettings, ConversationId, EntryRecord, JsonObject, RetryDecision, SubmissionId, TaskId, ToolExecutionResult, ToolPark } from "@earendil-works/pi-durable";
+import { playerStarted } from "../agents/player";
 import { keepRecentFor } from "../sessions/compact";
 import { CUT_RESULTS, resultOf } from "./view";
 import { inboxEntryOf, type SaidData } from "./said";
@@ -84,6 +85,8 @@ export class SeatWork implements AgentWork {
   cancelParked: ((callId: string, tool: string, taskId: TaskId, checkpoint: JsonValue | undefined) => Promise<void>) | undefined;
   /** `.prompts/inbox.md` part for grouping `rph.said` entries in `requestLaid` and adopting externally steered `rph.said` entries. */
   inboxPart: PromptPart | undefined;
+  /** The session recorder's outstanding start marker for a protected request. */
+  sessionStart?: () => Promise<void>;
   /** Called when Pi places externally admitted `rph.said` entries during a busy run. */
   onExternalSaid: ((items: readonly SaidData[]) => void) | undefined;
   /** `rph.said` entry ids already accounted for in `this.#messages`. */
@@ -436,10 +439,11 @@ export class SeatWork implements AgentWork {
   }
 
   /** A call begins, once: the event the runner hears it begin by, before anything is asked about it. */
-  #begin(callId: string, tool: string, args: unknown): void {
+  #begin(callId: string, tool: string, args: unknown, restoredPlayer = false): void {
     if (this.#begun.has(callId)) return;
     this.#begun.set(callId, undefined);
     this.#pending.add(callId);
+    if (restoredPlayer) return;
     this.#emit({ type: "tool_execution_start", toolCallId: callId, toolName: tool, args });
   }
 
@@ -470,7 +474,13 @@ export class SeatWork implements AgentWork {
   /** A call's tool (Pi's `execute`), with its arguments as Pi hands them, once a run of its work has begun in this process (one a restart left to run again waits for it). */
   async execute(callId: string, tool: string, args: JsonObject, signal: AbortSignal | undefined): Promise<ToolExecutionResult | ToolPark> {
     await this.#running.promise;
-    this.#begin(callId, tool, args);
+    let restoredPlayer = false;
+    if (!this.#begun.has(callId) && tool === "say" && typeof args.to === "string" &&
+        args.to.trim() === "@player" && args.wait === true && this.stamp) {
+      const pi = this.piCall();
+      if (pi?.api.conversationId === this.conversation) restoredPlayer = await playerStarted(pi, this.stamp, callId);
+    }
+    this.#begin(callId, tool, args, restoredPlayer);
     if (this.#begun.get(callId) === undefined) this.#begun.set(callId, Date.now());
     const ran = await this.#calls.execute(callId, tool, args, signal);
     // A carrier that started its found tool's call waits on it, holding nothing, and runs again once it has ended.
@@ -734,6 +744,7 @@ export class SeatWork implements AgentWork {
     this.#emit({ type: "agent_start" });
     let thrown: { error: unknown } | undefined;
     try {
+      if (this.sessionStart) await this.sessionStart();
       await this.#seat.run(this, messages, submit, checkpoint);
     } catch (error) {
       thrown = { error };

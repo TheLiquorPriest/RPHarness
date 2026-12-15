@@ -23,7 +23,7 @@ const MODEL = family("rph.live-model");
 
 type Value = CommandResult["value"] | ApprovalDelivery | Forgot;
 type Result = { receipt: CommandReceipt; value: Value };
-type Operation = { candidate: OwnerCandidate; result: Result; checkpoint?: string };
+type Operation = { custody?: string; candidate: OwnerCandidate; result: Result; checkpoint?: string };
 
 function address(scope: TrustedScope, op: string) {
   return digest([spaceOf(scope), scope.principal, op]);
@@ -87,6 +87,11 @@ export async function finishEffect<C extends LiveCommand>(tx: Tx, c: OwnerCandid
 
 class AuthorityLost extends Error {
   constructor() { super("control_lost"); }
+}
+
+function stagedStop(ports: ControlPorts, { variant }: Pick<OwnerCandidate, "variant">) {
+  return (variant.kind === "stopTalk" && !!ports.stopTalk) || (!!ports.captureStop &&
+    (variant.kind === "stopSession" || variant.kind === "stopLane" || variant.kind === "stopTurn"));
 }
 
 function live(ports: ControlPorts, c: OwnerCandidate, head: ControlHead) {
@@ -178,7 +183,16 @@ export async function endRunOn(tx: Tx, scope: TrustedScope, run: string, agent: 
 }
 
 type Binding = { address: string; signal: AbortSignal; current(): boolean };
-type Projection = { stop?: () => Promise<boolean>; interrupted?: true; wait?: WaitState; finish?: (committed: boolean) => boolean; release?: boolean; current?: () => boolean };
+type Projection = {
+  talk?: Awaited<ReturnType<NonNullable<ControlPorts["stopTalk"]>>>;
+  job?: () => Promise<void>;
+  stop?: () => Promise<boolean>;
+  interrupted?: true;
+  wait?: WaitState;
+  finish?: (committed: boolean) => boolean;
+  release?: boolean;
+  current?: () => boolean;
+};
 
 export function liveControls(ports: ControlPorts, holds: Holds, closing: () => boolean, publishWait: (scope: TrustedScope, projection: WaitProjection, activation: Activation) => void,
   wake: () => void, track: <T>(promise: Promise<T>) => Promise<T>,
@@ -225,13 +239,20 @@ export function liveControls(ports: ControlPorts, holds: Holds, closing: () => b
     else await withSeat(scope, read);
   }
 
+  const requiresCustody = ({ variant }: OwnerCandidate) => !!ports.custody &&
+    (variant.kind === "approval" || variant.kind === "answerJob" || variant.kind === "cancelJob" || stagedStop(ports, { variant }));
+  const original = (saved: Operation) => {
+    if (!requiresCustody(saved.candidate)) return true;
+    return !!saved.custody && saved.custody === ports.custody?.(saved.candidate);
+  };
+
   async function lookup(input: OwnerScope, op: string) {
     const scope = scopeOf(input);
     if (!validScope(scope) || !scope.intent || !named(op) || !await access(scope, "receipt")) return;
     return withSeat(scope, async (seat) => {
       if (!await access(scope, "receipt")) return;
       const saved = operation(await seat.harness.snapshot(OP, address(scope, op), seat.own));
-      if (!saved || digest(scope) !== digest(saved.candidate.scope) || !await authorize(saved.candidate, "admission") || !await access(scope, "receipt")) return;
+      if (!saved || !original(saved) || digest(scope) !== digest(saved.candidate.scope) || !await authorize(saved.candidate, "admission") || !await access(scope, "receipt")) return;
       return saved;
     });
   }
@@ -241,6 +262,12 @@ export function liveControls(ports: ControlPorts, holds: Holds, closing: () => b
     const v = structuredClone(candidate.variant);
     const current = () => !closing() && (!pin || pin.current()) && live(ports, candidate, head);
     const base = { tx, candidate: structuredClone(candidate), head: structuredClone(head), current };
+    const stage = (pin: () => boolean, deliver: () => Promise<void>) => {
+      projection.current = () => current() && pin();
+      projection.job = async () => {
+        if (await permitted(ports, candidate, head) && projection.current?.()) await deliver();
+      };
+    };
     const now = () => ports.clock.now();
     const deny = (why: string) => result(candidate, refused(why), now(), head);
     // The Pi writer pins durable facts. Volatile membership and permission
@@ -248,7 +275,7 @@ export function liveControls(ports: ControlPorts, holds: Holds, closing: () => b
     const pinned = digest(head);
     const allowed = async () => {
       const latest = await freshHead(ports, tx, candidate);
-      if (!latest || digest(latest) !== pinned || !await permitted(ports, candidate, head) || !current()) return false;
+      if (!latest || digest(latest) !== pinned || (!stagedStop(ports, candidate) && !await permitted(ports, candidate, head)) || !current()) return false;
       projection.current = current;
       return true;
     };
@@ -353,13 +380,27 @@ export function liveControls(ports: ControlPorts, holds: Holds, closing: () => b
       }
       case "say": decision = await ports.say?.({ ...base, command: v }); break;
       case "tell": decision = await ports.tell?.({ ...base, command: v }); break;
-      case "stopTalk": decision = await ports.stopTalk?.({ ...base, command: v }); break;
-      case "answerJob": decision = await ports.answerJob?.({ ...base, command: v }); break;
-      case "cancelJob": decision = await ports.cancelJob?.({ ...base, command: v }); break;
+      case "stopTalk": {
+        const talk = projection.talk;
+        if (!talk || !await talk.reserve(tx) || !current() || !talk.current()) return deny("stale");
+        projection.current = () => current() && talk.current();
+        projection.stop = async () => await permitted(ports, candidate, head) && current() && talk.current() && talk.deliver();
+        decision = { state: "pending", event: candidate.argsDigest };
+        break;
+      }
+      case "answerJob": decision = await ports.answerJob?.({ ...base, command: v, stage }); break;
+      case "cancelJob": decision = await ports.cancelJob?.({ ...base, command: v, stage }); break;
       case "letGoItems": decision = await ports.letGoItems?.({ ...base, command: v }); break;
       case "handoff": decision = await ports.handoff?.({ ...base, command: v }); break;
       case "forgetStanding": decision = await ports.forgetStanding?.({ ...base, command: v }); break;
-      case "approval": decision = await ports.approval?.({ ...base, command: v }); break;
+      case "approval": {
+        const response = await ports.approval?.({ ...base, command: v });
+        if (!response) return deny("unavailable");
+        const { pin, ...outcome } = response;
+        if (pin) projection.current = () => current() && pin();
+        decision = outcome;
+        break;
+      }
     }
     return result(candidate, decision ?? refused("unavailable"), now(), head, [head.target]);
   }
@@ -380,7 +421,17 @@ export function liveControls(ports: ControlPorts, holds: Holds, closing: () => b
     if (closing()) return deny("closed");
     if (!await access(scope, "command")) return deny("forbidden");
     return withSeat(scope, async (seat) => {
+      const staged = stagedStop(ports, c);
       const projection: Projection = {};
+      let replay = false;
+      // The adapter and permission checks can consult the same seat. Do not
+      // wait on them under its writer. A replay needs only read permission.
+      if (staged) {
+        const saved = operation(await seat.harness.snapshot(OP, address(scope, control.op), seat.own));
+        replay = !!saved;
+        if (!saved && (!await access(scope, "command") || !await authorize(c, "effect"))) return deny("forbidden");
+        if (!saved && c.variant.kind === "stopTalk") projection.talk = await ports.stopTalk?.(c, seat);
+      }
       let outcome: Result;
       try {
         outcome = await seat.harness.commit(async (tx) => {
@@ -389,10 +440,11 @@ export function liveControls(ports: ControlPorts, holds: Holds, closing: () => b
           const doc = await tx.doc(OP, address(scope, control.op), null);
           const prior = operation(doc);
           if (prior) {
-            if (!await access(scope, "receipt") || !await authorize(c, "admission") || !await access(scope, "command"))
+            if (!original(prior) || !await access(scope, "receipt") || (!staged && !await authorize(c, "admission")) || !await access(scope, "command"))
               return deny("forbidden");
             return prior.candidate.argsDigest === c.argsDigest ? prior.result : deny("conflict");
           }
+          if (replay) return deny("stale");
           const head = await freshHead(ports, tx, c);
           if (closing()) return deny("closed");
           const saved = !head ? deny("stale") : await enact(seat, tx, c, head, projection, pin);
@@ -401,7 +453,9 @@ export function liveControls(ports: ControlPorts, holds: Holds, closing: () => b
           if ((!projection.interrupted && !await access(scope, "command")) || closing() || (projection.current && !projection.current()))
             throw new AuthorityLost();
           const checkpoint = c.variant.kind === "retry" ? head?.exhausted?.checkpoint : undefined;
-          doc.operation = plainJson({ candidate: c, result: saved, checkpoint });
+          const custody = requiresCustody(c) ? ports.custody?.(c) : undefined;
+          if (requiresCustody(c) && !custody) throw new AuthorityLost();
+          doc.operation = plainJson({ candidate: c, result: saved, checkpoint, custody });
           return JSON.parse(JSON.stringify(saved)) as Result;
         }, seat.own);
       } catch (error) {
@@ -412,13 +466,35 @@ export function liveControls(ports: ControlPorts, holds: Holds, closing: () => b
       if (projection.finish?.(true) && projection.release && !closing()) wake();
       // Only the process which inserted this pending operation can deliver it.
       // A crash or a partial delivery leaves no proof of an effective Stop.
-      if (projection.stop && outcome.receipt.state === "pending" && await projection.stop()) {
+      if (projection.stop && outcome.receipt.state === "pending" && await projection.stop().catch(() => false)) {
         const { variant } = c;
-        if (variant.kind === "stopTurn" || variant.kind === "stopSession" || variant.kind === "stopLane") {
+        if (variant.kind === "stopTurn" || variant.kind === "stopSession" || variant.kind === "stopLane" || variant.kind === "stopTalk") {
           const at = ports.clock.now();
           const confirmed = await seat.harness.commit(tx => finishEffect(tx, { ...c, variant }, c.argsDigest,
             { state: "effective", value: true }, at), seat.own);
           if (confirmed) outcome = { receipt: { ...outcome.receipt, state: "effective", effectiveAt: at }, value: true };
+        }
+      }
+      // The stored revision proves a job transition even if its first
+      // acknowledgement was lost. A replay only checks that proof.
+      const event = outcome.receipt.event;
+      const { variant } = c;
+      if (event && outcome.receipt.state === "pending" && (variant.kind === "answerJob" || variant.kind === "cancelJob")) {
+        await projection.job?.();
+        if (await access(scope, "receipt") && await authorize(c, "admission")) {
+          const value = await ports.confirmJob?.(c, event);
+          if (value && await access(scope, "receipt")) {
+            const at = ports.clock.now();
+            const confirmed = await seat.harness.commit(async tx => {
+              const ok = await finishEffect(tx, { ...c, variant }, event, { state: "effective", value }, at);
+              if (!await access(scope, "receipt") || !await authorize(c, "admission") || closing()) throw new AuthorityLost();
+              return ok;
+            }, seat.own).catch(error => {
+              if (error instanceof AuthorityLost) return false;
+              throw error;
+            });
+            if (confirmed) outcome = { receipt: { ...outcome.receipt, state: "effective", effectiveAt: at }, value };
+          }
         }
       }
       if (projection.wait) await projected(scope, projection.wait, seat);

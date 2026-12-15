@@ -2,8 +2,9 @@
 // instead holds its independently enrolled seat through the runner lifetime.
 import { AsyncLocalStorage } from "node:async_hooks";
 import type {
-  CommandReceipt, Environment, LiveSelection, OwnerCandidate, OwnerScope, RunView, TrustedScope,
+  CommandReceipt, Environment, LiveObservation, LiveSelection, OwnerCandidate, OwnerScope, RunView, TrustedScope,
 } from "../contract";
+import { jobActions, type JobLookup } from "../jobs/controls";
 import type { HeldSeat, Seats } from "../durable/seats";
 import type { ModelSource } from "../model/source";
 import type { RunTrace } from "../loop/trace";
@@ -11,10 +12,12 @@ import { type Binding, same, sameScope, withAuthority } from "./authority";
 import { digest, named, validCommand, validScope } from "./controls/identity";
 import { type ControlHooks, type ControlPorts } from "./controls/ports";
 import { LiveHub } from "./live";
+import { approvalsFor } from "./controls/approval";
+import { talkStops, type TalkLookup } from "./controls/talk";
 import { selection } from "./controls/targets";
 import { enroll, type Actor, type Enrollment, type Producer, type Setup } from "./controls/actor";
 
-type LiveAdapters = Pick<ControlPorts, "answer" | "approval" | "answerJob" | "cancelJob" | "again" | "say" | "tell" |
+type LiveAdapters = Pick<ControlPorts, "answer" | "approval" | "answerJob" | "cancelJob" | "confirmJob" | "again" | "say" | "tell" |
   "stopTalk" | "letGoItems" | "handoff"> & {
   forgetReceipt?(scope: OwnerScope, op: string): Promise<CommandReceipt | undefined>;
 };
@@ -49,26 +52,35 @@ type Operation = {
   current(): boolean;
   held?: HeldSeat;
   stop?: Map<string, StopPin>;
+  original?: LiveObservation;
   route?: () => boolean;
 };
 const installed = new WeakMap<LiveHub, ReturnType<typeof mount>>();
 export const stockControls = (hub: LiveHub) => installed.get(hub);
 
-export function createLiveHub(env: Environment, paired: boolean, seats: () => Seats, models: ModelSource, closing: () => boolean) {
+export function createLiveHub(env: Environment, paired: boolean, seats: () => Seats, models: ModelSource, closing: () => boolean,
+  approvalsCurrent: () => boolean = () => true) {
   if (!paired) return new LiveHub({ log: env.log, store: env.store });
-  const service = mount(env, seats, models, closing);
+  const service = mount(env, seats, models, closing, approvalsCurrent);
   installed.set(service.hub, service);
   return service.hub;
 }
 
-function mount(env: Environment, seats: () => Seats, models: ModelSource, closing: () => boolean) {
+function mount(env: Environment, seats: () => Seats, models: ModelSource, closing: () => boolean, approvalsCurrent: () => boolean) {
   const { owner, authority, durable } = env;
   const live = owner?.live;
+  const producer = authority?.producer;
+  const cancelLead = live?.cancelLead;
+  const cancelling = new WeakSet<Actor>();
   const active = () => !!live && env.owner === owner && owner?.live === live && env.authority === authority &&
-    !!authority?.acquire && !!owner.authorize && !!durable && env.durable === durable && !durable.readOnly && !closing() &&
+    authority?.producer === producer && !!authority?.acquire && !!owner.authorize && !!durable && env.durable === durable && !durable.readOnly && !closing() &&
     typeof live.activation === "function" && typeof live.head === "function" && typeof live.actor === "function";
   const calls = new AsyncLocalStorage<Operation | Producer>();
   const actors = new Map<string, Actor>();
+  const approvals = env.approvals && approvalsFor(env.approvals, () => active() && approvalsCurrent(), () => {
+    const ctx = calls.getStore();
+    if (ctx && "binding" in ctx && ctx.current() && ctx.held) return { lease: ctx.binding.lease, seat: ctx.held.seat };
+  });
   const key = (run: string, agent: string) => JSON.stringify([run, agent]);
   const exact = (m: LiveSelection) => {
     const actor = actors.get(key(m.run, m.agent.id));
@@ -127,10 +139,11 @@ function mount(env: Environment, seats: () => Seats, models: ModelSource, closin
           return calls.run(ctx, () => {
             // Pin the physical stretches before the first asynchronous owner
             // check. Even an identical member on a kept runner may be newer.
-            if ("variant" in request && ["stopSession", "stopLane", "stopTurn"].includes(request.variant.kind)) {
+            if ("variant" in request && ["stopSession", "stopLane", "stopTurn", "stopTalk"].includes(request.variant.kind)) {
               const head = receive(request);
               ctx.stop = new Map();
-              const chosen = head && selection(request, head);
+              ctx.original = head && structuredClone(head);
+              const chosen = head && (request.variant.kind === "stopTalk" ? { selected: head.members } : selection(request, head));
               for (const m of chosen?.selected ?? []) {
                 const actor = exact(m);
                 const target = actor?.runner.stopTarget();
@@ -209,7 +222,7 @@ function mount(env: Environment, seats: () => Seats, models: ModelSource, closin
     },
     captureStop(c, head, selected) {
       const ctx = calls.getStore();
-      if (!ctx || !("binding" in ctx) || !selected.length || ctx.stop?.size !== selected.length) return;
+      if (!ctx || !("binding" in ctx) || !same(ctx.original, head) || !selected.length || ctx.stop?.size !== selected.length) return;
       const captures = selected.map(member => {
         const actor = exact(member);
         const pin = ctx.stop?.get(member.id);
@@ -221,18 +234,55 @@ function mount(env: Environment, seats: () => Seats, models: ModelSource, closin
       if (pinned.length !== captures.length) return;
       const runners = new Set(pinned.map(x => x.actor.runner));
       if (runners.size !== pinned.length) return;
-      const turns = pinned.flatMap(x => x.actor.turn ? [x.actor.turn] : []);
-      if (turns.some(turn => !turn.current(runners))) return;
-      return () => {
-        if (!ports.current(c, head) || !pinned.every(x => x.actor.approved(c) && x.target.current()) ||
-          turns.some(turn => !turn.current(runners))) return false;
-        for (const x of pinned) if (!ctx.current() || !x.actor.approved(c) || !x.target.stop()) return false;
-        for (const turn of turns) {
+      const leads = pinned.filter(x => x.actor.turn);
+      if (leads.length > 1 || pinned.some(({ actor }) => actor.member.kind === "lead" && actor.member.tag && !actor.turn)) return;
+      const lead = leads[0]?.actor;
+      const turn = lead?.turn;
+      const tag = lead?.member.tag;
+      if (lead && (!turn || !turn.current(runners) || !live || !cancelLead || live.cancelLead !== cancelLead ||
+        lead.member.kind !== "lead" || !named(tag) || lead.member.scope.turn !== tag ||
+        lead.member.generation !== c.scope.generation || (c.control.turn && c.control.turn !== tag))) return;
+      const current = () => ports.current(c, head) && ctx.current() &&
+        pinned.every(x => x.actor.seat === ctx.held?.seat && exact(x.actor.member) === x.actor &&
+          x.actor.destination(ctx.binding.lease) && x.actor.approved(c) && x.target.current()) &&
+        (!turn || (live?.cancelLead === cancelLead && turn.current(runners)));
+      return async () => {
+        if (!current()) return false;
+        if (lead && turn && tag && cancelLead) {
+          if (cancelling.has(lead)) return false;
+          cancelling.add(lead);
+          let open = true;
+          try {
+            const confirmation = await cancelLead.call(live, {
+              candidate: structuredClone(c), selected: structuredClone(selected),
+              lead: { ...structuredClone(lead.member), kind: "lead", tag },
+              current: AsyncLocalStorage.bind(() => open && current()),
+            });
+            open = false;
+            if (confirmation?.cancelled !== true || confirmation.confirmedTurn !== tag || !current() ||
+              !await ports.owner.authorize(structuredClone(c), "effect") || !current()) return false;
+          } finally {
+            open = false;
+            cancelling.delete(lead);
+          }
+        }
+        for (const { actor, target } of pinned) {
+          if (actor.seat !== ctx.held?.seat || exact(actor.member) !== actor || !actor.destination(ctx.binding.lease) ||
+              !actor.approved(c) || !ctx.current() || !target.stop()) return false;
+        }
+        if (turn) {
           if (!ctx.current() || !turn.current(runners)) return false;
           turn.stop();
         }
         return true;
       };
+    },
+    custody(c) {
+      if (!["answerJob", "cancelJob", "approval", "stopTalk", "stopSession", "stopLane", "stopTurn"].includes(c.variant.kind)) return;
+      const ctx = calls.getStore();
+      if (!ctx || !("binding" in ctx) || !ctx.current()) return;
+      const { actor, agent, run, store, root, checkpoint, origin, basis, use } = ctx.binding.lease;
+      return digest([actor, agent, run, store, root, checkpoint, origin, basis, use]);
     },
     async forgetReceipt(scope, op) {
       const ctx = calls.getStore();
@@ -255,7 +305,52 @@ function mount(env: Environment, seats: () => Seats, models: ModelSource, closin
     },
   };
   return {
-    hub, hooks: connected,
+    hub, hooks: connected, approvals,
+    registerTalk(lookup: TalkLookup) {
+      this.attach({ stopTalk: talkStops(seats(), lookup, candidate => {
+        const ctx = calls.getStore();
+        if (!ctx || !("binding" in ctx) || !ctx.original || !ctx.held || !ctx.current()) return;
+        const { original, held, binding: { lease } } = ctx;
+        const writer = () => ctx.current() && ctx.held === held && !held.seat.closing && !held.seat.readOnly;
+        const current = () => writer() && ports.current(candidate, original);
+        const { user, chat } = lease.scope;
+        const observer = authority?.seat?.({ user, chat, session: lease.scope.session });
+        if (!observer || !current()) return;
+        return {
+          lease, members: original.members, writer, current,
+          parked(run) {
+            try { return observer.interrupted(run) === true; } catch { return false; }
+          },
+          active(conversation, task) {
+            const member = original.members[0];
+            const pin = member && ctx.stop?.get(member.id);
+            return !!pin && observer.check({ kind: "generation", conversation, task }) === "owned" &&
+              pin.actor === exact(member) && pin.actor.runner.conversation === conversation &&
+              pin.actor.seat === held.seat && pin.actor.destination(lease) && pin.actor.approved(candidate) && pin.target.current();
+          },
+        };
+      }) });
+    },
+    registerJobs(locate: JobLookup) {
+      this.attach(jobActions(env, locate, candidate => {
+        const ctx = calls.getStore();
+        if (!ctx || !("binding" in ctx) || !ctx.current() || !ctx.held || !addressed(ctx.binding, candidate)) return;
+        const { lease } = ctx.binding;
+        const seat = ctx.held.seat;
+        const ready = () => {
+          if (!ctx.current()) return false;
+          const head = receive(candidate);
+          if (!head || !head.job) return false;
+          if (head.job.run === null) return !lease.run && !lease.agent;
+          const actor = actors.get(key(head.job.run, lease.actor));
+          return !!actor && actor.seat === seat && actor.destination(lease) && actor.approved(candidate) &&
+            same(actor.lease.agent, lease.agent) && same(actor.lease.origin, lease.origin) &&
+            same(actor.lease.basis, lease.basis) && actor.lease.checkpoint === lease.checkpoint &&
+            head.members.filter(m => same(m, actor.member)).length === 1;
+        };
+        return { lease, seat, current: ctx.current, ready };
+      }));
+    },
     attach(input: LiveAdapters) {
       for (const k of Object.keys(input)) if (Object.hasOwn(adapters, k)) throw new Error("control_duplicate");
       const { forgetReceipt, ...actions } = input;
@@ -278,6 +373,8 @@ function mount(env: Environment, seats: () => Seats, models: ModelSource, closin
             await actor.close(false);
             throw new Error("control_actor");
           }
+          try { approvals?.add(actor); }
+          catch (error) { await actor.close(false); throw error; }
           actors.set(id, actor);
           enrolled.add(actor);
         },
@@ -287,7 +384,7 @@ function mount(env: Environment, seats: () => Seats, models: ModelSource, closin
             await Promise.all([...enrolled].map(async actor => {
               try { await actor.close(!closing()); }
               catch { seats().activity?.uncertain(actor.member.scope.user); }
-              finally { actors.delete(key(trace.run, actor.member.agent.id)); }
+              finally { approvals?.remove(actor); actors.delete(key(trace.run, actor.member.agent.id)); }
             }));
           } finally { executions.delete(trace); }
         },
@@ -327,17 +424,17 @@ export function endControls(trace: RunTrace) {
 // internal standing mutations to any caller with a retained reference.
 export function publicControls(hub: LiveHub): import("../contract").LiveApi {
   return {
-    command: hub.command, receipt: hub.receipt, waitRecords: hub.waitRecords,
-    pauseLane: hub.pauseLane, letGoLane: hub.letGoLane, stopLane: hub.stopLane,
-    answer: hub.answer, retry: hub.retry, runOn: hub.runOn,
+    command: hub.command.bind(hub), receipt: hub.receipt.bind(hub), waitRecords: hub.waitRecords.bind(hub),
+    pauseLane: hub.pauseLane.bind(hub), letGoLane: hub.letGoLane.bind(hub), stopLane: hub.stopLane.bind(hub),
+    answer: hub.answer.bind(hub), retry: hub.retry.bind(hub), runOn: hub.runOn.bind(hub),
     // These legacy reads carry only a user or filter. The authenticated
     // host uses the enrolled live observation, waitRecords and stock trace.
     running() { throw new Error("forbidden"); },
     async waiting() { throw new Error("forbidden"); },
     subscribe() { throw new Error("forbidden"); },
-    pause: hub.pause, letGo: hub.letGo, say: hub.say, tell: hub.tell,
-    pauseSession: hub.pauseSession, letGoSession: hub.letGoSession, stopSession: hub.stopSession,
-    pauseTurn: hub.pauseTurn, letGoTurn: hub.letGoTurn, stopTurn: hub.stopTurn,
-    pauseJob: hub.pauseJob, letGoJob: hub.letGoJob,
+    pause: hub.pause.bind(hub), letGo: hub.letGo.bind(hub), say: hub.say.bind(hub), tell: hub.tell.bind(hub),
+    pauseSession: hub.pauseSession.bind(hub), letGoSession: hub.letGoSession.bind(hub), stopSession: hub.stopSession.bind(hub),
+    pauseTurn: hub.pauseTurn.bind(hub), letGoTurn: hub.letGoTurn.bind(hub), stopTurn: hub.stopTurn.bind(hub),
+    pauseJob: hub.pauseJob.bind(hub), letGoJob: hub.letGoJob.bind(hub),
   };
 }

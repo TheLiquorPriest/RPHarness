@@ -124,6 +124,7 @@ interface SeatRunOptions {
   /** Check a late reply against the original enrolled caller on this writer. */
   late?: Parameters<typeof saidReporter>[0];
   reverse?: ReverseGuard;
+  peers?(tx: Tx, kind: "caller" | "target", key: string): Promise<TaskId[]>;
   /** Bound by the authenticated writer opener only. Install before recovery can resume Pi. */
   work?: { teams?: import("../work/team").WorkTeams; task: (seat: Seat) => AnyTask; store: string; owner: object; user: string; root: string };
   activity?: SeatActivity;
@@ -605,6 +606,7 @@ export class Seat {
   readonly #tasks = new Map<string, AnyTask>();
   #said = SAID_REPORTER;
   #reverse?: ReverseGuard;
+  #peers?: SeatRunOptions["peers"];
   /** Each conversation's messages given while its agent worked, as their storing goes: one after another, in the order given. */
   readonly #queued = new Map<ConversationId, Promise<void | { error: unknown }>>();
   readonly #report: (report: Report) => void;
@@ -841,6 +843,7 @@ export class Seat {
     if (!readOnly && !("ownCopy" in options && options.ownCopy)) {
       if (options.late) seat.#said = saidReporter(options.late);
       seat.#reverse = options.reverse;
+      seat.#peers = options.peers;
     }
     seat.#install();
     // A copy a carry reads is read as it lies: nothing in it is ended, taken up or run.
@@ -1653,8 +1656,22 @@ export class Seat {
     return stopped;
   }
 
-  async *#sleepingTools() {
+  async *#sleepingTools(kind: "caller" | "target", key?: string) {
     if (this.#readOnly || this.#closing) return;
+    const peers = this.#peers;
+    if (peers) {
+      if (!key?.trim()) return;
+      const records = await this.harness.commit(async tx => {
+        const rows = [];
+        for (const id of await peers(tx, kind, key)) {
+          const row = await tx.task(id);
+          if (row?.kind === "pi.tool" && row.state.status === "sleeping") rows.push(row);
+        }
+        return rows;
+      }, this.own);
+      yield* records;
+      return;
+    }
     let cursor: Cursor | undefined;
     do {
       const page = await this.harness.commit(tx => tx.scanTasks({ kind: "pi.tool", status: "sleeping", order: "descending" }, 64, cursor), this.own);
@@ -1716,7 +1733,7 @@ export class Seat {
     const rejected = match.rejected;
     match = { ...match, rejected: () => { denied = true; rejected?.(); } };
     const speakers = match.onBehalfOf !== undefined ? [match.from, match.onBehalfOf] : [match.from];
-    for await (const record of this.#sleepingTools()) {
+    for await (const record of this.#sleepingTools("caller", match.target)) {
       if (record.kind !== "pi.tool" || record.state.status !== "sleeping") continue;
       const toolState = record.state.checkpoint as { phase?: unknown; checkpoint?: unknown } | undefined;
       if (toolState?.phase !== "parked" || !isParkedSayCheckpoint(toolState.checkpoint)) continue;
@@ -1758,7 +1775,7 @@ export class Seat {
     }
     // Also interrupt a sleeping `listen` on `match.target` when someone asks it (`wait: true`), so `listen` never deadlocks waiting for a session or helper that is parked asking the listener.
     if (!denied && match.window === undefined && match.wait && match.target !== undefined && !interrupted.includes(match.target)) {
-      for await (const record of this.#sleepingTools()) {
+      for await (const record of this.#sleepingTools("caller", match.target)) {
         if (record.kind !== "pi.tool" || record.state.status !== "sleeping") continue;
         const toolState = record.state.checkpoint as { phase?: unknown; checkpoint?: unknown } | undefined;
         if (toolState?.phase !== "parked" || !isParkedListenCheckpoint(toolState.checkpoint)) continue;
@@ -1782,7 +1799,7 @@ export class Seat {
   /** Signals any live sleeping parked `say`/`ask_author` tool task waiting directly on `answer.by` (after early `asked`, with no new submission); returns signaled caller keys. */
   async answerDirectParkedSay(answer: DirectAnswer): Promise<SessionKey[]> {
     const signaled: SessionKey[] = [];
-    for await (const record of this.#sleepingTools()) {
+    for await (const record of this.#sleepingTools("target", answer.by)) {
       if (record.kind !== "pi.tool" || record.state.status !== "sleeping") continue;
       const toolState = record.state.checkpoint as { phase?: unknown; checkpoint?: unknown } | undefined;
       if (toolState?.phase !== "parked" || !isParkedSayCheckpoint(toolState.checkpoint)) continue;
@@ -1811,7 +1828,7 @@ export class Seat {
   /** Returns standing session keys with a parked `say` / `ask_author` task waiting on `by`. */
   async parkedWaitersOf(by: SessionKey): Promise<SessionKey[]> {
     const waiters: SessionKey[] = [];
-    for await (const record of this.#sleepingTools()) {
+    for await (const record of this.#sleepingTools("target", by)) {
       if (record.state.status !== "sleeping") continue;
       const toolState = record.state.checkpoint as { phase?: unknown; checkpoint?: unknown } | undefined;
       if (toolState?.phase !== "parked" || !isParkedSayCheckpoint(toolState.checkpoint)) continue;
@@ -2900,7 +2917,13 @@ export class Seat {
    * stop is made under the seat's own context; `context` bounds the wait for its end. Two stops of
    * one run at once stop it once: the later waits for the earlier's end and answers that it found none.
    */
-  async stop(conversation: ConversationId, context: Context): Promise<boolean> {
+  async stop(conversation: ConversationId, context: Context, exact?: {
+    task: TaskId;
+    submission: SubmissionId;
+    run: string;
+    current(): boolean;
+    matches(tx: Tx): Promise<boolean>;
+  }): Promise<boolean> {
     const under = this.#stopping.get(conversation);
     if (under !== undefined) {
       await awaitWithContext(under, context);
@@ -2909,6 +2932,32 @@ export class Seat {
     let captured: PreAbortCapture | undefined;
     const stopping = (async (): Promise<TaskId[]> => {
       await this.#recovered;
+      if (exact) {
+        // The caller retains this conversation's exclusive recovery claim
+        // through abort. Never widen a missed placement to a conversation.
+        const { task, submission, run } = exact;
+        const safe = () => !!this.#recovery && !this.#closing && !this.#readOnly && !this.#taken.has(conversation) &&
+          !context.abortSignal?.aborted && exact.current() &&
+          this.#authority({ kind: "generation", conversation, task }) === "owned";
+        if (!safe()) return [];
+        const original = await this.harness.getTask(task, this.own);
+        if (!original || original.kind !== "pi.generation" || original.conversationId !== conversation || !safe()) return [];
+        const snap = await this.#captureState(conversation, original);
+        if (snap.meta?.what !== "talk" || snap.meta.run !== run || !safe()) return [];
+        const same = await this.harness.commit(async tx => {
+          const placed = (await tx.doc(LiveDoc, conversation)).run;
+          const current = await tx.task(task);
+          const input = await tx.submission(submission);
+          const about = await tx.doc(ABOUT, String(conversation), {});
+          return isDeepStrictEqual(about, snap.meta) && placed?.taskId === task && placed.inputs[0] === submission &&
+            current?.kind === "pi.generation" && !current.abortRequested && current.conversationId === conversation &&
+            current.state.status !== "terminal" && current.state.status !== "completing" &&
+            input?.conversationId === conversation && input.status === "placed" && await exact.matches(tx) && safe();
+        }, this.own);
+        if (!same || !safe() || await this.harness.abortTask(task, this.own) !== "marked") return [];
+        captured = snap;
+        return [task];
+      }
       const runs = (await this.harness.inspect(this.own)).tasks.filter((task) => task.record.kind === "pi.generation" && task.record.conversationId === conversation);
       if (runs.length > 0) captured = await this.#captureState(conversation, runs[0]!.record);
       for (const run of runs) await this.harness.abortTask(run.record.id, this.own);
@@ -2917,7 +2966,12 @@ export class Seat {
     this.#stopping.set(conversation, stopping.then(() => undefined, () => undefined));
     try {
       const runs = await stopping;
+      if (exact && runs.length !== 1) return false;
       await Promise.all(runs.map((run) => this.harness.waitForTask(run, context)));
+      if (exact) {
+        const task = await this.harness.getTask(exact.task, this.own);
+        if (this.#taken.has(conversation) || task?.state.status !== "terminal" || task.state.outcome.status !== "aborted") return false;
+      }
       if (!this.#taken.has(conversation)) {
         const entry = this.#entries.get(conversation);
         if (entry?.wait !== undefined) delete entry.wait;

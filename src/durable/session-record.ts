@@ -1924,7 +1924,7 @@ export class PiSessionStore {
     conversationId?: ConversationId,
     seat?: Seat,
   ): Promise<void> {
-    await this.mutate(
+    const write = this.mutate(
       scope,
       async ({ tx, doc, nextSeq }) => {
         doc.header = { ...doc.header, ...header };
@@ -1961,6 +1961,10 @@ export class PiSessionStore {
       },
       { ...(seat !== undefined ? { seat } : {}), root, headerExtra: header },
     );
+    if (conversationId !== undefined && header.kind === "talk") {
+      this.#d.seats.startingTalk(scope, turn, conversationId, write);
+    }
+    return write;
   }
 
   /** Closes a non-lead agent session at run end (`rph.closed` + `SESSION_DOC.closings`). */

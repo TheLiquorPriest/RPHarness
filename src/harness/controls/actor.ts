@@ -103,7 +103,10 @@ export async function enroll(o: Options): Promise<Actor> {
     check(conversation && typeof host.approved === "function" && typeof host.observe === "function" && lease.use.kind === "evidence" && lease.use.action === "record" &&
       reference(lease.use.target, scope.path.space) && validScope(scope) && validBasis(scope, lease.basis) && validLimits(lease.limits) &&
       reference(scope.grant, scope.path.space) && named(scope.session) && named(run) && named(agent.id) && named(agent.definition) &&
-      ("root" in lease.origin ? reference(lease.origin.root, scope.path.space) : [lease.origin.assignment, lease.origin.attempt].every(named)) &&
+      lease.actor === agent.id && !("root" in lease.origin) && named(lease.origin.assignment) &&
+      named(lease.origin.attempt) && lease.origin.attempt === scope.path.attempt && lease.origin.session === scope.session &&
+      lease.origin.run === run && lease.origin.job === agent.job && (lease.origin.conversation === String(conversation) ||
+        (what === "talk" && !lease.origin.conversation && lease.origin.talk === scope.session && lease.use.target.kind === "talk")) &&
       lease.cursorKey instanceof Uint8Array && lease.cursorKey.length >= 32 &&
       scope.host === env.id && scope.user === trace.scope.user && scope.chat === trace.scope.chat &&
       scope.session === trace.scope.session && scope.turn === trace.scope.turn && scope.turn === scope.path.turn &&
@@ -222,7 +225,8 @@ export async function enroll(o: Options): Promise<Actor> {
       ...producer, seat, member, runner, pin, attempt, routes: route, destination, turn: o.setup.turn,
       approved: c => current() && host.approved(structuredClone(c)) === true && current(),
       matches: (other, c) => destination(other) && other.actor === lease.actor && other.scope.session === scope.session &&
-        same(other.agent, agent) && original(c),
+        same(other.agent, agent) && same(other.origin, lease.origin) && same(other.basis, lease.basis) &&
+        other.checkpoint === lease.checkpoint && original(c),
       async close(terminal) {
         try {
           await pending;

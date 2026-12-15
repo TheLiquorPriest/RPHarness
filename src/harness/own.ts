@@ -13,6 +13,8 @@ import { SEARCH_TOOLS, searchTools, type ToolReach } from "../tools/search";
 import type { PullSizes } from "../tools/pull";
 import { pullSizes } from "./door";
 import type { GuidesGiven } from "../tools/search/tools";
+import type { ContractMount } from "./stock-contract-tools";
+import { CONTRACT_TOOLS } from "../tools/artifact";
 import { WINDOW, windowTool, type WindowToolDeps } from "../tools/window";
 import { WINDOW_WRITE, windowWriteTool } from "../tools/window-write";
 import { type PictureMeans, pictureDraw, picturesNamed, type PictureToolDeps } from "../tools/picture";
@@ -48,9 +50,9 @@ export async function unheldTools(tools: ToolsPort, log: Log, missing: readonly 
 export const ABSENT_TOOLS = "Tools an agent's definition lists are not given to this kind of run; it holds the rest.";
 
 /** Each own tool's file as it is in force, by the tool's name: a tool whose file is not there has none. */
-export async function ownTexts(guidance: Pick<Guidance, "tool">): Promise<Map<string, ToolText>> {
+export async function ownTexts(guidance: Pick<Guidance, "tool">, contracts?: ContractMount): Promise<Map<string, ToolText>> {
   const texts = new Map<string, ToolText>();
-  for (const [name, part] of await Promise.all(OWN_TOOLS.map(async (name) => [name, await guidance.tool(name)] as const))) {
+  for (const [name, part] of await Promise.all([...OWN_TOOLS, ...(contracts ? CONTRACT_TOOLS : [])].map(async (name) => [name, await guidance.tool(name)] as const))) {
     const text = toolTextOf(part);
     if (text !== undefined) texts.set(name, text);
   }
@@ -59,6 +61,7 @@ export async function ownTexts(guidance: Pick<Guidance, "tool">): Promise<Map<st
 
 /** What RPH's own tools work through, for one turn. */
 export interface OwnToolsDeps {
+  contractTools?: ContractMount;
   env: Environment;
   guidance: Guidance;
   /** What `picture_draw` draws and reads pictures with. */
@@ -114,6 +117,7 @@ export interface OwnToolsDeps {
 
 export function ownTools(d: OwnToolsDeps): OwnTool[] {
   const { env, guidance, texts, settings } = d;
+  const registered = (tool: OwnTool) => d.contractTools?.window(tool) ?? tool;
   // How much a part of a text holds, and the ratio the reading tools tell a size at: the calling agent's own.
   const sizes = (agent: AgentRef, tool: string): PullSizes => pullSizes(settings, tool, d.ratioOf?.(agent) ?? settings.tokens.charsPerToken);
   // What `picture_draw` and a script draw with, where a connection and a model are named for pictures.
@@ -168,15 +172,16 @@ export function ownTools(d: OwnToolsDeps): OwnTool[] {
       perCall: settings.perCall,
       ...(d.guidesGiven !== undefined ? { guidesGiven: d.guidesGiven } : {}),
     }),
-    windowTool({
+    ...(d.contractTools?.tools({ texts, guidance, reach: d.reach }) ?? []),
+    registered(windowTool({
       of: (agent) => d.windows?.of(agent),
       words: async () => (d.windows === undefined ? () => undefined : (await d.windows.words()).lines),
       text: texts.get(WINDOW),
       weights: () => ({ cached: settings.cachedWeight, write: settings.cacheWriteWeight }),
       ...(d.shared !== undefined ? { shared: d.shared } : {}),
       ...(d.member !== undefined ? { member: d.member } : {}),
-    }),
-    windowWriteTool({ ...(d.shared !== undefined ? { shared: d.shared } : {}), words: async () => (d.windows === undefined ? () => undefined : (await d.windows.words()).lines), notices: d.words, text: texts.get(WINDOW_WRITE) }),
+    })),
+    registered(windowWriteTool({ ...(d.shared !== undefined ? { shared: d.shared } : {}), words: async () => (d.windows === undefined ? () => undefined : (await d.windows.words()).lines), notices: d.words, text: texts.get(WINDOW_WRITE) })),
     // The one tool held only where a setting is set: no connection and model named for pictures, and no run holds it.
     ...(drawing !== undefined ? [pictureDraw(drawing)] : []),
     // Held only where the owner has switched code mode on: it runs code.
@@ -189,11 +194,12 @@ export function ownTools(d: OwnToolsDeps): OwnTool[] {
  * its family's guide): their names, families and descriptions as a turn would make them. Nothing a
  * page does runs one, so what a run would work through is not there.
  */
-export function listedTools(env: Environment, guidance: Guidance, texts: ReadonlyMap<string, ToolText>, settings: Settings, jobs: JobsWork, scripts?: Scripts): OwnTool[] {
+export function listedTools(env: Environment, guidance: Guidance, texts: ReadonlyMap<string, ToolText>, settings: Settings, jobs: JobsWork, scripts?: Scripts, contractTools?: ContractMount): OwnTool[] {
   const never = (): never => {
     throw new Error("A tool made for a page's list was run.");
   };
   return ownTools({
+    contractTools,
     env,
     guidance,
     texts,

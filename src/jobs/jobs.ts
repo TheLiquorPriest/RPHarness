@@ -20,6 +20,8 @@
 // not ended, once its tokens reach it: its agents wait at their next call, in the session they have,
 // until he answers. Pi durable drains work submitted to it, but a job can still be reading the
 // host's files or pruning its store before there is any such work. Close waits for those starts too.
+import { accounted } from "../durable/activity";
+import { revision, type JobLookup } from "./controls";
 import type { DelegateCall } from "../agents/tools";
 import type { AgentRef, JobAnswer, JobDayCount, JobLimits, JobPage, JobQuery, JobRefusal, JobResumeOptions, JobsApi, JobStart, JobState, JobStopper, JobSwitches, JobView, JsonValue, LimitHit, OwedStart, ResumePoint, RunScope, Scope, SeatUnkept, TagCheck, ToolCtx, Usage, UserScope } from "../contract";
 import type { SayAnswer } from "../standing/api";
@@ -61,6 +63,7 @@ const AGAIN: readonly JobState[] = ["interrupted", "failed", "cancelled"];
 
 /** A job of this process, waiting for its place or running. */
 interface Live {
+  effect?: string;
   view: JobView;
   prepared: PreparedJob;
   /** The settings' keys of its connection's own counts, and their counts. */
@@ -142,7 +145,7 @@ function selection(ids: JobStart["memberIds"]): string[] | undefined {
 
 /** The host reads membership through JobsApi. Neither the trace nor event subscribers receive it. */
 function snapshot({ scope, memberIds, ...view }: JobView, audience: "host" | "watch" = "host"): JobView {
-  return { ...view, scope: { ...scope }, ...(audience === "host" && memberIds !== undefined ? { memberIds: [...memberIds] } : {}) };
+  return { ...view, ...(view.target && { target: { ...view.target } }), ...(view.asks && { asks: structuredClone(view.asks) }), scope: { ...scope }, ...(audience === "host" && memberIds !== undefined ? { memberIds: [...memberIds] } : {}) };
 }
 
 type OwedCall = Parameters<NonNullable<JobsWork["oweFor"]>>[0];
@@ -159,7 +162,7 @@ export class Jobs implements JobsApi, JobsWork {
   /** Each job's latest write to the store, so its writes land in the order its state changed. */
   readonly #writes = new Map<string, { scope: JobView["scope"]; write: Promise<unknown> }>();
   /** For each user this process has acted for: settles once the jobs a restart found him under way are kept as interrupted or queued again. */
-  readonly #recovered = new Map<string, Promise<void>>();
+  readonly #recovered = new Map<string, { finding?: Promise<void>; unverified?: () => void }>();
   /** The harness's close has begun: nothing a restart cut off is taken up. */
   #closed = false;
   /** Every job this process made before user recovery completed: none is one a restart cut off, whatever a search of the store reads of it. */
@@ -175,15 +178,34 @@ export class Jobs implements JobsApi, JobsWork {
    */
   readonly #building = new Map<string, Set<Promise<Begun>>>();
 
-  constructor(core: Omit<JobCore, "jobs">) {
+  constructor(core: Omit<JobCore, "jobs">, register?: (locate: JobLookup) => void) {
     this.#core = core;
+    register?.(id => {
+      const live = this.#live.get(id);
+      const pin = live?.prepared.control;
+      if (!live || !pin) return;
+      const { view } = live;
+      const current = () => !this.#closed && !live.left && !live.leaving && !live.controller.signal.aborted &&
+        !live.effect && this.#live.get(id) === live && live.view.target === view.target && live.view.state === view.state;
+      return {
+        pin, view, current,
+        apply: async (command, event) => {
+          if (!current()) return;
+          live.effect = event;
+          if (command.kind === "cancelJob") await this.#stop(live, "cancelled", { by: "user" });
+          else await this.#answer(live, command.answer);
+          await this.#writes.get(id)?.write;
+        },
+      };
+    });
   }
 
   /**
    * Keep the start's own promise, never the job's end or the answer an agent may wait for.
    * Only close waits here: an agent waits on #building for the owner's starts, never on itself.
    */
-  #admit<T>(start: Promise<T>): Promise<T> {
+  #admit<T>(user: string, begin: () => Promise<T>): Promise<T> {
+    const start = accounted(this.#core.seats.activity, user, "uncheckpointed", begin);
     this.#admissions.add(start);
     const settled = () => this.#admissions.delete(start);
     void start.then(settled, settled);
@@ -201,7 +223,7 @@ export class Jobs implements JobsApi, JobsWork {
   startFor(call: JobCall, ctx: ToolCtx, run: RunJobs, startedIn?: string): Promise<LoopToolResult> {
     // Agent calls do not pass through the host's gate.
     if (this.#closed) return Promise.reject(new HarnessClosed("jobs.start", ""));
-    return this.#admit(this.#startFor(call, ctx, run, startedIn));
+    return this.#admit(ctx.scope.user, () => this.#startFor(call, ctx, run, startedIn));
   }
 
   async #startFor(call: JobCall, ctx: ToolCtx, run: RunJobs, startedIn?: string): Promise<LoopToolResult> {
@@ -361,7 +383,7 @@ export class Jobs implements JobsApi, JobsWork {
   /** Begins work owed on a standing session for an agent's `say` with `for: "owed"` (`4.45 (c)`). */
   oweFor(call: OwedCall, ctx: ToolCtx) {
     if (this.#closed) return Promise.reject(new HarnessClosed("jobs.owe", ""));
-    return this.#admit(this.#oweFor(call, ctx));
+    return this.#admit(ctx.scope.user, () => this.#oweFor(call, ctx));
   }
 
   async #oweFor(call: OwedCall, ctx: LoopToolCtx) {
@@ -477,7 +499,7 @@ export class Jobs implements JobsApi, JobsWork {
 
   /** The user starts a job, tied to no turn: of the scope's chat, or of none where it names only him (C-23). The limits of his start stand in place of the settings' for it. The job, or why none could be started. */
   start(scope: Scope | UserScope, start: JobStart): Promise<JobView | JobRefusal> {
-    return this.#admit(this.#start(scope, start));
+    return this.#admit(scope.user, () => this.#start(scope, start));
   }
 
   async #start(scope: Scope | UserScope, start: JobStart): Promise<JobView | JobRefusal> {
@@ -498,7 +520,7 @@ export class Jobs implements JobsApi, JobsWork {
 
   /** Begins a piece of a standing session as work owed, tied to `scope.turn` (`4.45 (c)`). */
   owe(scope: Scope, start: OwedStart): Promise<JobView | JobRefusal> {
-    return this.#admit(this.#owe(scope, start));
+    return this.#admit(scope.user, () => this.#owe(scope, start));
   }
 
   async #owe(scope: Scope, start: OwedStart): Promise<JobView | JobRefusal> {
@@ -595,12 +617,17 @@ export class Jobs implements JobsApi, JobsWork {
   // ---------------------------------------------------------------- the owner's controls
 
   /** Sets either switch, or both, as the user's own press; kept in the store, so a restart keeps them. A running job is held or let go at its next call; a waiting one starts only while neither is on. */
-  async setSwitches(user: string, change: Partial<JobSwitches>): Promise<JobSwitches> {
+  setSwitches(user: string, change: Partial<JobSwitches>): Promise<JobSwitches> {
+    return this.#admit(user, () => this.#setSwitches(user, change));
+  }
+
+  async #setSwitches(user: string, change: Partial<JobSwitches>): Promise<JobSwitches> {
     if (!this.#recoveredDone.has(user)) await this.#recovery(user);
     if (this.#closed) return { ...this.#switchesOf(user) };
     const now: JobSwitches = { ...this.#switchesOf(user), ...(change.off !== undefined ? { off: change.off } : {}), ...(change.held !== undefined ? { held: change.held } : {}) };
     // The close waits for a switch already being kept. It takes effect on the next start, not on a run being parked.
-    const write = this.#core.env.store.set({ user }, SWITCHES, { off: now.off, held: now.held });
+    const write = accounted(this.#core.seats.activity, user, "pendingWrites", () =>
+      this.#core.env.store.set({ user }, SWITCHES, { off: now.off, held: now.held }));
     this.#pending.add(write);
     try {
       await write;
@@ -642,7 +669,7 @@ export class Jobs implements JobsApi, JobsWork {
 
   /** Starts an interrupted, failed or cancelled job again, as a new job with its agent, brief, attachments and limits, that names the one it repeats. */
   again(user: string, id: string): Promise<JobView | JobRefusal> {
-    return this.#admit(this.#againFrom(user, id));
+    return this.#admit(user, () => this.#againFrom(user, id));
   }
 
   async #againFrom(user: string, id: string): Promise<JobView | JobRefusal> {
@@ -661,7 +688,7 @@ export class Jobs implements JobsApi, JobsWork {
    * what it had; its agent is told it was given more (`.prompts/jobs.md` `carried_on`).
    */
   carryOn(user: string, id: string, more: JobLimits): Promise<JobView | JobRefusal> {
-    return this.#admit(this.#carryOn(user, id, more));
+    return this.#admit(user, () => this.#carryOn(user, id, more));
   }
 
   async #carryOn(user: string, id: string, more: JobLimits): Promise<JobView | JobRefusal> {
@@ -682,7 +709,7 @@ export class Jobs implements JobsApi, JobsWork {
    * they name, its work cut back to the point they name, with more of the limits they name.
    */
   resume(user: string, id: string, options?: JobResumeOptions): Promise<JobView | JobRefusal> {
-    return this.#admit(this.#resume(user, id, options));
+    return this.#admit(user, () => this.#resume(user, id, options));
   }
 
   async #resume(user: string, id: string, options: JobResumeOptions = {}): Promise<JobView | JobRefusal> {
@@ -772,6 +799,11 @@ export class Jobs implements JobsApi, JobsWork {
   async answer(user: string, id: string, word: JobAnswer): Promise<JobView | JobRefusal> {
     const live = await this.#control(user, id, ["asking"]);
     if ("refused" in live) return live;
+    return this.#answer(live, word);
+  }
+
+  #answer(live: Live, word: JobAnswer): JobView | JobRefusal | Promise<JobView> {
+    const id = live.view.id;
     if (word.go === "end") return this.#stop(live, "done", { by: "user" });
     const at = word.askAt;
     if (at !== undefined && !(Number.isInteger(at) && at > 0)) return { refused: "limit", limit: "askAt", value: at };
@@ -792,7 +824,7 @@ export class Jobs implements JobsApi, JobsWork {
    * place as any job he starts, which keeps its record and sets the connection's form at its end.
    */
   tagCheck(user: string, connection: string): Promise<JobView | JobRefusal> {
-    return this.#admit(this.#tagCheck(user, connection));
+    return this.#admit(user, () => this.#tagCheck(user, connection));
   }
 
   async #tagCheck(user: string, connection: string): Promise<JobView | JobRefusal> {
@@ -857,7 +889,7 @@ export class Jobs implements JobsApi, JobsWork {
     for (const { view } of this.#live.values()) {
       if (view.state === "running" || view.state === "asking") this.#core.hub.holds.add(view.id, "all");
     }
-    await Promise.allSettled([...this.#recovered.values()]);
+    await Promise.allSettled([...this.#recovered.values()].map(entry => entry.finding));
     // Starts admitted before close can still join the queue. Take stock only once they have
     // settled. #next cannot run them, and their writes settle below.
     if (this.#admissions.size > 0) await Promise.allSettled(this.#admissions);
@@ -872,15 +904,19 @@ export class Jobs implements JobsApi, JobsWork {
     if (waiting >= 0) {
       this.#queue.splice(waiting, 1);
       this.#live.delete(live.view.id);
-      if (goesOn && live.prepared.resumed) {
-        // Its record as the restart found it, and its task left live, never ended: the next start takes it up as this one did.
-        if (live.view.state === "queued") {
-          live.view = { ...live.view, state: "running" };
-          this.#keep(live.view);
+      try {
+        if (goesOn && live.prepared.resumed) {
+          // Leave a resumed task live so the next restart takes it up again.
+          if (live.view.state === "queued") {
+            live.view = { ...live.view, state: "running" };
+            this.#keep(live.view);
+          }
+          await live.prepared.leave();
+        } else {
+          // A fresh queued job restarts from its record. Release the unused seat.
+          await live.prepared.release();
         }
-        await live.prepared.leave();
-      }
-      live.settle(snapshot(live.view));
+      } finally { live.settle(snapshot(live.view)); }
       return live.done;
     }
     if (goesOn) {
@@ -1021,6 +1057,7 @@ export class Jobs implements JobsApi, JobsWork {
   /** Puts a job of this process in the queue for a place, kept, traced and told as queued, and gives the places that are free unless `deferStart` is set. */
   #enqueue(view: JobView, prepared: PreparedJob, own: readonly ConnectionCounts[], options?: { deferStart?: boolean }): Live {
     const { promise, resolve } = Promise.withResolvers<JobView>();
+    const release = this.#core.seats.activity?.begin(view.scope.user, "uncheckpointed");
     const ofDefinition = prepared.atOnce;
     const purposeBound = prepared.purposeBound;
     const live: Live = {
@@ -1032,7 +1069,7 @@ export class Jobs implements JobsApi, JobsWork {
       ...(view.limits?.askAt !== undefined ? { askAt: view.limits.askAt } : {}),
       controller: new AbortController(),
       done: promise,
-      settle: resolve,
+      settle: result => { release?.(); resolve(result); },
     };
     this.#made.add(view.id);
     this.#live.set(view.id, live);
@@ -1049,7 +1086,8 @@ export class Jobs implements JobsApi, JobsWork {
   async #prune(user: string, settings: Settings): Promise<void> {
     const { store, clock, log } = this.#core.env;
     try {
-      await store.jobs.prune({ user }, clock.now() - settings.jobs.keepDays * DAY_MS);
+      await accounted(this.#core.seats.activity, user, "pendingWrites", () =>
+        store.jobs.prune({ user }, clock.now() - settings.jobs.keepDays * DAY_MS));
     } catch (error) {
       log.error("The jobs kept longer than the setting allows could not be removed.", { user, error: errorWords(error) });
     }
@@ -1150,7 +1188,7 @@ export class Jobs implements JobsApi, JobsWork {
    */
   #asks(live: Live, usage: Usage): void {
     const { askAt } = live;
-    if (askAt === undefined || live.view.state !== "running") return;
+    if (askAt === undefined || live.controller.signal.aborted || live.view.state !== "running") return;
     const reached = new Budget("job", { tokens: askAt }, undefined, { used: usage, cachedWeight: live.prepared.settings.cachedWeight }).reached(live.prepared.agent)[0];
     if (reached === undefined) return;
     live.view = { ...live.view, state: "asking", asks: { at: askAt, tokens: reached.value } };
@@ -1182,7 +1220,7 @@ export class Jobs implements JobsApi, JobsWork {
     if (this.#recoveredDone.has(view.scope.user)) this.#made.delete(view.id);
     this.#changed(live);
     // What a job that never ran holds is let go (its task in its database, build 2); one that ran let go of it as it ended.
-    this.#pend(live.prepared.release(), "A job's database could not let it go.", view.id);
+    this.#pend(view.scope.user, () => live.prepared.release(), "A job's database could not let it go.", view.id);
     live.settle(snapshot(live.view));
     this.#next();
     if (view.scope.chat !== undefined && view.scope.turn !== undefined) {
@@ -1192,6 +1230,10 @@ export class Jobs implements JobsApi, JobsWork {
 
   /** A job's state changed: it is kept, traced in its run, and told to the host. Resolves once it is kept, or once it could not be (logged). */
   #changed(live: Live): Promise<unknown> {
+    if (live.prepared.control) {
+      live.view = revision(live.view, live.prepared.control, live.effect);
+      delete live.effect;
+    }
     const view = live.view;
     const kept = this.#keep(view);
     live.prepared.trace.event(live.prepared.agent, undefined, { kind: "job", job: snapshot(view, "watch") });
@@ -1204,13 +1246,15 @@ export class Jobs implements JobsApi, JobsWork {
     const { store, log } = this.#core.env;
     // A job that ended (done, failed, cancelled, interrupted, off the path) lets go of the owner's pause of it kept past a restart: one gone on with later is not held by it.
     const forgot = UNDER_WAY.includes(view.state) ? undefined : this.#core.hub.forgetJob(view.scope.user, view.id);
-    const write = (this.#writes.get(view.id)?.write ?? Promise.resolve())
-      .then(() => store.jobs.set(view.scope, view))
-      .then(() => forgot)
+    const write = accounted(this.#core.seats.activity, view.scope.user, "pendingWrites", () =>
+      (this.#writes.get(view.id)?.write ?? Promise.resolve())
+        .then(() => store.jobs.set(view.scope, view))
+        .then(() => forgot))
       .catch((error: unknown) => log.error("A job could not be kept.", { job: view.id, error: errorWords(error) }));
     this.#writes.set(view.id, { scope: view.scope, write });
-    this.#pend(write, "A job could not be kept.", view.id);
+    this.#pending.add(write);
     void write.finally(() => {
+      this.#pending.delete(write);
       if (this.#writes.get(view.id)?.write === write) this.#writes.delete(view.id);
     });
     return write;
@@ -1219,28 +1263,35 @@ export class Jobs implements JobsApi, JobsWork {
   /** The host may itself read or list jobs in this callback. Close waits for it; recovery must not. */
   #tell(view: JobView): void {
     const event = snapshot(view, "watch");
-    const told = this.#core.env.events.job?.(event.scope, event);
-    if (told !== undefined) this.#pend(told, "The host could not be told of a job.", view.id);
+    if (this.#core.env.events.job) this.#pend(view.scope.user, () => this.#core.env.events.job!(event.scope, event), "The host could not be told of a job.", view.id);
   }
 
-  #pend(promise: Promise<unknown>, message: string, job: string): Promise<unknown> {
-    const pending = promise.catch((error: unknown) => this.#core.env.log.error(message, { job, error: errorWords(error) }));
+  #pend(user: string, start: () => Promise<unknown>, message: string, job: string): void {
+    const report = (error: unknown) => this.#core.env.log.error(message, { job, error: errorWords(error) });
+    let pending;
+    try { pending = accounted(this.#core.seats.activity, user, "uncheckpointed", start).catch(report); }
+    catch (error) { report(error); return; }
     this.#pending.add(pending);
     void pending.finally(() => this.#pending.delete(pending));
-    return pending;
   }
 
   /** The user's finding of what a restart cut off, begun at his first call; a finding that failed is begun again by his next. */
   #recovery(user: string): Promise<void> {
     if (this.#recoveredDone.has(user)) return Promise.resolve();
     const known = this.#recovered.get(user);
-    if (known !== undefined) return known;
+    if (known?.finding) return known.finding;
     if (this.#closed) return Promise.resolve();
-    const finding = this.#recover(user).catch((error: unknown) => {
+    const activity = this.#core.seats.activity;
+    const release = activity?.begin(user, "uncheckpointed");
+    const finding = this.#recover(user).then(() => {
+      known?.unverified?.();
+      this.#recovered.delete(user);
+    }, (error: unknown) => {
+      // A failed search cannot certify an empty queue. Retry on the next jobs call only.
+      this.#recovered.set(user, { unverified: known?.unverified ?? activity?.begin(user, "opening") });
       this.#core.env.log.error("The jobs a restart cut off could not be found.", { user, error: errorWords(error) });
-      if (this.#recovered.get(user) === finding) this.#recovered.delete(user);
-    });
-    this.#recovered.set(user, finding);
+    }).finally(() => release?.());
+    this.#recovered.set(user, { finding });
     return finding;
   }
 
@@ -1305,7 +1356,6 @@ export class Jobs implements JobsApi, JobsWork {
     // Its own writes alone: other users' jobs may be running and writing meanwhile.
     await Promise.all(done);
     this.#recoveredDone.add(user);
-    this.#recovered.set(user, Promise.resolve());
     for (const id of [...this.#made]) {
       if (!this.#live.has(id)) this.#made.delete(id);
     }
@@ -1331,6 +1381,7 @@ export class Jobs implements JobsApi, JobsWork {
     const { env } = core;
     if (env.durable === undefined) return { going: false };
     const { scope } = view;
+    let found: Awaited<ReturnType<typeof liveJob>>;
     try {
       const guidance = loadGuidance(env.files, scope);
       const settings = await readSettings(guidance, env, scope);
@@ -1380,7 +1431,7 @@ export class Jobs implements JobsApi, JobsWork {
         return { going: true };
       }
       const owner = { user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session };
-      const found = await liveJob(core.seats, env.durable, owner, settings.durable, view.id, "work", env.log);
+      found = await liveJob(core.seats, env.durable, owner, settings.durable, view.id, "work", env.log);
       if (found === undefined) return { going: false };
       const spend = await core.usage.spend(scope.user);
       // Its agent's work goes on as its database keeps it; where that cannot be read, from its session, under the line a resumed job goes on under.
@@ -1400,7 +1451,6 @@ export class Jobs implements JobsApi, JobsWork {
         },
       );
       if (!("run" in prepared)) {
-        found.release();
         env.log.warn("A job a restart cut off could not go on; it is kept as interrupted.", { job: view.id, agent: view.agent });
         return { going: false };
       }
@@ -1409,11 +1459,12 @@ export class Jobs implements JobsApi, JobsWork {
       // A job that asked still asks: its agents wait at their next call until he answers.
       if (asking) core.hub.holds.add(view.id, "asking");
       this.#enqueue({ ...rest, state: asking ? "asking" : "queued", ...(asking ? { asks } : {}) }, prepared, jobCountsFor(prepared.settings, prepared.connection), { deferStart: true });
+      found = undefined;
       return { going: true };
     } catch (error) {
       env.log.error("A job a restart cut off could not go on; it is kept as interrupted.", { job: view.id, error: errorWords(error) });
       return { going: false, ...(failedOpen(error) !== undefined ? { unkept: unkeptOf(error) } : {}) };
-    }
+    } finally { found?.release(); }
   }
 
   /** Ends a job's task in its database, where it is live there, so nothing of it runs after it is kept as interrupted; one of an earlier build, or of a host that gives no database, has none. A failure is logged. */

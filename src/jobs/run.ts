@@ -5,10 +5,13 @@
 // job started from a turn holds that turn's prompt (R-16): its prompt tools and `prompt:` names read
 // the prompt RPH kept for that turn, so a mapper run as a job maps it. A job of a chat that no turn
 // started (the owner's own, as his "Map again") holds the chat's newest kept prompt instead.
+import { accounted } from "../durable/activity";
+import { jobPin } from "./controls";
 import { beginControls, endControls } from "../harness/stock-controls";
 import type { SubmissionId } from "@earendil-works/pi-durable";
 import type { Watches } from "../harness/watches";
 import type { Message } from "@earendil-works/pi-ai";
+import { stockSpeech } from "../harness/stock-speech";
 import { stockRunner, type StockEvidence } from "../harness/stock-evidence";
 import { AGENT_TOOLS, agentDrop, agentMessage, askAuthor, delegate, listenTool, readerSettingsOf, sayTool, task, Team, type TeamDeps } from "../agents";
 import type { DelegateCall } from "../agents/tools";
@@ -44,6 +47,7 @@ import { BASE_TOOLS, baseTools } from "../tools/base";
 import type { PullSizes } from "../tools/pull";
 import { pullSizes } from "../harness/door";
 import { SEARCH_TOOLS, searchTools } from "../tools/search";
+import { CONTRACT_TOOLS } from "../tools/artifact";
 import { WINDOW, windowTool } from "../tools/window";
 import { WINDOW_WRITE, windowWriteTool } from "../tools/window-write";
 import { type PictureMeans, pictureDraw, picturesNamed, type PictureToolDeps } from "../tools/picture";
@@ -74,6 +78,8 @@ const REPLY_TOOLS = ["write_reply", "reply_edit", "reply_release"] as const;
 /** What every job's run shares: the harness's. */
 export interface JobCore {
   evidence?: StockEvidence;
+  contractTools?: import("../harness/stock-contract-tools").ContractMount;
+  controlProducer?: import("../harness/stock-evidence").EvidenceProducer;
   env: Environment;
   ids(): string;
   models: ModelSource;
@@ -201,6 +207,7 @@ export interface JobHooked {
 
 /** A job's run, made and ready: the settings and connection its limits are read from, its trace, what its agents spend against its limits, and the user's day, held to its settings. */
 export interface PreparedJob {
+  control?: Awaited<ReturnType<typeof jobPin>>;
   settings: Settings;
   connection: { id: string | null; name: string | null };
   /** How many jobs whose first agent is of its definition run at once, as its files set it for the job's run (`jobs.atOnce`); none where they set none. */
@@ -533,7 +540,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     queueMicrotask(() => {
       keeping = false;
       const kept: JobSpent = { usage: { ...ownSpent }, counted: { ...bounds.used }, through: { ...through } };
-      spentWrite = spentWrite.then(() => env.store.set({ user: scope.user }, jobSpentKey(ask.id), kept as unknown as JsonObject)).catch((error: unknown) => env.log.error("A job's record of its spend could not be kept.", { job: ask.id, error: error instanceof Error ? error.message : String(error) }));
+      spentWrite = spentWrite.then(() => accounted(core.seats.activity, scope.user, "pendingWrites", () =>
+        env.store.set({ user: scope.user }, jobSpentKey(ask.id), kept as unknown as JsonObject))).catch((error: unknown) => env.log.error("A job's record of its spend could not be kept.", { job: ask.id, error: error instanceof Error ? error.message : String(error) }));
       tell(spentWrite);
     });
   };
@@ -568,7 +576,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   /** Every write of the run still under way (a kept request, a transcript line): the run's end waits for them. */
   const pending = new Set<Promise<unknown>>();
   const tell = (written: Promise<unknown>): void => {
-    const settled = written.catch(() => undefined);
+    const settled = accounted(core.seats.activity, scope.user, "pendingWrites", () => written).catch(() => undefined);
     pending.add(settled);
     void settled.finally(() => pending.delete(settled));
   };
@@ -671,6 +679,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     stretches: ownShared.stretches,
   };
   const teamDeps: TeamDeps = {
+    speech: stockSpeech(core.hub),
     evidence: stockRunner(core.env, core.evidence, () => seated?.seat),
     env,
     ...(core.watches !== undefined ? { watches: core.watches } : {}),
@@ -845,7 +854,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   // A stretch's own run made while the turn it is tagged with is open holds the reply's tools, as the pieces the turn ran as its guests did: the turn's draft is theirs while its run is open, and after, a call of one is answered as one after the reply went out is.
   const replying = turn() !== undefined;
   const own = new Map<string, ToolText>();
-  for (const [name, part] of await Promise.all([...JOB_TOOLS, ...(replying ? REPLY_TOOLS : [])].map(async (name) => [name, await guidance.tool(name)] as const))) {
+  for (const [name, part] of await Promise.all([...JOB_TOOLS, ...(core.contractTools ? CONTRACT_TOOLS : []), ...(replying ? REPLY_TOOLS : [])].map(async (name) => [name, await guidance.tool(name)] as const))) {
     const text = toolTextOf(part);
     if (text !== undefined) own.set(name, text);
   }
@@ -882,6 +891,15 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
         now: () => env.clock.now(),
       }
     : undefined;
+  const reach: import("../tools/search").ToolReach = {
+    of: async (agent) => {
+      const definition = await guidance.definition(agent.definition, runOf(agent));
+      const canUse = definition === undefined ? undefined : (tool: { name: string; family: string; right?: string }) => canUseTool(definition, tool, { ...(registry !== undefined ? { registry } : {}), played: agent.plays !== undefined });
+      return { tools: registry?.all() ?? [], fixed: definition?.tools ?? [], outOfReach: definition?.outOfReach ?? [], ...(definition?.toolStates !== undefined ? { states: definition.toolStates } : {}), ...(canUse !== undefined ? { canUse } : {}) };
+    },
+    run: runAs,
+  };
+  const registered = (tool: OwnTool) => core.contractTools?.window(tool) ?? tool;
   const tools: OwnTool[] = [
     fileRead({ files: env.files, words, texts: own, most: settings.perCall, sizes, pictures: core.pictures.images }),
     fileFind({ files: env.files, words, texts: own, most: settings.perCall, sizes }),
@@ -962,14 +980,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       ...(piece !== undefined ? { keptSessions: (at: Scope) => core.sessions.searchableSessions(at), keepLore: (ctx: ToolCtx, entry: LoreEntry) => turn()?.keepLore(ctx, entry) } : {}),
     }),
     ...searchTools({
-      reach: {
-        of: async (agent) => {
-          const definition = await guidance.definition(agent.definition, runOf(agent));
-          const canUse = definition === undefined ? undefined : (tool: { name: string; family: string; right?: string }) => canUseTool(definition, tool, { ...(registry !== undefined ? { registry } : {}), played: agent.plays !== undefined });
-          return { tools: registry?.all() ?? [], fixed: definition?.tools ?? [], outOfReach: definition?.outOfReach ?? [], ...(definition?.toolStates !== undefined ? { states: definition.toolStates } : {}), ...(canUse !== undefined ? { canUse } : {}) };
-        },
-        run: runAs,
-      },
+      reach,
       ...(env.switches !== undefined ? { switches: env.switches } : {}),
       guidance,
       notices: words,
@@ -978,8 +989,9 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       perCall: settings.perCall,
       schemaShown: settings.schemaShown,
     }),
-    windowTool({ of: (agent) => windows.of(agent), words: async () => (await windows.words()).lines, text: own.get(WINDOW), weights: () => ({ cached: settings.cachedWeight, write: settings.cacheWriteWeight }), ...(shared !== undefined ? { shared } : {}), ...(standing !== undefined && chat !== undefined ? { member: (who: string) => standing.member({ ...scope, chat }, who) } : {}) }),
-    windowWriteTool({ ...(shared !== undefined ? { shared } : {}), words: async () => (await windows.words()).lines, notices: words, text: own.get(WINDOW_WRITE) }),
+    ...(core.contractTools?.tools({ texts: own, guidance, reach }) ?? []),
+    registered(windowTool({ of: (agent) => windows.of(agent), words: async () => (await windows.words()).lines, text: own.get(WINDOW), weights: () => ({ cached: settings.cachedWeight, write: settings.cacheWriteWeight }), ...(shared !== undefined ? { shared } : {}), ...(standing !== undefined && chat !== undefined ? { member: (who: string) => standing.member({ ...scope, chat }, who) } : {}) })),
+    registered(windowWriteTool({ ...(shared !== undefined ? { shared } : {}), words: async () => (await windows.words()).lines, notices: words, text: own.get(WINDOW_WRITE) })),
     // Held only where a connection and a model are named for pictures. A picture goes with a reply only from a stretch's own run, while the turn it is tagged with is open.
     ...(drawing !== undefined ? [pictureDraw(drawing)] : []),
     ...(scripts !== undefined ? [codemodeTool({ scripts, guidance, text: own.get(CODEMODE), terms: settings.codemode, searchHits: settings.searchHits, ratioOf: (agent) => trace.ratioOf(agent.id) ?? settings.tokens.charsPerToken, models: scriptModels(settings, drawing, core.models.classifyWhole) })] : []),
@@ -1007,11 +1019,23 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     // A job's run binds the pieces its words wake while it is under way (they are its work), and a stretch of its own session waits in the chat's line with its time held.
     ...(ask.talk === undefined && piece === undefined ? { lined, bond: () => (running ? { run: ask.id, limits: bounds, stopped: () => halt.signal.aborted, timeUp: () => timeUp } : undefined) } : {}),
   };
+  const retire = async (unregister: () => void) => {
+    try {
+      core.usage.end(ask.id);
+      const retiring = endControls(trace);
+      if (retiring) await retiring;
+    } finally { unregister(); }
+  };
   if (piece !== undefined) {
     // A stretch's own run: the stretch, which the standing sessions begin, trace and end, is its work; it is over once the stretch is.
-    core.hub.started({ run: ask.id, scope, what: "stretch", agents: [], started: env.clock.now() });
-    beginControls(core.hub, trace, "stretch");
-    core.usage.begin(ask.id);
+    const unregister = core.hub.started({ run: ask.id, scope, what: "stretch", agents: [], started: env.clock.now() });
+    try {
+      beginControls(core.hub, trace, "stretch");
+      core.usage.begin(ask.id);
+    } catch (error) {
+      await retire(unregister);
+      throw error;
+    }
     trace.watch((record) => core.usage.record(record));
     // While the turn it is tagged with is open, the chat is told what its agents do as it is told what the turn's own agents do: their tools, their calls made again or refused, and their thinking.
     if (piece.turn !== undefined) {
@@ -1027,6 +1051,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       ...causeRun,
       trace,
       bound: bond,
+      retire: () => retire(unregister),
       end: async () => {
         try {
           await team.over();
@@ -1035,10 +1060,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
           await runs.close();
           while (pending.size > 0) await Promise.allSettled([...pending]);
         } finally {
-          core.usage.end(ask.id);
-          const retiring = endControls(trace);
-          if (retiring) await retiring;
-          core.hub.ended(ask.id);
+          await retire(unregister);
         }
       },
     };
@@ -1073,8 +1095,10 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     });
   }
   let first: FirstAgent | undefined;
+  let control: PreparedJob["control"];
   let connection: { id: string | null; name: string | null };
   let atOnce: number | undefined;
+  let rawBound: Awaited<ReturnType<NonNullable<Environment["jobBound"]>>>;
   try {
     // Its agent's own session is the job's: its work is kept there, and a job that goes on reads it back. A talk's agent's is its thread.
     const on = ask.goOn?.resume?.options;
@@ -1086,24 +1110,26 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       }
       first = made;
       firstAt.id = made.ref.id;
+      if (seated && core.controlProducer)
+        control = await jobPin(env, core.controlProducer, core.seats, settings.durable, seated, scope, made.ref, ask.id);
     }
     const definition = await guidance.definition(ask.call.agent, firstRun());
     // Its first agent's, in its run: a job's, a piece of its own session's too where its agent stands; the agent the user talks with's, a talk's.
     const firstMeans = definition === undefined ? undefined : await means(definition.name, firstRun());
     connection = firstMeans?.connection ?? { id: null, name: null };
     atOnce = firstMeans?.jobsAtOnce;
+    rawBound =
+      ask.talk === undefined && ask.owner === undefined && core.env.jobBound !== undefined
+        ? await core.env.jobBound(scope, {
+            agent: ask.call.agent,
+            ...(ask.call.for !== undefined ? { for: ask.call.for } : {}),
+            ...(ask.call.plays !== undefined ? { plays: ask.call.plays } : {}),
+          })
+        : undefined;
   } catch (error) {
     await seated?.end();
     throw error;
   }
-  const rawBound =
-    ask.talk === undefined && ask.owner === undefined && core.env.jobBound !== undefined
-      ? await core.env.jobBound(scope, {
-          agent: ask.call.agent,
-          ...(ask.call.for !== undefined ? { for: ask.call.for } : {}),
-          ...(ask.call.plays !== undefined ? { plays: ask.call.plays } : {}),
-        })
-      : undefined;
   const purposeBound =
     rawBound !== undefined && typeof rawBound.group === "string" && rawBound.group.trim() !== "" && Number.isInteger(rawBound.atOnce) && rawBound.atOnce > 0
       ? { group: rawBound.group.trim(), atOnce: rawBound.atOnce }
@@ -1124,12 +1150,31 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   /** The lines its report ends with for what was not handed over with the brief said to a session. */
   let unhanded: string[] = [];
 
+  // Enrollment and preparing a resumed request can fail before runner.start.
+  // Keep the same registration through asynchronous control retirement on every exit.
+  const withRunActivity = (execute: (signal: AbortSignal, hearing: JobHearing, startedAt: number) => Promise<JobEnd>): PreparedJob["run"] =>
+    async (signal, hearing) => {
+      const startedAt = env.clock.now();
+      const what = ask.talk !== undefined ? "talk" : "job";
+      const unregister = core.hub.started({ run: ask.id, scope, what, agents: [], started: startedAt });
+      try {
+        const enrolled = beginControls(core.hub, trace, what, first?.runner);
+        if (enrolled) await enrolled;
+        core.usage.begin(ask.id);
+        return await execute(signal, hearing, startedAt);
+      } finally {
+        try { await seated?.end(); }
+        finally { await retire(unregister); }
+      }
+    };
+
   return {
     settings,
     connection: { id: connection.id, name: connection.name },
     ...(atOnce !== undefined ? { atOnce } : {}),
     ...(purposeBound !== undefined ? { purposeBound } : {}),
     agent: ref,
+    control,
     trace,
     limits: bounds,
     ...(calls !== undefined ? { callLimit: calls } : {}),
@@ -1160,19 +1205,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       if (session !== undefined) cause?.stopAtNextRequest?.();
       for (const entry of working) entry.work.stopAtNextRequest?.();
     },
-    async run(signal, hearing) {
-      const startedAt = env.clock.now();
-      core.hub.started({ run: ask.id, scope, what: ask.talk !== undefined ? "talk" : "job", agents: [], started: startedAt });
-      try {
-        const enrolled = beginControls(core.hub, trace, ask.talk !== undefined ? "talk" : "job", first?.runner);
-        if (enrolled) await enrolled;
-      } catch (error) {
-        await endControls(trace);
-        core.hub.ended(ask.id);
-        await seated?.end();
-        throw error;
-      }
-      core.usage.begin(ask.id);
+    run: withRunActivity(async (signal, hearing, startedAt) => {
       heard = hearing;
       trace.watch((record) => {
         core.usage.record(record);
@@ -1379,8 +1412,6 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
         // What was not handed over with the brief said to a session goes after its last words.
         if (unhanded.length > 0) ended = [...unhanded, ...ended];
       } finally {
-        // Its task in its database ends with it, before its seat is let go.
-        await seated?.end();
         if (entry !== undefined) working.delete(entry);
         firstPlace?.end();
         signal.removeEventListener("abort", stop);
@@ -1390,14 +1421,10 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
         running = false;
         // Its cause keeps nothing of the run for the words that still carry it.
         cause?.ended();
-        core.usage.end(ask.id);
-        const retiring = endControls(trace);
-        if (retiring) await retiring;
-        core.hub.ended(ask.id);
       }
       const reached = outcome.limit ?? timeUp;
       return { outcome, usage: { ...budget.used }, counted: { ...bounds.used }, ...(reached !== undefined ? { limit: reached } : {}), ...(ended.length > 0 ? { added: ended } : {}) };
-    },
+    }),
   };
 }
 

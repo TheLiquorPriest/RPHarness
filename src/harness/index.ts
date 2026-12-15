@@ -49,7 +49,8 @@ import { approvalsApi } from "../durable/approvals";
 import { earlierRoots, sessionRoots } from "../durable/sessions";
 import { type Owners, takenBy } from "../durable/forget";
 import { type AgentStart, answersOfCalls, attributedFiles, foldersOf, heldOutside, stayingSplit, takeOutside, windowsOf, writersOf } from "./forgotten";
-import { createLiveHub, publicControls } from "./stock-controls";
+import { pairedJobs } from "../jobs/controls";
+import { createLiveHub, publicControls, stockControls } from "./stock-controls";
 import { connectionOf, definitionRun, lines as linesPart, runMeans, type RunsOnDeps, template } from "./means";
 import { HarnessClosed } from "./closed";
 import { leadOpening, openingOf, ownFolderOf } from "./opening";
@@ -184,9 +185,12 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   shareTreeWatches(watchedFiles, files);
   // The talk core overlays this exact environment with its own trace port.
   const installation = Symbol();
+  const originalApprovals = paired ? given.approvals : undefined;
+  let pairedApprovals: Environment["approvals"];
   const env: Environment = new Proxy(given, {
     get: (target, key) => {
       if (key === installation) return env;
+      if (key === "approvals" && pairedApprovals) return pairedApprovals;
       if (key === "files") return files;
       // The host's own members, on the host's own object, as a host of a class needs them.
       const value: unknown = Reflect.get(target, key, target);
@@ -246,7 +250,12 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     ...(env.switches !== undefined ? { switches: env.switches } : {}),
   });
   // The owner's pause of a session, and of a job's run, is kept in the host's store past a restart.
-  const hub = createLiveHub(env, paired, () => seats, options.models ?? layer, () => closing);
+  const hub = createLiveHub(env, paired, () => seats, options.models ?? layer, () => closing, () => given.approvals === originalApprovals);
+  const controls = stockControls(hub);
+  if (controls?.approvals) {
+    pairedApprovals = controls.approvals.port;
+    controls.attach({ approval: controls.approvals.approval });
+  }
   const usage = new UsageBook({ store: env.store, clock: env.clock, log: env.log, files: env.files });
   // Each chat's index of its sessions, brought up to date whenever a session's file changes, so the Sessions page lists without reading them.
   const listing = new SessionListing(env.store, env.log);
@@ -561,7 +570,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     env, seats, settings: scope => seats.settingsOf!(scope.user), producer: producers.producer,
     traceDetail: producers.trace(storageReads), talkEnv: candidate => Reflect.get(candidate, installation) === env,
   }) : undefined;
-  const jobs = new Jobs({ env, evidence, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios, recordGeneralRun, onTurnJobStarted: markTurnTagged, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) });
+  const jobs = new Jobs({ env, evidence, controlProducer: producers?.producer, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios, recordGeneralRun, onTurnJobStarted: markTurnTagged, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) }, controls?.registerJobs.bind(controls));
   const jobCore: JobCore = { env, evidence, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, jobs, ratios, recordGeneralRun, onTurnJobStarted: markTurnTagged, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) };
   // The owner's stops of the turns a close leaves: waited for before the seats close, and none counts after.
   const leftStops = new LeftStops();
@@ -805,7 +814,10 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     },
     external: { list: (scope) => external.list(scope), signIn: (user) => shut(serverSignIn(user), "external.signIn", { starts: signInChanges, user }) },
     parts: shut(partsApi(env), "parts", { writes: ["keep"] }),
-    approvals: approvalsApi(seats, env.durable, () => closing),
+    approvals: controls ? {
+      decide: controls.hooks.decide,
+      async answer() { return { answered: false, why: closing ? "closed" : "unknown" }; },
+    } : approvalsApi(seats, env.durable, () => closing),
     // A talk asked once the close has begun starts nothing: its caller is told the application stopped, as a talk the close left is.
     ...(talks !== undefined
       ? {
@@ -1066,7 +1078,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     // The jobs' own close settles the starts and switch writes already admitted.
     jobs: (() => {
       const gated = shut(jobs, "jobs", { starts: ["start", "owe", "again", "carryOn", "resume", "answer", "tagCheck", "cancel", "hold", "letGo", "setSwitches"] });
-      return new Proxy(gated, {
+      const api = new Proxy(gated, {
         get: (target, key) => {
           if (key === "start") {
             return (scope: Parameters<typeof jobs.start>[0], ...rest: Parameters<typeof jobs.start> extends [unknown, ...infer R] ? R : never) => {
@@ -1078,6 +1090,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
           return typeof value === "function" ? value.bind(target) : value;
         },
       });
+      return paired ? pairedJobs(api) : api;
     })(),
 
     definitions: {

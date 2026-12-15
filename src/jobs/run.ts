@@ -5,6 +5,7 @@
 // job started from a turn holds that turn's prompt (R-16): its prompt tools and `prompt:` names read
 // the prompt RPH kept for that turn, so a mapper run as a job maps it. A job of a chat that no turn
 // started (the owner's own, as his "Map again") holds the chat's newest kept prompt instead.
+import { jobPin } from "./controls";
 import { beginControls, endControls } from "../harness/stock-controls";
 import type { SubmissionId } from "@earendil-works/pi-durable";
 import type { Watches } from "../harness/watches";
@@ -74,6 +75,7 @@ const REPLY_TOOLS = ["write_reply", "reply_edit", "reply_release"] as const;
 /** What every job's run shares: the harness's. */
 export interface JobCore {
   evidence?: StockEvidence;
+  controlProducer?: import("../harness/stock-evidence").EvidenceProducer;
   env: Environment;
   ids(): string;
   models: ModelSource;
@@ -201,6 +203,7 @@ export interface JobHooked {
 
 /** A job's run, made and ready: the settings and connection its limits are read from, its trace, what its agents spend against its limits, and the user's day, held to its settings. */
 export interface PreparedJob {
+  control?: Awaited<ReturnType<typeof jobPin>>;
   settings: Settings;
   connection: { id: string | null; name: string | null };
   /** How many jobs whose first agent is of its definition run at once, as its files set it for the job's run (`jobs.atOnce`); none where they set none. */
@@ -1073,6 +1076,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     });
   }
   let first: FirstAgent | undefined;
+  let control: PreparedJob["control"];
   let connection: { id: string | null; name: string | null };
   let atOnce: number | undefined;
   try {
@@ -1086,6 +1090,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       }
       first = made;
       firstAt.id = made.ref.id;
+      if (seated && core.controlProducer)
+        control = await jobPin(env, core.controlProducer, core.seats, settings.durable, seated, scope, made.ref, ask.id);
     }
     const definition = await guidance.definition(ask.call.agent, firstRun());
     // Its first agent's, in its run: a job's, a piece of its own session's too where its agent stands; the agent the user talks with's, a talk's.
@@ -1130,6 +1136,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     ...(atOnce !== undefined ? { atOnce } : {}),
     ...(purposeBound !== undefined ? { purposeBound } : {}),
     agent: ref,
+    control,
     trace,
     limits: bounds,
     ...(calls !== undefined ? { callLimit: calls } : {}),

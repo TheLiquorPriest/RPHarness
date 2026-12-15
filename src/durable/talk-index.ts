@@ -3,7 +3,7 @@
 // A task's model input proves which assistant entry issued a provider call.
 import { InboxDoc, type ConversationId, type EntryId, type EntryRecord, type Tx } from "@earendil-works/pi-durable";
 import type { Message } from "@earendil-works/pi-ai";
-import type { RunHead, RunScope, TalkEntry, TalkEntrySummary, TalkHead, TalksApi, TalkView, TrustedRunScope, TrustedScope } from "../contract";
+import type { LiveCommand, RunHead, RunScope, TalkEntry, TalkEntrySummary, TalkHead, TalksApi, TalkView, TrustedRunScope, TrustedScope } from "../contract";
 import { aliasField, current, digest, get, key, plain, position, preview, put, Read, type ReadHost, type ReadLimits, source, updateTree, writeField } from "./read-index";
 import type { Seat } from "./seat";
 import { stampOf } from "./spent";
@@ -63,10 +63,24 @@ export async function beginTalk(tx: Tx, scope: TrustedRunScope, view: TalkView, 
   await save(tx, scope, state);
 }
 
+// A comparison for the private command writer while it holds its admission
+// fence. Only the host can prove the owner intent and the live lease.
+export async function matchesTalkStop(tx: Tx, scope: TrustedRunScope, target: Extract<LiveCommand, { kind: "stopTalk" }>): Promise<boolean> {
+  if (scope.session !== target.session || !target.run || !target.generation || !target.rev) return false;
+  const state = await current<ThreadState>(tx, thread(scope));
+  const head = state?.head;
+  return head?.rev === target.rev && head.view.session === target.session && head.view.chat === scope.chat &&
+    head.stoppable?.run === target.run && head.stoppable.generation === target.generation &&
+    state?.latest?.run === target.run && state.latest.generation === target.generation;
+}
+
 export async function noteRun(tx: Tx, scope: TrustedRunScope, run: RunHead) {
   const state = await current<ThreadState>(tx, thread(scope));
   if (!state || state.latest?.run !== run.run || state.latest.generation !== run.generation) return;
   const { head } = state;
+  // Repeated traffic does not itself change a talk's Stop revision.
+  if (head.indexState !== "preparing" && head.stoppable &&
+      ((run.state === "active" && head.view.run === run.run) || (run.state === "parked" && !head.view.run))) return;
   if (run.state === "active" || run.state === "parked") {
     head.stoppable = state.latest;
     if (run.state === "active") head.view.run = run.run;
@@ -109,6 +123,7 @@ export class TalkIndex {
     const name = thread(scope);
     const origin = key(name, conversation);
     const limits = writer.limits(scope);
+    if (!Number.isSafeInteger(limits.scan) || limits.scan < 1 || !Number.isSafeInteger(limits.preview) || limits.preview < 0) throw new RangeError("talk-limits");
     const check = () => {
       signal?.throwIfAborted();
       if (!writer.writable(scope, seat) || seat.readOnly) throw new Error("talk-authority");
@@ -222,13 +237,15 @@ export class TalkIndex {
           const old = await current<number | null>(tx, slot);
           const next = !item || item.mode === "write" || item.entry?.kind === "rph.said" ? null : item.id;
           if (next === old) continue;
-          const prefix = "1" + position(i);
-          if (old != null) edits.set(prefix + position(old), null);
+          // Pi numbers submissions across conversations. Include the previous
+          // inbox slot as a tie breaker so a shift retires only the old row.
+          const queuedPosition = (id: number) => "1" + position(id) + position(i);
+          if (old != null) edits.set(queuedPosition(old), null);
           await put(tx, slot, next);
           if (next === null || !item || item.mode === "write") continue;
           const message: Message = { role: "user", content: item.content, timestamp: 0 };
           const text = typeof message.content === "string" ? message.content : message.content.flatMap(p => p.type === "text" ? [p.text] : []).join("");
-          await add({ kind: "user", id: agent + ":q." + item.id, at: state.head.view.last, text }, prefix + position(next), undefined, true);
+          await add({ kind: "user", id: agent + ":q." + item.id, at: state.head.view.last, text }, queuedPosition(next), undefined, true);
         }
         tail.queued = stop < end ? end : inbox.items.length;
         tail.offset = stop;

@@ -176,7 +176,7 @@ test("legacy pre-4.14 inline TRACE_RUN records and new chunked records read back
 
 import { emptyUsage } from "../../src/loop";
 import { appendStream, appendTraces, parkRun, traceReads } from "../../src/durable/trace-index";
-import { beginTalk, TalkIndex, talkReads } from "../../src/durable/talk-index";
+import { beginTalk, matchesTalkStop, TalkIndex, talkReads } from "../../src/durable/talk-index";
 import { talkEntries } from "../../src/harness/talk";
 import type { ReadHost } from "../../src/durable/read-index";
 import type { TrustedRunScope } from "../../src/contract";
@@ -233,12 +233,19 @@ test("scoped Pi pages pin the cut, seek past filtered gaps and retain independen
     expect((await watches.runHeads(scope, execution, {})).items[0]?.state).toBe("parked");
     const resting = await parked.head(scope);
     expect(resting).toMatchObject({ stoppable: { run: execution, generation: "g" } });
-    if ("view" in resting) expect(resting.view.run).toBeUndefined();
+    if (!("view" in resting)) throw new Error("park");
+    expect(resting.view.run).toBeUndefined();
+    const command = { kind: "stopTalk" as const, session: scope.session, run: execution, generation: scope.generation, rev: resting.rev };
+    expect(await seat.harness.commit(tx => matchesTalkStop(tx, scope, command), seat.own)).toBe(true);
+    for (const wrong of [{ generation: "else" }, { run: "else" }, { rev: "else" }, { session: "else" }]) {
+      expect(await seat.harness.commit(tx => matchesTalkStop(tx, scope, { ...command, ...wrong }), seat.own)).toBe(false);
+    }
     recorder.record({ ...start, seq: 3, event: { kind: "run_ended", outcome: { status: "stopped", released: false, usage: emptyUsage() } } });
     await recorder.flush(owner);
     recorder.close();
     const ended = await parked.head(scope);
     if ("view" in ended) expect(ended.stoppable).toBeUndefined();
+    expect(await seat.harness.commit(tx => matchesTalkStop(tx, scope, command), seat.own)).toBe(false);
     expect((await watches.runHeads(scope, execution, {})).items[0]?.state).toBe("ended");
     const conversation = await seat.conversation("talk:s-1:a", seat.own);
     const index = new TalkIndex(seat, scope, conversation, "a", { scope: () => scope, limits: () => limits, writable: () => true }, talkEntries);

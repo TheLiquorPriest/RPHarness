@@ -356,6 +356,8 @@ export interface RunAbout {
 
 /** What a dead run spent on one conversation, read from Pi's entries and active task state (`spent.ts`). */
 export interface DeadRun {
+  /** Published and durable prefix before recovered calls are emitted. */
+  afterSeq?: number;
   run: string;
   what?: RunAbout["what"];
   scope: RunScope;

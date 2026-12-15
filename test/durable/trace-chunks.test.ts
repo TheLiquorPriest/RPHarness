@@ -175,10 +175,10 @@ test("legacy pre-4.14 inline TRACE_RUN records and new chunked records read back
 });
 
 import { emptyUsage } from "../../src/loop";
-import { appendStream, appendTraces, parkRun, traceReads } from "../../src/durable/trace-index";
+import { appendStream, appendTraces, parkRun, traceDetail, traceReads } from "../../src/durable/trace-index";
 import { beginTalk, matchesTalkStop, TalkIndex, talkReads } from "../../src/durable/talk-index";
 import { talkEntries } from "../../src/harness/talk";
-import type { ReadHost } from "../../src/durable/read-index";
+import { aliasField, get, key, Read, type ReadHost, writeField } from "../../src/durable/read-index";
 import type { TrustedRunScope } from "../../src/contract";
 
 test("scoped Pi pages pin the cut, seek past filtered gaps and retain independent stream offsets on reopen", async () => {
@@ -208,14 +208,44 @@ test("scoped Pi pages pin the cut, seek past filtered gaps and retain independen
     event: { kind: "paused" as const, call: seq } } });
   const piece = { run, scope: owner, path, generation: "g", agent: "a", call: 1, attempt: 1, at: 1, fromSeq: 1, toSeq: 2 };
   try {
+    const ingest = Array.from({ length: 80 }, (_, i) => trace(i * 2 + 1));
+    await expect(seat.harness.commit(tx => appendTraces(tx, ingest), seat.own)).rejects.toThrow("trace-budget");
+    for (let i = 0; i < ingest.length; i += limits.scan) {
+      await seat.harness.commit(tx => appendTraces(tx, ingest.slice(i, i + limits.scan)), seat.own);
+    }
     await seat.harness.commit(async tx => {
-      await appendTraces(tx, Array.from({ length: 80 }, (_, i) => trace(i * 2 + 1)));
       await appendStream(tx, scope, { ...piece, text: "world", textAt: 6, thinking: "wait", thinkingAt: 0 }, limits);
       for (let i = 0; i < 43; i++) {
         const session = "s-" + i;
         await beginTalk(tx, { ...scope, session }, { session, chat: owner.chat, opened: 100, last: 101, state: "open", agent: "a", first: "🙂".repeat(24) }, limits);
       }
     }, seat.own);
+    const immutable = key("complete");
+    const alias = key("alias");
+    await seat.harness.commit(async tx => {
+      await writeField(tx, immutable, "abcde", 3);
+      await aliasField(tx, immutable, alias);
+    }, seat.own);
+    const snapshot = seat.harness.snapshot.bind(seat.harness);
+    let paused = true;
+    seat.harness.snapshot = new Proxy(snapshot, { async apply(fn, context, args) {
+      const result = await Reflect.apply(fn, context, args);
+      if (paused && args[1] === alias) {
+        paused = false;
+        await seat.harness.commit(tx => writeField(tx, immutable, "X", 3, 2, false), seat.own);
+      }
+      return result;
+    } });
+    try {
+      const mixed = await new Read(read, scope, {}).range(alias, "text", undefined, 0, 5);
+      expect(mixed.unavailable).toBe("unreadable");
+      expect(mixed.text).toBeUndefined();
+      expect(await get(seat, key(immutable, 0))).toMatchObject({ text: "abc" });
+      expect((await new Read(read, scope, {}).range(immutable, "text", undefined, 0, 5)).unavailable).toBe("unreadable");
+    } finally { seat.harness.snapshot = snapshot; }
+    await expect(seat.harness.commit(tx => appendStream(tx, scope, { ...piece, text: "a".repeat(5000), textAt: 0 }, limits), seat.own)).rejects.toThrow("stream-budget");
+    await expect(seat.harness.commit(tx => appendTraces(tx, [trace(200)], AbortSignal.abort()), seat.own)).rejects.toThrow();
+    await expect(seat.harness.commit(tx => appendTraces(tx, [{ ...trace(201), scope: { ...scope, path: { ...path, branch: "" } } }]), seat.own)).rejects.toThrow("trace-scope");
     const execution = "talk-current";
     const view = { session: scope.session, chat: scope.chat, opened: 100, last: 101, state: "open" as const, agent: "a", first: "🙂".repeat(24) };
     await seat.harness.commit(tx => beginTalk(tx, scope, view, limits, execution), seat.own);
@@ -226,6 +256,8 @@ test("scoped Pi pages pin the cut, seek past filtered gaps and retain independen
     const active = talkReads(read, () => "active");
     const parked = talkReads(read, () => "parked");
     const start = { ...trace(1).record, run: execution, event: { kind: "run_started" as const, run: "talk" as const, lead: "a" } };
+    expect(() => recorder.record({ ...start, scope: { ...owner, session: "else" } })).toThrow("trace-projection");
+    expect(() => recorder.stream(scope, { ...piece, generation: "else", text: "abc", textAt: 0 }, limits)).toThrow("stream-scope");
     recorder.record(start);
     await recorder.flush(owner);
     expect(await active.head(scope)).toMatchObject({ view: { run: execution }, stoppable: { run: execution, generation: "g" } });
@@ -305,6 +337,21 @@ test("scoped Pi pages pin the cut, seek past filtered gaps and retain independen
   const resumed = await watches.tracePage(target, { ...query, cursor: first.next });
   expect(resumed.items.map(row => row.seq)).toEqual([133, 139]);
   expect(resumed.high).toBe(159);
+  const ref = resumed.items[0]!.detail!;
+  const span = { from: 0, to: 10 };
+  const historical = { ...target, scope: { ...scope, generation: "current" } };
+  const restricted: ReadHost = { ...read, allowed: (s, _seat, _access, execution) =>
+    s.generation === "current" && execution?.run === run && execution.generation === "g" };
+  expect((await traceDetail(restricted, historical, ref, "event", span)).text).toBeDefined();
+  for (const bad of [{ generation: "" }, { run: "" }, { scope: { ...scope, path: { ...path, branch: "" } } }]) {
+    expect((await traceDetail(read, { ...target, ...bad }, ref, "event", span)).unavailable).toBe("forbidden");
+  }
+  expect((await traceDetail(read, target, { ...ref, part: "else" }, "event", span)).unavailable).toBe("forbidden");
+  expect((await traceDetail(read, target, ref, "else", span)).unavailable).toBe("forbidden");
+  expect((await watches.tracePage(target, { after: 20, before: 19 })).unavailable).toBe("unavailable");
+  expect((await watches.tracePage(target, { ...query, cursor: first.next + "!" })).unavailable).toBe("stale");
+  expect((await watches.tracePage({ ...target, scope: { ...scope, grant: { ...scope.grant, rev: "2" } } }, { ...query, cursor: first.next })).unavailable).toBe("stale");
+  expect(Buffer.from(first.next!, "base64url").toString()).not.toContain("0000000000000129");
   expect((await watches.tracePage(target, { ...query, after: 119, cursor: first.next })).unavailable).toBe("stale");
   expect((await watches.tracePage({ ...target, generation: "old" }, {})).unavailable).toBe("unknown");
   expect((await watches.tracePage({ ...target, scope: { ...scope, principal: "other" } }, {})).unavailable).toBe("forbidden");

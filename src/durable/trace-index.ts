@@ -5,7 +5,7 @@ import type {
   Ref, RunHead, StockTraceRecord, StreamPiece, Target, TraceLifecycle, TraceSummary,
   TrustedRunScope, WatchesApi,
 } from "../contract";
-import { current, digest, key, plain, position, preview, put, Read, type ReadHost, type ReadLimits, size, source, updateTree, writeField } from "./read-index";
+import { capacity, charge, current, digest, identifier, key, trusted, plain, position, preview, put, Read, type ReadHost, type ReadLimits, size, source, updateTree, writeField } from "./read-index";
 import { noteRun } from "./talk-index";
 
 function runKey(scope: TrustedRunScope, run: string): string {
@@ -14,8 +14,8 @@ function runKey(scope: TrustedRunScope, run: string): string {
 function traceKey(target: Target): string {
   return key("trace", runKey(target.scope, target.run), target.generation);
 }
-function matches(scope: TrustedRunScope, record: StockTraceRecord | StreamPiece): boolean {
-  return !!record.run && !!scope.session && scope.session === record.scope.session && scope.turn === record.scope.turn
+export function matches(scope: TrustedRunScope, record: StockTraceRecord | StreamPiece): boolean {
+  return trusted(scope) && identifier(record.run) && identifier(scope.session) && !!record.path && scope.session === record.scope.session && scope.turn === record.scope.turn
     && scope.user === record.scope.user && scope.chat === record.scope.chat && !!scope.generation
     && scope.generation === record.generation && source(scope) === source({ ...scope, path: record.path });
 }
@@ -32,7 +32,8 @@ function lifecycle(event: StockTraceRecord["event"]): TraceLifecycle | undefined
   }
 }
 
-export async function appendStream(tx: Tx, scope: TrustedRunScope, piece: StreamPiece, limits: ReadLimits): Promise<void> {
+export async function appendStream(tx: Tx, scope: TrustedRunScope, piece: StreamPiece, limits: ReadLimits, signal?: AbortSignal): Promise<void> {
+  if (charge(piece, capacity(limits), signal) < 0) throw new RangeError("stream-budget");
   if (!matches(scope, piece) || !piece.agent || ![piece.call, piece.attempt, piece.fromSeq, piece.toSeq].every(n => Number.isSafeInteger(n) && n >= 0)
     || piece.fromSeq > piece.toSeq || (piece.text === undefined && piece.thinking === undefined)) throw new Error("stream-scope");
   const name = traceKey({ scope, run: piece.run, generation: piece.generation });
@@ -41,21 +42,28 @@ export async function appendStream(tx: Tx, scope: TrustedRunScope, piece: Stream
     const at = field === "text" ? piece.textAt : piece.thinkingAt;
     if (text === undefined && at === undefined) continue;
     if (typeof text !== "string" || at === undefined) throw new Error("stream-offset");
-    await writeField(tx, key(name, piece.agent, piece.call, piece.attempt, field), text, limits.chunk, at, false);
+    await writeField(tx, key(name, piece.agent, piece.call, piece.attempt, field), text, limits.chunk, at, false, signal);
   }
 }
 
 interface Head extends RunHead { pos: string; talk?: boolean; terminal?: number; start?: number }
 export interface TraceInput { scope: TrustedRunScope; record: StockTraceRecord; limits: ReadLimits }
 
-export async function appendTraces(tx: Tx, records: readonly TraceInput[]): Promise<void> {
+export async function appendTraces(tx: Tx, records: readonly TraceInput[], signal?: AbortSignal): Promise<void> {
   const trees = new Map<string, Map<string, string>>();
   const insert = (name: string, pos: string, id: string) => {
     let rows = trees.get(name);
     if (!rows) trees.set(name, rows = new Map());
     rows.set(pos, id);
   };
+  let used = 0;
+  let max = Infinity;
   for (const { scope, record, limits } of records) {
+    max = Math.min(max, capacity(limits));
+    if (records.length > limits.scan) throw new RangeError("trace-budget");
+    const left = charge(record, max - used, signal);
+    if (left < 0) throw new RangeError("trace-budget");
+    used = max - left;
     const { run, seq, agent, at, event, attempt, generation } = record;
     if (!matches(scope, record) || seq < 1) throw new Error("trace-scope");
     const positionKey = position(seq);
@@ -95,13 +103,13 @@ export async function appendTraces(tx: Tx, records: readonly TraceInput[]): Prom
       if (agent && attempt !== undefined) {
         for (const field of ["text", "thinking"] as const) {
           const text = event[field];
-          if (text !== undefined) await writeField(tx, key(name, agent.id, event.call, attempt, field), text, limits.chunk);
+          if (text !== undefined) await writeField(tx, key(name, agent.id, event.call, attempt, field), text, limits.chunk, 0, true, signal);
         }
       }
     } else if (event.kind === "tool_started") fields.arguments = JSON.stringify(event.args);
     else if (event.kind === "tool_ended") fields.result = JSON.stringify(event.result);
     for (const [field, text] of Object.entries(fields)) {
-      await writeField(tx, key(name, id, rev, field), text, limits.chunk);
+      await writeField(tx, key(name, id, rev, field), text, limits.chunk, 0, true, signal);
       truncated.push({ field, size: text.length, ref: detail });
     }
     await put(tx, marker, rev);
@@ -131,7 +139,11 @@ export async function appendTraces(tx: Tx, records: readonly TraceInput[]): Prom
     insert(byRun, head.pos, headId);
     if (head.talk) await noteRun(tx, scope, head);
   }
-  for (const [name, edits] of trees) await updateTree(tx, name, edits);
+  for (const [name, edits] of trees) {
+    signal?.throwIfAborted();
+    await updateTree(tx, name, edits);
+  }
+  signal?.throwIfAborted();
 }
 
 /** Called on the same seat, after flushing its prefix and before leaving the run. */
@@ -152,13 +164,13 @@ export async function parkRun(tx: Tx, scope: TrustedRunScope, run: string): Prom
 export function traceReads(host: ReadHost): Required<Pick<WatchesApi, "runHeads" | "tracePage" | "streamRange">> {
   return {
     runHeads: (scope, run, request) => new Read(host, scope, request).page<RunHead>(runKey(scope, run), request, {
-      ...(!scope.session || !run ? { invalid: "forbidden" } : {}),
+      ...(!identifier(scope.session) || !identifier(run) ? { invalid: "forbidden" } : {}),
     }),
     tracePage: async (target, request) => {
       const { scope, run, generation } = target;
-      const page = await new Read(host, scope, request).page<TraceSummary, number>(traceKey(target), request, {
+      const page = await new Read(host, scope, request, 0, { run, generation }).page<TraceSummary, number>(traceKey(target), request, {
         numeric: true, run, generation,
-        ...(!scope.session || !run || !generation ? { invalid: "forbidden" } : {}),
+        ...(!identifier(scope.session) || !identifier(run) || !identifier(generation) ? { invalid: "forbidden" } : {}),
         select(row) {
           if ((request.agent !== undefined && row.agent?.id !== request.agent) || (request.seqs && !request.seqs.includes(row.seq))) return;
           const copy = plain(row);
@@ -174,8 +186,8 @@ export function traceReads(host: ReadHost): Required<Pick<WatchesApi, "runHeads"
     },
     streamRange: async (target, agent, call, attempt, field, from, to, budget = {}) => {
       const { scope, run, generation } = target;
-      const range = await new Read(host, scope, budget, size({ run, agent, call, attempt }) - 1).range(key(traceKey(target), agent, call, attempt, field), field, undefined, from, to, {
-        generation, ...(!run || !generation || !scope.session || !agent || ![call, attempt].every(n => Number.isSafeInteger(n) && n >= 0) ? { invalid: "forbidden" } : {}),
+      const range = await new Read(host, scope, budget, size({ run, agent, call, attempt }) - 1, { run, generation }).range(key(traceKey(target), agent, call, attempt, field), field, undefined, from, to, {
+        generation, ...(!identifier(run) || !identifier(generation) || !identifier(scope.session) || !identifier(agent) || !["text", "thinking"].includes(field) || ![call, attempt].every(n => Number.isSafeInteger(n) && n >= 0) ? { invalid: "forbidden" } : {}),
       });
       return { ...range, run, generation, agent, call, attempt, field };
     },
@@ -183,8 +195,10 @@ export function traceReads(host: ReadHost): Required<Pick<WatchesApi, "runHeads"
 }
 
 export function traceDetail(host: ReadHost, target: Target, ref: Ref, field: string, request: import("../contract").RangeRequest) {
-  return new Read(host, target.scope, request).range(key(traceKey(target), ref.id, ref.rev, field), field, ref.rev, request.from, request.to, {
+  return new Read(host, target.scope, request, 0, { run: target.run, generation: target.generation }).range(key(traceKey(target), ref.id, ref.rev, field), field, ref.rev, request.from, request.to, {
     generation: target.generation,
-    ...(ref.kind !== "trace" || ref.digest !== ref.rev || ref.space !== target.scope.path.space ? { invalid: "forbidden" } : {}),
+    ...(![target.scope.session, target.run, target.generation, ref.id, ref.rev].every(identifier) ||
+      ref.kind !== "trace" || ref.part !== undefined || ref.digest !== ref.rev || ref.space !== target.scope.path.space ||
+      !["event", "text", "thinking", "arguments", "result"].includes(field) ? { invalid: "forbidden" } : {}),
   });
 }

@@ -1,7 +1,7 @@
 // §5.resiliency, §5.3. Pi Durable session documents have exact lookup but no ordered
 // key scan. A copy-on-write tree lets a continuation seek on the same immutable cut.
 // Nodes hold positions and revision keys only. A range never loads a transcript.
-import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import { defineDocFamily, type JsonObject, type Tx } from "@earendil-works/pi-durable";
 import type { Page, PageRequest, ReadBudget, ReadRange, TrustedScope, Unavailable } from "../contract";
 import type { HeldSeat } from "./seats";
@@ -13,11 +13,12 @@ export interface ReadLimits {
   scan: number;
   preview: number;
   chunk: number;
+  ingestBytes?: number;
 }
 export interface ReadHost {
   hold(scope: TrustedScope): Promise<HeldSeat>;
   // Also checks the selected store, branch visibility, session, and current grant.
-  allowed(scope: TrustedScope, seat: Seat, access: "summary" | "detail"): boolean;
+  allowed(scope: TrustedScope, seat: Seat, access: "summary" | "detail", target?: { run: string; generation: string }): boolean;
   limits(scope: TrustedScope): ReadLimits;
   signingKey: Uint8Array;
 }
@@ -72,7 +73,7 @@ const FANOUT = 32;
 export async function updateTree(tx: Tx, name: string, changes: Map<string, string | null>, cut?: Cut): Promise<void> {
   const old = await current<Root>(tx, name);
   if (!changes.size) {
-    if (cut && old) await put(tx, name, { ...old, cut });
+    if (cut && old && JSON.stringify(old.cut) !== JSON.stringify(cut)) await put(tx, name, { ...old, cut });
     return;
   }
   const save = async (leaf: boolean, slots: Slot[]): Promise<Slot[]> => {
@@ -119,21 +120,78 @@ export async function updateTree(tx: Tx, name: string, changes: Map<string, stri
   await put(tx, name, { cut, id: root.id, first: node.slots[0]!.pos, last: root.pos, incarnation: old?.incarnation ?? crypto.randomUUID() });
 }
 
-function sign(host: ReadHost, value: string): Buffer {
-  return createHmac("sha256", host.signingKey).update(value).digest();
+// Even authenticated cursors can cross a visibility boundary. Keep the cut,
+// positions and answer proofs confidential as well as bound to the query.
+function secret(host: ReadHost) {
+  return createHash("sha256").update("rph.read.v1").update(host.signingKey).digest();
 }
 function seal(host: ReadHost, query: string, value: unknown): string {
-  const body = Buffer.from(JSON.stringify([query, value])).toString("base64url");
-  return body + "." + sign(host, body).toString("base64url");
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", secret(host), iv);
+  cipher.setAAD(Buffer.from(query));
+  const data = Buffer.concat([cipher.update(JSON.stringify(value)), cipher.final()]);
+  return Buffer.concat([iv, cipher.getAuthTag(), data]).toString("base64url");
 }
 function unpack<T>(host: ReadHost, query: string, token: string): T | undefined {
-  const [body, sig, extra] = token.split(".");
-  if (!body || !sig || extra !== undefined) return;
-  const actual = Buffer.from(sig, "base64url");
-  const expected = sign(host, body);
-  if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return;
-  const [bound, value] = JSON.parse(Buffer.from(body, "base64url").toString());
-  if (query === bound) return value;
+  const raw = Buffer.from(token, "base64url");
+  if (raw.length <= 28 || raw.toString("base64url") !== token) return;
+  try {
+    const cipher = createDecipheriv("aes-256-gcm", secret(host), raw.subarray(0, 12));
+    cipher.setAAD(Buffer.from(query));
+    cipher.setAuthTag(raw.subarray(12, 28));
+    return JSON.parse(Buffer.concat([cipher.update(raw.subarray(28)), cipher.final()]).toString());
+  } catch { return; }
+}
+
+export function identifier(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+export function trusted(scope: TrustedScope) {
+  const { path, grant } = scope;
+  return Object.hasOwn(scope, "chat") && (scope.chat === undefined || identifier(scope.chat)) &&
+    [scope.host, scope.user, scope.principal, scope.generation, grant?.space, grant?.kind, grant?.id, grant?.rev, grant?.digest,
+      path?.space, path?.branch, path?.epoch].every(identifier) &&
+    [path.reality, path.scene, path.input, path.turn, path.attempt, path.take].every(value => value === undefined || identifier(value));
+}
+
+// Charge JSON before cloning, joining message parts, hashing or serializing a
+// tool argument. Do not materialize an array of keys or descend without bound.
+export function charge(value: unknown, remaining: number, signal?: AbortSignal): number {
+  const take = (item: unknown, depth: number): void => {
+    signal?.throwIfAborted();
+    if (remaining < 0 || depth > 64) { remaining = -1; return; }
+    if (typeof item === "string") {
+      if (item.length > remaining) { remaining = -1; return; }
+      remaining -= size(item);
+    } else if (Array.isArray(item)) {
+      if (item.length > remaining) { remaining = -1; return; }
+      remaining -= 2;
+      for (let i = 0; i < item.length && remaining >= 0; i++) {
+        if (i) remaining--;
+        take(item[i], depth + 1);
+      }
+    } else if (item && typeof item === "object") {
+      remaining -= 2;
+      for (const name in item) {
+        if (!Object.hasOwn(item, name)) continue;
+        take(name, depth + 1);
+        remaining -= 2;
+        if (remaining < 0) return;
+        take((item as Record<string, unknown>)[name], depth + 1);
+        if (remaining < 0) return;
+      }
+    } else remaining -= item === undefined ? 4 : size(item);
+  };
+  take(value, 0);
+  return remaining;
+}
+
+export function capacity(limits: ReadLimits): number {
+  const bytes = limits.ingestBytes ?? limits.bytes;
+  if (![bytes, limits.scan, limits.chunk, limits.bytes, limits.rows].every(n => Number.isSafeInteger(n) && n > 0) ||
+      !Number.isSafeInteger(limits.preview) || limits.preview < 0 || limits.chunk < 2 || limits.chunk > bytes) throw new RangeError("limits");
+  return bytes;
 }
 
 export function size(value: unknown): number {
@@ -148,18 +206,18 @@ export class Read {
   readonly bytes: number;
   readonly scan: number;
   readonly reader: string;
-  constructor(readonly host: ReadHost, readonly scope: TrustedScope, readonly budget: ReadBudget, readonly envelope = 0) {
+  constructor(readonly host: ReadHost, readonly scope: TrustedScope, readonly budget: ReadBudget, readonly envelope = 0, readonly target?: { run: string; generation: string }) {
     const limits = host.limits(scope);
     this.bytes = Math.min(limits.bytes, budget.bytes ?? limits.bytes) - envelope;
     this.scan = Math.min(limits.scan, budget.scan ?? limits.scan);
-    this.reader = key(scope, scope.generation);
+    this.reader = key(scope, scope.generation, target);
   }
 
   async run<T>(access: "summary" | "detail", fail: (why: Unavailable) => T, read: (seat: Seat) => Promise<T>): Promise<T> {
     const { host, scope, budget } = this;
     if (budget.signal?.aborted) return fail("cancelled");
     if (![this.bytes, this.scan].every(n => Number.isSafeInteger(n) && n > 0) || (budget.cursor?.length ?? 0) > host.limits(scope).bytes) return fail("overloaded");
-    if (!Object.hasOwn(scope, "chat") || !scope.host || !scope.user || !scope.principal || !scope.grant?.id || !scope.grant.rev || !scope.grant.digest || !scope.path?.space || !scope.path.epoch || !scope.generation || !host.signingKey.length) return fail("forbidden");
+    if (!trusted(scope) || !host.signingKey.length) return fail("forbidden");
     let held: HeldSeat | undefined;
     try {
       const holding = host.hold(scope);
@@ -179,11 +237,11 @@ export class Read {
           signal.removeEventListener("abort", onAbort);
         }
       } else held = await holding;
-      if (!host.allowed(scope, held.seat, access) || this.reader !== key(scope, scope.generation)) return fail("forbidden");
+      if (!host.allowed(scope, held.seat, access, this.target) || this.reader !== key(scope, scope.generation, this.target)) return fail("forbidden");
       if (budget.signal?.aborted) return fail("cancelled");
       const answer = await read(held.seat);
       if (budget.signal?.aborted) return fail("cancelled");
-      if (!host.allowed(scope, held.seat, access) || this.reader !== key(scope, scope.generation)) return fail("forbidden");
+      if (!host.allowed(scope, held.seat, access, this.target) || this.reader !== key(scope, scope.generation, this.target)) return fail("forbidden");
       return size(answer) <= this.bytes ? answer : fail("overloaded");
     } catch {
       return fail(budget.signal?.aborted ? "cancelled" : "unavailable");
@@ -208,7 +266,13 @@ export class Read {
     const limit = Math.min(host.limits(scope).rows, request.limit ?? host.limits(scope).rows);
     if (!Number.isSafeInteger(limit) || limit <= 0 || (request.seqs?.length ?? 0) > host.limits(scope).scan) return Promise.resolve(fail("overloaded"));
     const { cursor, signal, ...rest } = request;
-    const query = key(this.reader, name, rest, options.reverse);
+    if (charge(rest, host.limits(scope).bytes) < 0) return Promise.resolve(fail("overloaded"));
+    const valid = (p?: P) => p === undefined || (options.numeric ? typeof p === "number" && Number.isSafeInteger(p) && p >= 0 : typeof p === "string" && !!p);
+    if (![request.after, request.before, request.at].every(valid) ||
+        (request.after !== undefined && request.before !== undefined && request.after >= request.before) ||
+        (request.at !== undefined && request.after !== undefined && request.at < request.after) ||
+        (request.seqs && !request.seqs.every(n => Number.isSafeInteger(n) && n > 0))) return Promise.resolve(fail("unavailable"));
+    const query = key(this.reader, name, rest, options.reverse ? "backward" : "forward");
     return this.run<Page<T, P>>(request.fields === "all" ? "detail" : "summary", fail, async seat => {
       const latest = await get<Root>(seat, name);
       const saved = cursor === undefined ? undefined : unpack<{ root: Root; pos: string }>(host, query, cursor);
@@ -226,12 +290,21 @@ export class Read {
       const gaps: Page<T, P>["gaps"] = [];
       let through: string | undefined;
       let visited = 0;
+      let remaining = capacity(host.limits(scope));
+      let content = 0;
       let previous = reverse ? undefined : saved?.pos ?? lower;
+      const asOf = key(root.id, root.cut);
       const result = (more: boolean): Page<T, P> => ({
-        ...base, asOf: root.id, oldest: convert(root.first), high: convert(root.last),
+        ...base, asOf, oldest: convert(root.first), high: convert(root.last),
         through: through === undefined ? null : convert(through), items, gaps,
         ...(more && through ? { more: true, next: seal(host, query, { root, pos: through }) } : { more: false }),
       });
+      // Charge the largest envelope once. AES-GCM has fixed overhead, and
+      // positions never exceed the maximum slot length for numeric pages.
+      through = root.last;
+      const overhead = size(result(true)) - size(convert(root.last)) - result(true).next!.length;
+      const tokenBytes = size({ root, pos: "" }) + 28;
+      through = undefined;
       const excluded = (lo: string | undefined, hi: string) =>
         (lower !== undefined && hi <= lower) || (lo !== undefined && ((upper !== undefined && lo >= upper) || (cut !== undefined && lo >= cut)))
         || (saved !== undefined && (reverse ? lo !== undefined && lo >= saved.pos : hi <= saved.pos));
@@ -253,6 +326,13 @@ export class Read {
           if (visited >= this.scan || items.length >= limit) return true;
           signal?.throwIfAborted();
           const row = await get<T>(seat, slot.id);
+          signal?.throwIfAborted();
+          const left = charge(row, remaining, signal);
+          if (left < 0) {
+            if (!visited) throw new RangeError("overloaded");
+            return true;
+          }
+          remaining = left;
           const shown = row === undefined ? undefined : options.select ? options.select(row, pos, root.cut) : row;
           const last = through;
           const gapCount = gaps.length;
@@ -260,9 +340,14 @@ export class Read {
             gaps.push({ from: (Number(previous) + 1) as P, to: Number(pos) as P, reason: "unknown" });
           }
           if (!row) gaps.push({ from: convert(pos), to: convert(pos), reason: "unreadable" });
-          if (shown !== undefined) items.push(shown);
+          if (shown !== undefined) {
+            content += size(shown) + (items.length ? 1 : 0);
+            items.push(shown);
+          }
+          for (let i = gapCount; i < gaps.length; i++) content += size(gaps[i]) + (i ? 1 : 0);
           through = pos;
-          if (size(result(true)) > this.bytes) {
+          const token = Math.ceil((tokenBytes + size(pos) - 2) * 4 / 3);
+          if (overhead + content + size(convert(pos)) + token > this.bytes) {
             if (shown !== undefined) items.pop();
             gaps.length = gapCount;
             through = last;
@@ -293,12 +378,15 @@ export class Read {
       const meta = await get<Field>(seat, id);
       if (!meta) return fail("unknown");
       if (meta.conflict) return fail("unreadable");
-      const query = key(this.reader, id, field, meta.rev, to, budget.bytes, budget.scan);
+      const query = key(this.reader, "forward", id, field, meta.rev, revision, to, budget.bytes, budget.scan);
+      if (meta.width > capacity(host.limits(scope))) return fail("overloaded");
       if (budget.cursor !== undefined && unpack<number>(host, query, budget.cursor) !== from) return fail("stale");
+      if (meta.complete && from > meta.end) return fail("unavailable");
       const end = meta.complete ? Math.min(to, meta.end) : to;
       const out = { ...base, revision: revision ?? meta.rev, ...(meta.complete ? { total: meta.end } : {}) };
       let at = from;
       let text = "";
+      let used = 0;
       const missing: { from: number; to: number }[] = [];
       const result = (): ReadRange => ({
         ...out, to: at, ...(text ? { text } : {}), missing,
@@ -307,8 +395,9 @@ export class Read {
       // A piece can land between two snapshots of a live stream. Do not
       // combine blocks from different revisions into a single range.
       const checked = async () => {
-        if (!meta.complete) {
-          const latest = await get<Field>(seat, id);
+        for (const name of meta.origin ? [meta.origin, id] : [id]) {
+          budget.signal?.throwIfAborted();
+          const latest = await get<Field>(seat, name);
           if (latest?.conflict) return fail("unreadable");
           if (latest?.rev !== meta.rev) return fail("stale");
         }
@@ -319,6 +408,7 @@ export class Read {
         const block = Math.floor(at / meta.width);
         const start: number = block * meta.width;
         const part = await get<Block>(seat, key(meta.origin ?? id, block));
+        budget.signal?.throwIfAborted();
         const limit = Math.min(end, start + meta.width);
         while (at < limit) {
           const offset = at - start;
@@ -332,11 +422,13 @@ export class Read {
           if (!text && /[\uDC00-\uDFFF]/.test(part.text[offset]!)) return fail("unavailable");
           let stop = offset;
           while (start + stop < limit && part.present[stop] === "1") stop++;
-          text += part.text.slice(offset, stop);
+          const slice = part.text.slice(offset, stop);
+          used += size(slice) - 2;
+          text += slice;
           at = start + stop;
-          if (size(result()) > this.bytes || at < limit) break;
+          if (used >= this.bytes || at < limit) break;
         }
-        if (at < limit || size(result()) > this.bytes) break;
+        if (at < limit || used >= this.bytes) break;
       }
       if (/[\uD800-\uDBFF]$/.test(text)) { at--; text = text.slice(0, -1); }
       while (text && size(result()) > this.bytes) {
@@ -359,33 +451,40 @@ interface Field { origin?: string; rev: string; width: number; end: number; comp
 interface Block { text: string; present: string }
 
 // Offsets can arrive out of order. Zero bytes are ordinary data, separate from holes.
-export async function writeField(tx: Tx, id: string, text: string, width: number, offset = 0, complete = true): Promise<void> {
+export async function writeField(tx: Tx, id: string, text: string, width: number, offset = 0, complete = true, signal?: AbortSignal): Promise<void> {
   if (!Number.isSafeInteger(width) || width < 2 || !Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(offset + text.length)) throw new RangeError("span");
   const previous = await current<Field>(tx, id);
+  if (previous?.conflict) return;
   const meta: Field = previous ?? { rev: crypto.randomUUID(), width, end: 0, complete: false };
-  if ((meta.complete && offset + text.length > meta.end) || (complete && (offset !== 0 || text.length < meta.end))) meta.conflict = true;
-  let changed = !previous || (complete && !meta.complete);
+  const conflict = () => put(tx, id, { ...meta, rev: crypto.randomUUID(), conflict: true });
+  if (meta.origin || (meta.complete && offset + text.length > meta.end) || (complete && (offset !== 0 || text.length < meta.end))) return conflict();
+  const edits = new Map<string, Block>();
   for (let i = 0; i < text.length;) {
-    const block = Math.floor((offset + i) / meta.width);
+    signal?.throwIfAborted();
     const local = (offset + i) % meta.width;
     const piece = text.slice(i, i + meta.width - local);
-    const blockId = key(id, block);
+    const blockId = key(id, Math.floor((offset + i) / meta.width));
     const part = await current<Block>(tx, blockId) ?? { text: "", present: "" };
+    let write = false;
     for (let j = 0; j < piece.length; j++) {
-      if (part.present[local + j] && part.present[local + j] !== "0" && part.text[local + j] !== piece[j]) meta.conflict = true;
+      if (part.present[local + j] !== "1") {
+        if (meta.complete) return conflict();
+        write = true;
+      } else if (part.text[local + j] !== piece[j]) return conflict();
     }
     const end = local + piece.length;
-    const next = {
+    if (write) edits.set(blockId, {
       text: part.text.padEnd(local, " ").slice(0, local) + piece + part.text.slice(end),
       present: part.present.padEnd(local, "0").slice(0, local) + "1".repeat(piece.length) + part.present.slice(end),
-    };
-    if (next.text !== part.text || next.present !== part.present) {
-      changed = true;
-      await put(tx, blockId, next);
-    }
+    });
     i += piece.length;
   }
-  if (changed) meta.rev = crypto.randomUUID();
+  if (previous && !edits.size && (!complete || meta.complete) && offset + text.length <= meta.end) return;
+  for (const [block, value] of edits) {
+    signal?.throwIfAborted();
+    await put(tx, block, value);
+  }
+  meta.rev = crypto.randomUUID();
   meta.end = Math.max(meta.end, offset + text.length);
   meta.complete ||= complete;
   await put(tx, id, meta);

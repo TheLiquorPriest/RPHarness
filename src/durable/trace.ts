@@ -8,8 +8,8 @@ import { defineDocFamily, type ConversationId, type JsonObject } from "@earendil
 import type { AgentRef, JsonValue, Log, RunScope, StorePort, TraceRecord, TraceWatchFilter } from "../contract";
 import { isRecord } from "../contract/json";
 import type { StreamPiece, TrustedRunScope } from "../contract";
-import type { ReadLimits } from "./read-index";
-import { appendStream, appendTraces, type TraceInput } from "./trace-index";
+import { capacity, charge, type ReadLimits } from "./read-index";
+import { appendStream, appendTraces, matches, type TraceInput } from "./trace-index";
 import type { Seat } from "./seat";
 import type { SeatOwner, Seats } from "./seats";
 
@@ -94,7 +94,7 @@ export const TRACE_TURN = defineDocFamily<JsonObject, null>({
   checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 64,
 });
 
-type PendingItem = { written?: () => void } & (
+type PendingItem = { cost?: number; written?: () => void } & (
   | { kind: "stream"; run: string; scope: TrustedRunScope; piece: StreamPiece; limits: ReadLimits }
   | { kind: "record"; record: TraceRecord; order: number; indexed?: TraceInput }
   | { kind: "agent"; run: string; scope: RunScope; agent: AgentRef; conversation: number });
@@ -325,10 +325,12 @@ export class TraceRecorder {
   readonly #recovering = new Map<string, { high: number }>();
   #closed = false;
 
+  readonly #writable?: (scope: TrustedRunScope, seat: Seat) => boolean;
   readonly #project?: (record: TraceRecord) => TraceInput | undefined;
 
-  constructor(deps: { seats: Seats; store: StorePort; log: Log; project?: (record: TraceRecord) => TraceInput | undefined }) {
+  constructor(deps: { seats: Seats; store: StorePort; log: Log; writable?: (scope: TrustedRunScope, seat: Seat) => boolean; project?: (record: TraceRecord) => TraceInput | undefined }) {
     this.#project = deps.project;
+    this.#writable = deps.writable;
     this.#seats = deps.seats;
     this.#store = deps.store;
     this.#log = deps.log;
@@ -344,6 +346,7 @@ export class TraceRecorder {
       const published = await this.#seats.parkedThrough?.(about) ?? 0;
       const state = { high: Math.max(doc?.high ?? highOf(doc), published) };
       const id = JSON.stringify([queueKey(owner), about.run]);
+      if (dead) dead.afterSeq = state.high;
       this.#recovering.set(id, state);
       try {
         await settle();
@@ -362,17 +365,37 @@ export class TraceRecorder {
     if (this.#seats.readOnly || this.#closed) return;
     const queue = this.#queue(owner);
     const recovery = this.#recovering.get(JSON.stringify([queueKey(owner), record.run]));
-    if (recovery) record = { ...record, seq: ++recovery.high };
+    if (recovery) {
+      recovery.high = Math.max(record.seq, recovery.high + 1);
+      if (record.seq !== recovery.high) record = { ...record, seq: recovery.high };
+    }
     const indexed = this.#project?.(record);
-    queue.pending.push({ written: this.#seats.activity?.begin(queue.owner.user, "pendingWrites"), kind: "record", record, order: ++this.#nextOrder, indexed });
+    let cost: number | undefined;
+    if (indexed) {
+      const { scope, record: projection, limits } = indexed;
+      const max = capacity(limits);
+      if (!matches(scope, projection) || record.scope.user !== scope.user || record.scope.chat !== scope.chat ||
+          record.scope.session !== scope.session || record.scope.turn !== scope.turn || record.run !== projection.run ||
+          record.seq !== projection.seq || record.at !== projection.at || record.event.kind !== projection.event.kind ||
+          record.agent?.id !== projection.agent?.id) throw new Error("trace-projection");
+      cost = max - Math.min(charge(record, max), charge(projection, max));
+      if (cost > max) throw new RangeError("trace-budget");
+    }
+    queue.pending.push({ written: this.#seats.activity?.begin(queue.owner.user, "pendingWrites"), kind: "record",
+      record: indexed ? plain(record) : record, order: ++this.#nextOrder, indexed: indexed && { ...indexed, limits: { ...indexed.limits }, record: plain(indexed.record) }, cost });
     this.#schedule(queue);
   }
 
   /** Same queue as the run's events, with the producer identity supplied independently. */
   stream(scope: TrustedRunScope, piece: StreamPiece, limits: ReadLimits): void {
     if (this.#seats.readOnly || this.#closed || this.#seats.ended) throw new Error("trace-closed");
+    if (!matches(scope, piece)) throw new Error("stream-scope");
+    const max = capacity(limits);
+    const cost = max - charge(piece, max);
+    if (cost > max) throw new RangeError("stream-budget");
     const queue = this.#queue(seatOwnerOf(scope));
-    queue.pending.push({ written: this.#seats.activity?.begin(queue.owner.user, "pendingWrites"), kind: "stream", run: piece.run, scope, piece, limits });
+    queue.pending.push({ written: this.#seats.activity?.begin(queue.owner.user, "pendingWrites"), kind: "stream",
+      run: piece.run, scope, piece: plain(piece), limits: { ...limits }, cost });
     this.#schedule(queue);
   }
 
@@ -774,6 +797,31 @@ export class TraceRecorder {
 
   async #writeBatchOnSeat(seat: Seat, queue: SeatQueue, batch: PendingItem[]): Promise<void> {
     if (batch.length === 0 || this.#seats.readOnly) return;
+    // Keep each legacy event and its authenticated projection together. Yield
+    // between bounded Session commits, including on an explicit prefix flush.
+    for (let start = 0; start < batch.length;) {
+      let end = start;
+      let bytes = 0;
+      let rows = Infinity;
+      let max = Infinity;
+      while (end < batch.length) {
+        const item = batch[end]!;
+        const limits = item.kind === "stream" ? item.limits : item.kind === "record" ? item.indexed?.limits : undefined;
+        if (limits) {
+          max = Math.min(max, capacity(limits));
+          rows = Math.min(rows, limits.scan);
+        }
+        if (end > start && (end - start >= rows || bytes + (item.cost ?? 0) > max)) break;
+        bytes += item.cost ?? 0;
+        end++;
+      }
+      await this.#commitSlice(seat, queue, batch.slice(start, end));
+      start = end;
+      if (end < batch.length) await new Promise<void>(resolve => setImmediate(resolve));
+    }
+  }
+
+  async #commitSlice(seat: Seat, queue: SeatQueue, batch: PendingItem[]): Promise<void> {
     const byRun = new Map<string, { scope: RunScope; records: { record: TraceRecord; order: number }[]; agents: Map<string, number>; aliases: Map<string, number>; lead?: string }>();
     const turns = new Map<string, Set<string>>();
     const noteTurn = (turn: string | undefined, run: string): void => {
@@ -818,9 +866,11 @@ export class TraceRecorder {
     try {
       await seat.harness.commit(async (tx) => {
         for (const item of batch) {
-          if (item.kind === "stream") await appendStream(tx, item.scope, item.piece, item.limits);
+          const scope = item.kind === "stream" ? item.scope : item.kind === "record" ? item.indexed?.scope : undefined;
+          if (scope && (seat.readOnly || this.#writable?.(scope, seat) === false)) throw new Error("trace-authority");
+          if (item.kind === "stream") await appendStream(tx, item.scope, item.piece, item.limits, seat.own.abortSignal);
         }
-        await appendTraces(tx, batch.flatMap(item => item.kind === "record" && item.indexed ? [item.indexed] : []));
+        await appendTraces(tx, batch.flatMap(item => item.kind === "record" && item.indexed ? [item.indexed] : []), seat.own.abortSignal);
         for (const [run, group] of byRun) {
           const doc = (await tx.doc(TRACE_RUN, run, null)) as unknown as StoredRunTrace;
           doc.v = 1;
@@ -881,6 +931,12 @@ export class TraceRecorder {
           turnDoc.v = 1;
           if (turnDoc.runs === undefined) turnDoc.runs = [];
           for (const run of runs) if (!turnDoc.runs.includes(run)) turnDoc.runs.push(run);
+        }
+        if (this.#writable) {
+          for (const item of batch) {
+            const scope = item.kind === "stream" ? item.scope : item.kind === "record" ? item.indexed?.scope : undefined;
+            if (scope && !this.#writable(scope, seat)) throw new Error("trace-authority");
+          }
         }
       }, seat.own);
     } catch (error) {

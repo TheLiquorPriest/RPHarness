@@ -41,6 +41,7 @@ import type { RunTrace } from "../loop/trace";
 import type { WindowLife } from "../windows/api";
 import { chatSegment, keySegment } from "../keys";
 import type { RunAbout } from "../durable/seat";
+import type { StandingAdmissions } from "../durable/forget-admission";
 import { failedOpen } from "../durable/seats";
 import { unkeptOf } from "../durable/unkept";
 import { SeatCarryPending } from "../durable/carry";
@@ -419,6 +420,48 @@ interface Words {
 type StoredWord = Heard & { wake: boolean };
 
 export class Standing implements StandingApi {
+  retirement?: {
+    admissions: StandingAdmissions;
+    listed(user: string, chat: string, keys: readonly string[]): Promise<Set<string>>;
+  };
+
+  retirementState(user: string, chat: string, names: readonly string[], limit: number) {
+    const id = chatKey(user, chat);
+    const state = this.#chats.get(id);
+    let left = limit - names.length;
+    if (state) {
+      left -= state.asyncHelpers.size + state.waiters.size + state.turnLead.size;
+      if (left < 0) return "unresolved";
+      const selected = new Set(names);
+      for (const helper of state.asyncHelpers) if (selected.has(helper.key)) return "dependent";
+      for (const wait of state.waiters) {
+        if (wait.done) continue;
+        left -= wait.members.size;
+        if (left < 0) return "unresolved";
+        if (selected.has(wait.from) || selected.has(wait.target)) return "dependent";
+        for (const member of wait.members.keys()) if (selected.has(member)) return "dependent";
+      }
+    }
+    for (const key of names) {
+      if (this.#d.holds.sessionHeld(user, chat, key) || this.#leftStretches.has(`${id}\u0000${key}`)) return "at-work";
+      if (!state) continue;
+      const session = state.sessions.get(key);
+      if (state.leads.has(key) || state.helperConversations.has(key) ||
+        (session && (!session.recordNow || this.#busy(state, session)))) return "at-work";
+    }
+    return "ready";
+  }
+
+  retired(user: string, chat: string, key: string) {
+    const state = this.#chats.get(chatKey(user, chat));
+    if (!state) return;
+    state.sessions.delete(key);
+    state.known.delete(key);
+    state.named.delete(key);
+    if (state.lastLead === key) delete state.lastLead;
+    for (const [turn, lead] of state.turnLead) if (lead === key) state.turnLead.delete(turn);
+  }
+
   readonly #d: StandingDeps;
   readonly #chats = new Map<string, ChatState>();
   readonly #causes = new Map<string, CauseState>();
@@ -467,6 +510,11 @@ export class Standing implements StandingApi {
   }
 
   async #resolved(scope: Scope, asked: string, plays: string | undefined, address = false): Promise<Resolved> {
+    const run = () => this.#admittedResolved(scope, asked, plays, address);
+    return this.retirement ? this.retirement.admissions.use(scope.user, scope.chat, plays ? [asked, `${asked}:${plays}`] : [asked], run) : run();
+  }
+
+  async #admittedResolved(scope: Scope, asked: string, plays: string | undefined, address = false): Promise<Resolved> {
     if (asked === "player") return { nobody: true };
     if (this.#d.records === undefined) return undefined;
     const normScope = scopeOf(scope.user, scope.chat, scope.session, scope.turn);
@@ -617,6 +665,11 @@ export class Standing implements StandingApi {
 
   /** The key the owner's `to` names (`@<key>`, `@<definition>:<words>`, routed as a call's `plays` is): a standing session, or a lead's definition; none where it names neither. Looked up where `at` says the words are said. */
   async ownerKey(user: string, chat: string, to: string, at: Pick<OwnerWords, "session" | "turn"> = {}): Promise<SessionKey | undefined> {
+    const run = () => this.#admittedOwnerKey(user, chat, to, at);
+    return this.retirement ? this.retirement.admissions.use(user, chat, [to.trim()], run) : run();
+  }
+
+  async #admittedOwnerKey(user: string, chat: string, to: string, at: Pick<OwnerWords, "session" | "turn"> = {}): Promise<SessionKey | undefined> {
     if (!to.startsWith("@")) return undefined;
     const written = to.slice(1).trim();
     const scope = await this.#ownerScope(user, chat, written, at);
@@ -719,11 +772,21 @@ export class Standing implements StandingApi {
 
   // ---------------------------------------------------------------- saying and listening
 
+  #participants(say: Say) {
+    return [...(typeof say.to === "string" ? [say.to] : say.to.hear),
+      ...("key" in say.from ? [say.from.key] : []), ...(say.onBehalfOf ? [say.onBehalfOf] : [])];
+  }
+
   say(say: Say): Promise<SayAnswer> {
     return accounted(this.#d.activity, say.scope.user, "uncheckpointed", () => this.#say(say));
   }
 
   async #say(say: Say): Promise<SayAnswer> {
+    const run = () => this.#admittedSay(say);
+    return this.retirement ? this.retirement.admissions.use(say.scope.user, say.scope.chat, this.#participants(say), run) : run();
+  }
+
+  async #admittedSay(say: Say): Promise<SayAnswer> {
     const scope = scopeOf(say.scope.user, say.scope.chat, say.scope.session, say.scope.turn);
     const chat = this.#chat(scope.user, scope.chat);
     const fromId = speakerId(say.from);
@@ -806,6 +869,11 @@ export class Standing implements StandingApi {
   }
 
   async #prepareParkedSay(say: Parameters<Standing["prepareParkedSay"]>[0]): ReturnType<Standing["prepareParkedSay"]> {
+    const run = () => this.#admittedPrepareParkedSay(say);
+    return this.retirement ? this.retirement.admissions.use(say.scope.user, say.scope.chat, this.#participants(say), run) : run();
+  }
+
+  async #admittedPrepareParkedSay(say: Say & { callerConversation: ConversationId; requestId: string }): Promise<ParkedSayPlan> {
     const records = this.#d.records;
     if (say.signal.aborted || this.#closed) return { kind: "immediate", answer: { kind: "off", why: "stopped" } };
     if (!say.wake || records?.ensureConversation === undefined) return { kind: "immediate", answer: await this.say(say) };
@@ -1231,6 +1299,7 @@ export class Standing implements StandingApi {
   enterParkedListen(scope: Scope, who: Speaker, taskId: number, options?: { notify?: boolean }): void {
     const chat = this.#chat(scope.user, scope.chat);
     if (chat.parkedListens.has(taskId)) return;
+    if ("key" in who) this.retirement?.admissions.check(scope.user, scope.chat, who.key);
     chat.parkedListens.add(taskId);
     if ("key" in who) {
       const session = chat.sessions.get(who.key);
@@ -1270,6 +1339,11 @@ export class Standing implements StandingApi {
 
   /** Non-blocking poll for parked `listen`: returns `{ ready: true, heard }` when ready to answer, or `{ ready: false }` when caller should park on `HEARD_SIGNAL`. */
   async pollListen(listen: { scope: Scope; who: Speaker; cause?: CauseHandle; from?: SessionKey[]; until?: SessionKey[]; onlyUnheard?: boolean; helpersPending?: boolean; ignoreBusy?: SessionKey; windows?: string[]; conversation?: ConversationId }): Promise<{ ready: true; heard: Heard[]; steered?: true } | { ready: false }> {
+    const run = () => this.#admittedPollListen(listen);
+    return this.retirement ? this.retirement.admissions.use(listen.scope.user, listen.scope.chat, [speakerId(listen.who), ...listen.from ?? [], ...listen.until ?? []], run) : run();
+  }
+
+  async #admittedPollListen(listen: { scope: Scope; who: Speaker; cause?: CauseHandle; from?: SessionKey[]; until?: SessionKey[]; onlyUnheard?: boolean; helpersPending?: boolean; ignoreBusy?: SessionKey; windows?: string[]; conversation?: ConversationId }): Promise<{ ready: true; heard: Heard[]; steered?: true } | { ready: false }> {
     const chat = this.#chat(listen.scope.user, listen.scope.chat);
     const whoId = speakerId(listen.who);
     if ("helper" in listen.who) {
@@ -1315,6 +1389,11 @@ export class Standing implements StandingApi {
   }
 
   async listen(listen: { scope: Scope; who: Speaker; cause?: CauseHandle; from?: SessionKey[]; until?: SessionKey[]; onlyUnheard?: boolean; ignoreBusy?: SessionKey; windows?: string[]; signal: AbortSignal; conversation?: ConversationId }): Promise<Heard[]> {
+    const run = () => this.#admittedListen(listen);
+    return this.retirement ? this.retirement.admissions.use(listen.scope.user, listen.scope.chat, [speakerId(listen.who), ...listen.from ?? [], ...listen.until ?? []], run) : run();
+  }
+
+  async #admittedListen(listen: { scope: Scope; who: Speaker; cause?: CauseHandle; from?: SessionKey[]; until?: SessionKey[]; onlyUnheard?: boolean; ignoreBusy?: SessionKey; windows?: string[]; signal: AbortSignal; conversation?: ConversationId }): Promise<Heard[]> {
     const chat = this.#chat(listen.scope.user, listen.scope.chat);
     const whoId = speakerId(listen.who);
     if ("helper" in listen.who) {
@@ -1577,6 +1656,11 @@ export class Standing implements StandingApi {
   }
 
   async answerParked(scope: Scope, match: Parameters<NonNullable<StandingApi["answerParked"]>>[1]): Promise<boolean> {
+    const run = () => this.#admittedAnswerParked(scope, match);
+    return this.retirement ? this.retirement.admissions.use(scope.user, scope.chat, [match.from, match.target, ...(match.onBehalfOf ? [match.onBehalfOf] : [])], run) : run();
+  }
+
+  async #admittedAnswerParked(scope: Scope, match: Parameters<NonNullable<StandingApi["answerParked"]>>[1]): Promise<boolean> {
     const chat = this.#chats.get(chatKey(scope.user, scope.chat));
     if (chat === undefined) return false;
     const { writer, rejected, ...edge } = match;
@@ -2979,6 +3063,11 @@ export class Standing implements StandingApi {
   }
 
   async #wakeLead(wake: Parameters<Standing["wakeLead"]>[0]): ReturnType<Standing["wakeLead"]> {
+    const run = () => this.#admittedWakeLead(wake);
+    return this.retirement ? this.retirement.admissions.use(wake.scope.user, wake.scope.chat, [wake.key], run) : run();
+  }
+
+  async #admittedWakeLead(wake: { scope: Scope & { turn: string }; key: SessionKey; text: string; cause: CauseHandle; purpose?: string; resume?: boolean }): Promise<{ item: string; done: Promise<{ status: StretchStatus; words: string; error?: string; limit?: LimitHit; usage: Usage }> }> {
     const chat = this.#chat(wake.scope.user, wake.scope.chat);
     const register = () => {
       chat.over.delete(wake.scope.turn);
@@ -3151,6 +3240,11 @@ export class Standing implements StandingApi {
   }
 
   async #resumeJobStretch(resume: Parameters<Standing["resumeJobStretch"]>[0]): ReturnType<Standing["resumeJobStretch"]> {
+    const run = () => this.#admittedResumeJobStretch(resume);
+    return this.retirement ? this.retirement.admissions.use(resume.scope.user, resume.scope.chat, [resume.key], run) : run();
+  }
+
+  async #admittedResumeJobStretch(resume: { scope: Scope & { chat: string }; key: SessionKey; runKey: SubmissionId; cause: CauseHandle; purpose?: string; leave?: string[]; signal?: AbortSignal }): Promise<SayAnswer> {
     if (this.#closed) return { kind: "off", why: "stopped" };
     const chat = this.#chat(resume.scope.user, resume.scope.chat);
     const session = this.#session(chat, resume.key);
@@ -3245,6 +3339,11 @@ export class Standing implements StandingApi {
 
   /** Leaves an active stretch parked in its database on orderly close (`4.45 (c)`). */
   async leaveStretch(user: string, chatId: string, key: SessionKey): Promise<boolean> {
+    const run = () => this.#admittedLeaveStretch(user, chatId, key);
+    return this.retirement ? this.retirement.admissions.use(user, chatId, [key], run) : run();
+  }
+
+  async #admittedLeaveStretch(user: string, chatId: string, key: SessionKey): Promise<boolean> {
     const chat = this.#chats.get(chatKey(user, chatId));
     const session = chat?.sessions.get(key);
     const stretch = session?.stretch;
@@ -3271,6 +3370,11 @@ export class Standing implements StandingApi {
 
   /** Stops live or parked pieces tagged with `turn` (all, or only owed work when `only: "owed"`), immediately or before their next request (`4.45 (d)`). */
   async stopTurn(user: string, chatId: string, turn: string, options?: { only?: "owed"; atNextRequest?: boolean }): Promise<boolean> {
+    const run = () => this.#admittedStopTurn(user, chatId, turn, options);
+    return this.retirement ? this.retirement.admissions.use(user, chatId, [], run) : run();
+  }
+
+  async #admittedStopTurn(user: string, chatId: string, turn: string, options?: { only?: "owed"; atNextRequest?: boolean }): Promise<boolean> {
     const atNext = options?.atNextRequest === true;
     const onlyOwed = options?.only === "owed";
     let hit = false;
@@ -3498,6 +3602,7 @@ export class Standing implements StandingApi {
     const chat = this.#chat(scope.user, scope.chat);
     chat.over.delete(scope.turn);
     const key = ref.key ?? ref.definition;
+    this.retirement?.admissions.check(scope.user, scope.chat, key);
     const lead: Lead = { key, ref, runner, cause: this.#causes.get(cause.ids.run), scope, ...(conversation !== undefined ? { conversation } : {}) };
     chat.leads.set(key, lead);
     chat.turnLead.set(scope.turn, key);
@@ -3591,6 +3696,11 @@ export class Standing implements StandingApi {
 
   /** Each of the chat's sessions as its record stands, read and not held: one this process does not hold now is opened for the read and let go after it; `live` only for one at work, waited on, or being given words now. */
   async views(user: string, chat: string): Promise<StandingView[]> {
+    const run = () => this.#admittedViews(user, chat);
+    return this.retirement ? this.retirement.admissions.use(user, chat, [], run) : run();
+  }
+
+  async #admittedViews(user: string, chat: string): Promise<StandingView[]> {
     if (this.#d.records === undefined) return [];
     const state = this.#chat(user, chat);
     const known = await this.#keys(user, chat);
@@ -3659,6 +3769,11 @@ export class Standing implements StandingApi {
   }
 
   async stretches(user: string, chat: string, turn: string): Promise<StretchView[]> {
+    const run = () => this.#admittedStretches(user, chat, turn);
+    return this.retirement ? this.retirement.admissions.use(user, chat, [], run) : run();
+  }
+
+  async #admittedStretches(user: string, chat: string, turn: string): Promise<StretchView[]> {
     if (this.#d.records === undefined) return [];
     const state = this.#chat(user, chat);
     const out: StretchView[] = [];
@@ -3734,6 +3849,11 @@ export class Standing implements StandingApi {
   }
 
   async #tell(user: string, chat: string, named: SessionKey, words: string, options: OwnerWords): Promise<"at-work" | "inbox" | "woken" | false> {
+    const run = () => this.#admittedTell(user, chat, named, words, options);
+    return this.retirement ? this.retirement.admissions.use(user, chat, [named], run) : run();
+  }
+
+  async #admittedTell(user: string, chat: string, named: SessionKey, words: string, options: OwnerWords = {}): Promise<"at-work" | "inbox" | "woken" | false> {
     if (words.trim() === "") return false;
     const state = this.#chat(user, chat);
     const scope = await this.#ownerScope(user, chat, named, options);
@@ -3769,7 +3889,7 @@ export class Standing implements StandingApi {
 
   /** The turn of the newest piece of a session's own work, as its record keeps it; none where it has done none under a turn, or no records are kept. */
   async #newestTurn(state: ChatState, key: SessionKey): Promise<string | undefined> {
-    if (this.#d.records === undefined) return undefined;
+    if (this.#d.records === undefined || (this.retirement && !(await this.retirement.listed(state.user, state.chat, [key])).has(key))) return undefined;
     const stretches = await this.#read(state, key, (record) => record.stretches());
     let newest: StretchRecord | undefined;
     for (const stretch of stretches) if (stretch.turn !== BEFORE_ANY && (newest === undefined || stretch.began >= newest.began)) newest = stretch;
@@ -3782,6 +3902,11 @@ export class Standing implements StandingApi {
   }
 
   async #tellWindow(user: string, chat: string, window: string, life: WindowLife, hear: readonly SessionKey[], words: string, options: OwnerWords & { weighty?: true }): Promise<"window"> {
+    const run = () => this.#admittedTellWindow(user, chat, window, life, hear, words, options);
+    return this.retirement ? this.retirement.admissions.use(user, chat, hear, run) : run();
+  }
+
+  async #admittedTellWindow(user: string, chat: string, window: string, life: WindowLife, hear: readonly SessionKey[], words: string, options: OwnerWords & { weighty?: true } = {}): Promise<"window"> {
     const state = this.#chat(user, chat);
     const head = options.session !== undefined && options.turn !== undefined ? undefined : await this.#d.head(user, chat);
     const turn = options.turn ?? head?.turn;
@@ -3814,14 +3939,21 @@ export class Standing implements StandingApi {
   }
 
   pause(user: string, chat: string, key: SessionKey): boolean {
+    if (this.retirement?.admissions.blocked(user, chat, key)) return false;
     return this.#known(user, chat, key) && this.#d.holds.holdSession(user, chat, key);
   }
 
   letGo(user: string, chat: string, key: SessionKey): boolean {
+    if (this.retirement?.admissions.blocked(user, chat, key)) return false;
     return this.#d.holds.letGoSession(user, chat, key);
   }
 
   async stop(user: string, chat: string, key: SessionKey): Promise<boolean> {
+    const run = () => this.#admittedStop(user, chat, key);
+    return this.retirement ? this.retirement.admissions.use(user, chat, [key], run) : run();
+  }
+
+  async #admittedStop(user: string, chat: string, key: SessionKey): Promise<boolean> {
     const cKey = chatKey(user, chat);
     const chatState = this.#chats.get(cKey);
     let stoppedAsync = false;
@@ -3902,6 +4034,7 @@ export class Standing implements StandingApi {
       }
       key = resolved;
     }
+    if (this.retirement && !(await this.retirement.listed(user, chat, [key])).has(key)) return undefined;
     const session = headSession ?? this.#d.records?.sessionOf(key) ?? "standing";
     const scope: Scope = scopeOf(user, chat, session, head?.turn);
     return { key, scope };
@@ -3941,6 +4074,11 @@ export class Standing implements StandingApi {
 
   /** Reads what a standing session currently holds in its Pi conversation window, largest first (`4.48 (d)`). */
   async holding(user: string, chat: string, named: SessionKey): Promise<StandingWindowView> {
+    const run = () => this.#admittedHolding(user, chat, named);
+    return this.retirement ? this.retirement.admissions.use(user, chat, [named], run) : run();
+  }
+
+  async #admittedHolding(user: string, chat: string, named: SessionKey): Promise<StandingWindowView> {
     const target = await this.#windowKey(user, chat, named);
     if (!target) return { key: named, tokens: 0, count: 0, atWork: false, items: [] };
     const { key, scope } = target;
@@ -3967,6 +4105,11 @@ export class Standing implements StandingApi {
 
   /** Lets named items go in a standing session's Pi conversation by another's hand — calling no model (`4.48 (d)`). */
   async letGoWindow(user: string, chat: string, named: SessionKey, items: readonly { name: string; note?: string }[], actor: WindowActor, why?: string): Promise<StandingLetGoResult> {
+    const run = () => this.#admittedLetGoWindow(user, chat, named, items, actor, why);
+    return this.retirement ? this.retirement.admissions.use(user, chat, [named], run) : run();
+  }
+
+  async #admittedLetGoWindow(user: string, chat: string, named: SessionKey, items: readonly { name: string; note?: string }[], actor: WindowActor, why?: string): Promise<StandingLetGoResult> {
     const target = await this.#windowKey(user, chat, named, actor);
     if (!target) return { ok: false, why: "not_held", name: items[0]?.name ?? "" };
     const { key, scope } = target;
@@ -3983,6 +4126,11 @@ export class Standing implements StandingApi {
 
   /** Hands off a standing session's Pi conversation via `pi.reset` by another's hand — calling no model (`4.48 (d)`). */
   async handoffWindow(user: string, chat: string, named: SessionKey, handoff: { note: string; keep?: readonly string[] }, actor: WindowActor, why?: string): Promise<StandingHandoffResult> {
+    const run = () => this.#admittedHandoffWindow(user, chat, named, handoff, actor, why);
+    return this.retirement ? this.retirement.admissions.use(user, chat, [named], run) : run();
+  }
+
+  async #admittedHandoffWindow(user: string, chat: string, named: SessionKey, handoff: { note: string; keep?: readonly string[] }, actor: WindowActor, why?: string): Promise<StandingHandoffResult> {
     const target = await this.#windowKey(user, chat, named, actor);
     if (!target) return { ok: false, why: "not_held", name: handoff.keep?.[0] ?? "" };
     const { key, scope } = target;
@@ -4005,6 +4153,7 @@ export class Standing implements StandingApi {
 
   trackAsyncHelper(entry: { scope: Scope; key: SessionKey; turn: string; conversation: ConversationId; stop: () => void; done: Promise<unknown> }): void {
     const chat = this.#chat(entry.scope.user, entry.scope.chat);
+    this.retirement?.admissions.check(chat.user, chat.chat, entry.key);
     const owed = this.#isOwedStretch(chat.sessions.get(entry.key)?.stretch);
     const tracked: TrackedAsyncHelper = { key: entry.key, turn: entry.turn, conversation: entry.conversation, stop: entry.stop, done: entry.done, ...(owed ? { owed: true } : {}) };
     chat.asyncHelpers.add(tracked);
@@ -4065,6 +4214,11 @@ export class Standing implements StandingApi {
   }
 
   async turnLeft(scope: Scope): Promise<void> {
+    const run = () => this.#admittedTurnLeft(scope);
+    return this.retirement ? this.retirement.admissions.use(scope.user, scope.chat, [], run) : run();
+  }
+
+  async #admittedTurnLeft(scope: Scope): Promise<void> {
     const turn = scope.turn;
     if (turn === undefined) return;
     for (const cause of this.#causes.values()) {
@@ -4090,6 +4244,11 @@ export class Standing implements StandingApi {
   }
 
   async turnShown(scope: Scope): Promise<void> {
+    const run = () => this.#admittedTurnShown(scope);
+    return this.retirement ? this.retirement.admissions.use(scope.user, scope.chat, [], run) : run();
+  }
+
+  async #admittedTurnShown(scope: Scope): Promise<void> {
     const turn = scope.turn;
     if (turn === undefined) return;
     await this.#d.records?.showTurn?.(scope.user, scope.chat, turn);
@@ -4098,6 +4257,11 @@ export class Standing implements StandingApi {
 
   /** Sets a sub-turn begin/fork point for one standing session (`SessionsApi.beginAt`, RPE 4.75). */
   async beginStandingAt(scope: Scope & { turn: string }, key: SessionKey, point: { turn: string; at: "release" | number }, release?: TurnReleasePoint): Promise<BeginAtResult> {
+    const run = () => this.#admittedBeginStandingAt(scope, key, point, release);
+    return this.retirement ? this.retirement.admissions.use(scope.user, scope.chat, [key], run) : run();
+  }
+
+  async #admittedBeginStandingAt(scope: Scope & { turn: string }, key: SessionKey, point: { turn: string; at: "release" | number }, release?: TurnReleasePoint): Promise<BeginAtResult> {
     const fn = this.#d.records?.beginStandingAt;
     if (fn === undefined) return { target: key, applied: false, cutWords: 0 };
     return fn.call(this.#d.records, scope, key, point, release);
@@ -4105,6 +4269,11 @@ export class Standing implements StandingApi {
 
   /** Snapshots latest entry cursors and queued `rph.said` IDs for all standing sessions of a chat on the already-held seat (at reply release). */
   async snapshotCursors(user: string, chat: string, seat: import("../durable/seat").Seat): Promise<{ standing: NonNullable<TurnReleasePoint["standing"]>; queuedSaid: Record<string, string[]> }> {
+    const run = () => this.#admittedSnapshotCursors(user, chat, seat);
+    return this.retirement ? this.retirement.admissions.use(user, chat, [], run) : run();
+  }
+
+  async #admittedSnapshotCursors(user: string, chat: string, seat: import("../durable/seat").Seat): Promise<{ standing: NonNullable<TurnReleasePoint["standing"]>; queuedSaid: Record<string, string[]> }> {
     const fn = this.#d.records?.snapshotCursors;
     if (fn === undefined) return { standing: {}, queuedSaid: {} };
     return fn.call(this.#d.records, user, chat, seat);
@@ -4146,12 +4315,16 @@ export class Standing implements StandingApi {
   /** A session of the chat, its record opened at the first words (copied from the nearest chat it was branched from where this one has none), a stretch a restart cut settled. */
   #session(chat: ChatState, key: SessionKey): Session {
     const known = chat.sessions.get(key);
-    if (known !== undefined) return known;
+    if (known !== undefined) {
+      this.retirement?.admissions.check(chat.user, chat.chat, key);
+      return known;
+    }
     const records = this.#d.records;
     if (records === undefined) throw new Error("No standing session is kept where the host gives no durable port.");
     const { definition } = splitKey(key);
     const sessionId = records.sessionOf(key);
     const scope: Scope = { user: chat.user, chat: chat.chat, session: sessionId };
+    const release = this.retirement?.admissions.enter(chat.user, chat.chat, [key]);
     const record = (async () => {
       const opened = await records.open(scope, key);
       await opened.settle();
@@ -4171,10 +4344,17 @@ export class Standing implements StandingApi {
     chat.known.add(key);
     record.catch(() => {
       session.wakeDone?.();
-      if (chat.sessions.get(key) === session) chat.sessions.delete(key);
+      if (chat.sessions.get(key) === session) {
+        chat.sessions.delete(key);
+        if (release) chat.known.delete(key);
+      }
     });
     this.#hold(chat.user, record);
-    if (!met) this.#hold(chat.user, this.#remember(chat, key, definition, plays?.id));
+    if (release) {
+      this.#hold(chat.user, record.then(async () => {
+        if (!met) await this.#remember(chat, key, definition, plays?.id);
+      }).finally(release));
+    } else if (!met) this.#hold(chat.user, this.#remember(chat, key, definition, plays?.id));
     return session;
   }
 
@@ -4196,7 +4376,12 @@ export class Standing implements StandingApi {
   }
 
   async #keys(user: string, chat: string): Promise<Record<string, { definition: string; plays?: string }>> {
-    return keysOf(await this.#d.store.get({ user }, chatKeys(chat)));
+    const keys = keysOf(await this.#d.store.get({ user }, chatKeys(chat)));
+    if (!this.retirement) return keys;
+    const kept = { ...keys };
+    const listed = await this.retirement.listed(user, chat, Object.keys(keys));
+    for (const key of Object.keys(keys)) if (!listed.has(key)) delete kept[key];
+    return kept;
   }
 
   /** Each turn's place on the line of `scope.turn` (the chat's head where none), as a stretch reads it: what the chat's shared windows are read by, so a window and a session follow one line. */

@@ -54,6 +54,7 @@ import { type Owners, takenBy } from "../durable/forget";
 import { type AgentStart, answersOfCalls, attributedFiles, foldersOf, heldOutside, stayingSplit, takeOutside, windowsOf, writersOf } from "./forgotten";
 import { pairedJobs } from "../jobs/controls";
 import { projectStop } from "./controls/talk";
+import { stockForget } from "./stock-forget";
 import { createLiveHub, publicControls, stockControls } from "./stock-controls";
 import { connectionOf, definitionRun, lines as linesPart, runMeans, type RunsOnDeps, template } from "./means";
 import { HarnessClosed } from "./closed";
@@ -578,6 +579,8 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     onStretchEnded: (scope) => checkTurnSettled(scope, true),
     windowRatio: async (scope) => (await cachedSettings(scope)).tokens.charsPerToken,
   });
+  const deletion = records ? stockForget(env, seats, records, standing, paired, () => closing) : undefined;
+  if (deletion) stockControls(hub)!.attach({ forgetReceipt: deletion.receipt });
   // Tracks runs whose agent's files had no section for their way or purpose and fell back to general keys (`4.01-definitions.md`, section 4).
   const generalRuns = new GeneralRuns();
   const recordGeneralRun = (entry: GeneralRunView): void => generalRuns.record(entry);
@@ -961,6 +964,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     },
 
     sessions: shut(sessionsApi(sessionStore, {
+      ...(deletion && { standingDeletion: deletion }),
       files: env.files,
       now: () => env.clock.now(),
       keepTurns: async (scope) => (await readSettings(loadGuidance(env.files, scope), env, scope)).compaction.keepTurns,

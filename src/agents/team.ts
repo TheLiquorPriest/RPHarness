@@ -3626,9 +3626,11 @@ export class Team implements TeamWork {
   async #wakeParkedSay(cp: ParkedSayCheckpoint, ctx: ToolCtx, pi: NonNullable<LoopToolCtx["pi"]>): Promise<LoopToolResult> {
     await this.#unparkAway(pi.api.taskId);
     const loaded = await this.#load(ctx.agent.definition);
-    if ((cp.authenticated || this.#d.speech) && (!cp.authenticated || cp.callId !== ctx.callId || cp.caller.id !== ctx.agent.id ||
+    const sameCall = cp.callId === ctx.callId && cp.caller.id === ctx.agent.id;
+    if ((cp.authenticated || this.#d.speech) && (!cp.authenticated || !sameCall ||
         !await this.#d.speech?.resume(ctx as LoopToolCtx, cp.waitingOn))) {
-      return this.#sayAnswer({ kind: "off", why: "stopped" }, cp.to, [], loaded);
+      return this.#sayAnswer({ kind: "off", why: "stopped" }, cp.to, [], loaded,
+        sameCall && cp.receipt ? { receipt: cp.receipt } : undefined);
     }
     const sig = await pi.api.readSignal(SAID_SIGNAL, "said", pi.context);
     const unfound = cp.nobody !== undefined ? { nobody: cp.nobody } : {};
@@ -3757,7 +3759,8 @@ export class Team implements TeamWork {
     // A committed line cannot be submitted again after a lost answer or a lost grant.
     try {
       const result = into.replay || !("hear" in into) ? withheld() : await deliver();
-      return { ...result, receipts: [...(result.receipts ?? []), receipt] };
+      const others = result.receipts?.filter(r => r.op !== receipt.op || r.index !== receipt.index) ?? [];
+      return { ...result, receipts: [...others, receipt] };
     } catch {
       return { ...withheld(), receipts: [receipt] };
     }

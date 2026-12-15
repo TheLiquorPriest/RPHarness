@@ -16,6 +16,8 @@ import { bounded, check, isRef, key } from "./storage";
 export type ProtectedCall = {
   tool: LoopTool;
   args: JsonValue;
+  /** Post-hook arguments retained by the gate, including harness-only fields. */
+  gateArgs?: JsonValue;
   ctx: LoopToolCtx;
   permission?: import("../contract/trace").CallPermission;
 };
@@ -102,10 +104,11 @@ export function toolAdmission(service: ReturnType<typeof createEvidence>, scope:
     const op = await api.memo("rph.effect.op", crypto.randomUUID(), context);
     check(typeof op === "string" && op);
     const { bytes, scan } = service.limits(scope);
-    bounded([scope, args, call.permission, ctx.permissions, ctx.right], bytes);
+    bounded([scope, args, call.gateArgs, call.permission, ctx.permissions, ctx.right], bytes);
     const invocation = (task: number) => key(scope, api.conversationId, task);
     const ids = { invocation: invocation(api.taskId), ...(api.parent ? { parent: invocation(api.parent.taskId) } : {}) };
-    const argsDigest = key(args);
+    const effective = () => call.gateArgs === undefined ? key(args) : key(args, call.gateArgs);
+    const argsDigest = effective();
     const identity = key(ids, ctx.agent, ctx.run, ctx.callId, tool.name, argsDigest, api.callId, api.parent?.key,
       tool.admission, tool.switchable, call.permission,
       ...(ctx.permissions || ctx.right || host.producer ? [ctx.permissions, ctx.right, host.producer] : []));
@@ -192,7 +195,7 @@ export function toolAdmission(service: ReturnType<typeof createEvidence>, scope:
     bounded(plan, bytes);
     const { work, basis, units, approvals } = structuredClone(plan);
     check(units.length <= scan && approvals.length <= scan, "overloaded");
-    check(argsDigest === key(args) && !!work.assignment && !!work.attempt && work.job === ctx.agent.job &&
+    check(argsDigest === effective() && !!work.assignment && !!work.attempt && work.job === ctx.agent.job &&
       (work.session === undefined || work.session === scope.session) && (work.run === undefined || work.run === ctx.run) &&
       (work.conversation === undefined || work.conversation === String(api.conversationId)), "forbidden");
     if (tool.admission || tool.tier === "external" || tool.tier === "write" || ["say", "delegate", "work_wait"].includes(tool.name)) {
@@ -233,7 +236,7 @@ export function toolAdmission(service: ReturnType<typeof createEvidence>, scope:
       }
       await service.verify(scope, basis);
       ctx.signal.throwIfAborted();
-      check(argsDigest === key(args), "conflict");
+      check(argsDigest === effective(), "conflict");
       const ready = await api.commit(tx => service.transaction(scope, tx).dispatch(op), context);
       ctx.signal.throwIfAborted();
       return { admission: ready, park, settle };

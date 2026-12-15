@@ -521,7 +521,7 @@ interface Stint {
   /** A carrier's calls (`tool_use`) as they began, by call id: its own arguments, traced only if it carries no tool. */
   readonly carried: Map<string, { args: JsonValue }>;
   readonly hidden: Set<string>;
-  readonly admissions: Map<string, ToolAdmission>;
+  readonly admissions: Map<string, { admission: ToolAdmission; args: JsonValue; settle?: () => Promise<void>; receipts?: ToolResult["receipts"] }>;
   /** The tool each carrier's call ran as itself (`runAs`), by the carrier's call id. */
   readonly ranAs: Map<string, string>;
   /** Questions put to the judging model about its messages, still unanswered. */
@@ -768,7 +768,11 @@ export class AgentRunner {
       cut: (callId, tool) => this.#wrote(callId, tool),
       takenDown: () => (this.#stint?.halt?.status === "stopped" ? "stopped" : "ended"),
       execute: (callId, tool, args, signal) => this.#execute(callId, tool, args, signal),
-      after: (callId, tool, args, ending, signal) => this.#after(callId, tool, args, ending, signal),
+      after: async (callId, tool, args, ending, signal) => {
+        const stint = this.#stint;
+        try { return await this.#after(callId, tool, args, ending, signal); }
+        finally { if (stint) await this.#settleCall(stint, callId); }
+      },
       unfinished: (tool) => options.texts.unfinished?.({ tool }),
       leftOut: (tool, names) => options.texts.leftOut?.({ tool, arguments: names.join(", ") }),
     };
@@ -1118,6 +1122,11 @@ export class AgentRunner {
       if (stint.halt === undefined) await first();
     } catch (error) {
       if (!(error instanceof ProviderRefused)) failure = error instanceof Error ? error.message : String(error);
+    }
+    // A cancelled Pi task can bypass afterTools. Never leave a dispatched
+    // operation behind merely because its answer was discarded.
+    for (const id of stint.admissions.keys()) {
+      try { await this.#settleCall(stint, id); } catch { failure ??= "unresolved"; }
     }
     this.#finish(stint, failure ?? stint.failure);
   }
@@ -3102,6 +3111,32 @@ export class AgentRunner {
     return charsFor(most - taken, ratio);
   }
 
+  async #settleCall(stint: Stint, id: string) {
+    const pending = stint.admissions.get(id);
+    if (pending) {
+      stint.admissions.delete(id);
+      await pending.settle?.();
+    }
+    return pending;
+  }
+
+  #afterCall(stint: Stint, call: GateCall): GateCall {
+    const pending = stint.admissions.get(call.callId);
+    return pending ? Object.defineProperty({ ...call, args: structuredClone(pending.args) }, "admission", { value: structuredClone(pending.admission) }) : call;
+  }
+
+  async #recordAnswer(stint: Stint, call: GateCall, ran: LoopToolResult, kept: LoopToolResult, read: readonly ToolContent[]) {
+    const pending = await this.#settleCall(stint, call.callId);
+    if (!pending) return kept;
+    // The gate may have committed an additional destination (into). Keep
+    // those receipts private, even when the original tool result is frozen.
+    const { receipts, ...answer } = kept;
+    const earlier = pending.receipts?.filter(r => !receipts?.some(g => g.op === r.op && g.index === r.index)) ?? [];
+    const proof = [...earlier, ...receipts ?? []];
+    await this.#o.evidence?.result?.(call, proof.length ? { ...ran, receipts: proof } : ran, read, pending.admission);
+    return answer;
+  }
+
   /**
    * The steps after a call (§13.3), however it ended. One whose tool ran: the rules on its result,
    * and what the model reads of the call held to the bound with the texts of every rule on it; then
@@ -3153,9 +3188,7 @@ export class AgentRunner {
     }
     // A write that ran without failing breaks the row of the same call, kept before the engine records the call as done.
     if (!carrier && ran.error !== true) await this.#wrote(id, name);
-    const admission = stint.admissions.get(id);
-    stint.admissions.delete(id);
-    if (admission && taken) await this.#o.evidence?.result?.(call, ran, carrier ? [] : taken.read, admission);
+    if (taken) taken.kept = await this.#recordAnswer(stint, call, ran, taken.kept, carrier ? [] : taken.read);
     if (taken === undefined || stint.halt !== undefined) return { content: ran.content, isError: ran.error === true, terminate: false };
     stint.results.set(id, taken.kept);
     stint.read.set(id, taken.read);
@@ -3214,7 +3247,7 @@ export class AgentRunner {
     stint.argued.delete(id);
     let after: GateAfter | undefined;
     try {
-      after = this.#o.gate === undefined ? { result: ran, remind: [] } : await untilAborted(this.#o.gate.after(call, ran, signal ?? new AbortController().signal, [], undefined), signal);
+      after = this.#o.gate === undefined ? { result: ran, remind: [] } : await untilAborted(this.#o.gate.after(this.#afterCall(stint, call), ran, signal ?? new AbortController().signal, [], undefined), signal);
     } catch {
       if (stint.halt !== undefined) return { content: ran.content, isError: ran.error === true, terminate: false };
       // Failing whole, the tool's answer goes as it gave it; the gate logs what it could not do.
@@ -3228,12 +3261,10 @@ export class AgentRunner {
     if (reminders.length > 0) stint.unclean.add(id);
     for (const fired of reminders) this.#ruled(stint, call, fired, "remind");
     this.#noted(stint, script, reminders.map((fired) => fired.text.trimEnd()));
-    const admission = stint.admissions.get(id);
-    stint.admissions.delete(id);
-    if (admission) await this.#o.evidence?.result?.(call, ran, [], admission);
-    stint.results.set(id, after.result);
-    stint.read.set(id, after.result.content);
-    return { content: after.result.content, ...(after.result.details !== undefined ? { details: after.result.details } : {}), isError: after.result.error === true, terminate: false };
+    const answer = await this.#recordAnswer(stint, call, ran, after.result, []);
+    stint.results.set(id, answer);
+    stint.read.set(id, answer.content);
+    return { content: answer.content, ...(answer.details !== undefined ? { details: answer.details } : {}), isError: answer.error === true, terminate: false };
   }
 
   /** Texts the steps around a script's calls added for the model, kept for its codemode call's answer. */
@@ -3254,7 +3285,7 @@ export class AgentRunner {
     const texts = argued.map((fired) => fired.text.trimEnd());
     let after: GateAfter | undefined;
     try {
-      after = gate === undefined ? { result: ran, remind: [] } : await untilAborted(gate.after(call, ran, signal ?? new AbortController().signal, texts, this.#promptRoom(stint)), signal);
+      after = gate === undefined ? { result: ran, remind: [] } : await untilAborted(gate.after(this.#afterCall(stint, call), ran, signal ?? new AbortController().signal, texts, this.#promptRoom(stint)), signal);
     } catch {
       if (stint.halt !== undefined) return undefined;
       // The gate says what it could not do beside the answer, and logs it; failing whole, the answer goes as the tool gave it.
@@ -3635,28 +3666,35 @@ export class AgentRunner {
         ctx.signal.throwIfAborted();
       }
       if (tool.admission || this.#o.evidence) {
-        const decision = await this.#o.evidence?.admit({ tool, args, ctx, permission: stint.permissions.get(ctx.callId) });
+        const gateArgs = this.#argsOf(ctx.callId, tool.name, args);
+        const effective = structuredClone(gateArgs);
+        const decision = await this.#o.evidence?.admit({ tool, args, ctx, ...(gateArgs !== args && { gateArgs }), permission: stint.permissions.get(ctx.callId) });
         if (!decision) throw new Error("forbidden");
-        stint.admissions.set(ctx.callId, decision.admission);
-        let parked = false;
+        let retained = false;
         try {
           if (writer?.recheck && !await writer.recheck(args, ctx).catch(() => false)) return refused();
-          if (decision.replay) return decision.replay;
           ctx.signal.throwIfAborted();
           const invoke = async () => {
             ctx.signal.throwIfAborted();
             return tool.run(args, { ...ctx, admission: structuredClone(decision.admission) });
           };
-          const answer = decision.execute ? await decision.execute(invoke) : await invoke();
+          const answer = decision.replay ?? (decision.execute ? await decision.execute(invoke) : await invoke());
           const park = answer.park ?? readerPark();
           if (park || answer.parked !== undefined) {
             await decision.park?.(park ? { ...answer, park } : answer);
-            parked = true;
+            retained = true;
+            return answer;
           }
-          return answer;
+          ctx.signal.throwIfAborted();
+          if (stint.halt || this.#stint !== stint || stint.admissions.has(ctx.callId)) throw new Error("conflict");
+          const { receipts, ...publicAnswer } = answer;
+          stint.admissions.set(ctx.callId, { admission: decision.admission, args: effective, receipts: structuredClone(receipts),
+            settle: decision.replay ? undefined : decision.settle });
+          retained = true;
+          return publicAnswer;
         } finally {
-          // Pi wakes the same task after its nested call settles.
-          if (!decision.replay && !parked) await decision.settle?.();
+          // Pi owns a parked checkpoint. Only the final wake reaches the gate.
+          if (!decision.replay && !retained) await decision.settle?.();
         }
       }
       return await tool.run(args, ctx);

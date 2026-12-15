@@ -281,10 +281,10 @@ export function createStockEvidence(deps: {
           const stage = { kind: "tool" as const, call };
           const { ctx } = call;
           check(ctx.pi?.api.conversationId === conversation && same(ctx.agent, agent) && ctx.run === caller.run, "forbidden");
-          const identity = () => key(call.args, call.permission, ctx.permissions, ctx.right, call.tool.name, call.tool.admission);
+          const identity = () => key(call.args, call.gateArgs, call.permission, ctx.permissions, ctx.right, call.tool.name, call.tool.admission);
           return enter<Awaited<ReturnType<Hooks["admit"]>>>(stage, async ({ service, binding, seat }, stamp) => {
             const { scope, origin, basis, store } = binding.lease;
-            bounded([call.args, call.permission, ctx.permissions], binding.lease.limits.inputBytes);
+            bounded([call.args, call.gateArgs, call.permission, ctx.permissions], binding.lease.limits.inputBytes);
             const original = identity();
             const tools = producer.tools(binding, seat);
             let targets: Target[] = [];

@@ -28,8 +28,7 @@ import { createFacts, rightState } from "../../src/files";
 import { TurnGate } from "../../src/harness/gate";
 import { DEFAULT_SETTINGS } from "../../src/harness/settings";
 import { createHarness } from "../../src/harness";
-import { rigModels } from "../../src/testing/rig";
-import { request, stage, WatchedSink } from "../harness/support";
+import { stage } from "../harness/support";
 import { RunTrace } from "../../src/loop/trace";
 import { Registry } from "../../src/tools/registry";
 import { rig as modelRig, anthropicStream, anthropicTurn, eventStream, USER } from "../model/support";
@@ -591,12 +590,8 @@ test("Pi gives direct, carried and program tool tasks separate parent, invocatio
       const note = (args as { note: string }).note;
       seen.set(note, ctx.admission!);
       const intent = ctx.admission!.intents[0]!;
-      const receipt = await service.commit(actor, async (w) => {
-        const prior = await w.reserve(intent);
-        if (prior.created) throw new Error("late");
-        return w.finish(intent, prior.receipt.seq, outcome);
-      });
-      const result = { ...said("private-output"), receipts: [receipt], details: { item: "private-detail" } };
+      expect(intent).toBeDefined();
+      const result = Object.freeze({ ...said("private-output"), details: { item: "private-detail" } });
       ctx.onUpdate(result);
       return result;
     });
@@ -630,6 +625,23 @@ test("Pi gives direct, carried and program tool tasks separate parent, invocatio
       { pieces: [{ text: "Done." }] },
     ], {
       loop: await seat.loop(id, { fresh: true }, seat.own), tools: [outside, carrier, program],
+      gate: {
+        before: async () => ({ remind: [] }),
+        async after(call, result) {
+          expect(JSON.stringify(call)).not.toContain("admission");
+          expect(result.receipts).toBeUndefined();
+          if (call.tool !== outside.name) return { result, remind: [] };
+          const admission = call.admission!;
+          const intent = admission.intents[0]!;
+          const receipt = await service.commit(actor, async w => {
+            expect((await w.operation(admission.op))?.phase).toBe("dispatched");
+            const prior = await w.reserve(intent);
+            if (prior.created) throw new Error("late");
+            return w.finish(intent, prior.receipt.seq, outcome);
+          });
+          return Object.freeze({ result: Object.freeze({ ...result, receipts: [receipt] }), remind: [] });
+        },
+      },
       evidence: {
         begin: requestHooks(service, actor, async ({ call }) => ({
           projection: projectRequest(await conversation.context(seat.own), options), request: String(call),
@@ -643,7 +655,13 @@ test("Pi gives direct, carried and program tool tasks separate parent, invocatio
           },
           async replay() { throw new Error("duplicate"); },
         }),
-        async result(_, answer, visible) { if (answer.receipts) results.push(visible.length); },
+        async result(call, answer, visible, admission) {
+          expect(call.admission).toBeUndefined();
+          if (!answer.receipts) return;
+          expect(answer.receipts[0]!.op).toBe(admission.op);
+          expect((await service.recover(actor, admission.op, w => w.operation(admission.op)))?.phase).toBe("closed");
+          results.push(visible.length);
+        },
       },
     });
     carry = (args, ctx) => runner.runAs(outside, (args as { args: { note: string } }).args, ctx);
@@ -1225,19 +1243,8 @@ test("a partial stock configuration fails before a real harness turn can dispatc
   try {
     await setup.harness.close();
     const env = { ...setup.env, authority: { inventory: () => "unavailable" as const, acquire: async () => undefined } };
-    let selected = 0;
-    const harness = createHarness(env, { models: {
-      agentModel: async () => { selected++; return setup.model.agentModel("off"); },
-      models: () => rigModels([setup.model]), ended() {},
-    } });
-    try {
-      const req = request("t1", { lead: "lead" });
-      await setup.host.givePrompt(req.scope, { messages: req.prompt });
-      const result = await harness.answer(req, new WatchedSink(setup.clock), new AbortController().signal);
-      expect(selected).toBeGreaterThan(0);
-      expect(result.status).not.toBe("released");
-      expect(setup.model.requests).toHaveLength(0);
-    } finally { await harness.close(); }
+    expect(() => createHarness(env)).toThrow("forbidden");
+    expect(setup.model.requests).toHaveLength(0);
   } finally { await setup.close(); }
 });
 

@@ -98,6 +98,24 @@ export async function recoverTool(service: ReturnType<typeof createEvidence>, sc
   await service.recover(scope, op, w => w.closeOperation(row, answers));
 }
 
+// Derive the same private fact at reservation and on each authenticated re-entry.
+// Only its two digests cross into the host's plan comparison.
+export function toolFact(call: ProtectedCall, scope: TrustedRunScope, producer?: string, custody?: string) {
+  const { ctx, tool, args, gateArgs } = call;
+  const { api } = ctx.pi!;
+  const invocation = (task: number) => key(scope, api.conversationId, task);
+  const ids = { invocation: invocation(api.taskId), ...(api.parent ? { parent: invocation(api.parent.taskId) } : {}) };
+  const argsDigest = gateArgs === undefined ? key(args) : key(args, gateArgs);
+  const identity = key(ids, ctx.agent, ctx.run, ctx.callId, tool.name, argsDigest, api.callId, api.parent?.key,
+    tool.admission, tool.switchable, call.permission,
+    ...(custody ? [tool.tier, tool.from, tool.right, custody] : []),
+    ...(ctx.permissions || ctx.right || producer ? [ctx.permissions, ctx.right, producer] : []));
+  const fact = { tool: tool.name, task: api.taskId, conversation: api.conversationId, identity, call: api.callId, argsDigest,
+    ...(custody && { custody }),
+    ...(api.parent && { parent: { task: api.parent.taskId, call: api.parent.callId, keyDigest: key(api.parent.key) } }) };
+  return { ids, fact };
+}
+
 export function toolAdmission(service: ReturnType<typeof createEvidence>, scope: TrustedRunScope, host: ToolEvidence): Admit {
   return async (call) => {
     const { ctx, tool, args } = call;
@@ -109,14 +127,9 @@ export function toolAdmission(service: ReturnType<typeof createEvidence>, scope:
     check(typeof op === "string" && op);
     const { bytes, scan } = service.limits(scope);
     bounded([scope, args, call.gateArgs, call.permission, ctx.permissions, ctx.right], bytes);
-    const invocation = (task: number) => key(scope, api.conversationId, task);
-    const ids = { invocation: invocation(api.taskId), ...(api.parent ? { parent: invocation(api.parent.taskId) } : {}) };
-    const effective = () => call.gateArgs === undefined ? key(args) : key(args, call.gateArgs);
-    const argsDigest = effective();
-    const identity = key(ids, ctx.agent, ctx.run, ctx.callId, tool.name, argsDigest, api.callId, api.parent?.key,
-      tool.admission, tool.switchable, call.permission,
-      ...(host.custody ? [tool.tier, tool.from, tool.right, host.custody] : []),
-      ...(ctx.permissions || ctx.right || host.producer ? [ctx.permissions, ctx.right, host.producer] : []));
+    const actual = () => toolFact(call, scope, host.producer, host.custody);
+    const { ids, fact } = actual();
+    const { identity, argsDigest } = fact;
     check(await api.memo("rph.effect.identity", identity, context) === identity);
     const settle = () => host.recover ? host.recover(scope, op) : recoverTool(service, scope, host, op);
     const park = async (answer: LoopToolResult, active = service) => {
@@ -136,7 +149,7 @@ export function toolAdmission(service: ReturnType<typeof createEvidence>, scope:
     };
     const prior = await service.recover(scope, op, w => w.operation(op));
     if (prior) {
-      check(prior.fact.identity === identity && prior.admission.invocation === ids.invocation);
+      check(key(prior.fact) === key(fact) && prior.admission.invocation === ids.invocation && prior.admission.parent === ids.parent);
       const admission = prior.admission;
       // Only Pi's own keyed continuation may re-enter a parked tool. A
       // generic host writer cannot become resumable by copying a tool name.
@@ -232,7 +245,7 @@ export function toolAdmission(service: ReturnType<typeof createEvidence>, scope:
     bounded(plan, bytes);
     const { work, basis, units, approvals } = structuredClone(plan);
     check(units.length <= scan && approvals.length <= scan, "overloaded");
-    check(argsDigest === effective() && !!work.assignment && !!work.attempt && work.job === ctx.agent.job &&
+    check(identity === actual().fact.identity && !!work.assignment && !!work.attempt && work.job === ctx.agent.job &&
       (work.session === undefined || work.session === scope.session) && (work.run === undefined || work.run === ctx.run) &&
       (work.conversation === undefined || work.conversation === String(api.conversationId)), "forbidden");
     if (tool.admission || tool.tier === "external" || tool.tier === "write" || ["say", "delegate", "work_wait"].includes(tool.name)) {
@@ -250,10 +263,7 @@ export function toolAdmission(service: ReturnType<typeof createEvidence>, scope:
       argsDigest: key(identity, argsDigest, resolved, targets[index], approvalDigest),
     }));
     const admission: ToolAdmission = { ...ids, scope, work, basis, intents, approvals, fences: [], op };
-    const row: Operation = { admission, targets, started: 0, phase: "reserved",
-      fact: { tool: tool.name, task: api.taskId, conversation: api.conversationId, identity, call: api.callId, argsDigest,
-        ...(host.custody && { custody: host.custody }),
-        ...(api.parent && { parent: { task: api.parent.taskId, call: api.parent.callId, keyDigest: key(api.parent.key) } }) } };
+    const row: Operation = { admission, targets, started: 0, phase: "reserved", fact };
     try {
       await api.commit(tx => service.transaction(scope, tx).invocation(row), context);
       for (const intent of intents) {
@@ -274,7 +284,7 @@ export function toolAdmission(service: ReturnType<typeof createEvidence>, scope:
       }
       await service.verify(scope, basis);
       ctx.signal.throwIfAborted();
-      check(argsDigest === effective(), "conflict");
+      check(identity === actual().fact.identity, "conflict");
       const ready = await api.commit(tx => service.transaction(scope, tx).dispatch(op), context);
       ctx.signal.throwIfAborted();
       return { admission: ready, park, settle };

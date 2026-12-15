@@ -878,6 +878,53 @@ export class AgentRunner {
     return this.#o.loop.conversation;
   }
 
+  #admission?: { current(): boolean; used(call: number): void };
+
+  /** Private seated request boundary. The caller has already committed Pi's
+   * selection. A cut is single use and cannot change an in-flight call. */
+  requestRoute(trace: RunTrace, route?: RunsOn) {
+    const stint = this.#stint;
+    const calls = this.#calls;
+    if (!stint || trace !== this.#o.trace || this.conversation === undefined) return;
+    const on = route && { ...route };
+    const prior = this.#settings.model ?? this.#on.model;
+    const changed = !!on && (this.#on.connection !== on.connection || prior.provider !== on.model.provider ||
+      prior.id !== on.model.id || (this.#settings.effort ?? this.#on.thinkingLevel ?? "off") !== on.thinkingLevel);
+    let consumed = false;
+    return {
+      changed,
+      activate: (first: boolean, current: () => boolean, used: (call: number) => void) => {
+        if (consumed) return false;
+        consumed = true;
+        if (!current() || this.#stint !== stint || stint.halt || stint.failure !== undefined ||
+          stint.calling || this.#calls !== calls || this.#admission) return false;
+        if (on) {
+          const { model, thinkingLevel } = this.#pi.state;
+          if (model !== on.model || thinkingLevel !== on.thinkingLevel || !on.connection || typeof on.streamFn !== "function") return false;
+          this.#on = on;
+          this.#count.connection = on.connection;
+          this.#settings = { ...this.#settings, model, effort: thinkingLevel };
+          this.#configured = { provider: model.provider, id: model.id, level: thinkingLevel };
+          if (changed) {
+            this.#counted = undefined;
+            this.#cachedLast = 0;
+            this.#cacheHeld = undefined;
+            this.#lastSent = undefined;
+            this.#fronts.clear();
+          }
+          if (first && changed) {
+            stint.retried = stint.resent = stint.before = 0;
+            delete stint.broke;
+            delete stint.facts;
+            delete stint.overflow;
+          }
+        }
+        this.#admission = { current, used };
+        return true;
+      },
+    };
+  }
+
   /** Starts a stretch of work. One at a time: an agent that is working cannot be started again. */
   start(input: WorkInput, options: WorkOptions = {}): Work {
     if (this.#stint !== undefined) throw new Error(`Agent ${this.agent.id} is already working.`);
@@ -2212,6 +2259,8 @@ export class AgentRunner {
     const out = createAssistantMessageEventStream();
     const stint = this.#stint;
     const signal = options?.signal;
+    const admission = this.#admission;
+    this.#admission = undefined;
     const isFallback = stint !== undefined && stint.calling && stint.deferredFallback !== undefined && options?.deferred === false;
     let room: number | undefined;
     if (stint !== undefined && stint.halt === undefined && !isFallback) {
@@ -2351,6 +2400,15 @@ export class AgentRunner {
         ratio: () => this.#ratio(),
       };
       const evidence = this.#o.evidence;
+      const stream = (options: SimpleStreamOptions) => {
+        if (admission && (!admission.current() || this.#stint !== stint || stint.halt || !stint.calling)) {
+          stint.failure = "stale";
+          throw new Error("request_lost");
+        }
+        const response = this.#on.streamFn(model, context, options);
+        admission?.used(callNo);
+        return response;
+      };
       source = evidence
         ? evidence.begin({ messages: context.messages, call: callNo, fallback: isFallback }).catch(error => {
             stint.failure = "stale";
@@ -2358,9 +2416,9 @@ export class AgentRunner {
           }).then((wire) => {
             signal?.throwIfAborted();
             const observed = { ...layered, evidence: wire };
-            return this.#on.streamFn(model, context, observed);
+            return stream(observed);
           })
-        : Promise.resolve(this.#on.streamFn(model, context, layered));
+        : Promise.resolve(stream(layered));
     } catch (error) {
       source = Promise.reject(error);
     }

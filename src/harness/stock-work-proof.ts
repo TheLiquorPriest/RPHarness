@@ -3,13 +3,14 @@
 import { LiveDoc, type TaskId, type ToolTaskCheckpoint, type ToolTaskInput, type Tx } from "@earendil-works/pi-durable";
 import { createCipheriv, createDecipheriv, createHmac, randomBytes } from "node:crypto";
 import type { AuthorityLease, EffectIntent, Receipt, Ref, ToolAdmission, WorkAction } from "../contract";
-import { key, type EvidenceHost } from "../evidence/storage";
+import { key } from "../evidence/storage";
 import type { EvidenceTransaction } from "../evidence/transaction";
 import type { Handle, WorkCall } from "../tools/work";
 import { Forbidden } from "../tools/work/binding";
 import { digest, domain, identity, memos } from "../work/records";
 import { same, type Binding } from "./authority";
-import { custody } from "./stock-producer";
+import { owns } from "../windows/authority";
+import { custody, type stockProducer } from "./stock-producer";
 
 export function requireProof(value: unknown): asserts value {
   if (!value) throw new Forbidden();
@@ -97,24 +98,30 @@ export async function authenticate(tx: Tx, writer: EvidenceTransaction, lease: A
 // The destination memo is immutable. Sign its exact version under the original
 // producer custody, so the evidence writer can also verify it at publication
 // and on replay without an asynchronous lookup on Pi's mutation line.
-function memoRef(lease: AuthorityLease, intent: EffectIntent, outcome: Omit<Receipt, "seq" | "prior">,
+function memoRef(lease: AuthorityLease, intent: EffectIntent, outcome: Omit<Receipt, "prior">,
   rev: string, part: string): Ref {
   const digest = createHmac("sha256", lease.cursorKey)
     .update(key("rph.work.memo.v1", custody(lease), intent, outcome, rev, part)).digest("hex");
   return { space: lease.scope.path.space, kind: "work-receipt", id: intent.op, rev, part, digest };
 }
 
-export function workDestination() {
-  const destination = (binding: Binding): Pick<EvidenceHost, "confirms"> => ({
-    confirms(scope, proof, tx) {
-      if (!tx || !binding.current() || !same(scope, binding.lease.scope) ||
-        !("receipt" in proof) || proof.intent.kind !== "work") return false;
-      const { seq: _, prior, ...receipt } = proof.receipt;
-      const ref = prior[0];
-      return prior.length === 1 && !!ref?.part &&
-        same(ref, memoRef(binding.lease, proof.intent, receipt, ref.rev, ref.part));
-    },
-  });
+type Factory = NonNullable<Parameters<typeof stockProducer>[2]>;
+
+export function workDestination(contracts?: Factory) {
+  const destination: Factory = (binding, seat) => {
+    const other = contracts?.(binding, seat);
+    return {
+      ...other,
+      confirms(scope, proof, tx) {
+        if (!("receipt" in proof) || proof.intent.kind !== "work") return other?.confirms(scope, proof, tx) === true;
+        if (!tx || !owns(seat, tx) || !binding.current() || !same(scope, binding.lease.scope)) return false;
+        const { prior, ...receipt } = proof.receipt;
+        const ref = prior[0];
+        return prior.length === 1 && !!ref?.part &&
+          same(ref, memoRef(binding.lease, proof.intent, receipt, ref.rev, ref.part));
+      },
+    };
+  };
   async function record(tx: Tx, writer: EvidenceTransaction, binding: Binding, admission: ToolAdmission,
     target: Ref, receipt: Receipt) {
     const { scope, op, invocation } = admission;
@@ -129,11 +136,11 @@ export function workDestination() {
     const outcome: Parameters<EvidenceTransaction["finish"]>[2] = { state, prior: [], changes: [], resultRefs: [],
       ...(state === "committed" ? { destinationRef: target } : { cause: receipt.cause }) };
     const { prior: _, ...fields } = outcome;
-    outcome.prior.push(memoRef(binding.lease, intent, { ...fields, op, index: 0, attempt: admission.work.attempt },
-      receipt.seq, key(receipt)));
-    const expected = { ...outcome, op, index: 0, attempt: admission.work.attempt };
+    const seq = prior.state === "pending" ? String(BigInt(await writer.high()) + 1n) as Receipt["seq"] : prior.seq;
+    const expected = { ...fields, op, index: 0, attempt: admission.work.attempt, seq };
+    outcome.prior.push(memoRef(binding.lease, intent, expected, receipt.seq, key(receipt)));
     if (prior.state !== "pending") {
-      requireProof(same(prior, { ...expected, seq: prior.seq }));
+      requireProof(same(prior, { ...expected, prior: outcome.prior }));
       return prior;
     }
     return writer.finish(intent, prior.seq, outcome);

@@ -4,20 +4,27 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 import { expect, onTestFinished, spyOn, test } from "bun:test";
 import type { ConversationId, TaskId } from "@earendil-works/pi-durable";
-import type { AgentRef, AssignmentMember, AuthorityLimits, AuthorityUse, Environment,
-  Ref, RunScope, TrustedRunScope, WorkAction, WorkOrigin } from "../../src/contract";
+import type { AgentRef, AssignmentMember, AuthorityLease, AuthorityLimits, AuthorityUse, Environment,
+  LiveSelection, LiveObservation, OwnerCandidate, Ref, RunScope, ToolAdmission, TrustedRunScope, WorkAction, WorkOrigin } from "../../src/contract";
 import type { ProducerPort } from "../../src/contract/producer";
 import { LEAD_FILE } from "../lead-file";
 import { machineClock } from "../../src/hosts/folder/basics";
 import { Seat } from "../../src/durable/seat";
 import { Budget, digest, effect, key, snapshot } from "../../src/evidence/storage";
-import * as windows from "../../src/windows";
+import * as contracts from "../../src/harness/stock-contract-tools";
+import { memberOf } from "../../src/windows/kept";
+import { definitionRef } from "../../src/artifacts/declarations";
+import { workflowFiles } from "../../src/files/guidance";
+import { workflowRef } from "../../src/files/workflows";
+import { candidateOf } from "../../src/harness/controls/identity";
+import { same, withAuthority } from "../../src/harness/authority";
+import { stockProducer } from "../../src/harness/stock-producer";
 import { ReplyDraft } from "../../src/reply/draft";
 import { createHarness } from "../../src/harness";
 import type { Operation } from "../../src/evidence/operations";
 import type { Effect } from "../../src/evidence/transaction";
 import { WORK_TOOLS } from "../../src/tools/work";
-import { handles } from "../../src/harness/stock-work-proof";
+import { handles, workDestination } from "../../src/harness/stock-work-proof";
 import type { WorkToolFacet } from "../../src/harness/stock-work-tools";
 import { rigModels, type Answer } from "../../src/testing/rig";
 import { digest as eventDigest, domain, heads, joins, memos } from "../../src/work/records";
@@ -34,12 +41,33 @@ const unused = (): never => { throw new Error("unexpected"); };
 type Pin = { use: AuthorityUse; checkpoint: string; task?: number; origin?: WorkOrigin };
 type Attached = { agent: AgentRef; scope: RunScope; run: string; conversation: ConversationId };
 
-async function fixture(job: boolean, answers: Answer[]) {
+const lane = (action: string) => ({ actions: [action], lane: "records" });
+const registration: contracts.ContractFacet["registration"] = {
+  rights: { window: "start", window_write: "start", artifact_list: "start", artifact_read: "start",
+    artifact_history: "start", artifact_diff: "start", contract_check: "start", artifact_create: "start",
+    artifact_revise: "start", artifact_lock: "start", artifact_amend: "start", artifact_sign: "start",
+    artifact_share: "start", artifact_bind: "start", contract_rebind: "start" },
+  policy: { window_write: lane("record"), artifact_create: lane("create"), artifact_revise: lane("revise"),
+    artifact_lock: lane("lock"), artifact_amend: lane("amend"), artifact_sign: lane("sign"),
+    artifact_share: lane("share"), artifact_bind: lane("bind"), contract_rebind: lane("rebind") },
+};
+
+async function fixture(job: boolean, answers: Answer[], facets: "both" | "work" | "contracts" | "neither" = "both") {
+  const work = facets === "both" || facets === "work";
+  const artifacts = facets === "both" || facets === "contracts";
+  const schema = { version: 1, storage: "window" as const, parts: [{ key: "row", type: "text" as const }] };
+  const header = { version: 1, definitions: { group: schema }, uses: [] };
   let close: (() => Promise<void>) | undefined;
   onTestFinished(async () => { await close?.(); });
   const s = await stage({ durable: true, answers, files: {
-    ".agents/keeper.md": LEAD_FILE.replace("name: lead", "name: keeper").replace(/tools: .+/, "tools: [work_list, work_wait, work_watch, tool_use, tool_search]"),
+    ".agents/keeper.md": LEAD_FILE.replace("name: lead", "name: keeper").replace(/tools: .+/, "tools: [work_list, work_wait, work_watch, artifact_create, tool_use, tool_search]"),
+    ".workflows/ledger.md": "---\ncontracts: " + JSON.stringify(header) + "\n---\n",
   } });
+  const entry = (await workflowFiles(s.env.files, request("blue").scope, limits.scan, () => true))
+    .find(f => f.item?.name === "ledger")!.item!;
+  const workflow = workflowRef("room", entry);
+  const create = { artifact: "group", definition: { ...definitionRef(workflow, "group", schema) },
+    parts: [{ key: "row", value: "amber", sources: [{ ...ref("source") }] }] };
   const preview = async (h: typeof s.harness) => (await h.definitions.tools(request("blue").scope))
     .filter(t => t.family === "work").map(t => t.name);
   expect(await preview(s.harness)).toEqual([]);
@@ -75,14 +103,17 @@ async function fixture(job: boolean, answers: Answer[]) {
       path: { space: "room", epoch: "one", branch: "blue", attempt: "first", ...(turn && { turn }) } };
   };
   const action = (name: string): WorkAction => name === "work_wait" ? "join" : name === "work_watch" ? "subscribe" : "list";
-  const producer: ProducerPort & { workTools: WorkToolFacet } = {
+  const admissions = new Map<string, ToolAdmission>();
+  const producer: ProducerPort & { workTools?: WorkToolFacet; contractTools?: contracts.ContractFacet } = {
     capture: () => run => storage.run(record, run),
     record: () => attached && ({ session: attached.scope.session, role, withdrawn: [], parts: [] }),
     async authorize(call, admission) {
       calls.push((admission ? "dispatch:" : "plan:") + call.name);
-      if (!["tool_search", "tool_use", "work_list", "work_watch", "work_wait"].includes(call.name)) return;
+      if (!["tool_search", "tool_use", "work_list", "work_watch", "work_wait", "artifact_create"].includes(call.name)) return;
       if (!admission) operations.set(call.op, key(call.name, call.args, call.invocation, call.parent));
       if (operations.get(call.op) !== key(call.name, call.args, call.invocation, call.parent)) return;
+      if (admission) admissions.set(call.op, admission);
+      if (call.name === "artifact_create") return { approvals: [], units: [contracts.artifactUnit(scope(), call.op, call.name, call.args, "create")] };
       return { approvals: [], units: call.tier === "write" ?
         [{ target, action: action(call.name), kind: "work", resolved: call.args }] : [] };
     },
@@ -108,27 +139,62 @@ async function fixture(job: boolean, answers: Answer[]) {
     },
   };
   const done = Promise.withResolvers<string>();
-  const source = (source: Ref) => ({ source, mode: "required" as const, unit: "utf16" as const, size: source.id.length });
+  const source = (source: Ref) => ({ source, mode: "reference" as const, unit: "utf16" as const, size: source.id.length });
+  const controller = new AbortController();
+  onTestFinished(() => { controller.abort(); });
+  let actor: LiveSelection | undefined;
+  let observed: LiveObservation | undefined;
+  let approved: OwnerCandidate | undefined;
+  const facts = (pin: Pin) => {
+    const { agent, run, conversation } = attached!;
+    const current = scope();
+    return { scope: pin.use.kind === "command" ? { ...current, ...approved?.scope } : current,
+      agent, run, actor: agent.id, basis: { scope: current.path, sources: [ref("source")], reads: [], contracts: [workflow] },
+      origin: pin.origin ?? { assignment: "original", attempt: "first", run, job: agent.job, session: current.session,
+        conversation: String(conversation) }, root: current.session, store: "store", limits, cursorKey,
+      checkpoint: pin.checkpoint, use: pin.use };
+  };
+  const lease = (pin: Pin): AuthorityLease => {
+    let active = true;
+    flags.held++;
+    return { ...facts(pin), current: () => active, held: () => false, confirmed: () => false,
+      release() { if (active) flags.held--; active = false; } };
+  };
+  if (!work) delete producer.workTools;
+  if (artifacts) producer.contractTools = {
+    registration,
+    current() {
+      if (!attached) return;
+      return { ...facts(storage.getStore() ?? record), current: () => !controller.signal.aborted,
+        entries: [{ target: { id: "sheet", name: "outline", artifact: "group", membership: "one",
+          access: "one", life: "scene", state: "active" }, aliases: [], children: [], rights: ["read", "create"],
+          definition: { ref: create.definition, schema }, members: [{ who: memberOf(attached.agent), as: "owner" }] }],
+        field: t => t.id === "sheet", writable: (t, right) => t.id === "sheet" && right === "create",
+        visible: r => same(r, ref("source")) || same(r, create.definition) || same(r, workflow),
+        permits: admission => same(admission, admissions.get(admission.op)) };
+    },
+    enter: (use, run) => storage.run({ ...record, use }, run),
+  };
   const env: Environment = {
-    ...s.env, clock: machineClock, owner: { authorize: async () => false },
+    ...s.env, clock: machineClock,
+    owner: { authorize: async c => same(c, approved), live: {
+      activation: () => ({ lifetime: "active", signal: controller.signal }),
+      head: () => observed,
+      actor(run, agent) {
+        if (!attached || !same(agent, attached.agent) || run !== attached.run) return;
+        actor = { id: "keeper", run, agent, kind: job ? "job" : "lead", scope: attached.scope,
+          generation: scope().generation, incarnation: "first", ...(job ? { job: run } : { tag: attached.scope.turn }) };
+        return { member: actor, lease: lease(record), observe: () => () => {}, approved: c => same(c, approved) };
+      },
+    } },
     authority: {
-      producer, seat: () => ({ check: t => t.conversation === attached?.conversation ? "owned" : "unknown", interrupted: () => false }), inventory: () => "unavailable",
+      producer, seat: () => ({ check: t => t.conversation === attached?.conversation ? "owned" : "unknown", interrupted: () => false }), inventory: () => "ready",
       async acquire() {
         const pin = storage.getStore();
-        if (!pin || !attached) return;
-        const { agent, run, conversation } = attached;
-        const current = scope();
-        let active = true;
-        flags.held++;
-        return { scope: current, agent, run, actor: agent.id, basis: { scope: current.path, sources: [], reads: [], contracts: [] },
-          origin: pin.origin ?? { assignment: "original", attempt: "first", run, job: agent.job, session: current.session,
-            conversation: String(conversation) }, root: current.session, store: "store", limits, cursorKey,
-          checkpoint: pin.checkpoint, use: pin.use, current: () => active, held: () => false, confirmed: () => false,
-          release() { if (active) flags.held--; active = false; } };
+        return pin && attached ? lease(pin) : undefined;
       },
     },
     events: { ...s.env.events, async job(where, event) {
-
       await s.env.events.job?.(where, event);
       if (["failed", "done", "cancelled"].includes(event.state)) done.resolve(event.state);
     } },
@@ -162,10 +228,22 @@ async function fixture(job: boolean, answers: Answer[]) {
       },
     },
   };
+  if (!job) {
+    // This parent has no protected reply owner. Supply only its empty draft.
+    const mount = contracts.mountContracts;
+    const inject = spyOn(contracts, "mountContracts").mockImplementation((env, seats, closing, readers, reply, deliver) =>
+      mount(env, seats, closing, readers, reply ?? {
+        reply: where => new ReplyDraft({ files: env.files, scope: where, log: env.log, track() {}, turn: undefined }),
+        settled: async () => {},
+      }, deliver));
+    onTestFinished(() => { inject.mockRestore(); });
+  }
   const models = rigModels([s.model]);
   const harness = createHarness(env, { models: { models: () => models, agentModel: async () => s.model.agentModel("off") } });
   close = async () => { release?.(); await harness.close(); };
-  expect(await preview(harness)).toEqual([...WORK_TOOLS].sort());
+  expect(await preview(harness)).toEqual(work ? [...WORK_TOOLS].sort() : []);
+  const listed = await harness.definitions.tools(request("blue").scope);
+  expect(listed.filter(t => t.name === "artifact_create")).toHaveLength(artifacts ? 1 : 0);
   expect(calls).toEqual([]);
   const reopen = async () => {
     await close?.();
@@ -190,7 +268,7 @@ async function fixture(job: boolean, answers: Answer[]) {
     release = await seat.workTeams!.attach(parent, agent.id, { status: () => "held", resume: unused });
     const result = await storage.run({ use: { kind: "work", action: "start", target: ref(agent.id) },
       origin: root, checkpoint: "create" }, () => harness.work!.start(current, { op: "create", origin: root,
-      basis: { scope: current.path, sources: [], reads: [], contracts: [] }, pieces: [
+      basis: { scope: current.path, sources: [ref("source")], reads: [], contracts: [workflow] }, pieces: [
         { ...ceiling, target: agent.id, slot: 1, briefRef: ref("brief"), material: [], reportTo: current.principal },
       ] }));
     if (!result.ok) throw new Error(result.cause);
@@ -203,28 +281,79 @@ async function fixture(job: boolean, answers: Answer[]) {
     try { return handles(generation ? { ...lease, scope: { ...lease.scope, generation } } : lease); }
     finally { lease.release(); }
   });
-  return { s, harness, turn, start, reopen, codec, flags, calls, done, scope, operations, storage, seat: () => seat, target: () => target };
+  const cancel = async (id: string) => {
+    const current = scope();
+    const target = (await harness.jobs.get(current.user, id))!.target!;
+    const owner = { ...current, intent: { ...ref("stop"), kind: "intent" } };
+    const control = { op: "stop", expectedRev: target.rev, epoch: current.path.epoch, attempt: current.path.attempt, run: id };
+    const variant = { kind: "cancelJob" as const, target };
+    approved = candidateOf(owner, control, variant);
+    observed = { epoch: control.epoch, attempt: control.attempt, run: id, rev: target.rev, generation: current.generation,
+      target: id, job: target, members: [actor!] };
+    const use: AuthorityUse = { kind: "command", action: "cancelJob", op: control.op, target: { ...ref(id, target.rev), kind: "job" } };
+    return storage.run({ ...record, use }, () => harness.live.command!(owner, control, variant));
+  };
+  const verify = (unit: Effect) => storage.run(record, () => withAuthority(env, scope(), record.use, async binding => {
+    let fallback = 0;
+    const confirm = () => { fallback++; return true; };
+    const other = workDestination(() => ({ confirms: confirm }));
+    const held = { ...binding, lease: { ...binding.lease, confirmed: confirm } };
+    const proofs = stockProducer(env, () => false, other.destination).producer.proofs(held, seat);
+    await seat.harness.commit(async tx => {
+      const { intent, receipt } = unit;
+      expect(proofs.confirms(scope(), { intent, receipt }, tx)).toBeTrue();
+      expect(proofs.confirms(scope(), structuredClone({ intent, receipt }), tx)).toBeTrue();
+      expect(proofs.confirms(scope(), { intent, receipt })).toBeFalse();
+      expect(proofs.confirms({ ...scope(), generation: "other" }, { intent, receipt }, tx)).toBeFalse();
+      expect(proofs.confirms(scope(), { intent, receipt: { ...receipt, destinationRef: undefined } }, tx)).toBeFalse();
+      expect(proofs.confirms(scope(), { intent: { ...intent, op: "different" }, receipt }, tx)).toBeFalse();
+      expect(proofs.confirms(scope(), { intent, receipt: { ...receipt, prior: [] } }, tx)).toBeFalse();
+      expect(proofs.confirms(scope(), { intent, receipt: { ...receipt, seq: "0" } }, tx)).toBeFalse();
+      expect(proofs.confirms(scope(), { intent, receipt: { ...receipt, destinationRef: { ...ref("other"), kind: "artifact-effect" } } }, tx)).toBeFalse();
+      const stale = stockProducer(env, () => false, other.destination).producer.proofs({ ...held, current: () => false }, seat);
+      expect(stale.confirms(scope(), { intent, receipt }, tx)).toBeFalse();
+      expect(fallback).toBe(0);
+    }, seat.own);
+  }));
+  return { s, harness, turn, start, reopen, codec, create, cancel, verify, flags, calls, done, scope, operations, storage, seat: () => seat, target: () => target };
 }
 
-test("enrolled turn discovers a nested assignment read on its own Pi task", async () => {
-  // Supply the missing paired window owner only at the test join. No
-  // window reads or edits are authorized. The empty draft has no file.
-  const open = windows.openWindows;
-  const fixtureWindow = spyOn(windows, "openWindows").mockImplementation((deps, layout) => {
-    if (!deps.matched) return open(deps, layout);
-    const { files, scope, log, track } = deps;
-    const draft = new ReplyDraft({ files, scope, log, track, turn: undefined });
-    return open({ ...deps, stock: { reader: unused, inspect: unused, commit: unused,
-      role: () => undefined, writes: async () => [], ownsMember: async () => false, legacy: async () => undefined,
-      reply: () => draft, settled: async () => {} } }, layout);
+for (const facets of ["work", "contracts", "neither"] as const)
+  test("an enrolled job registers only the selected destinations for " + facets, async () => {
+    const f = await fixture(true, [
+      async () => {
+        if (facets === "contracts") return { pieces: [{ call: "artifact_create", id: "create", args: f.create }] };
+        if (facets === "neither") return { pieces: [{ call: "tool_search", id: "search", args: { words: "work_watch" } }] };
+        const target = await f.start();
+        return { pieces: [{ call: "work_watch", id: "watch", args: { ...target, mode: "passive", changes: ["completed"] } }] };
+      },
+      { pieces: [{ text: "blue" }] },
+    ], facets);
+    jobOf(await f.harness.jobs.start(request("blue").scope, { agent: "keeper", brief: "blue" }));
+    expect(await f.done.promise).toBe("done");
+    const results = f.s.model.requests[1].messages.filter(m => m.role === "toolResult");
+    expect(results.map(m => m.isError)).toEqual([false]);
+    const read = snapshot(f.seat(), new Budget({ scan: 16, bytes: 65536 }));
+    expect(f.operations.size).toBe(1);
+    for (const op of f.operations.keys()) {
+      const unit = await read<Effect>(effect, key("store", "intent", op, 0));
+      if (facets === "neither") expect(unit).toBeUndefined();
+      else {
+        expect(unit?.receipt.state).toBe("committed");
+        expect(unit?.intent.kind).toBe(facets === "work" ? "work" : "create");
+      }
+    }
   });
-  onTestFinished(() => { fixtureWindow.mockRestore(); });
+
+test("an enrolled turn discovers a nested assignment read and creates a window artifact", async () => {
   const f = await fixture(false, [
     async () => { await f.start(); return { pieces: [{ call: "tool_use", id: "find", args: { name: "work_list", args: {} } }] }; },
+    async () => ({ pieces: [{ call: "artifact_create", id: "add", args: f.create }] }),
     { pieces: [{ text: "<reply>blue</reply>" }] },
   ]);
   const result = await f.turn();
   expect(result.status).toBe("released");
+  expect(f.s.model.requests[2].messages.filter(m => m.role === "toolResult").map(m => m.isError)).toEqual([false, false]);
   expect(f.calls).toContain("nested:work_list");
   expect(f.calls).toContain("return");
   expect(f.flags.held).toBe(0);
@@ -233,24 +362,26 @@ test("enrolled turn discovers a nested assignment read on its own Pi task", asyn
 test("a job uses the enrolled registry and producer", async () => {
   const f = await fixture(true, [
     { pieces: [{ call: "tool_search", id: "search", args: { words: "work_wait" } }] },
-    { pieces: [{ call: "work_list", id: "list", args: {} }] },
+    async () => { await f.start(); return { pieces: [{ call: "work_list", id: "list", args: {} }] }; },
     { pieces: [{ text: "blue" }] },
   ]);
   const job = jobOf(await f.harness.jobs.start(request("blue").scope, { agent: "keeper", brief: "blue" }));
   expect(job.id).toBeTruthy();
   expect(await f.done.promise).toBe("done");
+  expect(f.s.model.requests[2].messages.filter(m => m.role === "toolResult").map(m => m.isError)).toEqual([false, false]);
   expect(f.calls).toContain("dispatch:tool_search");
   expect(f.calls).toContain("enter:work_list");
   expect(f.calls).toContain("return");
 });
 
-test("nested invocation and direct subscription prove the same producer", async () => {
+test("nested work, a subscription and a window artifact retain distinct receipts on reopen", async () => {
   const f = await fixture(true, [
     async () => { await f.start(); return { pieces: [{ call: "tool_use", id: "find", args: { name: "work_list", args: {} } }] }; },
     async () => {
       const target = { assignment: f.target().id, rev: f.target().rev };
       return { pieces: [{ call: "work_watch", id: "watch", args: { ...target, mode: "passive", changes: ["completed"] } }] };
     },
+    async () => ({ pieces: [{ call: "artifact_create", id: "add", args: f.create }] }),
     { pieces: [{ text: "blue" }] },
   ]);
   jobOf(await f.harness.jobs.start(request("blue").scope, { agent: "keeper", brief: "blue" }));
@@ -262,8 +393,16 @@ test("nested invocation and direct subscription prove the same producer", async 
   const seat = f.seat();
   const head = await seat.harness.commit(tx => heads.get(tx, f.target().id), seat.own);
   expect(head?.follows).toHaveLength(1);
-  const results = f.s.model.requests[2].messages.filter(m => m.role === "toolResult");
-  expect(results.map(m => m.isError)).toEqual([false, false]);
+  const results = f.s.model.requests[3].messages.filter(m => m.role === "toolResult");
+  expect(results.map(m => m.isError)).toEqual([false, false, false]);
+  const readActive = snapshot(seat, new Budget({ scan: 16, bytes: 65536 }));
+  let original: Effect | undefined;
+  for (const op of f.operations.keys()) {
+    const unit = await readActive<Effect>(effect, key("store", "intent", op, 0));
+    if (unit?.intent.kind === "work") original = unit;
+  }
+  if (!original) throw Error("work");
+  await f.verify(original);
   const handle = (await f.codec()).seal({ kind: "cursor", cursor: "private-fixture" });
   expect(handle).not.toContain("private-fixture");
   const reopened = await f.reopen();
@@ -274,18 +413,26 @@ test("nested invocation and direct subscription prove the same producer", async 
     expect((await f.codec("different")).open(handle)).toBeUndefined();
     expect(codec.open("A".repeat(limits.bytes + 1))).toBeUndefined();
     const read = snapshot(reopened, new Budget({ scan: 16, bytes: 65536 }));
-    expect(f.operations.size).toBe(3);
+    expect(f.operations.size).toBe(4);
+    let artifacts = 0;
     let receipts = 0;
     for (const op of f.operations.keys()) {
       expect(JSON.stringify(results)).not.toContain(op);
       const row = await read<Operation>(effect, key("store", "operation", op));
       expect(row?.phase).toBe("closed");
       expect(row?.fact.custody).toBeTruthy();
+      if (row?.fact.tool === "artifact_create") {
+        const unit = await read<Effect>(effect, key("store", "intent", op, 0));
+        expect(unit?.receipt.state).toBe("committed");
+        expect(unit?.receipt.destinationRef?.kind).toBe("artifact-effect");
+        artifacts++;
+      }
       if (row?.fact.tool !== "work_watch") continue;
       receipts++;
       const unit = await read<Effect>(effect, key("store", "intent", op, 0));
       const scope = f.scope();
       const prior = await memos.read({ seat: reopened, bytes: 65536, reads: 4, verify: [] }, domain(scope), scope.principal, op);
+      expect(unit).toEqual(original);
       expect(prior?.assignment).toBe(f.target().id);
       expect(unit?.receipt.state).toBe("committed");
       expect(unit?.receipt.attempt).toBe("first");
@@ -293,6 +440,7 @@ test("nested invocation and direct subscription prove the same producer", async 
       expect(JSON.stringify(results)).not.toContain(unit!.receipt.prior[0].digest);
     }
     expect(receipts).toBe(1);
+    expect(artifacts).toBe(1);
   } finally { await reopened.close(); }
 });
 
@@ -328,7 +476,8 @@ for (const end of ["signal", "stop", "revoked"]) test("a parked job settles one 
   expect(head?.joins[0]?.caller.tool).toBe(result.task);
   const scope = f.scope();
   if (stop) {
-    await f.harness.jobs.cancel(scope.user, job.id);
+    await expect(f.harness.jobs.cancel(scope.user, job.id)).rejects.toThrow("forbidden");
+    expect((await f.cancel(job.id)).receipt.state).toBe("effective");
     expect(await f.done.promise).toBe("cancelled");
     expect(f.flags.cleanup).toBe(1);
     expect((await state())?.slots[0].view.state).toBe("queued");

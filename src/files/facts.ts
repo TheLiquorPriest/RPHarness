@@ -150,6 +150,13 @@ export function factFields(values: Readonly<Record<string, FactValue>>, test?: F
     if (v === undefined) continue;
     const picked = test !== undefined && test.name === name ? test.groups : undefined;
     const node: JsonObject = { ...(v.fields ?? {}) };
+    if (picked !== undefined && v.rowGroups !== undefined) {
+      const groups = new Set(picked);
+      for (const [key, membership] of Object.entries(v.rowGroups)) {
+        const rows = node[key];
+        if (Array.isArray(rows)) node[key] = rows.filter((_, i) => membership[i]?.some((group) => groups.has(group)));
+      }
+    }
     node["."] = picked === undefined ? v.count : testedCount({ text: "", name, groups: picked }, v);
     const named = picked !== undefined && v.namesBy !== undefined ? picked.flatMap((g) => v.namesBy?.[g] ?? []) : v.names;
     if (named !== undefined) node.names = [...named];

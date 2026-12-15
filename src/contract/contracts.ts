@@ -170,6 +170,8 @@ export type ContractWrite<T> =
 export type ArtifactReply<T = { attestation?: Attestation }> = ContractWrite<{ revision: ArtifactRevision; affected: Binding[] } & T>;
 
 export interface ArtifactsApi {
+  /** Exact stored schema, subject to current read and interpret rights. */
+  definitionAt(scope: TrustedScope, id: Id, rev: Revision): Promise<Definition>;
   list(scope: TrustedScope, request: PageRequest & { definition?: Ref }): Promise<Page<ArtifactRevision>>;
   read(scope: TrustedScope, id: Id, rev: Revision, part: Id, range: RangeRequest): Promise<ReadRange>;
   attestations(scope: TrustedScope, artifact: Ref, request: PageRequest): Promise<Page<Attestation>>;

@@ -33,7 +33,7 @@ const MEMBERS = {
   definitions: ["apply"],
   jobs: ["start", "cancel", "setSwitches", "hold", "letGo", "again", "carryOn", "resume", "answer", "tagCheck"],
   sessions: ["compact", "reopen", "uncompact", "forgetStanding", "letGo", "handoff"],
-  talks: ["stop"],
+  talks: ["stop", "closeThread"],
   models: ["save", "setToolSecret"],
   rules: ["switch"],
   external: ["signIn"],

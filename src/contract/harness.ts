@@ -17,7 +17,7 @@ import type { ExternalApi, SwitchState } from "./switches";
 import type { ApprovalAnswer } from "./approvals";
 import type { WatchesApi } from "./watches";
 import type { ArtifactsApi, ContractsApi, ContractWorkflowView } from "./contracts";
-import type { CommandReceipt, CommandResult, Control, ForgetStandingResult, HoldReason, JobQuestionTarget, JobTarget, LiveCommand, PlayerAsk, RetryResult, RunOnChange, WaitRecord } from "./controls";
+import type { CommandReceipt, CommandResult, Control, ForgetStandingResult, HoldReason, JobQuestionTarget, JobTarget, LiveCommand, PlayerAsk, RetryResult, RunOnChange, TalkCloseTarget, WaitRecord } from "./controls";
 import type { EvidenceApi, Id, OwnerScope, Ref, ReleaseCut, Revision, SourceNote, TrustedChatScope, TrustedRunScope, TrustedScope } from "./evidence";
 import type { Page, PageRequest, ReadBudget, ReadRange, TalkEntrySummary, TalkField, TalkHead, Unavailable, WindowHead, WindowPage, WindowRow } from "./reads";
 import type { WorkApi, WorkRef } from "./work";
@@ -1727,6 +1727,10 @@ export type TalkEntry = { id: string; at: number } & (
 );
 
 export interface TalksApi {
+  /** Authenticated owner press against the observed head. Leave any reply running. */
+  closeThread?(scope: OwnerScope & TrustedRunScope, control: Control, target: TalkCloseTarget): Promise<CommandReceipt>;
+  /** Recover under the same authenticated intent, without selecting a new head. */
+  closeReceipt?(scope: OwnerScope & TrustedRunScope, op: Id): Promise<CommandReceipt | undefined>;
   head?(scope: TrustedRunScope, budget?: ReadBudget): Promise<TalkHead | { unavailable: Unavailable }>;
   heads?(user: string, where: { chat: string | null; scope: TrustedScope }, request: PageRequest): Promise<Page<TalkHead>>;
   page?(scope: TrustedRunScope, request: PageRequest): Promise<Page<TalkEntrySummary>>;

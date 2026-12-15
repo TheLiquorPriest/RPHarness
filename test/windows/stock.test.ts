@@ -1,4 +1,15 @@
 // Real folder admission, Pi documents, evidence dispatch and window destinations.
+import { AsyncLocalStorage } from "node:async_hooks";
+import type { AuthorityLease, FenceDecision, ReplySink, ToolCtx } from "../../src/contract";
+import { createHarness } from "../../src/harness";
+import { scriptedModel, rigModels } from "../../src/testing/rig";
+import { mountContracts, type ContractFacet } from "../../src/harness/stock-contract-tools";
+import { createStockEvidence } from "../../src/harness/stock-evidence";
+import { stockProducer } from "../../src/harness/stock-producer";
+import { PiSessionStore } from "../../src/durable/session-record";
+import { carryTarget, stockReply } from "../../src/harness/stock-reply";
+import { replyEdit, replyRelease, type ReplyWork } from "../../src/tools/reply";
+import { transact } from "../../src/windows/actions";
 import { expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -591,4 +602,393 @@ for (const disk of [false, true]) test("conditional window release and recovery 
   } finally {
     try { await app.close(); } finally { await rm(dir, { recursive: true, force: true }); }
   }
+});
+
+for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite", "tools SQLite"]) test("protected reply tools and exact release carry on " + mode, async () => {
+  const toolsTurn = mode === "tools SQLite";
+  const disk = mode !== "memory";
+  const dir = await mkdtemp(join(tmpdir(), "placed-"));
+  const where = KIT_SEED.scope;
+  const { user, chat, session } = where;
+  const to = { ...where, turn: "kit-turn-2" };
+  const by = { id: "keeper", definition: "kit-keeper", key: "kit-keeper" };
+  const writer = { id: "writer", definition: by.definition, key: "keeper-b" };
+  const run = "day";
+  const work = { assignment: "ledger", session, attempt: "first", run };
+  const secret = randomBytes(32);
+  const settings = DEFAULT_SETTINGS.durable;
+  const limits = { rows: 8, bytes: 65536, scan: 160, preview: 128, chunk: 8, nodes: 1000, depth: 30, documentBytes: 65536,
+    pieces: 8, observers: 4, graph: 20, inputBytes: 4096, minCheckMs: 10, maxCheckMs: 500, retryMs: 500 };
+  let controller!: FolderController;
+  let active: AuthorityLease | undefined;
+  let readable = true;
+  let lead = 0;
+  let bindingRev = "";
+  const operations = new Map<string, ToolAdmission>();
+  const plans = new Map<string, WindowPlan>();
+  const firstPart = { window: "reply", part: "tide", text: "red" };
+  const editPart = { part: "tide", text: "amber" };
+  let lose = false;
+  let substituted = false;
+  let switchUse = false;
+  let original: import("../../src/contract").Receipt | undefined;
+  const decisions = new Map<string, FenceDecision>();
+  const proofs = new Map<string, Ref>();
+  const use = new AsyncLocalStorage<AuthorityUse>();
+  const record = { kind: "evidence" as const, action: "record" as const,
+    target: { kind: "turn", space: "sea", id: where.turn, rev: run, digest: hash(where) } };
+  const input = { ...where, root: session, space: "sea", principal: "author", generation: "first",
+    grant: "reader", revision: "one", expires: Number.MAX_SAFE_INTEGER, checkpoint: "initial", origin: work,
+    agent: by, run, files: ["@global/TURN.md"], workflows: ["log"], rights: ["start", "reply.mend", "reply.release"].map(right => ({ right, state: "yes" as const })),
+    access: record, producer: { role: "lead", session, withdrawn: [], parts: [], reads: [] } };
+  const entry = (turn: string, name: string): Entry => ({
+    target: { id: turn + "-" + name, name, membership: "members", access: "one", state: "active", life: "turn" },
+    members: [{ who: "@" + by.definition, as: "owner" },
+      ...name === "reply" ? [{ who: "@" + writer.key, as: "writer" as const }] : []], aliases: [], children: [],
+    rights: ["create", "read", "revise", "release", "carry"],
+  });
+  const rights = { window: "start", window_write: "start", artifact_list: "start", artifact_read: "start",
+    artifact_history: "start", artifact_diff: "start", contract_check: "start", artifact_create: "start",
+    artifact_revise: "start", artifact_lock: "start", artifact_amend: "start", artifact_sign: "start",
+    artifact_share: "start", artifact_bind: "start", contract_rebind: "start" };
+  const write = { lane: "book", actions: ["record"] };
+  const registration = { rights, policy: { window_write: write, artifact_create: write, artifact_revise: write,
+    artifact_lock: write, artifact_amend: write, artifact_sign: write, artifact_share: write, artifact_bind: write, contract_rebind: write } };
+  async function open() {
+    const host = await createFolderHost({ user, dir, durable: true, clock: new FakeClock(),
+      authority: { key: secret, connect(c) { controller = c; }, limits: () => limits,
+        registry: () => ({ rev: "one", actions: ["reply.release"], roles: [], predicates: [] }),
+        async hold() { return { current: () => true, release() {} }; },
+        async inventory() { return { current: () => true, release() {} }; } } });
+    const authority = host.authority!;
+    const acquire = authority.acquire.bind(authority);
+    authority.acquire = async () => {
+      const lease = await acquire();
+      if (!lease) return;
+      return { ...lease, use: use.getStore() ?? lease.use, held: f => decisions.get(f.op)?.fence === f.id };
+    };
+    const port = authority.producer!;
+    const read = port.record.bind(port);
+    port.record = () => {
+      const value = read();
+      return value && { ...value, proofs: [...proofs.values()] };
+    };
+    port.effect = (u, fn) => use.run(u, fn);
+    port.authorize = async (call, admission) => {
+      if (!toolsTurn || !active?.current() || call.from !== "rph") return;
+      if (admission) operations.set(call.op, admission);
+      if (call.name === "reply_edit" && call.requiredRight === "reply.mend" && same(call.args, editPart) ||
+        call.name === "reply_release" && call.requiredRight === "reply.release" && same(call.args, {}))
+        return { approvals: [], units: [] };
+      if (call.name !== "window_write" || call.requiredRight !== "start" || !same(call.args, firstPart)) return;
+      const id = entry(to.turn, "reply").target.id;
+      const rev = [...proofs.values()].find(r => r.kind === "window" && r.id === id)?.rev;
+      if (!rev) return;
+      const plan: WindowPlan = { id, actionId: "record", index: 0, expected: rev, sources: [],
+        action: { kind: "write", name: "reply", part: firstPart.part, by, change: { text: firstPart.text } } };
+      plans.set(call.op, plan);
+      return { approvals: [], units: [windowUnit(active.scope, call.op, plan)] };
+    };
+    const peer = host.contracts!;
+    peer.prepare = async (scope, intent, action, proof) => {
+      if (action !== "reply.release" || proof.bindingRev !== bindingRev) throw new Error("forbidden");
+      const id = hash([scope, intent, action, bindingRev]);
+      decisions.set(intent.op, { state: "unresolved", fence: id });
+      return { prepared: true, checks: [], fence: { id, action, scope: scope.path, op: intent.op,
+        index: intent.index, basis: intent.basis, grant: scope.grant, bindingRev, pinned: [] } };
+    };
+    peer.decision = async (_, op) => decisions.get(op);
+    peer.finish = async (_, op, __, decision) => {
+      expect(decisions.get(op)?.fence).toBe(decision.fence);
+      decisions.set(op, decision);
+      if (decision.state === "committed" && mode === "revoked SQLite" && placed.length === 1) {
+        original = decision.receipt;
+        readable = false;
+      }
+      return decision;
+    };
+    async function under<T>(spec: FolderEnrollment, fn: (s: TrustedChatScope) => Promise<T>) {
+      const ticket = await controller.enroll(spec);
+      return ticket.run(async s => {
+        const prior = active;
+        const lease = await authority.acquire();
+        if (!lease || !s.chat) throw new Error("missing");
+        active = lease;
+        try { return await fn(s); } finally { active = prior; lease.release(); }
+      });
+    }
+    const facet: ContractFacet = {
+      registration,
+      current() {
+        const g = active;
+        if (!g?.current() || !g.scope.turn) return;
+        return { ...g, use: substituted ? { kind: "summary", target: record.target } : use.getStore() ?? g.use, entries: ["reply", "outline"].map(n => entry(g.scope.turn!, n)),
+          permits: a => same(operations.get(a.op), a),
+          window: op => plans.has(op) ? { plan: plans.get(op)! } : undefined,
+          field: (_, r) => {
+            if ("kind" in r && readable) proofs.set(hash(r), r);
+            return readable;
+          }, writable: () => readable, visible: () => readable,
+          reply: req => {
+            if (switchUse) substituted = true;
+            return readable ? { op: hash([g.scope, req]), sources: [], ...(req.action === "release" && { release: {
+              bindingRev, sessions: [{ key: "main", incarnation: "first", conversation: lead }],
+              lead: "main", windows: ["reply", "outline"] } }) } : undefined;
+          } };
+      },
+      enter: (u, fn) => use.run(u, fn),
+      async writer(caller, fn) {
+        if (!same(caller.by, writer) || caller.run !== run) throw new Error("forbidden");
+        const next = { ...input, grant: "writer", agent: writer, producer: { ...input.producer, role: "writer" } };
+        return under(next, fn);
+      },
+      async carry(side, request, fn) {
+        const at = side === "source" ? where : to;
+        const provisional = await controller.enroll({ ...input, ...at, grant: "enroll-" + side });
+        return under({ ...input, ...at, grant: hash([side, request]), access: { ...record,
+          target: carryTarget(provisional.scope as TrustedChatScope, side, request) } }, fn);
+      },
+    };
+    Object.assign(port, { contractTools: facet });
+    return { host, under };
+  }
+  await layFolderSeed(KIT_SEED, dir);
+  if (toolsTurn) {
+    const keeper = KIT_SEED.files.find(f => f.path === ".agents/kit-keeper.md")!;
+    await writeFile(join(dir, "files", keeper.path), keeper.text.replace("skills:", "tools: [window_write, reply_edit, reply_release]\nskills:"));
+  }
+  await writeFile(join(dir, "files", "config.yml"), "reply:\n  form: two-step\n");
+  const header = { version: 1, definitions: { page: { version: 1, storage: "window", parts: [{ key: "row", type: "text" }] } }, uses: [] };
+  await writeFile(join(dir, "files", ".workflows", "log.md"), "---\ncontracts: " + JSON.stringify(header) + "\n---\n");
+  const { host, under } = await open();
+  const seats = new Seats(disk ? host.durable : undefined, host.log, settings);
+  seats.settingsOf = async () => settings;
+  const replies = stockReply(host);
+  const mount = mountContracts(host, seats, () => false, { line: () => lineOf(() => []) }, replies);
+  const { producer } = stockProducer(host, () => false, mount.destination);
+  mount.connect(createStockEvidence({ env: host, seats, producer, settings: () => settings }));
+  const root = await seats.hold(where, settings);
+  const { seat } = root;
+  const placed: string[] = [];
+  const sink: ReplySink = { progress() {}, finish() {}, error() {}, content() { throw new Error("legacy"); },
+    async accepted(part, span, delta) {
+      expect(span).toEqual({ from: 0, to: delta.length });
+      expect(part.run).toBe(run);
+      original = part.decision.receipt;
+      placed.push(delta);
+      if (lose) throw new Error("lost");
+      return "placed";
+    } };
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    root.release();
+    await mount.stock.close();
+    mount.windows.close();
+    await seats.close();
+    await host.close();
+  };
+  try {
+    await host.givePrompt(where, { messages: KIT_SEED.prompts[0]!.messages }, null);
+    await host.givePrompt(to, { messages: KIT_SEED.prompts[1]!.messages }, where.turn);
+    const store = new PiSessionStore({ seats, port: host.durable!, files: host.files, store: host.store, log: host.log,
+      ids: () => crypto.randomUUID(), now: host.clock.now, settings: () => settings });
+    const loaded = await store.read(where, { seat });
+    const { conversationId: conversation } = await store.beginTurn(seat, where, { kind: "new", parent: null, lead: by.definition,
+      continued: false, resuming: false, legacyLog: loaded.log });
+    lead = conversation;
+    await seat.harness.commit(async tx => {
+      await tx.appendEntry(conversation, { kind: "rph.input", model: [{ role: "user", content: "day", timestamp: 1 }] });
+    }, seat.own);
+    const initial = await controller.enroll({ ...input, grant: "initial" });
+    input.checkpoint = hash(["absent", initial.scope.path, work]);
+    const mark = await under(input, async s => {
+      const basis = active!.basis;
+      const workflow = basis.contracts[0]!;
+      const call = <T>(method: "resolve" | "rebind", args: unknown[], fn: () => Promise<T>) =>
+        use.run({ kind: "artifact", action: method, target: artifactTarget(s.path.space, s.generation, method, args) }, fn);
+      const resolution = await call("resolve", [workflow], () => mount.stock.contracts.resolve(s, workflow));
+      if (resolution.status !== "resolved") throw new Error(resolution.status);
+      const selection = { work, basis, workflow, contractDigest: resolution.digest, comparison: basis.sources[0]!,
+        state: "empty" as const, proof: basis.sources[0]! };
+      const bound = await call("rebind", ["choose", null, selection], () => mount.stock.contracts.rebind(s, "choose", null, selection));
+      if (!bound.ok) throw new Error(bound.status);
+      bindingRev = bound.bindingRev;
+      await withAuthority(host, s, record, async binding => {
+        const { options, auth } = mount.windows.bound(binding, undefined, undefined, seat);
+        const saved = await seat.harness.commit(tx => transact({ ...options, async authorize() { return true; }, async settle() { return true; } },
+          { tx, seat, scope: s, auth }, { op: "outline", expected: null, index: 0, sources: [],
+            action: { kind: "make", name: "outline", by, made: { life: "turn", parts: [{ name: "start", text: "north" }] } } }), seat.own);
+        proofs.set(hash(saved.cut.ref), saved.cut.ref);
+        const view = await mount.windows.page(s, "outline", saved.cut.ref.rev, "parts", {});
+        for (const row of view.items) if (row.section === "parts") proofs.set(hash(row.detail), row.detail);
+      });
+      const draft = replies.reply(where);
+      expect(draft).toBe(mount.windows.run(where).reply());
+      const caller = { by, run };
+      await replies.change(where, caller, "make");
+      await replies.change(where, caller, "write", "one", { text: "blue" });
+      await replies.change(where, { by: writer, run }, "write", "two", { text: "bay" });
+      expect(draft.part("two")?.by).toEqual(writer);
+      expect(() => draft.write("one", "hidden", by)).toThrow();
+      const send = (text: string, names: string[], final: boolean) => replies.release(where, {
+        ...caller, seat, sink, text, names, final, lead, form: "narrator", joiner: "\n", current: () => true });
+      const ctx: ToolCtx = { scope: where, agent: by, run, callId: "edit", signal: new AbortController().signal, onUpdate() {} };
+      const tools: ReplyWork = {
+        async edit(call) {
+          await replies.change(where, { ...caller, call: ctx.callId }, "edit", call.part, { text: call.text! });
+          return { content: [] };
+        },
+        async release(call) { await send(draft.part(call.through!)!.text, [call.through!], false); return { content: [] }; },
+        async write() { throw new Error("unexpected"); },
+      };
+      switchUse = true;
+      await expect(replies.change(where, caller, "edit", "one", { text: "red" })).rejects.toThrow();
+      switchUse = substituted = false;
+      await replies.refresh(where);
+      expect(draft.part("one")?.text).toBe("blue");
+      await replyEdit(tools, undefined).run({ part: "one", text: "green" }, ctx);
+      expect(draft.joined("\n")).toBe("green\nbay");
+      await expect(send("wrong", ["one"], false)).rejects.toThrow();
+      readable = false;
+      expect(() => draft.parts()).toThrow();
+      await expect(send("green", ["one"], false)).rejects.toThrow();
+      readable = true;
+      await replies.refresh(where);
+      await expect(replies.release(where, { ...caller, seat, sink, lead: lead + 1, text: "green", names: ["one"], final: false,
+        form: "narrator", joiner: "\n", current: () => true })).rejects.toThrow();
+      expect(placed).toEqual([]);
+      await replyRelease(tools, undefined).run({ through: "one" }, { ...ctx, callId: "first" });
+      expect(draft.isReleased("one")).toBe(true);
+      await expect(replies.change(where, caller, "edit", "one", { text: "wrong" })).rejects.toThrow();
+      lose = !toolsTurn && mode !== "reopened SQLite";
+      if (lose) {
+        if (mode === "revoked SQLite") {
+          await expect(send("\nbay", ["two"], true)).rejects.toThrow();
+          expect(readable).toBe(false);
+          expect(placed).toEqual(["green"]);
+          readable = true;
+        } else await expect(send("\nbay", ["two"], true)).rejects.toThrow("lost");
+        await expect(send("\nbay", ["two"], true)).rejects.toThrow();
+        const recovered = await replies.refresh(where);
+        expect(recovered.value.pending).toBeTruthy();
+        expect(recovered.placement?.cut.state).toBe("unresolved");
+        expect(recovered.placement?.receipt).toEqual(original);
+        return;
+      }
+      const { cut: mark } = await send("\nbay", ["two"], true);
+      expect(mark.state).toBe("complete");
+      expect(draft.released).toBe(true);
+      await expect(send("\nbay", ["two"], true)).rejects.toThrow();
+      return mark;
+    });
+    expect(placed).toEqual(mode === "revoked SQLite" ? ["green"] : ["green", "\nbay"]);
+    if (!disk) return;
+    await close();
+    const next = await open();
+    if (!mark) {
+      const reopened = new Seats(next.host.durable, next.host.log, settings);
+      reopened.settingsOf = async () => settings;
+      const owner = stockReply(next.host);
+      const attached = mountContracts(next.host, reopened, () => false, { line: () => lineOf(() => []) }, owner);
+      const { producer } = stockProducer(next.host, () => false, attached.destination);
+      attached.connect(createStockEvidence({ env: next.host, seats: reopened, producer, settings: () => settings }));
+      try {
+        await next.under(input, async () => {
+          const { placement } = await owner.refresh(where);
+          expect(placement?.cut.state).toBe("unresolved");
+          expect(placement?.receipt).toEqual(original);
+          await expect(owner.change(where, { by, run }, "make")).rejects.toThrow();
+          expect(placed).toHaveLength(mode === "revoked SQLite" ? 1 : 2);
+        });
+        expect((await owner.carry(where, to)).carried).toEqual([]);
+      } finally {
+        await attached.stock.close();
+        attached.windows.close();
+        await reopened.close();
+        await next.host.close();
+      }
+      return;
+    }
+    next.host.authority!.seat = owner => owner.user === user && owner.chat === chat ? {
+      check: key => key.conversation === lead && active?.current() ? "owned" : "unknown",
+      interrupted: () => false,
+    } : undefined;
+    const model = scriptedModel([
+      ...toolsTurn ? [
+        { pieces: [{ call: "window_write", args: firstPart, id: "write" }] },
+        { pieces: [{ call: "reply_edit", args: editPart, id: "change" }] },
+        { pieces: [{ call: "reply_release", args: {}, id: "publish" }] },
+      ] : [],
+      { pieces: [{ text: "Amber" }] },
+    ]);
+    const ids = [run, by.id];
+    const h = createHarness(next.host, { ids: () => ids.shift() ?? crypto.randomUUID(), models: {
+      agentModel: async () => model.agentModel("off"), models: () => rigModels([model]), ended() {},
+    } });
+    try {
+      const plan = { cut: mark, names: ["outline"] };
+      expect((await h.windows.carry(where, to, { ...plan, cut: { ...mark, high: "42" } })).carried).toEqual([]);
+      expect((await h.windows.carry(where, to, { ...plan, cut: { ...mark, sessions: [] } })).carried).toEqual([]);
+      expect((await h.windows.carry(where, to, { ...plan, names: ["reply"] })).carried).toEqual([]);
+      expect((await h.windows.carry(where, to, toolsTurn ? { names: plan.names } : plan)).carried).toEqual(["outline"]);
+      expect((await h.windows.carry(where, to, toolsTurn ? { names: plan.names } : plan)).carried).toEqual(["outline"]);
+      await next.under({ ...input, ...to, grant: "destination-reader" }, async () => {
+        expect((await h.windows.read(to, "outline"))?.parts[0]?.versions[0]?.text).toBe("north");
+        expect(await h.windows.read(to, "reply")).toBeUndefined();
+      });
+      const turn = { ...input, ...to, grant: "turn", origin: { ...work, conversation: String(lead) } };
+      const start = await controller.enroll(turn);
+      turn.checkpoint = hash(["absent", start.scope.path, turn.origin]);
+      turn.grant = "release";
+      await next.under(turn, async s => {
+        const basis = active!.basis;
+        const workflow = basis.contracts[0]!;
+        const call = <T>(method: "resolve" | "rebind", args: unknown[], fn: () => Promise<T>) =>
+          use.run({ kind: "artifact", action: method, target: artifactTarget(s.path.space, s.generation, method, args) }, fn);
+        const resolution = await call("resolve", [workflow], () => h.contracts!.resolve(s, workflow));
+        if (resolution.status !== "resolved") throw new Error(resolution.status);
+        const selection = { work: turn.origin, basis, workflow, contractDigest: resolution.digest, comparison: basis.sources[0]!,
+          state: "empty" as const, proof: basis.sources[0]! };
+        const bound = await call("rebind", ["choice", null, selection], () => h.contracts!.rebind(s, "choice", null, selection));
+        if (!bound.ok) throw new Error(bound.status);
+        bindingRev = bound.bindingRev;
+        const answer = await h.answer({ scope: to, parent: where.turn, lead: by.definition, kind: "new", prompt: KIT_SEED.prompts[1]!.messages,
+          briefing: [], carry: "nothing", since: [] }, sink, new AbortController().signal);
+        expect(answer).toMatchObject({ status: "released", released: true });
+        expect(placed).toHaveLength(3);
+        if (toolsTurn) {
+          expect(operations.size).toBe(3);
+          expect(answer).toMatchObject({ reply: "amber", form: "narrator" });
+        }
+      });
+    } finally { await h.close(); await next.host.close(); }
+  } finally { await close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test("an ordinary harness in memory keeps the existing reply sink", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "plain-"));
+  const scope = KIT_SEED.scope;
+  try {
+    await layFolderSeed(KIT_SEED, dir);
+    await writeFile(join(dir, "files", "config.yml"), "reply:\n  form: two-step\n");
+    const host = await createFolderHost({ dir, user: scope.user, durable: false, clock: new FakeClock() });
+    const model = scriptedModel([{ pieces: [{ text: "Amber" }] }]);
+    const h = createHarness(host, { models: {
+      agentModel: async () => model.agentModel("off"), models: () => rigModels([model]), ended() {},
+    } });
+    try {
+      const sent: string[] = [];
+      const prompt = KIT_SEED.prompts[0]!.messages;
+      await host.givePrompt(scope, { messages: prompt }, null);
+      const answer = await h.answer({ scope, parent: null, lead: "kit-keeper", kind: "new", prompt,
+        briefing: [], carry: "nothing", since: [] }, {
+        progress() {}, finish() {}, error() {}, content(text) { sent.push(text); },
+        async accepted() { throw new Error("unexpected"); },
+      }, new AbortController().signal);
+      expect(answer.status).toBe("released");
+      expect(sent.join("")).toBe("Amber");
+    } finally { await h.close(); await host.close(); }
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });

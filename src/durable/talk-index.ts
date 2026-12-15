@@ -3,7 +3,8 @@
 // A task's model input proves which assistant entry issued a provider call.
 import { InboxDoc, type ConversationId, type EntryId, type EntryRecord, type Tx } from "@earendil-works/pi-durable";
 import type { Message } from "@earendil-works/pi-ai";
-import type { LiveCommand, RunHead, RunScope, TalkEntry, TalkEntrySummary, TalkHead, TalksApi, TalkView, TrustedRunScope, TrustedScope } from "../contract";
+import type { LiveCommand, RunHead, RunScope, TalkCloseTarget, TalkEntry, TalkEntrySummary, TalkHead, TalksApi, TalkView, TrustedRunScope, TrustedScope } from "../contract";
+import type { PiSessionStore } from "./session-record";
 import { aliasField, capacity, charge, type Cut, identifier, trusted, current, digest, get, key, plain, position, preview, put, Read, type ReadHost, type ReadLimits, source, updateTree, writeField } from "./read-index";
 import type { Seat } from "./seat";
 import { stampOf } from "./spent";
@@ -25,6 +26,8 @@ interface Member {
 
 interface ThreadState {
   head: TalkHead;
+  writer?: string;
+  closing?: string;
   seq: number;
   latest?: { run: string; generation: string };
   activeAgent?: string;
@@ -56,6 +59,17 @@ export async function mirrorHead(tx: Tx, scope: TrustedRunScope, store: string, 
 
 export async function aggregate(seat: Seat, scope: TrustedRunScope, store: string) {
   return await get<string>(seat, key(catalog(scope), "aggregate")) === key(scope.session, store);
+}
+
+// A parked Stop may advance an existing projection, never seed a catalog
+// or infer the selected session from another thread on the same shelf.
+export async function matchesMirror(tx: Tx, scope: TrustedRunScope, store: string, origin: string, head: TalkHead) {
+  const proof = key(catalog(scope), "aggregate");
+  if (await current<string>(tx, proof) !== key(scope.session, store)) return false;
+  const prior = await current<{ origin: string; seq: string; rev: string }>(tx, key(proof, head.view.session));
+  if (prior?.origin !== origin || prior.seq !== head.activitySeq || prior.rev !== head.rev) return false;
+  const row = await current<TalkHead>(tx, key(catalog(scope), head.view.session, head.rev));
+  return !!row && digest(row) === digest(head);
 }
 
 export async function indexHead(tx: Tx, scope: TrustedScope, head: TalkHead): Promise<void> {
@@ -94,7 +108,7 @@ async function save(tx: Tx, scope: TrustedRunScope, state: ThreadState, edits = 
 // The record owns the order of conversations. An unvisited member prevents
 // an incomplete catch-up from advertising a ready thread.
 export async function beginTalk(tx: Tx, scope: TrustedRunScope, view: TalkView, limits: ReadLimits, run?: string,
-  agents: readonly string[] = [view.agent], active = view.agent) {
+  agents: readonly string[] = [view.agent], active = view.agent, arrival?: { writer: string; sessions: PiSessionStore }) {
   if (!trusted(scope) || !identifier(scope.session) || scope.session !== view.session || scope.chat !== view.chat) throw new Error("talk-scope");
   const max = capacity(limits);
   if (charge([view, agents], max) < 0) throw new RangeError("talk-budget");
@@ -111,7 +125,20 @@ export async function beginTalk(tx: Tx, scope: TrustedRunScope, view: TalkView, 
   if (!state.members || !agents.includes(active) || state.members.some((m, i) => agents[i] !== m.agent) ||
       !agents.every(identifier) || new Set(agents).size !== agents.length) throw new Error("talk-members");
   for (const agent of agents.slice(state.members.length)) state.members.push({ agent, state: "indexing" });
-  state.head.view = { ...summary, ...(state.head.view.run ? { run: state.head.view.run } : {}) };
+  // Only admission of the next message can reopen. A finishing reply
+  // refreshes metadata from the host record, which has no owner authority.
+  let publish: (() => void) | undefined;
+  if (arrival) {
+    if (!run || (state.writer && state.writer !== arrival.writer)) throw new Error("talk-writer");
+    if (state.closing) {
+      if (!state.latest || state.latest.run === run) throw new Error("talk-reopen");
+      publish = (await arrival.sessions.markTalk(tx, scope, state.latest.run, view.last, state.closing)).publish;
+      delete state.closing;
+    }
+    state.writer = arrival.writer;
+  }
+  state.head.view = { ...summary, ...(state.head.view.run ? { run: state.head.view.run } : {}),
+    ...(state.closing && { state: "closed" as const, last: Math.max(summary.last, state.head.view.last) }) };
   if (run && (state.latest?.run !== run || state.latest.generation !== scope.generation)) {
     if (state.head.latestRun !== run) state.head.previousRun = state.head.latestRun;
     state.latest = { run, generation: scope.generation };
@@ -122,15 +149,33 @@ export async function beginTalk(tx: Tx, scope: TrustedRunScope, view: TalkView, 
     delete state.head.stoppable;
   }
   await save(tx, scope, state);
+  return publish;
+}
+
+export async function closeIndexedTalk(tx: Tx, scope: TrustedRunScope, writer: string, target: TalkCloseTarget,
+  sessions: PiSessionStore, at: number, limits: ReadLimits) {
+  const state = await current<ThreadState>(tx, thread(scope));
+  if (!state || !trusted(scope) || state.writer !== writer || state.members.length > limits.scan ||
+      charge(state, capacity(limits)) < 0 || state.closing || state.head.view.state !== "open" ||
+      state.head.view.chat !== scope.chat || state.head.view.session !== target.id || target.id !== scope.session ||
+      state.head.rev !== target.rev || state.head.generation !== target.generation || target.generation !== scope.generation ||
+      !state.latest || state.latest.generation !== target.generation || state.latest.run !== state.head.latestRun) return;
+  const closing = await sessions.markTalk(tx, scope, state.latest.run, at);
+  state.closing = closing.id;
+  state.head.view.state = "closed";
+  state.head.view.last = at;
+  await save(tx, scope, state);
+  return { head: state.head, publish: closing.publish };
 }
 
 // A comparison for the private command writer while it holds its admission
 // fence. Only the host can prove the owner intent and the live lease.
-export async function matchesTalkStop(tx: Tx, scope: TrustedRunScope, target: Extract<LiveCommand, { kind: "stopTalk" }>): Promise<boolean> {
+export async function matchesTalkStop(tx: Tx, scope: TrustedRunScope, target: Extract<LiveCommand, { kind: "stopTalk" }>, writer?: string): Promise<boolean> {
   if (!trusted(scope) || scope.session !== target.session || !target.run || !target.generation || !target.rev) return false;
   const state = await current<ThreadState>(tx, thread(scope));
   const head = state?.head;
-  return head?.rev === target.rev && head.view.session === target.session && head.view.chat === scope.chat &&
+  return (scope.chat !== undefined || (!!writer && state?.writer === writer)) &&
+    head?.rev === target.rev && head.view.session === target.session && head.view.chat === scope.chat &&
     head.stoppable?.run === target.run && head.stoppable.generation === target.generation &&
     state?.latest?.run === target.run && state.latest.generation === target.generation;
 }

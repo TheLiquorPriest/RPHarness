@@ -102,7 +102,7 @@ export interface DraftDeps {
 }
 
 /** The line of `text` that holds the stretch from `at`: enough to see a change took. */
-function lineAt(text: string, at: number): string {
+export function lineAt(text: string, at: number): string {
   const start = text.lastIndexOf("\n", at - 1) + 1;
   const end = text.indexOf("\n", at);
   return text.slice(start, end < 0 ? text.length : end).trim();

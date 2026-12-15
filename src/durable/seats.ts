@@ -39,6 +39,8 @@ import type { ConversationId } from "@earendil-works/pi-durable";
 import type { DataMisfit } from "../loop/check";
 import { type Activity, SeatActivity } from "./activity";
 import type { RunRecords } from "./runs";
+import { useStanding } from "./forget-intent";
+import type { StandingAdmissions } from "./forget-admission";
 import { compactChat, finishForgets, type ForgetHooks, forgetSession, type Owners, takenBy, type TakenOutside } from "./forget";
 import { type DeadRun, type RunEntry, Seat, type SeatOptions, type SeatTelemetry } from "./seat";
 import type { CompactionTerms, LoopClock, SpentAside } from "../loop/types";
@@ -143,6 +145,8 @@ export interface HeldSeat {
 }
 
 interface Open {
+  port?: DurablePort;
+  fileId?: { dev: bigint; ino: bigint };
   identity: string;
   instance: symbol;
   activity?: Activity;
@@ -183,6 +187,49 @@ export type HoldFor = "work" | "step";
 const OPEN = new Map<string, Open>();
 /** The closes under way, and the copies made of a file no seat holds, by the same path: a seat opens again only once the last is done. */
 const CLOSING = new Map<string, Promise<void>>();
+
+// A writer check is synchronous. Only the guarded Pi call that supplied
+// this key can vouch for it, and only until that call returns.
+type Observation = { owner: SeatOwner; key?: import("./recovery").RecoveryKey; run?: string };
+const observing = new WeakMap<DurablePort, Observation>();
+function observe<T>(port: DurablePort, proof: Observation, read: () => T) {
+  const previous = observing.get(port);
+  observing.set(port, proof);
+  try { return read(); }
+  finally {
+    if (previous) observing.set(port, previous);
+    else observing.delete(port);
+  }
+}
+
+export function writerAt(port: DurablePort, file: string, owner: SeatOwner, stamp: { dev: bigint; ino: bigint }) {
+  const identity = seatKey(owner);
+  const held = OPEN.get(file);
+  if (CLOSING.has(file) || held && (!held.writes || held.port !== port || held.identity !== identity ||
+      held.storageCause || held.fileId?.dev !== stamp.dev || held.fileId.ino !== stamp.ino)) return;
+  const proof = observing.get(port);
+  return {
+    instance: held?.instance,
+    seat: held?.ready ? held.seat : undefined,
+    proof: proof && seatKey(proof.owner) === identity ? proof : undefined,
+  };
+}
+
+function guarded(port: DurablePort, file: string, owner: SeatOwner, opening: Open, policy: () => import("./recovery").Recovery | undefined) {
+  // The host samples current() while binding its observer, before Pi's
+  // first task check. Bind the existing file before asking it to do so.
+  if (opening.writes) opening.fileId = statSync(file, { bigint: true, throwIfNoEntry: false });
+  const recovery = policy();
+  if (!recovery) return;
+  return {
+    ...recovery,
+    check(key: import("./recovery").RecoveryKey) {
+      if (OPEN.get(file) !== opening || opening.storageCause) return "unknown" as const;
+      return observe(port, { owner, key: { ...key } }, () => recovery.check(key));
+    },
+  };
+}
+
 /** Each failure of a hold, by the database's path where the hold had found it (none where it had not). */
 const FAILED_OPENS = new WeakMap<object, string | undefined>();
 
@@ -204,6 +251,9 @@ function realFile(file: string, make: boolean): string {
 }
 
 export class Seats {
+  standingAdmissions?: StandingAdmissions;
+  missingStandingSource?: (user: string, chat: string) => Promise<void>;
+  beforeStandingResume?: (seat: Seat, owner: SeatOwner, file: string) => Promise<void>;
   // Recovery authority is held only by the live operation on this exact Pi
   // Session. A conversation number in a different open has no such proof.
   readonly #claims = new WeakMap<Seat, { claims: Map<number, () => boolean>; recovery: import("./recovery").Recovery }>();
@@ -218,7 +268,8 @@ export class Seats {
       catch { return undefined; }
     };
     if (this.records) this.records.interrupted = (owner, run) => {
-      try { return observer(owner)?.interrupted(run) === true; }
+      const read = () => observer(owner)?.interrupted(run) === true;
+      try { return this.#port ? observe(this.#port, { owner, run }, read) : read(); }
       catch { return false; }
     };
     this.recovery = owner => {
@@ -1152,7 +1203,7 @@ export class Seats {
     if (open && (open.identity !== seatKey(owner) || open.activity !== this.activity || readOnly === open.writes)) throw new SeatHeld(file);
     this.#owners.set(file, owner);
     if (open === undefined) {
-      const opening: Open = { identity: seatKey(owner), instance: Symbol(), activity: this.activity, seat: Promise.resolve(undefined as never), ready: false, holds: 0, work: 0, timer: undefined, closed: Promise.withResolvers<void>(), chat: owner.chat !== undefined, user: owner.user, writes: !readOnly };
+      const opening: Open = { port, identity: seatKey(owner), instance: Symbol(), activity: this.activity, seat: Promise.resolve(undefined as never), ready: false, holds: 0, work: 0, timer: undefined, closed: Promise.withResolvers<void>(), chat: owner.chat !== undefined, user: owner.user, writes: !readOnly };
       const roots = owner.chat !== undefined && !readOnly ? this.roots : undefined;
       const pageBytes = owner.chat !== undefined ? settings.pageBytes : settings.ownPageBytes;
       // A branched chat's database, the first time it is opened, begins as a copy of its nearest ancestor's, where it has no earlier build's of its own to carry.
@@ -1162,7 +1213,10 @@ export class Seats {
         ...(owner.chat !== undefined ? { chat: owner.chat } : {}),
         telemetry: this.#telemetryOf(settings, file, readOnly),
         ...this.#questionsOf(owner),
-        recovery: this.recovery?.(owner),
+        recovery: this.#writerObserver ? guarded(port, file, owner, opening, () => this.recovery?.(owner)) : this.recovery?.(owner),
+        ...(this.beforeStandingResume && owner.chat !== undefined ? {
+          beforeResume: (seat: Seat) => this.beforeStandingResume!(seat, owner, file),
+        } : {}),
         restartLimit: settings.restartLimit ?? Number.POSITIVE_INFINITY,
         progressMs: settings.progressMs,
         persistWithinMs: settings.persistWithinMs,
@@ -1210,6 +1264,8 @@ export class Seats {
         },
         ...(this.activity ? { activity: new SeatActivity(this.activity, owner.user) } : {}),
       }))).then(async (seat) => {
+        if (this.#writerObserver && opening.writes && !opening.fileId)
+          opening.fileId = statSync(file, { bigint: true, throwIfNoEntry: false });
         // Before anything runs on it, every earlier root of the chat not carried yet is carried; one that cannot be stays a record of why, and the chat plays on.
         const chat = owner.chat;
         if (chat === undefined || readOnly) return seat;
@@ -1336,6 +1392,7 @@ export class Seats {
    */
   async #branch(port: DurablePort, file: string, owner: SeatOwner & { chat: string }, settings: SeatSettings): Promise<void> {
     const { user, chat } = owner;
+    await this.missingStandingSource?.(user, chat);
     // What a kill during a copy, or before its move into place, left of it (the copy, whole or not, its journal, and the telemetry copied beside it) is never read: taken out, whether or not a copy is made now.
     const making = `${file}.copying`;
     const unmake = (): void => {
@@ -1344,6 +1401,8 @@ export class Seats {
     unmake();
     if (this.ancestors === undefined || ((await this.roots?.(user, chat)) ?? []).length > 0) return;
     for (const from of await this.ancestors(owner)) {
+      if (this.missingStandingSource && !isFile(await placeOf(port, { user, chat: from, session: "" })))
+        await this.missingStandingSource(user, from);
       // An ancestor this build never opened: opened first, which carries its earlier databases, so the branch begins from it as carried.
       if (!isFile(await placeOf(port, { user, chat: from, session: "" })) && ((await this.roots?.(user, from)) ?? []).length > 0) {
         const ancestor = await this.hold({ user, chat: from, session: owner.session }, this.latest);
@@ -1452,11 +1511,14 @@ export class Seats {
     const seated: SeatOwner | undefined = "earlier" in owner ? undefined : "chat" in owner ? { user: owner.user, chat: owner.chat, session: "" } : { user: owner.user, session: owner.session };
     const file = realFile(seated !== undefined ? await placeOf(this.#port, seated) : await this.#port.earlier(owner as { user: string; chat?: string; session: string }), false);
     for (;;) {
-      if (seated !== undefined && OPEN.has(file)) {
+      if (seated !== undefined && (OPEN.has(file) ||
+        (this.standingAdmissions && seated.chat !== undefined && isFile(file) && !CLOSING.has(file)))) {
         const held = await this.#holding(this.#port, seated, this.latest);
         try {
-          await held.seat.copyInto(to);
-          copyShared(telemetryFile(file), telemetryFile(to));
+          await useStanding(held.seat, [], async () => {
+            await held.seat.copyInto(to);
+            copyShared(telemetryFile(file), telemetryFile(to));
+          });
         } finally {
           held.release();
         }

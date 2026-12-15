@@ -9,6 +9,7 @@ import { bytes, check, hash, receipts, same, Store, type Target, type WindowAuth
 export interface Carry {
   from: TrustedChatScope;
   source: WindowAuthority;
+  sourceOptions?: WindowOptions;
   options: CarryWindowsOptions;
   op: string;
   index: number;
@@ -45,7 +46,7 @@ export async function windowCut(o: WindowOptions, existing: Existing, names: rea
 export async function carryShared(o: WindowOptions, existing: Existing, ref: Ref, carry: Carry) {
   const { scope, tx, seat, auth } = existing;
   const { from, source, options, op, index } = carry;
-  const before = new Store(o, from, source, seat, tx);
+  const before = new Store(carry.sourceOptions ?? o, from, source, seat, tx);
   const after = new Store(o, scope, auth, seat, tx);
   const cut = options.cut;
   check(cut?.state === "complete" && cut.prepare && cut.completion && cut.lead && same(cut.scope, from.path) &&

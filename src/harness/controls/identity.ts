@@ -74,7 +74,7 @@ const argumentsOf: Record<OwnerCommand["kind"], string[]> = {
   pause: ["run"], letGo: ["run"], retry: ["run", "agent"], runOn: ["run", "agent", "on"],
   answer: ["run", "agent", "question", "call", "text"], say: ["run", "text"],
   tell: ["to", "text", "urgent", "wake", "session", "turn", "purpose", "leave"],
-  stopTalk: ["session", "run", "generation", "rev"], approval: ["target", "answer"],
+  stopTalk: ["session", "run", "generation", "rev"], closeTalk: ["target"], approval: ["target", "answer"],
   letGoItems: ["target", "items", "why"], handoff: ["target", "keep", "why", "note"],
   pauseJob: ["target"], letGoJob: ["target"], cancelJob: ["target"], answerJob: ["target", "answer"],
 };
@@ -113,6 +113,11 @@ export function validCommand({ scope, control, variant: v }: OwnerCandidate): bo
       && [v.session, v.turn, v.purpose].every((value) => value === undefined || named(value))
       && (v.leave === undefined || (Array.isArray(v.leave) && v.leave.every(named)));
     case "stopTalk": return named(v.session) && v.generation === scope.generation && v.rev === control.expectedRev;
+    case "closeTalk":
+      return fields(v.target, ["id", "run", "generation", "rev"]) && named(v.target.id) && v.target.run === null
+        && v.target.generation === scope.generation && v.target.rev === control.expectedRev
+        && control.run === undefined && control.turn === undefined && control.sessionIncarnation === undefined
+        && control.attempt === scope.path.attempt;
     case "approval":
       return fields(v.target, ["id", "run", "agent", "callId", "tool", "lane", "argsDigest", "rev", "generation"])
         && fields(v.answer, ["go", "reason"]) && (v.answer.go === true ? !("reason" in v.answer)

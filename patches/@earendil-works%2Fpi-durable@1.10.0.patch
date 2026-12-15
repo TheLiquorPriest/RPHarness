@@ -169,7 +169,7 @@ index d17589c581ef4b2c9f7aef454dd90a5ed85bb4b2..13afc35215ed0ffb5fe19a13555227fd
 +			"default": "./dist/images/pi-images/node-worker.js"
 +		},
 diff --git a/dist/harness/generation.js b/dist/harness/generation.js
-index e456da6c6d234a6898d34e230f16862e3ea074d0..eed55dd20ef67c5aa778aceae1f527c84b920f7e 100644
+index e456da6c6d234a6898d34e230f16862e3ea074d0..4b2ab4d2052111c53100795679122e5f0362fd0d 100644
 --- a/dist/harness/generation.js
 +++ b/dist/harness/generation.js
 @@ -11,7 +11,7 @@ import { cutOffCount, cutOffTooOften, endRun, LiveDoc, PROGRESS_COMMIT, salvagea
@@ -279,7 +279,7 @@ index e456da6c6d234a6898d34e230f16862e3ea074d0..eed55dd20ef67c5aa778aceae1f527c8
                  signal: runtime.signal,
                  telemetry: context.telemetry,
                  sessionId: await ensureProviderSessionId(runtime, context),
-@@ -154,12 +168,19 @@ export const GenerationTask = defineTask({
+@@ -154,19 +168,33 @@ export const GenerationTask = defineTask({
                  onPayload: (payload) => providerPayload(runtime, model, payload, context),
              };
              const message = await streamResponse(runtime, model, messages, options, attempt, context);
@@ -293,14 +293,16 @@ index e456da6c6d234a6898d34e230f16862e3ea074d0..eed55dd20ef67c5aa778aceae1f527c8
              await classify(runtime, request, message, context);
 +            held.delete(runtime.taskId);
          },
-         /** After the backoff's sleep; a run before `until` (an early wake, or a record of an earlier version) sleeps again. */
+-        /** After the backoff's sleep; a run before `until` (an early wake, or a record of an earlier version) sleeps again. */
++        /** Only a committed interruption can pass the original backoff early. Its checkpoint ends with this phase. */
          retry: async (task, runtime, context) => {
 -            const { attempt, compacted, until, poll } = task.state.checkpoint;
 +            const { attempt, compacted, until, poll, compact } = task.state.checkpoint;
              if (cutOffTooOften(task, runtime))
                  return endCutOff(runtime, task, context);
-             if (until > runtime.now())
-@@ -167,6 +188,13 @@ export const GenerationTask = defineTask({
+-            if (until > runtime.now())
++            if (task.state.checkpoint.retryNow !== true && until > runtime.now())
+                 return runtime.sleepUntil(until, task.state.checkpoint, context);
              await runtime.commit(async (tx) => {
                  const live = await tx.doc(LiveDoc, runtime.conversationId);
                  const kept = compacted === undefined ? {} : { compacted };
@@ -855,7 +857,7 @@ index e456da6c6d234a6898d34e230f16862e3ea074d0..eed55dd20ef67c5aa778aceae1f527c8
  }
  /**
 diff --git a/dist/harness/types.d.ts b/dist/harness/types.d.ts
-index 3f8cb4c526574682416f8b6593a5836deb78d374..969e6b56d5ecc3a938343f8b59292ba89f5b7f0c 100644
+index 3f8cb4c526574682416f8b6593a5836deb78d374..88f1d76d757389eb23773a8d97063f34b7be8416 100644
 --- a/dist/harness/types.d.ts
 +++ b/dist/harness/types.d.ts
 @@ -6,7 +6,7 @@ import type { Static } from "@earendil-works/pi-schema";
@@ -921,7 +923,27 @@ index 3f8cb4c526574682416f8b6593a5836deb78d374..969e6b56d5ecc3a938343f8b59292ba8
      /** `not_found` for an unknown submission or one of another conversation than `conversationId`. */
      abortSubmission(id: SubmissionId, context: Context, conversationId?: ConversationId): Promise<"aborted" | "already_placed" | "settled" | "not_found">;
      /**
-@@ -1028,8 +1054,99 @@ export interface HookApi extends DocumentReader {
+@@ -975,6 +1001,19 @@ export interface Harness extends Session {
+      * definition cannot take it settles as `orphaned` instead.
+      */
+     abortTask(id: TaskId, context: Context): Promise<"marked" | "terminal">;
++    /**
++     * Release one still-sleeping generation retry in this Harness's transaction, before other table writes.
++     * The first placed submission identifies the run. Recheck authority synchronously in `owns`.
++     * The scheduler consumes the original checkpoint, including any deferred poll or requested compaction.
++     */
++    interruptGenerationRetry(tx: Tx, expected: {
++        readonly conversationId: ConversationId;
++        readonly taskId: TaskId;
++        readonly submissionId: SubmissionId;
++        readonly attempt: number;
++        readonly from: number;
++        readonly at: number;
++    }, owns: () => boolean): Promise<boolean>;
+     /**
+      * `tx.signal()` in a commit of its own: deliver `value` to task `taskId` under `key`. Enables scheduling, so a host
+      * arms its recovery wakeup first, as before `submit()`. Checks nothing about the caller.
+@@ -1028,8 +1067,99 @@ export interface HookApi extends DocumentReader {
      entries(query: Omit<EntryQuery, "conversationId">, limit: number, cursor: Cursor | undefined, context: Context): Promise<Page<EntryRecord, Cursor>>;
  }
  export type HookResult<T> = T | undefined | Promise<T | undefined>;
@@ -1021,7 +1043,7 @@ index 3f8cb4c526574682416f8b6593a5836deb78d374..969e6b56d5ecc3a938343f8b59292ba8
      /** Before every request attempt, including recovery; the result is used for that request only. */
      beforeRequest(request: {
          readonly messages: readonly Message[];
-@@ -1049,6 +1166,12 @@ export interface GenerationHooks {
+@@ -1049,6 +1179,12 @@ export interface GenerationHooks {
      }>;
      /** Every terminal provider message, before classification. */
      afterResponse(message: AssistantMessage, api: HookApi, context: Context): void | Promise<void>;
@@ -1034,7 +1056,7 @@ index 3f8cb4c526574682416f8b6593a5836deb78d374..969e6b56d5ecc3a938343f8b59292ba8
      /**
       * A final answer; the first result wins. Kind `continue` appends a user message and continues the run. `tasks` decide
       * whether the answer stands (spec suspendable §6): the answer is appended, the run's inputs stay open
-@@ -1111,10 +1234,13 @@ export type AfterToolsDecision = {
+@@ -1111,10 +1247,13 @@ export type AfterToolsDecision = {
  };
  /** A call as tool hooks see it; `parent` is set for a nested call, one a running tool made through `executeTool()`. */
  export type ToolHookCall = ToolCall & {
@@ -1052,7 +1074,7 @@ index 3f8cb4c526574682416f8b6593a5836deb78d374..969e6b56d5ecc3a938343f8b59292ba8
  };
  /** What a `beforeTool` hook sleeps for: a deadline, signals, or both. */
  export type GateSleep = {
-@@ -1166,6 +1292,13 @@ export interface CompactionHooks {
+@@ -1166,6 +1305,13 @@ export interface CompactionHooks {
      } | {
          readonly kind: "summary";
          readonly summary: string;
@@ -1083,14 +1105,14 @@ index c89a7ae2ac851a1a3b1020be2532cd6179291dd2..82ffedaf473fcbd77014485c10ff63e9
  export { createSession } from "./session/session.ts";
  export { defineSignal, type SignalDefinition, type SignalKey, type SignalResult, type SignalState, type SignalToken, SubmissionSettled, } from "./signals.ts";
 diff --git a/dist/harness/harness.js b/dist/harness/harness.js
-index 0d2d784019ed1d09e622dfe1b74571129ffe5111..f13d2ba10e11dfd9e132668db3ac23950af48290 100644
+index 0d2d784019ed1d09e622dfe1b74571129ffe5111..af7899ce486a2eb58165df23629f23e7d8d0a11e 100644
 --- a/dist/harness/harness.js
 +++ b/dist/harness/harness.js
 @@ -9,6 +9,7 @@ import { ROOT_CONVERSATION_ID } from "../types.js";
  import { AgentDoc, configure, createAgent, resolveAgent, resolveSettings } from "./agent.js";
  import { createCompaction } from "./compaction.js";
  import { readContext } from "./context.js";
-+import { gatedTurn } from "./generation.js";
++import { gatedTurn, GenerationTask } from "./generation.js";
  import { InboxDoc, withdrawAbortedInputs } from "./inbox.js";
  import { LIMITS_RESTARTS, LiveDoc, settleSchedulerOutcome } from "./live.js";
  import { ProviderDoc } from "./provider.js";
@@ -1183,6 +1205,45 @@ index 0d2d784019ed1d09e622dfe1b74571129ffe5111..f13d2ba10e11dfd9e132668db3ac2395
      submission(id, context) {
          return this.#submissions.get(id, context);
      }
+@@ -215,6 +289,38 @@ class HarnessImpl extends SessionImpl {
+     abortTask(id, context) {
+         return this.#tasks.abort(id, context);
+     }
++    /** Authorize only the current backoff. The scheduler owns the next reservation and every subsequent gate. */
++    async interruptGenerationRetry(tx, expected, owns) {
++        if (!this.ownsTransaction(tx) || tx.hasTableWrite)
++            return false;
++        const { conversationId, taskId, submissionId, attempt, from, at } = expected;
++        if (![conversationId, taskId, submissionId, attempt].every((id) => Number.isSafeInteger(id) && id > 0) ||
++            !Number.isFinite(from) || !Number.isFinite(at) || from >= at)
++            return false;
++        const [task, submission] = await Promise.all([tx.task(taskId), tx.submission(submissionId)]);
++        if (task?.conversationId !== conversationId || task.kind !== GenerationTask.definition.name ||
++            task.version !== GenerationTask.definition.version || task.owner !== undefined || task.background ||
++            task.abortRequested || task.state.status !== "sleeping" || task.state.until !== at ||
++            task.state.signals !== undefined || submission?.conversationId !== conversationId || submission.status !== "placed")
++            return false;
++        const checkpoint = task.state.checkpoint;
++        if (checkpoint?.phase !== "retry" || checkpoint.attempt !== attempt || checkpoint.until !== at ||
++            checkpoint.retryNow !== undefined)
++            return false;
++        const { run, generation } = await tx.doc(LiveDoc, conversationId);
++        if (run?.taskId !== taskId || run.inputs[0] !== submissionId || run.afterRun || run.yield ||
++            generation?.attempt !== attempt || generation.retry?.from !== from || generation.retry.at !== at ||
++            generation.gate !== undefined || generation.deferred !== undefined)
++            return false;
++        // The host rechecks ownership and holds after the last await, on the same writer as its receipt.
++        if (owns() !== true)
++            return false;
++        const now = this.#host.now();
++        if (!(from <= now && now < at) || tx.context.abortSignal?.aborted || tx.hasTableWrite)
++            return false;
++        tx.setTask({ ...task, state: { status: "pending", checkpoint: { ...checkpoint, retryNow: true } } });
++        return true;
++    }
+     async signal(taskId, token, key, value, context) {
+         this.#tasks.resume();
+         return this.commitWith((tx) => tx.signal(taskId, token, key, value), context);
 diff --git a/dist/harness/live.d.ts b/dist/harness/live.d.ts
 index d83366f55c0b6397528b3291b52d73b4c5928323..d8ce19948fb70d9e822d1b4c3f6005f0ed93c7e4 100644
 --- a/dist/harness/live.d.ts
@@ -2300,7 +2361,7 @@ index a3b43dff65f73927f288e84478acc4f2d7d1fb7c..c6deacca2a4142e4186746de6feb86bb
      const result = current.owner === undefined
          ? {
 diff --git a/dist/harness/generation.d.ts b/dist/harness/generation.d.ts
-index ed1f22bfb64bbecaafed01395467919530ca54af..c8a823b8f3ec41e5f179567d36ccde863e319332 100644
+index ed1f22bfb64bbecaafed01395467919530ca54af..b0eb725956828c872d0e498b32750b8975b293e1 100644
 --- a/dist/harness/generation.d.ts
 +++ b/dist/harness/generation.d.ts
 @@ -14,6 +14,13 @@ export type GenerationCheckpoint = {
@@ -2317,7 +2378,7 @@ index ed1f22bfb64bbecaafed01395467919530ca54af..c8a823b8f3ec41e5f179567d36ccde86
  } | {
      phase: "request";
      attempt: number;
-@@ -24,11 +31,18 @@ export type GenerationCheckpoint = {
+@@ -24,11 +31,20 @@ export type GenerationCheckpoint = {
      streamOptions: ConversationStreamOptions;
      /** Newest entry included in the request. */
      cutoff: EntryId;
@@ -2325,6 +2386,8 @@ index ed1f22bfb64bbecaafed01395467919530ca54af..c8a823b8f3ec41e5f179567d36ccde86
 +    immediate?: true;
  } | {
      phase: "retry";
++    /** The host released this backoff on its writer. Retain the original deadline and retry continuations. */
++    retryNow?: true;
      attempt: number;
      compacted?: TaskId<CompactionResult>;
      until: number;
@@ -2336,7 +2399,7 @@ index ed1f22bfb64bbecaafed01395467919530ca54af..c8a823b8f3ec41e5f179567d36ccde86
      /**
       * The deferred response a poll was fetching when the host died: the next attempt polls it again instead of
       * sending another request, so the provider's job is neither lost nor paid twice. Absent otherwise.
-@@ -38,6 +52,9 @@ export type GenerationCheckpoint = {
+@@ -38,6 +54,9 @@ export type GenerationCheckpoint = {
          thinkingLevel?: ModelThinkingLevel;
          cutoff: EntryId;
          handle: DeferredHandle;
@@ -2346,7 +2409,7 @@ index ed1f22bfb64bbecaafed01395467919530ca54af..c8a823b8f3ec41e5f179567d36ccde86
      };
  } | {
      phase: "poll";
-@@ -49,6 +66,10 @@ export type GenerationCheckpoint = {
+@@ -49,6 +68,10 @@ export type GenerationCheckpoint = {
      cutoff: EntryId;
      handle: DeferredHandle;
      pollAt: number;

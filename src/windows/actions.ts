@@ -1,26 +1,18 @@
 // §5.contracts, §5.recovery. Every admitted shared-window effect compares the
 // physical head and records its outcome and producer checkpoint in the same Pi Tx.
 // A contracted body can only change through the artifact service in this transaction.
-import type { AgentRef, Receipt, Ref, ToolAdmission, TrustedScope } from "../contract";
-import { mend, type PartEdit } from "../reply/draft";
-import type { SharedWindows, WindowMember } from "./api";
+import type { Receipt, Ref, ToolAdmission, TrustedScope, WindowAction as Action, WindowPlan } from "../contract";
+import { mend } from "../reply/draft";
+import type { WindowMember } from "./api";
 import { append, members, nextCut, replaceParts, save, speak, start, writable, type Existing } from "./commit";
 import { isWindowName, memberOf, REPLY } from "./kept";
 import { access, bytes, check, hash, receipts, same, seals, Store, type Cut, type Target, type WindowOptions } from "./storage";
 
-type BodyChange =
-  | { kind: "make"; made: Parameters<SharedWindows["make"]>[2] }
-  | { kind: "write"; part: string; change: PartEdit; reason?: string }
-  | { kind: "lock"; part?: string };
-export type Action = { name: string; by: AgentRef | { owner: true } } & (BodyChange
-  | { kind: "members"; change: Parameters<SharedWindows["members"]>[2] }
-  | { kind: "say"; text: string }
-  | { kind: "into"; part: string; text: string; life: Target["life"] }
-  | { kind: "move"; to: string }
-  | { kind: "retire" | "reopen" });
-export type Command = {
-  action: Action; op: string; index: number; expected: string | null;
-  admission?: ToolAdmission; sources: Ref[]; reason?: Ref;
+export type { Action };
+type BodyChange = Extract<Action, { kind: "make" | "write" | "lock" }>;
+export type Command = Pick<WindowPlan, "action" | "index" | "expected" | "sources" | "reason"> & {
+  op: string;
+  admission?: ToolAdmission;
 };
 export interface WindowWriter extends WindowOptions {
   // Compare the entire persisted request, actor, generation, basis, authority and any

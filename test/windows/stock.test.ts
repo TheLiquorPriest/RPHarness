@@ -1,9 +1,9 @@
 // Real folder admission, Pi documents, evidence dispatch and window destinations.
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { AuthorityLease, FenceDecision, ReplySink, ToolCtx } from "../../src/contract";
-import { createHarness } from "../../src/harness";
+import type { AuthorityLease, FenceDecision, ReplySink, ToolCtx } from "rp-harness/contract";
+import { createHarness } from "rp-harness";
 import { scriptedModel, rigModels } from "../../src/testing/rig";
-import { mountContracts, type ContractFacet } from "../../src/harness/stock-contract-tools";
+import { mountContracts } from "../../src/harness/stock-contract-tools";
 import { createStockEvidence } from "../../src/harness/stock-evidence";
 import { stockProducer } from "../../src/harness/stock-producer";
 import { PiSessionStore } from "../../src/durable/session-record";
@@ -17,7 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defineDocFamily } from "@earendil-works/pi-durable";
 import type { ArtifactsApi, AuthorityUse, ContractFences, ContractsApi, Definition, EffectIntent, Ref,
-  ToolAdmission, TrustedChatScope } from "../../src/contract";
+  ToolAdmission, TrustedChatScope } from "rp-harness/contract";
 import { artifactTarget } from "../../src/harness/authority-artifacts";
 import { stockArtifacts } from "../../src/harness/stock-artifacts";
 import { Seats } from "../../src/durable/seats";
@@ -31,8 +31,8 @@ import { DEFAULT_SETTINGS } from "../../src/harness/settings";
 import { stockWindows, windowUse, type WindowProducer } from "../../src/harness/stock-windows";
 import { createFolderHost, type FolderController, type FolderEnrollment } from "../../src/hosts/folder";
 import { KIT_SEED } from "../../src/testing/kit/seed";
-import type { Entry } from "../../src/windows/authority";
-import { windowUnit, type WindowPlan } from "../../src/windows/checkpoint";
+import type { ContractFacet, ContractRegistration, ProducerPort, WindowDirectoryEntry as Entry, WindowPlan } from "rp-harness/contract";
+import { windowUnit } from "../../src/windows/checkpoint";
 import { openWindows } from "../../src/windows/open";
 import { hash, heads as windowHeads, same, type Head, type Seat } from "../../src/windows/storage";
 import { layFolderSeed } from "../hosts/folder-kit";
@@ -604,7 +604,7 @@ for (const disk of [false, true]) test("conditional window release and recovery 
   }
 });
 
-for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite", "tools SQLite"]) test("protected reply tools and exact release carry on " + mode, async () => {
+for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite", "tools SQLite", "registration SQLite"]) test("protected reply tools and exact release carry on " + mode, async () => {
   const toolsTurn = mode === "tools SQLite";
   const disk = mode !== "memory";
   const dir = await mkdtemp(join(tmpdir(), "placed-"));
@@ -652,7 +652,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
     artifact_revise: "start", artifact_lock: "start", artifact_amend: "start", artifact_sign: "start",
     artifact_share: "start", artifact_bind: "start", contract_rebind: "start" };
   const write = { lane: "book", actions: ["record"] };
-  const registration = { rights, policy: { window_write: write, artifact_create: write, artifact_revise: write,
+  const registration: ContractRegistration = { rights, policy: { window_write: write, artifact_create: write, artifact_revise: write,
     artifact_lock: write, artifact_amend: write, artifact_sign: write, artifact_share: write, artifact_bind: write, contract_rebind: write } };
   async function open() {
     const host = await createFolderHost({ user, dir, durable: true, clock: new FakeClock(),
@@ -722,7 +722,10 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
       current() {
         const g = active;
         if (!g?.current() || !g.scope.turn) return;
-        return { ...g, use: substituted ? { kind: "summary", target: record.target } : use.getStore() ?? g.use, entries: ["reply", "outline"].map(n => entry(g.scope.turn!, n)),
+        const { scope, store, root, origin, actor, agent, run, basis, checkpoint, limits } = g;
+        return { scope, store, root, origin, actor, agent, run, basis, checkpoint, limits, current: () => g.current(),
+          use: substituted ? { kind: "summary", target: record.target } : use.getStore() ?? g.use,
+          entries: ["reply", "outline"].map(n => entry(g.scope.turn!, n)),
           permits: a => same(operations.get(a.op), a),
           window: op => plans.has(op) ? { plan: plans.get(op)! } : undefined,
           field: (_, r) => {
@@ -749,7 +752,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
           target: carryTarget(provisional.scope as TrustedChatScope, side, request) } }, fn);
       },
     };
-    Object.assign(port, { contractTools: facet });
+    Object.assign(port, { contractTools: facet } satisfies Pick<ProducerPort, "contractTools">);
     return { host, under };
   }
   await layFolderSeed(KIT_SEED, dir);
@@ -760,6 +763,47 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
   await writeFile(join(dir, "files", "config.yml"), "reply:\n  form: two-step\n");
   const header = { version: 1, definitions: { page: { version: 1, storage: "window", parts: [{ key: "row", type: "text" }] } }, uses: [] };
   await writeFile(join(dir, "files", ".workflows", "log.md"), "---\ncontracts: " + JSON.stringify(header) + "\n---\n");
+  if (mode === "registration SQLite") {
+    try {
+      for (const fault of ["missing", "malformed", "absent", "changed"]) {
+        const { host, under } = await open();
+        try {
+          const port = host.authority!.producer!;
+          const facet = port.contractTools!;
+          if (fault === "missing" || fault === "malformed") {
+            if (fault === "missing") Reflect.deleteProperty(facet, "registration");
+            else Object.assign(facet, { registration: { ...registration, policy: { ...registration.policy,
+              window_write: { lane: "book", actions: [] } } } });
+            expect(() => createHarness(host)).toThrow("forbidden");
+            continue;
+          }
+          if (fault === "absent") Reflect.deleteProperty(port, "contractTools");
+          const model = scriptedModel([]);
+          const ids = [run, by.id];
+          const h = createHarness(host, { ids: () => ids.shift() ?? crypto.randomUUID(), models: {
+            agentModel: async () => model.agentModel("off"), models: () => rigModels([model]), ended() {},
+          } });
+          try {
+            if (fault === "changed") registration.rights.window = "";
+            const prompt = KIT_SEED.prompts[0]!.messages;
+            await host.givePrompt(where, { messages: prompt }, null);
+            await under(input, async () => {
+              const sent: string[] = [];
+              const answer = await h.answer({ scope: where, parent: null, lead: by.definition, kind: "new", prompt,
+                briefing: [], carry: "nothing", since: [] }, {
+                progress() {}, finish() {}, error() {}, content(text) { sent.push(text); },
+                async accepted(_, __, delta) { sent.push(delta); return "placed"; },
+              }, new AbortController().signal);
+              expect(answer).toMatchObject({ status: "failed", released: false });
+              expect(model.requests).toHaveLength(0);
+              expect(sent).toEqual([]);
+            });
+          } finally { await h.close(); }
+        } finally { await host.close(); }
+      }
+    } finally { await rm(dir, { recursive: true, force: true }); }
+    return;
+  }
   const { host, under } = await open();
   const seats = new Seats(disk ? host.durable : undefined, host.log, settings);
   seats.settingsOf = async () => settings;

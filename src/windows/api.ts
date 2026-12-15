@@ -4,7 +4,7 @@
 // only: the windows themselves (`src/windows/`), the tools that work on them, `say`, and the harness
 // that puts them together meet here. A window is read whole in the contract's `SharedWindowView`.
 
-import type { AgentRef, FilesPort, Log, Places, Receipt, Scope, SharedWindowView, ToolAdmission, TrustedChatScope } from "../contract/index";
+import type { AgentRef, FilesPort, Log, Places, Receipt, Scope, SharedWindowView, ToolAdmission, TrustedChatScope, WindowAction, WindowMember } from "../contract/index";
 import type { Moves } from "../files/moved";
 import type { RunTrace } from "../loop/trace";
 import type { PartEdit, ReplyDraft } from "../reply/draft";
@@ -16,13 +16,10 @@ import type { WindowOptions } from "./storage";
 export type WindowLife = SharedWindowView["life"];
 
 /** A member's role: the owner (its maker) changes members and amends what is locked; writers write and edit parts; readers read. Words said into a window go to its owner and writers; a reader sees them in the window, with what changed since it last looked. */
-export type MemberRole = "owner" | "writer" | "reader";
+export type MemberRole = WindowMember["as"];
 
 /** who: "@<key>" a session; a definition's name, every agent of it; "*" every agent of the chat. */
-export interface WindowMember {
-  who: string;
-  as: MemberRole;
-}
+export type { WindowMember };
 
 export type SaidLine = SharedWindowView["conversation"][number];
 
@@ -59,14 +56,14 @@ export interface SharedWindows {
   /** Admit a managed seat before the tool opens it into a context. */
   reopen?(by: AgentRef, name: string): Promise<WindowAnswer>;
   /** Makes a window, its maker its owner. `weighty`: what is done in it carries much, kept in its record, so that a piece woken through it runs on its purpose's weighty profile (`RunAs.weighty`, `4.01-definitions.md`, section 3.2). */
-  make(by: AgentRef, name: string, made: { life: WindowLife; weighty?: true; members?: WindowMember[]; parts?: { name: string; text: string }[] }): Promise<WindowAnswer>;
+  make(by: AgentRef, name: string, made: Extract<WindowAction, { kind: "make" }>["made"]): Promise<WindowAnswer>;
   read(by: AgentRef, name: string): Promise<WindowAnswer>;
   /** The window, or one part, laid out as an agent is handed it (`.prompts/window-kept.md`); undefined where `reader` may not read it or there is none. */
   text(reader: AgentRef, name: string, part?: string): Promise<string | undefined>;
   write(by: AgentRef, name: string, part: string, change: PartEdit, reason?: string): Promise<WindowAnswer>;
   lock(by: AgentRef, name: string, part?: string): Promise<WindowAnswer>;
   /** The owner's alone; the owner stays (`owner_stays`). */
-  members(by: AgentRef, name: string, change: { add?: WindowMember[]; remove?: string[] }): Promise<WindowAnswer>;
+  members(by: AgentRef, name: string, change: Extract<WindowAction, { kind: "members" }>["change"]): Promise<WindowAnswer>;
   /**
    * Into its conversation; `line`: monotonic id assigned to the line (`l1`, `l2`, …); `hear`: the
    * sessions its words go to, its owner and its writers that are sessions, never a reader and never

@@ -1,11 +1,10 @@
 // §5.contracts. The same authenticated producer that enrolled the Pi call
 // supplies destination facts. A tool argument can select only within that grant.
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { ReplyOwner, ReplyPermit, ReplyRequest, CarryRequest, ImportWindow } from "./stock-reply";
+import type { ReplyOwner } from "./stock-reply";
 import type { TaskId, Tx } from "@earendil-works/pi-durable";
-import type { AuthorityLease, AuthorityUse, EffectIntent, Environment, JsonValue, Receipt, Ref,
+import type { AuthorityLease, AuthorityUse, ContractGrant as Grant, EffectIntent, Environment, JsonValue, Receipt, Ref,
   ToolAdmission, TrustedChatScope, TrustedRunScope, TrustedScope } from "../contract";
-import type { ProducerPort } from "../contract/producer";
 import { definitionRef, fits, hash } from "../artifacts/declarations";
 import { fenceId } from "../artifacts/fences";
 import { receipts, requireThat } from "../artifacts/store";
@@ -15,7 +14,6 @@ import type { Operation } from "../evidence/operations";
 import type { EvidenceTransaction } from "../evidence/transaction";
 import { CONTRACT_TOOLS, contractTools, type ContractCall, type ContractToolsDeps } from "../tools/artifact";
 import type { OwnTool } from "../tools/kit";
-import type { WindowFacts } from "../windows/authority";
 import { owns } from "../windows/authority";
 import { memberOf } from "../windows/kept";
 import type { WindowReaderDeps } from "../windows/api";
@@ -29,30 +27,6 @@ import { custody, type Destination, toolCheckpoint } from "./stock-producer";
 import { stockWindows, type WindowProducer } from "./stock-windows";
 
 type ArtifactUse = Extract<AuthorityUse, { kind: "artifact" }>;
-type Registration = {
-  rights: Required<NonNullable<ContractToolsDeps["rights"]>> & { window: string; window_write: string };
-  policy: ContractToolsDeps["policy"] & { window_write: { lane: string; actions: readonly string[] } };
-};
-type Grant = Omit<WindowFacts, "seat"> & Pick<AuthorityLease, "use" | "root" | "limits" | "origin" |
-  "actor" | "agent" | "run" | "basis" | "checkpoint"> & {
-  role?: string;
-  reply?(request: ReplyRequest): ReplyPermit | undefined;
-  importWindow?(source: Ref, request: CarryRequest): ImportWindow | undefined;
-  // Resolve from the held enrollment and dispatch, including the post-hook
-  // arguments, permission and approvals. No access to Pi or its writer.
-  permits(admission: ToolAdmission, phase: "admission" | "effect" | "disclosure"): boolean;
-  window?(op: string, index: number): { plan: WindowPlan; outputDigest?: string } | undefined;
-};
-
-export interface ContractFacet {
-  readonly registration: Registration;
-  writer?<T>(caller: Pick<ReplyRequest, "by" | "run" | "call">, run: () => Promise<T>): Promise<T>;
-  carry?<T>(side: "source" | "destination", request: CarryRequest, run: () => Promise<T>): Promise<T>;
-  current(): Grant | undefined;
-  enter<T>(use: AuthorityUse, run: () => Promise<T>): Promise<T>;
-}
-
-type Port = ProducerPort & { contractTools?: ContractFacet };
 type RunTools = Pick<ContractToolsDeps, "guidance" | "reach" | "texts">;
 export type ContractMount = {
   tools(run: RunTools): OwnTool[];
@@ -73,9 +47,24 @@ function owned(ref?: Ref) {
 export function mountContracts(env: Environment, seats: Seats, closing: () => boolean,
   readers: Pick<WindowReaderDeps, "line" | "earlierTurns">, reply?: ReplyOwner, deliver?: WindowProducer["tell"]) {
   const authority = env.authority!;
-  const port: Port | undefined = authority.producer;
+  const port = authority.producer;
   const facet = port?.contractTools;
   const registration = facet && structuredClone(facet.registration);
+  if (facet !== undefined) {
+    // Validate before attaching a participant. An absent facet is opt-out.
+    requireThat(registration?.rights && registration.policy && typeof facet.current === "function" &&
+      typeof facet.enter === "function", "forbidden");
+    const { rights, policy } = registration;
+    for (const name of [...CONTRACT_TOOLS, "window", "window_write"]) {
+      requireThat(named(rights[name as keyof typeof rights]), "forbidden");
+    }
+    for (const name of ["artifact_create", "artifact_revise", "artifact_lock", "artifact_amend", "artifact_sign",
+      "artifact_share", "artifact_bind", "contract_rebind", "window_write"] as const) {
+      const rule = policy[name];
+      requireThat(named(rule?.lane) && Array.isArray(rule.actions) && rule.actions.length &&
+        [...rule.actions].every(named) && new Set(rule.actions).size === rule.actions.length, "forbidden");
+    }
+  }
   const bound = new WeakMap<Binding, Grant>();
   const seated = new WeakMap<Binding, Seat>();
   let evidence: StockEvidence | undefined;
@@ -497,17 +486,6 @@ export function mountContracts(env: Environment, seats: Seats, closing: () => bo
       });
     },
   };
-  if (registration) {
-    const { rights, policy } = registration;
-    for (const name of [...CONTRACT_TOOLS, "window", "window_write"]) {
-      requireThat(named(rights[name as keyof typeof rights]), "forbidden");
-    }
-    for (const name of ["artifact_create", "artifact_revise", "artifact_lock", "artifact_amend", "artifact_sign",
-      "artifact_share", "artifact_bind", "contract_rebind", "window_write"] as const) {
-      const { lane, actions } = policy[name];
-      requireThat(named(lane) && actions.length && actions.every(named) && new Set(actions).size === actions.length, "forbidden");
-    }
-  }
   if (facet && reply) reply.connect({
     current, live, stock, windows, facet, pin,
     async checkTool(a, tx, admission, tool, call) {

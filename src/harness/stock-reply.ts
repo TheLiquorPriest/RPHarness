@@ -2,7 +2,8 @@
 // session writer. A grant can describe its own operation, never a Pi object.
 import { InboxDoc, type ConversationId, type EntryId, type Tx } from "@earendil-works/pi-durable";
 import { createHash } from "node:crypto";
-import type { AgentRef, ArtifactsApi, CarriedWindowsView, CarryWindowsOptions, EffectIntent, Environment, Receipt,
+import type { CarriedWindowsView, CarryRequest, CarryWindowsOptions, ContractFacet, ContractGrant as Grant, EffectIntent,
+  Environment, ImportWindow, Receipt, ReplyPermit, ReplyRequest,
   Ref, ReleaseCut, ReleaseForm, ReplySink, Scope, ToolAdmission, TrustedChatScope } from "../contract";
 import { bounded, Budget, Documents, cut, key, partition, snapshot, type Read } from "../evidence/storage";
 import { type PartEdit, mend } from "../reply/draft";
@@ -14,13 +15,10 @@ import { isCarryableTurnWindow, memberOf } from "../windows/kept";
 import { bytes, check, hash, same, Store, type Seat } from "../windows/storage";
 import { named, type Binding } from "./authority";
 import type { stockArtifacts } from "./stock-artifacts";
-import type { ContractFacet } from "./stock-contract-tools";
 import type { StockEvidence } from "./stock-evidence";
 import type { stockWindows } from "./stock-windows";
 
-type Grant = NonNullable<ReturnType<ContractFacet["current"]>>;
 type Active = Parameters<Parameters<StockEvidence["record"]>[2]>[0];
-export type ImportWindow = Parameters<ArtifactsApi["create"]>[1];
 type Importer = (tx: Tx, seat: Seat) => Promise<Ref[]>;
 type Links = Pick<StockEvidence, "record" | "effect"> & {
   live(): boolean;
@@ -32,22 +30,7 @@ type Links = Pick<StockEvidence, "record" | "effect"> & {
   stock: ReturnType<typeof stockArtifacts>;
   windows: ReturnType<typeof stockWindows>;
 };
-type Caller = { by: AgentRef; run: string; call?: string; admission?: ToolAdmission };
-export type ReplyRequest = Caller & {
-  action: "make" | "write" | "edit" | "release";
-  digest: string;
-  expected: Ref | null;
-  order: number;
-};
-type Position = Omit<ReleaseCut["sessions"][number], "entry" | "inbox">;
-export type ReplyPermit = {
-  op: string;
-  sources: Ref[];
-  release?: { bindingRev: string; sessions: Position[]; lead: string; writer?: string; windows: string[] };
-};
-export type CarryRequest = {
-  from: Scope & { turn: string }; to: Scope & { turn: string }; options: CarryWindowsOptions;
-};
+type Caller = Pick<ReplyRequest, "by" | "run" | "call" | "admission">;
 type Send = Caller & {
   text: string; names: string[]; final: boolean; form: ReleaseForm; joiner: string;
   file?: { path: string; hash: string };

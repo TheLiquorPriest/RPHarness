@@ -3,35 +3,14 @@
 import type { Tx } from "@earendil-works/pi-durable";
 import { expand, matches } from "../artifacts/declarations";
 import { fenceId } from "../artifacts/fences";
-import type { Attestation, Definition, Field, JsonValue, Ref, WindowRow } from "../contract";
+import type { Field, JsonValue, Ref, WindowDirectoryEntry as Entry, WindowFacts as ProducerFacts } from "../contract";
 import { reference, sameScope, type Binding } from "../harness/authority";
-import type { WindowMember } from "./api";
 import { isWindowName, memberOf } from "./kept";
 import { bytes, check, hash, same, type Right, type Seat, type Target, type WindowAuthority } from "./storage";
 
-export type Entry = {
-  target: Target;
-  aliases: string[];
-  members: WindowMember[];
-  children: string[];
-  rights: Right[];
-  definition?: { ref: Ref; schema: Definition };
-};
-
-// These are independently resolved facts, never supplied by a tool or a ref.
-// current includes the namespace, release frontier and every membership epoch.
-export interface WindowFacts {
-  scope: Binding["lease"]["scope"];
-  store: string;
-  entries: readonly Entry[];
-  current(): boolean;
+export type { Entry };
+export interface WindowFacts extends ProducerFacts {
   seat(tx: Tx): Seat | undefined;
-  // Compare the pinned release frontier, destination and ownership before mutation.
-  writable(target: Target, right: Right): boolean;
-  field(target: Target, row: WindowRow | Ref): boolean;
-  visible(ref: Ref): boolean;
-  witness?(target: Target, proof: Attestation): { role: Ref; membership: string; sources: Ref[][] } | undefined;
-  pin?(target: Target, ref: Ref, fence: string, held: boolean): boolean;
 }
 
 export function owns(seat: Seat | undefined, tx: Tx) {

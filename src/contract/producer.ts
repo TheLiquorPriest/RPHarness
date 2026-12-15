@@ -1,5 +1,6 @@
 // §5.revisions. Host-only producer records. These are comparisons against
 // the host's own authenticated operation, never tokens a tool can present.
+import type { ContractFacet } from "./contract-tools";
 import type { AuthorityUse } from "./authority";
 import type { Check, Fence, FenceDecision } from "./contracts";
 import type { Delivery, EffectIntent, Ref, SourceMaterial, Span } from "./evidence";
@@ -60,6 +61,8 @@ export interface ProducerPlan {
 
 type Effect = Extract<AuthorityUse, { kind: "effect" }>;
 export interface ProducerPort {
+  /** Host-only registration for protected window and artifact operations. */
+  readonly contractTools?: ContractFacet;
   /** Capture at runner construction. Restore only the authenticated operation
    * for the lifetime of its pin, even across a scheduler callback. */
   capture(): (<T>(run: () => Promise<T>) => Promise<T>) | undefined;

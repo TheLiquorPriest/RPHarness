@@ -4,8 +4,11 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { LiveDoc, type Tx } from "@earendil-works/pi-durable";
+import { LiveDoc, type TaskGraph, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import type { Control, OwnerCommand, OwnerScope, PlayerAsk, WaitRecord } from "../../src/contract";
+import { PLAYER_SIGNAL } from "../../src/agents/say";
+import { createSpeech, type SpeechActor } from "../../src/agents/player";
+import { stage, definition, textOf, CHAT } from "../agents/support";
 import { Seats } from "../../src/durable/seats";
 import { LiveHub } from "../../src/harness/live";
 import { endRunOn, finishEffect, useRetry } from "../../src/harness/controls/commands";
@@ -47,14 +50,14 @@ async function folder() {
   return dir;
 }
 
-function fixture(dir?: string) {
+function fixture(dir?: string, location = root) {
   const seats = new Seats(dir ? {
     file: async () => join(dir, "book.sqlite"),
     earlierSessions: async () => [],
     earlier: async () => join(dir, "earlier.sqlite"),
   } : undefined, log, DEFAULT_SETTINGS.durable);
   hosts.push(seats);
-  const seat = () => seats.hold(root, seats.latest);
+  const seat = () => seats.hold(location, seats.latest);
   async function commit<T>(change: (tx: Tx) => Promise<T>) {
     const held = await seat();
     try {
@@ -85,7 +88,7 @@ function fixture(dir?: string) {
         return (phase === "admission" || state.allowed) && mandates.get(request.control.op) === argsDigest && digest(request) === argsDigest;
       },
     },
-    access: async (s, mode) => s.user === root.user && s.chat === root.chat && s.host === scope.host
+    access: async (s, mode) => s.user === root.user && s.chat === location.chat && s.host === scope.host
       && s.principal === scope.principal && (state.writing || mode === "waits" || mode === "receipt"),
     limits: () => ({ scan: 10, limit: 5, bytes: 4096, cursorKey: new Uint8Array([1, 3, 9]) }),
     head: async () => head,
@@ -100,7 +103,7 @@ function fixture(dir?: string) {
       : { connection: "local", model: "first", effort: "low", ...prior, ...command.on },
   };
   const hub = new LiveHub({ controls: ports });
-  hub.started(view);
+  hub.started({ ...view, scope: location });
   return { hub, seats, head, hooks, ports, seat, commit, permit, events, state, activation };
 }
 
@@ -1260,4 +1263,129 @@ test("the next request after a tool round stays on the same placed submission", 
     expect(x.other.requests.map(r => r.model)).toEqual(["second"]);
     expect(x.events).toEqual([{ kind: "runs_on", call: 2, ...switchTo.on }]);
   } finally { writing.open(); await x.finish(); }
+});
+
+for (const outcome of ["memory", "sqlite", "stopped", "withdrawn", "expired", "unbacked"] as const) test(`authenticated Team player question finishes once on ${outcome}`, async () => {
+  const dir = outcome === "sqlite" ? await folder() : undefined;
+  const location = { user: root.user, chat: CHAT, session: "s1", turn: run };
+  const owner = { ...scope, chat: CHAT, path: { ...scope.path, turn: run } };
+  const caller = { id: "caller", definition: "lead" };
+  const open = Promise.withResolvers<PlayerAsk>();
+  const state = { allowed: true, now: 52 };
+  const deadline = Date.now() + 60_000;
+  let f = fixture(dir, location);
+  let held = await f.seat();
+  const actor: SpeechActor = {
+    seat: held.seat, scope: { ...location, host: owner.host, principal: "speaker", grant: ref, generation: "g", path: owner.path },
+    run, agent: caller, checkpoint: "original", what: "turn", current: () => true,
+    ...(outcome === "expired" ? { expires: deadline } : {}),
+  };
+  const speech = createSpeech({
+    actor: async () => actor, recover: async () => actor, now: () => state.now,
+    check: async (_tx, proof) => () => state.allowed && proof.checkpoint === "original",
+    record: async (tx, _proof, event, op) => {
+      const doc = await tx.doc(EFFECT, "trace", null);
+      doc[event.kind] = Number(doc[event.kind] ?? 0) + 1;
+      return { op, index: 0, attempt: "first", state: "committed", changes: [], prior: [], resultRefs: [], seq: "1" };
+    },
+    projected: async (scope, wait) => {
+      await f.hooks.projected(owner, wait);
+      if (wait.ask) open.resolve(wait.ask);
+    },
+  });
+  f.ports.answer = speech.answer;
+  const openStage = (resume: boolean) => stage({
+    seat: held.seat, team: { speech }, lead: caller, ...(resume ? { resume: true } : {}),
+    files: { ".agents/lead.md": definition("lead", { model: "speaker", tools: ["say"] }, "").replace("model:", 'speaks: ["@player"]\nmodel:') },
+    models: { speaker: resume ? [{ pieces: [{ text: "B" }] }] : [
+      { pieces: [{ call: "say", args: { to: "@player", text: "A", wait: true, urgent: true, for: "owed" }, id: "ask" }] },
+      { pieces: [{ text: "B" }] },
+    ] },
+  });
+  let s = await openStage(false);
+  try {
+    let played = await s.play("start", run);
+    const ask = await Promise.race([open.promise, played.done.then(() => { throw Error(JSON.stringify(s.trace.of("tool_ended"))); })]);
+    expect(ask).toMatchObject({ agent: caller, run, call: "ask", text: "A" });
+    expect(f.hub.running(root.user)[0]?.asking).toEqual([ask]);
+    async function reopen() {
+      held.release();
+      await f.seats.close();
+      await s.close();
+      f = fixture(dir, location);
+      held = await f.seat();
+      actor.seat = held.seat;
+      f.ports.answer = speech.answer;
+    }
+    if (dir) {
+      await reopen();
+      const restored = await readWait(held.seat, owner, ask.id);
+      expect(restored?.ask).toEqual(ask);
+      await f.hooks.projected(owner, restored!);
+      expect(f.hub.running(root.user)[0]?.asking).toEqual([ask]);
+    }
+    Object.assign(f.head, { run, target: ask.id, rev: ask.rev, turn: run });
+    const text = dir ? "blue" : "";
+    const variant = { kind: "answer", run, agent: caller.id, call: ask.call, question: ask.id, text } as const;
+    const press = (op: string, expectedRev = ask.rev) => {
+      const c = f.permit(variant, { ...control, op, run, turn: run, expectedRev }, owner);
+      return f.hub.answer(root.user, run, caller.id, ask.call, text, c, owner);
+    };
+    if (outcome !== "memory" && outcome !== "sqlite") {
+      const parked = Promise.withResolvers<TaskId>();
+      const observe = (graph: TaskGraph) => {
+        for (const task of Object.values(graph.tasks)) {
+          if (task.kind === "pi.tool" && task.state.status === "sleeping" && task.state.signals?.some(key => key.key === ask.id)) parked.resolve(task.id);
+        }
+      };
+      const sub = await held.seat.harness.observeTaskGraph({
+        advance(call) { if (call.kind === "value") observe(call.value); },
+        end() {},
+      }, held.seat.own);
+      observe(sub.value);
+      const task = await parked.promise.finally(() => sub.detach());
+      if (outcome === "stopped") played.stop();
+      else if (outcome === "unbacked") {
+        await f.commit(tx => tx.signal(task, PLAYER_SIGNAL, ask.id, { id: ask.id, rev: ask.rev }));
+      } else {
+        if (outcome === "expired") {
+          expect(await f.commit(tx => speech.end(tx, owner, ask.id, ask.rev, "expired"))).toBeUndefined();
+          state.now = deadline;
+          expect(await press("too-late")).toBe(false);
+        }
+        const ended = await f.commit(tx => speech.end(tx, owner, ask.id, ask.rev, outcome));
+        expect(ended?.outcome).toBe(outcome);
+        await f.hooks.projected(owner, ended!);
+      }
+      await played.done;
+      expect(await readWait(held.seat, owner, ask.id)).toMatchObject({ outcome: outcome === "unbacked" ? "withdrawn" : outcome });
+      expect(await press("late")).toBe(false);
+      expect(f.hub.running(root.user)[0]?.asking).toEqual([]);
+      expect(await held.seat.harness.snapshot(EFFECT, "trace", held.seat.own)).toEqual({ spoke: 1 });
+      return;
+    }
+    expect(await press("stale", "old")).toBe(false);
+    state.allowed = false;
+    expect(await press("revoked")).toBe(false);
+    state.allowed = true;
+    expect(await press("ok")).toBe(true);
+    expect(await press("ok")).toBe(true);
+    expect(await press("other")).toBe(false);
+    if (dir) {
+      await reopen();
+      s = await openStage(true);
+      played = await s.play("start", run);
+    }
+    expect((await played.done).status).toBe("done");
+    expect(f.hub.running(root.user)[0]?.asking).toEqual([]);
+    expect(await held.seat.harness.snapshot(EFFECT, "trace", held.seat.own)).toEqual({ spoke: 1, player_answered: 1 });
+    expect(await readWait(held.seat, owner, ask.id)).toMatchObject({ outcome: "answered" });
+    const result = s.models.speaker!.requests.at(-1)!.messages.find(m => m.role === "toolResult");
+    expect(result && textOf(result)).toBeTruthy();
+    if (text) expect(result && textOf(result)).toContain(text);
+    expect(s.trace.of("tool_ended").at(-1)?.event.result).toMatchObject({ details: { answer: "answered" } });
+  } finally {
+    await s.close();
+    held.release();
+  }
 });

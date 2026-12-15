@@ -48,7 +48,7 @@ export interface ControlPorts {
    * or stage a keyed conditional effect. No nested writer or out-of-transaction action. */
   stop?(action: Action<Extract<LiveCommand, { lane: string } | { incarnation: string } | { kind: "pauseTurn" | "letGoTurn" | "stopTurn" }>>,
     selected: readonly LiveMember[]): Promise<Decision<true>>;
-  answer?(action: Action<Command<"answer">>, ask: PlayerAsk): Promise<LocalDecision<true>>;
+  answer?(action: Action<Command<"answer">>, ask: PlayerAsk): Promise<LocalDecision<true> & { pin?: () => boolean }>;
   /** The exhausted standing checkpoint is distinct from Pi's live delay. */
   again?(action: Action<Command<"retry">>, checkpoint: string): Promise<Decision<"again">>;
   /** Resolve a complete allowed selection, including defaults for a changed connection. */

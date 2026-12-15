@@ -31,6 +31,9 @@
 // team makes (`stretch`), standing where a lead stands; its `ask_author` says the question to
 // whoever woke it, and waits.
 import { createHash } from "node:crypto";
+import type { Speech, SpeechProof } from "./player";
+import { isPlayerCheckpoint, type PlayerCaller } from "./say";
+import { digest, execution } from "../harness/controls/identity";
 import type { Message, ToolResultMessage } from "@earendil-works/pi-ai";
 import { ConversationIdle, SubmissionSettled, type ConversationId, type JsonObject, type SettledSubmissionRecord, type TaskId } from "@earendil-works/pi-durable";
 import { HEARD_SIGNAL, isParkedListenCheckpoint, isParkedSayCheckpoint, type ParkedListenCheckpoint, type ParkedSayCheckpoint, SAID_REPORTER, SAID_SIGNAL, saidDraft } from "../durable/said";
@@ -173,6 +176,8 @@ export interface KeptLoop {
 
 /** What the turn gives its team. What the turn decides after making the team is asked for when it is needed. */
 export interface TeamDeps {
+  /** Private actor and controls binding for the authenticated factory. */
+  speech?: Speech;
   env: Pick<Environment, "files" | "chat" | "lore" | "events" | "log" | "names">;
   /** The watches on the files guidance is loaded from: an agent's check before each request of what of its opening block no longer stands reads again only where they say a file changed. None: it reads every time. */
   watches?: Watches;
@@ -2816,6 +2821,46 @@ export class Team implements TeamWork {
     return { ref: made.ref, runner: made.runner, given: made.given, missing: made.missing, sent: made.sent, handed: made.handed?.text ?? "", items: made.handed?.items ?? {}, ...(made.input !== undefined ? { input: made.input } : {}), ...(made.compactAtClose !== undefined ? { compactAtClose: made.compactAtClose } : {}), ...(input.warmBetween !== undefined ? { warmAfter: true } : {}), ...(room !== undefined ? { room: { ...room, added: "start" as const } } : {}) };
   }
 
+  /** The player's private question service runs on this exact Pi tool task. */
+  async player(ctx: LoopToolCtx): Promise<PlayerCaller | undefined> {
+    const { speech, guidance } = this.#d;
+    if (!speech || !ctx.pi) return;
+    const { api } = ctx.pi;
+    const actor = await speech.actor(ctx);
+    if (!actor) {
+      if (isPlayerCheckpoint(api.checkpoint)) {
+        await this.#unparkAway(api.taskId, true);
+        await speech.recover(api.taskId, api.checkpoint, "withdrawn");
+      }
+      return;
+    }
+    const { scope, checkpoint, agent, run } = actor;
+    const [speaker, conflict, moves, loaded, notices] = await Promise.all([
+      guidance.definition(agent.definition, this.runOf(agent.id)), guidance.definition("player"), guidance.moved(),
+      this.#load(agent.definition), guidance.as(agent.definition).part("tool-notices"),
+    ]);
+    const op = digest([execution(scope), checkpoint, api.taskId, run, agent.id, ctx.callId, "spoke"]);
+    let attachments: SpeechProof["attachments"] = [];
+    return {
+      scope, op, speaker, reserved: !conflict && moves.definition("player") === "player" && !moves.formerly("player").length,
+      notices: (key, fields) => notices?.format === "lines" ? notices.line(key, fields) : undefined,
+      words: loaded.words,
+      handed: async (refs, text) => {
+        const found = await this.#handed({ text, attach: refs, wait: false, wake: false, urgent: false }, agent, ctx, loaded);
+        attachments = found.attached.map(({ name, text }) => ({ name, digest: digest(text) }));
+        return found;
+      },
+      deliver: (tx, delivery) => speech.deliver(tx, actor, {
+        scope, agent, run, checkpoint, call: ctx.callId, task: api.taskId, conversation: api.conversationId,
+        target: "@player", attachments, input: digest(delivery.event),
+      }, delivery),
+      withdraw: async (task, cp) => { await speech.recover(task, cp, "withdrawn"); },
+      projected: async task => { await speech.project(actor, task); },
+      away: task => this.#parkAway(task, ctx, "say"),
+      back: task => this.#unparkAway(task),
+    };
+  }
+
   /**
    * `say` (release 1.2.2's design, section 6.2): words to a standing session (`@<key>`, or
    * `@<definition>:<words>` routed as `delegate`'s `plays` is), or into a shared window by its name,
@@ -4660,6 +4705,11 @@ export class Team implements TeamWork {
   async resumeParked(conversation: ConversationId): Promise<void> {
     const tasks = (await this.#d.loops.parkedTasks?.(conversation)) ?? [];
     for (const task of tasks) {
+      if (isPlayerCheckpoint(task.checkpoint)) {
+        const agent = await this.#d.speech?.recover(task.taskId, task.checkpoint);
+        if (agent) this.#parkAway(task.taskId, { agent, callId: task.callId, signal: new AbortController().signal }, "say");
+        continue;
+      }
       if (isParkedSayCheckpoint(task.checkpoint)) {
         const cp = task.checkpoint;
         this.#parkAway(task.taskId, { agent: cp.caller, callId: cp.callId, signal: new AbortController().signal }, cp.tool);
@@ -4705,6 +4755,10 @@ export class Team implements TeamWork {
   /** Called when a parked tool task is aborted while parked: releases caller away holds and aborts helper conversations not owned by the task. */
   async cancelParked(_callId: string, _tool: string, taskId: TaskId, checkpoint: JsonValue | undefined): Promise<void> {
     await this.#unparkAway(taskId, true);
+    if (isPlayerCheckpoint(checkpoint)) {
+      await this.#d.speech?.recover(taskId, checkpoint, "stopped");
+      return;
+    }
     if (!isParkedCheckpoint(checkpoint)) return;
     for (const h of checkpoint.helpers) {
       if (h.continued === true || h.kept) this.#d.loops.abort?.(h.conversation as ConversationId);

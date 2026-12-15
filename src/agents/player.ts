@@ -1,0 +1,225 @@
+// §5.1. Pi owns tool replay, sleep, timers and signals. The existing control
+// wait owns the question and its CAS. This document binds the exact producing
+// invocation to its trace receipt and the owner's committed answer.
+import type { ConversationId, TaskId, Tx } from "@earendil-works/pi-durable";
+import type { AgentRef, Receipt, RunView, TrustedRunScope, TrustedScope } from "../contract";
+import type { ControlEvent } from "../contract/trace";
+import { plainJson } from "../durable/said";
+import type { Seat } from "../durable/seat";
+import { digest, execution, family, named, validScope } from "../harness/controls/identity";
+import type { ControlHooks, ControlPorts } from "../harness/controls/ports";
+import { endedWait, openQuestion, putWait, readWait, type WaitState } from "../harness/controls/waits";
+import type { LoopToolCtx } from "../loop/types";
+import { isPlayerCheckpoint, PLAYER_SIGNAL, type PlayerCheckpoint, type PlayerDelivery, type PlayerResult } from "./say";
+
+const DELIVERY = family("rph.player-delivery");
+type End = "expired" | "stopped" | "withdrawn" | "ended";
+type PlayerEvent = PlayerDelivery["event"] | Extract<ControlEvent, { kind: "player_answered" }>;
+
+export interface SpeechActor {
+  seat: Seat;
+  scope: TrustedRunScope;
+  agent: AgentRef;
+  run: string;
+  what: RunView["what"];
+  checkpoint: string;
+  expires?: number;
+  current(): boolean;
+}
+
+export interface SpeechProof {
+  scope: TrustedRunScope;
+  agent: AgentRef;
+  run: string;
+  checkpoint: string;
+  call: string;
+  task: TaskId;
+  conversation: ConversationId;
+  target: string;
+  window?: string;
+  membershipRev?: string;
+  attachments: readonly { name: string; digest: string }[];
+  input: string;
+}
+
+export interface SpeechPorts {
+  /** Comparisons only. The host resolves the original seated actor independently. */
+  actor(ctx: LoopToolCtx): Promise<SpeechActor | undefined>;
+  recover(task: TaskId, checkpoint: PlayerCheckpoint): Promise<SpeechActor | undefined>;
+  /** Check the writer, caller, definition, role, membership and material revisions.
+   * The returned lease must remain current through publication. */
+  check(tx: Tx, proof: SpeechProof): Promise<(() => boolean) | undefined>;
+  record(tx: Tx, proof: SpeechProof, event: PlayerEvent, op: string): Promise<Receipt>;
+  projected: ControlHooks["projected"];
+  now(): number;
+}
+
+interface Delivery {
+  proof: SpeechProof;
+  receipt: Receipt;
+  rev: string;
+  wait: boolean;
+  expires?: number;
+  decision?: { text: string; receipt: Receipt };
+}
+
+function read(value: unknown): Delivery | undefined {
+  if (!value) return;
+  const saved = JSON.parse(JSON.stringify(value)) as Delivery;
+  // A chatless scope still carries an explicit chat when restored from JSON.
+  if (saved.proof.scope.chat === undefined) saved.proof.scope = { ...saved.proof.scope, chat: undefined };
+  return saved;
+}
+
+function valid(actor: SpeechActor) {
+  const { scope } = actor;
+  return validScope(scope) && scope.turn === scope.path.turn && [scope.session, actor.agent.id, actor.agent.definition,
+    actor.run, actor.checkpoint].every(named) && (actor.expires === undefined || Number.isFinite(actor.expires)) && actor.current();
+}
+
+function receiptOf(receipt: Receipt, op: string, scope: TrustedScope) {
+  if (receipt.state !== "committed" || receipt.op !== op || !named(receipt.attempt) ||
+      (scope.path.attempt && receipt.attempt !== scope.path.attempt)) throw new Error("player_receipt");
+  return receipt;
+}
+
+function key(scope: TrustedScope, task: TaskId) {
+  return digest([execution(scope), "player", task]);
+}
+
+async function live(tx: Tx, proof: SpeechProof, id: string, rev: string) {
+  const task = await tx.task(proof.task);
+  if (!task || task.kind !== "pi.tool" || task.conversationId !== proof.conversation || task.abortRequested ||
+      task.state.status === "terminal" || task.state.status === "completing") return false;
+  const input = task.input as { kind?: string; callId?: string; call?: { id: string } };
+  if ((input.kind === "nested" ? input.call?.id : input.callId) !== proof.call) return false;
+  const intent = task.state.checkpoint as { phase?: string; checkpoint?: unknown } | undefined;
+  if (!intent || (intent.phase !== "execute" && intent.phase !== "parked")) return false;
+  const cp = intent.checkpoint;
+  if (cp === undefined) return intent.phase === "execute";
+  return isPlayerCheckpoint(cp) && cp.id === id && cp.rev === rev && cp.call === proof.call &&
+    cp.agent === proof.agent.id && cp.generation === proof.scope.generation && cp.run === proof.run;
+}
+
+export function createSpeech(ports: SpeechPorts) {
+  async function actor(ctx: LoopToolCtx) {
+    if (!ctx.pi || ctx.signal.aborted || ctx.pi.api.callId !== ctx.callId) return;
+    const actor = await ports.actor(ctx);
+    if (!actor || actor.seat.current()?.api !== ctx.pi.api || !valid(actor) || actor.run !== ctx.run || digest(actor.agent) !== digest(ctx.agent)) return;
+    const scope = actor.scope;
+    if (scope.user !== ctx.scope.user || scope.chat !== ctx.scope.chat || scope.session !== ctx.scope.session ||
+        scope.turn !== ctx.scope.turn) return;
+    return actor;
+  }
+
+  async function end(tx: Tx, scope: TrustedScope, id: string, rev: string, outcome: End): Promise<WaitState | undefined> {
+    const open = await openQuestion(tx, scope, id);
+    if (!open || open.ask.rev !== rev) return;
+    const saved = read((await tx.doc(DELIVERY, id, null)).delivery);
+    if (!saved || saved.rev !== rev || saved.decision || id !== key(scope, saved.proof.task) ||
+        (outcome === "expired" && (saved.expires === undefined || ports.now() < saved.expires))) return;
+    const state = endedWait(open.record, outcome, ports.now());
+    if (!await putWait(tx, scope, state, rev)) return;
+    await tx.signal(saved.proof.task, PLAYER_SIGNAL, id, { id, rev });
+    return state;
+  }
+
+  const answer: NonNullable<ControlPorts["answer"]> = async ({ tx, candidate, current, command }, ask) => {
+    const refused = { state: "refused", reason: "stale" } as const;
+    const { scope, control } = candidate;
+    const doc = await tx.doc(DELIVERY, ask.id, null);
+    const saved = read(doc.delivery);
+    if (!saved?.wait || saved.decision || saved.rev !== ask.rev || control.expectedRev !== ask.rev ||
+        command.question !== ask.id || command.call !== ask.call || command.agent !== ask.agent.id || command.run !== ask.run) return refused;
+    const { proof } = saved;
+    if (ask.id !== key(scope, proof.task) || execution(scope) !== execution(proof.scope) ||
+        proof.call !== ask.call || proof.run !== ask.run || digest(proof.agent) !== digest(ask.agent) ||
+        !await live(tx, proof, ask.id, ask.rev)) return refused;
+    const granted = await ports.check(tx, proof);
+    const allowed = () => current() && granted?.() === true && (saved.expires === undefined || ports.now() < saved.expires);
+    if (!allowed()) return refused;
+    const signal = await tx.signal(proof.task, PLAYER_SIGNAL, ask.id, { id: ask.id, rev: ask.rev });
+    if (signal !== "delivered" && signal !== "duplicate") return refused;
+    const event = { kind: "player_answered" as const, call: ask.call, text: command.text };
+    const receipt = receiptOf(await ports.record(tx, proof, event, control.op), control.op, proof.scope);
+    if (!allowed()) throw new Error("player_revoked");
+    doc.delivery = plainJson({ ...saved, decision: { text: command.text, receipt } });
+    // ControlPorts closes the same wait and stores the exact operation in this Tx.
+    return { state: "effective", value: true, pin: allowed };
+  };
+
+  async function deliver(tx: Tx, actor: SpeechActor, proof: SpeechProof, delivery: PlayerDelivery): Promise<PlayerResult> {
+    const { scope, task, run, agent, call } = proof;
+    const id = key(scope, task);
+    const rev = digest([id, proof]);
+    const { event, op, question } = delivery;
+    const doc = await tx.doc(DELIVERY, id, null);
+    const saved = read(doc.delivery);
+    if ((question && (!saved || question.id !== id || question.rev !== rev)) ||
+        (saved && (saved.rev !== rev || saved.receipt.op !== op)) || !await live(tx, proof, id, rev)) return { state: "interrupted" };
+    const granted = await ports.check(tx, proof);
+    const allowed = () => valid(actor) && granted?.() === true;
+    if (!allowed()) {
+      if (saved?.wait && !saved.decision && valid(actor)) await end(tx, scope, id, rev, "withdrawn");
+      return { state: "revoked" };
+    }
+    if (saved) {
+      if (!saved.wait) return { state: "shown", receipt: saved.receipt };
+      if (saved.decision) return { state: "answered", receipt: saved.receipt, text: saved.decision.text, question: { id, rev } };
+      const open = await openQuestion(tx, scope, id);
+      if (!allowed()) return { state: "revoked" };
+      if (!open || open.ask.rev !== rev) return { state: "unanswered" };
+      if (saved.expires !== undefined && ports.now() >= saved.expires) {
+        await end(tx, scope, id, rev, "expired");
+        return { state: "unanswered" };
+      }
+      if (question) {
+        // An unbacked signal cannot produce an answer or another question.
+        await end(tx, scope, id, rev, "withdrawn");
+        return { state: "interrupted" };
+      }
+      return { state: "open", receipt: saved.receipt, question: { id, rev }, ...(saved.expires !== undefined ? { until: saved.expires } : {}) };
+    }
+    const at = ports.now();
+    const { expires, what } = actor;
+    if (expires !== undefined && expires <= at) return { state: "unanswered" };
+    const receipt = receiptOf(await ports.record(tx, proof, event, op), op, scope);
+    doc.delivery = plainJson({ proof, rev, receipt, wait: event.wait, expires });
+    if (event.wait) {
+      const runScope = scope.chat === undefined ? { user: scope.user, session: scope.session }
+        : { user: scope.user, chat: scope.chat, session: scope.session, ...(scope.turn ? { turn: scope.turn } : {}) };
+      const state: WaitState = {
+        record: { id, scope: runScope, run, what, agent, since: at, rev, reason: { on: "player", call, question: id } },
+        ask: { id, rev, state: "open", agent, run, call, at, text: event.text, ...(event.attach ? { attach: event.attach } : {}) },
+      };
+      if (!await putWait(tx, scope, state, null)) throw new Error("player_conflict");
+    }
+    if (!allowed()) throw new Error("player_revoked");
+    return event.wait ? { state: "open", receipt, question: { id, rev }, ...(expires !== undefined ? { until: expires } : {}) }
+      : { state: "shown", receipt };
+  }
+
+  async function project(actor: SpeechActor, task: TaskId) {
+    const state = await readWait(actor.seat, actor.scope, key(actor.scope, task));
+    if (state && actor.current()) await ports.projected(actor.scope, state);
+    return state;
+  }
+
+  async function recover(task: TaskId, cp: PlayerCheckpoint, outcome?: "stopped" | "withdrawn") {
+    const actor = await ports.recover(task, cp);
+    if (!actor || !valid(actor) || cp.id !== key(actor.scope, task) || cp.run !== actor.run ||
+        cp.agent !== actor.agent.id || cp.generation !== actor.scope.generation) return;
+    const { seat, scope } = actor;
+    const saved = read((await seat.harness.snapshot(DELIVERY, cp.id, seat.own))?.delivery);
+    if (!saved || saved.rev !== cp.rev || saved.receipt.op !== cp.op || saved.proof.call !== cp.call ||
+        saved.proof.checkpoint !== actor.checkpoint || digest(saved.proof.scope) !== digest(scope) ||
+        digest(saved.proof.agent) !== digest(actor.agent) || !actor.current()) return;
+    if (outcome) await seat.harness.commit(tx => end(tx, scope, cp.id, cp.rev, outcome), seat.own);
+    const state = await project(actor, task);
+    if (state?.ask && !outcome) return actor.agent;
+  }
+
+  return { actor, answer, end, check: ports.check.bind(ports), deliver, project, recover };
+}
+
+export type Speech = ReturnType<typeof createSpeech>;

@@ -54,7 +54,7 @@ export interface PlayerDelivery {
 export type PlayerResult =
   | { state: "anonymous" | "revoked" | "stopped" | "interrupted" | "unanswered" }
   | { state: "shown"; receipt: Receipt }
-  | { state: "open"; question: Question; receipt: Receipt }
+  | { state: "open"; question: Question; receipt: Receipt; until?: number }
   | { state: "answered"; question: Question; receipt: Receipt; text: string };
 
 /** Constructed privately by Team for one authenticated invocation. The service
@@ -67,8 +67,10 @@ export interface PlayerCaller {
   reserved: boolean;
   notices: Words;
   words: Words;
-  handed(refs: string[]): Promise<{ attached: { name: string }[]; reports: string[] }>;
+  handed(refs: string[], text: string): Promise<{ attached: { name: string }[]; reports: string[] }>;
   deliver(tx: Tx, delivery: PlayerDelivery): Promise<PlayerResult>;
+  withdraw?(task: TaskId, cp: PlayerCheckpoint): Promise<void>;
+  projected?(task: TaskId): Promise<void>;
   away(task: TaskId): void;
   back(task: TaskId): Promise<void>;
 }
@@ -80,11 +82,14 @@ async function toPlayer(work: Speech, call: SayCall, ctx: LoopToolCtx): Promise<
   const caller = await work.player?.(ctx);
   const extra = (state: string) => ({ details: { said: PLAYER, answer: state } });
   const failed = (state: string) => ({ ...answer(caller?.notices("player_unanswered"), true), ...extra(state) });
-  if (!caller) return failed("anonymous");
+  if (!caller) return failed(ctx.signal.aborted ? "stopped" : isPlayerCheckpoint(pi?.api.checkpoint) ? "revoked" : "anonymous");
   const { scope, speaker } = caller;
   if (!pi) return failed("interrupted");
   const { api, context } = pi;
   const saved = api.checkpoint;
+  const withdraw = async () => {
+    if (isPlayerCheckpoint(saved)) await caller.withdraw?.(api.taskId, saved);
+  };
   const { grant, path } = scope;
   // Compare the authenticated invocation again on wake. Neither a checkpoint nor a
   // signal grants access, and neither needs a copy of the caller's credentials.
@@ -99,10 +104,16 @@ async function toPlayer(work: Speech, call: SayCall, ctx: LoopToolCtx): Promise<
     await caller.back(api.taskId);
     if (!isPlayerCheckpoint(saved) || saved.run !== ctx.run || saved.agent !== ctx.agent.id ||
         saved.call !== ctx.callId || saved.generation !== scope.generation || saved.op !== caller.op) return failed("interrupted");
-    if (saved.binding !== binding) return failed("revoked");
+    if (saved.binding !== binding) {
+      await withdraw();
+      return failed("revoked");
+    }
     question = { id: saved.id, rev: saved.rev };
     const wake = await api.readSignal(PLAYER_SIGNAL, question.id, context);
-    if (wake?.kind !== "value" || wake.value.id !== question.id || wake.value.rev !== question.rev) return failed("interrupted");
+    if (wake?.kind === "value" && (wake.value.id !== question.id || wake.value.rev !== question.rev)) {
+      await withdraw();
+      return failed("interrupted");
+    }
   }
   if (ctx.signal.aborted) return failed("stopped");
   if (!scope.principal || !scope.user || !scope.host || !scope.generation || !grant.digest || !path.epoch || !caller.op || !ctx.agent.id || !ctx.callId || !ctx.run) return failed("anonymous");
@@ -111,19 +122,24 @@ async function toPlayer(work: Speech, call: SayCall, ctx: LoopToolCtx): Promise<
   const explicit = speaker?.form === "file" ? speaker.speaks?.includes(PLAYER)
     : speaker?.keys.entries("permissions", "speak").some((entry) => entry.name === PLAYER && entry.state === "yes");
   if (!caller.reserved || !speaker || speaker.name !== ctx.agent.definition || !permitted?.allowed || !explicit) {
+    await withdraw();
     const speaks = speaker ? permittedNames(speaker, "speak") : [];
     const closed = permitted && !permitted.allowed ? permitted.closed : undefined;
     const reason = closed ? { closed: true, file: closed.path, level: closed.level } : { speaks, ...(speaks.length ? { listed: true } : {}) };
     return { ...answer(caller.words("speaks", { to: PLAYER, ...reason }), true), ...extra("revoked") };
   }
-  const { attached, reports } = await caller.handed(call.attach);
+  const { attached, reports } = await caller.handed(call.attach, call.text);
   const attach = attached.map(({ name }) => name);
   const attachmentDigest = createHash("sha256").update(JSON.stringify(attach)).digest("hex");
-  if (isPlayerCheckpoint(saved) && saved.attached !== attachmentDigest) return failed("revoked");
+  if (isPlayerCheckpoint(saved) && saved.attached !== attachmentDigest) {
+    await withdraw();
+    return failed("revoked");
+  }
   const wait = call.wait === true;
   const event = { kind: "spoke" as const, to: PLAYER, callId: ctx.callId, text: call.text, ...(attach.length ? { attach } : {}), wait, wake: false, urgent: false };
   const result = await api.commit((tx) => ctx.signal.aborted ? { state: "stopped" as const }
     : caller.deliver(tx, { op: caller.op, task: api.taskId, run: ctx.run, agent: ctx.agent, event, ...(question ? { question } : {}) }), context);
+  if (wait) await caller.projected?.(api.taskId);
   if (!("receipt" in result)) return failed(result.state);
   const { receipt } = result;
   if (receipt.op !== caller.op || receipt.state !== "committed" || !receipt.attempt ||
@@ -136,12 +152,14 @@ async function toPlayer(work: Speech, call: SayCall, ctx: LoopToolCtx): Promise<
     const { text } = result;
     return { ...answer(caller.notices("player_answered", { text, ...(text.trim() === "" ? { go_on: true } : {}) }) ?? text), ...done };
   }
-  if (question || ctx.signal.aborted) return failed(ctx.signal.aborted ? "stopped" : "interrupted");
+  // An abort between publication and Pi's park needs the checkpoint too.
+  // Pi runs cancel on the refused park, while a session close keeps it replayable.
+  if (question) return failed("interrupted");
   const checkpoint: PlayerCheckpoint = {
     rphPlayer: 1, binding, attached: attachmentDigest, op: caller.op, generation: scope.generation, run: ctx.run, agent: ctx.agent.id, call: ctx.callId, id, rev,
   };
   caller.away(api.taskId);
-  return { content: [], park: { kind: "sleep", signals: [PLAYER_SIGNAL.key(id)], checkpoint } };
+  return { content: [], park: { kind: "sleep", signals: [PLAYER_SIGNAL.key(id)], ...(result.until !== undefined ? { until: result.until } : {}), checkpoint } };
 }
 
 export function sayTool(work: Speech, own: ToolText | undefined): OwnTool {

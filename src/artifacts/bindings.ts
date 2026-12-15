@@ -3,15 +3,17 @@
 import type { Binding, Check, Ref, Resolution, Selection, Use, WorkRef } from "../contract";
 import { effectiveWorkflow } from "../files/workflows";
 import { applies, definitionRef, hash, type Registry } from "./declarations";
+import { discloseAttestation, discloseBook, disclosed, discloseResolution } from "./disclosure";
 import { validateRevision } from "./content";
-import { artifactRef, bindings, type Book, type Context, current, heads, marks, membership, permitted, pins, Refusal,
-  requireThat, type Resolved, revisions, same, selected } from "./store";
+import { artifactRef, authorized, bindings, type Book, type Context, current, heads, marks, membership, permitted, pins, Refusal,
+  requireThat, type Resolved, same, selected, visible } from "./store";
 
 export function resolve(ctx: Context, registry: Registry, ref: Ref): Resolution {
-  if (ref.space !== ctx.s.path.space || !ctx.auth.visible(ref)) return { status: "forbidden" };
+  if (ref.space !== ctx.s.path.space || !visible(ctx, ref)) return { status: "forbidden" };
   const entry = ctx.auth.workflow(ref.id);
   if (!entry) return { status: "unresolved" };
   const r = effectiveWorkflow(ref.space, entry, registry, ctx.auth, ctx.limits).resolution;
+  if (!discloseResolution(ctx, r)) return { status: "forbidden" };
   return "source" in r && same(ref, r.source) ? r : { status: "unresolved" };
 }
 
@@ -23,11 +25,13 @@ function verified(ctx: Context, registry: Registry, workflow: Ref, digest: strin
 }
 
 export async function bookAt(ctx: Context, work: WorkRef, expected?: string | null) {
+  requireThat(authorized(ctx, work, "read"), "forbidden");
   const rev = await ctx.get(selected, work);
   if (expected !== undefined) requireThat((rev ?? null) === expected, "conflict", "bindingRev");
   if (!rev) return;
   const book = await ctx.get(bindings, work, rev);
   requireThat(book && book.rows.length && book.rev === rev, "unresolved");
+  await discloseBook(ctx, book, work);
   return book;
 }
 
@@ -36,6 +40,7 @@ function ids(rows: Binding[]) {
 }
 
 async function persist(ctx: Context, work: WorkRef, prior: Book | undefined, book: Book) {
+  await discloseBook(ctx, book, work);
   requireThat(!await ctx.get(pins, work), "conflict");
   const before = ids(prior?.rows ?? []);
   const after = ids(book.rows);
@@ -54,7 +59,7 @@ async function persist(ctx: Context, work: WorkRef, prior: Book | undefined, boo
 async function target(ctx: Context, r: Resolved, work: WorkRef, use: Use, ref: Ref, binding: boolean) {
   const h = await ctx.get(heads, ref.id);
   requireThat(h && permitted(ctx, h, ref.id, "read") && permitted(ctx, h, ref.id, binding ? "bind" : "interpret"), "forbidden");
-  const stored = await ctx.get(revisions, ref.id, ref.rev);
+  const stored = await disclosed(ctx, ref.id, ref.rev);
   requireThat(stored && same(artifactRef(stored.revision), ref), "stale");
   const name = use.definition.split("@")[0]!;
   requireThat(same(stored.revision.definition, definitionRef(r.origins[name]!, name, r.effective.definitions[name]!)) &&
@@ -67,17 +72,17 @@ async function target(ctx: Context, r: Resolved, work: WorkRef, use: Use, ref: R
 
 export async function replace(ctx: Context, registry: Registry, expected: string | null, input: Selection) {
   const { work, workflow, contractDigest, basis, comparison } = input;
-  requireThat(ctx.auth.work(work, "bind"), "forbidden");
+  requireThat(authorized(ctx, work, "bind"), "forbidden");
   current(ctx, basis);
   const prior = await bookAt(ctx, work, expected);
   requireThat(prior || ctx.auth.absent(work) === "verified", "unresolved");
   const r = verified(ctx, registry, workflow, contractDigest);
-  requireThat(ctx.auth.visible(comparison) && ctx.auth.review(prior?.rows ?? [], input), "stale", "comparison");
+  requireThat(visible(ctx, comparison) && ctx.auth.review(prior?.rows ?? [], input), "stale", "comparison");
   const rev = crypto.randomUUID();
   const base = { rev, work, workflow, contractDigest, scope: ctx.s.path, basis };
   const rows: Binding[] = [];
   if (input.state === "empty") {
-    requireThat(!r.effective.uses.length && !input.requirements && input.proof && ctx.auth.visible(input.proof));
+    requireThat(!r.effective.uses.length && !input.requirements && input.proof && visible(ctx, input.proof));
     rows.push({ ...base, state: "empty", proof: input.proof, id: hash([work, rev]) });
   } else {
     requireThat(input.state === "declared" && input.requirements?.length && input.requirements.length === r.effective.uses.length);
@@ -103,7 +108,7 @@ export async function replace(ctx: Context, registry: Registry, expected: string
 export async function bind(ctx: Context, registry: Registry, expected: string,
   input: Parameters<import("../contract").ArtifactsApi["bind"]>[1]["selection"]) {
   const { work, workflow, contractDigest, basis, artifact } = input;
-  requireThat(ctx.auth.work(work, "bind"), "forbidden");
+  requireThat(authorized(ctx, work, "bind"), "forbidden");
   current(ctx, basis);
   const prior = await bookAt(ctx, work, expected);
   const row = prior?.rows.find(b => b.use?.id === input.use);
@@ -124,7 +129,7 @@ export async function inspect(ctx: Context, registry: Registry, work: WorkRef, a
   const targets: Ref[] = [];
   const proof: Ref[] = [];
   try {
-    requireThat(ctx.auth.work(work, "check"), "forbidden");
+    requireThat(authorized(ctx, work, "check"), "forbidden");
     requireThat(registry.actions.includes(action), "invalid", "action");
     const book = await bookAt(ctx, work);
     requireThat(book, "unresolved", "selection");
@@ -136,7 +141,7 @@ export async function inspect(ctx: Context, registry: Registry, work: WorkRef, a
     current(ctx, first.basis);
     for (const row of book.rows) {
       if (row.state === "empty") {
-        requireThat(!r.effective.uses.length && ctx.auth.visible(row.proof), "unresolved");
+        requireThat(!r.effective.uses.length && visible(ctx, row.proof), "unresolved");
         proof.push(row.proof);
         continue;
       }
@@ -145,7 +150,7 @@ export async function inspect(ctx: Context, registry: Registry, work: WorkRef, a
       if (use.when) {
         const fact = ctx.auth.predicateValue(work, use.when.field);
         const appliesNow = applies(use.when, fact?.value);
-        requireThat(fact && ctx.auth.visible(fact.proof) && appliesNow !== undefined, "unresolved", use.when.field);
+        requireThat(fact && visible(ctx, fact.proof) && appliesNow !== undefined, "unresolved", use.when.field);
         proof.push(fact.proof);
         if (!appliesNow) continue;
       }
@@ -157,9 +162,10 @@ export async function inspect(ctx: Context, registry: Registry, work: WorkRef, a
         requireThat(writer && permitted(ctx, h, ref.id, "write", stored.revision.author), "forbidden", use.id);
         proof.push(writer);
       }
+      requireThat(ctx.auth.principal(h.owner), "forbidden");
       check.owner = h.owner;
       check.expected.push(ref);
-      const latest = h.rev === ref.rev ? stored : await ctx.get(revisions, ref.id, h.rev);
+      const latest = h.rev === ref.rev ? stored : await disclosed(ctx, ref.id, h.rev);
       requireThat(latest, "unresolved");
       check.actual!.push(artifactRef(latest.revision));
       targets.push(ref);
@@ -170,7 +176,7 @@ export async function inspect(ctx: Context, registry: Registry, work: WorkRef, a
       const role = signing ? use.signer! : use.role;
       const right = signing ? "sign" : use.require === "present" ? "write" : "lock";
       check.fixers = [h.owner, ...h.grants.map(g => g.recipient)].filter(who =>
-        permitted(ctx, h, ref.id, right, who) && ctx.auth.role(ref.id, who, role));
+        ctx.auth.principal(who) && permitted(ctx, h, ref.id, right, who) && ctx.auth.role(ref.id, who, role));
       if (use.require !== "present") {
         const witness = signing ? evidence?.signatures.find(a => a.proof.role === role) : evidence?.lock;
         const a = witness?.proof;
@@ -178,13 +184,14 @@ export async function inspect(ctx: Context, registry: Registry, work: WorkRef, a
         requireThat(a.role === role && same(a.artifact, ref) && same(a.definition, stored.revision.definition) &&
           check.fixers.includes(a.by) && witness && witness.membership === membership(h, a.by) &&
           same(witness.authority, ctx.auth.role(ref.id, a.by, role)), "forbidden", use.id);
+        discloseAttestation(ctx, a);
         proof.push(a.ref, witness.authority);
       }
     }
   } catch (error) {
     if (!(error instanceof Refusal)) throw error;
     check.status = error.status === "conflict" ? "stale" : error.status;
-    check.missing.push({ field: error.field, code: check.status, remedy: check.status });
+    check.missing.push({ field: check.status === "forbidden" ? "artifact" : error.field, code: check.status, remedy: check.status });
     if (check.status === "forbidden") Object.assign(check, { expected: [], actual: [], owner: null, fixers: [], source: null });
   }
   return { check, targets, proof };

@@ -1,10 +1,10 @@
 // §5.contracts. Pi documents keep immutable content once per digest. Window bodies
 // stay with the window writer. Part references and dependencies are product semantics.
 import type { ArtifactRevision, Definition, Field, JsonValue, PartChange, Ref } from "../contract";
-import { expand, fits, hash, matches } from "./declarations";
-import { bodies, type Context, type Part, partCount, partIndex, positions, requireThat, type Stored } from "./store";
+import { encode, expand, fits, hash, matches } from "./declarations";
+import { bodies, type Context, type Part, partCount, partIndex, positions, requireThat, type Stored, visible } from "./store";
 
-function checkField(ctx: Context, field: Field, value: JsonValue | undefined, edges: string[], path: string) {
+function checkField(ctx: Context, field: Field, value: JsonValue | undefined, edges: string[], path: string, nested: Ref[]) {
   const spec = expand(field);
   if (value === undefined && spec.required === false) return;
   requireThat(value !== undefined, "missing", path);
@@ -13,12 +13,12 @@ function checkField(ctx: Context, field: Field, value: JsonValue | undefined, ed
     case "record":
       requireThat(value && typeof value === "object" && !Array.isArray(value) &&
         Object.keys(value).every(k => Object.hasOwn(spec.fields, k)), "invalid", path);
-      for (const [k, f] of Object.entries(spec.fields)) checkField(ctx, f, value[k], edges, path + "." + k);
+      for (const [k, f] of Object.entries(spec.fields)) checkField(ctx, f, value[k], edges, path + "." + k, nested);
       break;
     case "list":
       requireThat(Array.isArray(value) && value.length >= (spec.min ?? (spec.required === false ? 0 : 1)) &&
         value.length <= (spec.max ?? Infinity), "invalid", path);
-      for (const item of value) checkField(ctx, spec.items, item, edges, path);
+      for (const item of value) checkField(ctx, spec.items, item, edges, path, nested);
       break;
     case "part":
       requireThat(typeof value === "string", "invalid", path);
@@ -27,7 +27,8 @@ function checkField(ctx: Context, field: Field, value: JsonValue | undefined, ed
     case "ref":
       requireThat(value && typeof value === "object" && !Array.isArray(value) &&
         ["id", "rev", "digest", "kind", "space"].every(k => typeof value[k] === "string" && !!value[k]) &&
-        ctx.auth.visible(value as unknown as Ref), "forbidden", path);
+        visible(ctx, value as unknown as Ref), "forbidden", path);
+      nested.push(value as unknown as Ref);
       break;
     case "time":
       requireThat(typeof value === "string" && /^(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/.test(value), "invalid", path);
@@ -54,13 +55,16 @@ function validate(ctx: Context, d: Definition, values: PartChange[], complete: b
       for (const v of matched) fields.set(v.key, p);
     }
   }
+  const nested = new Map<string, Ref[]>();
   const graph = new Map<string, string[]>();
   for (const { key, value, sources } of values) {
-    requireThat(Array.isArray(sources) && sources.every(ref => ctx.auth.visible(ref)), "forbidden");
+    requireThat(Array.isArray(sources) && sources.every(ref => visible(ctx, ref)), "forbidden");
     const field = fields.get(key);
     requireThat(field && !graph.has(key), "invalid", key);
     const edges: string[] = [];
-    checkField(ctx, field, value, edges, key);
+    const refs: Ref[] = [];
+    checkField(ctx, field, value, edges, key, refs);
+    nested.set(key, refs);
     graph.set(key, edges);
   }
   const visiting = new Set<string>();
@@ -75,6 +79,7 @@ function validate(ctx: Context, d: Definition, values: PartChange[], complete: b
     done.add(key);
   }
   for (const key of graph.keys()) walk(key);
+  return nested;
 }
 
 export function block(p: Part, from: number) {
@@ -141,7 +146,7 @@ export async function edit(ctx: Context, revision: ArtifactRevision, definition:
     values.set(item.key, item);
   }
   requireThat(!previous || changed);
-  validate(ctx, definition, [...values.values()], complete);
+  const nested = validate(ctx, definition, [...values.values()], complete);
   const window = definition.storage === "window"
     ? await ctx.auth.windows?.write(ctx.tx!, revision.artifact, previous?.window, changes, revision.reasonRef) : undefined;
   requireThat(definition.storage === "document" || (window && window.parts.length === values.size), "unresolved");
@@ -149,7 +154,7 @@ export async function edit(ctx: Context, revision: ArtifactRevision, definition:
   const chunk = ctx.limits.chunk;
   for (const { key, value, sources } of values.values()) {
     const text = typeof value === "string";
-    const raw = text ? value : JSON.stringify(value);
+    const raw = text ? value : encode(value);
     const breaks: number[] = [];
     for (let pos = 0; !window && pos < raw.length;) {
       pos = Math.min(pos + chunk, raw.length);
@@ -170,7 +175,7 @@ export async function edit(ctx: Context, revision: ArtifactRevision, definition:
           await ctx.put(bodies, raw.slice(breaks[i - 1] ?? 0, breaks[i]), digest, chunk, i);
       }
     }
-    const part = { ref, sources, length: raw.length, chunk, text, breaks };
+    const part = { ref, sources, nested: nested.get(key)!, length: raw.length, chunk, text, breaks };
     parts.push(part);
     await ctx.put(partIndex, { part, window: !!window }, revision.artifact, revision.rev, key);
     await ctx.put(positions, key, revision.artifact, revision.rev, parts.length);

@@ -2,9 +2,10 @@
 import type { ArtifactReply, ArtifactsApi, Attestation, ContractsApi, Definition, TrustedChatScope, TrustedScope, WorkRef } from "../contract";
 import { effectiveWorkflow, workflowRef } from "../files/workflows";
 import { bookAt, inspect, resolve } from "./bindings";
+import { definitionAt as schema, discloseResolution } from "./disclosure";
 import { participants } from "./fences";
 import { readers } from "./reads";
-import { access, type Existing, heads, type Options, permitted, requireThat, revisions } from "./store";
+import { access, authorized, type Existing, type Options, requireThat, visible } from "./store";
 import { mutate, rebind } from "./writes";
 
 export function createArtifactService(input: Options) {
@@ -32,7 +33,7 @@ export function createArtifactService(input: Options) {
     };
   }
   const { rebind: replace, ...actions } = writers();
-  const artifacts: ArtifactsApi = { ...reads, ...actions };
+  const artifacts: ArtifactsApi = { ...reads, ...actions, definitionAt };
   const contracts: ContractsApi = {
     bindings,
     resolve: (s, source) => access(options, s, "read", async ctx => resolve(ctx, await options.port.registry(s), source)),
@@ -43,29 +44,24 @@ export function createArtifactService(input: Options) {
   async function effectiveWorkflows(s: TrustedChatScope, work?: WorkRef) {
     return access(options, s, "read", async ctx => {
       const registry = await options.port.registry(s);
-      const book = work && ctx.auth.work(work, "read") ? await bookAt(ctx, work) : undefined;
+      const book = work && authorized(ctx, work, "read") ? await bookAt(ctx, work) : undefined;
       const views = [];
       for (const entry of ctx.auth.workflows()) {
         const ref = workflowRef(s.path.space, entry);
-        if (!ctx.auth.visible(ref)) continue;
+        if (!visible(ctx, ref)) continue;
         const checks = [];
         if (work && book && book.resolution.source.id === ref.id) {
           for (const action of new Set(book.rows.flatMap(row => row.use?.before ?? [])))
             checks.push((await inspect(ctx, registry, work, action, book.rev)).check);
         }
-        views.push(effectiveWorkflow(s.path.space, entry, registry, ctx.auth, ctx.limits, checks));
+        const view = effectiveWorkflow(s.path.space, entry, registry, ctx.auth, ctx.limits, checks);
+        if (discloseResolution(ctx, view.resolution)) views.push(view);
       }
       return views;
     });
   }
   async function definitionAt(s: TrustedScope, id: string, rev: string): Promise<Definition> {
-    return access(options, s, "read", async ctx => {
-      const h = await ctx.get(heads, id);
-      requireThat(h && permitted(ctx, h, id, "read") && permitted(ctx, h, id, "interpret"), "forbidden");
-      const stored = await ctx.get(revisions, id, rev);
-      requireThat(stored && (await ctx.get(heads, id))?.aclRev === h.aclRev, "unresolved");
-      return stored.definition;
-    });
+    return access(options, s, "read", ctx => schema(ctx, id, rev));
   }
   const inTransaction = (existing: Existing) => {
     admission();

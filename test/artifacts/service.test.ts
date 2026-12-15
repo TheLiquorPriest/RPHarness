@@ -59,6 +59,7 @@ async function fixture(disk: boolean, header: ContractHeader | undefined = data)
     definition: r => same(r, definition) ? schema : undefined,
     right: () => true, role: (_, who, role) => who === "writer" && state.role && ["maker", "judge"].includes(role) ? ref(role) : undefined,
     absent: () => "verified",
+    principal: () => true, workPath: () => s.path,
     visible: r => r.space === space, work: w => same(w, work),
     review: (rows, sel) => same(sel.comparison, ref(rows[0]?.rev ?? "none")) && (sel.state !== "empty" || same(sel.proof, ref("empty"))),
     appliesTo: () => true, basis: () => state.valid ? "current" : "stale",
@@ -371,7 +372,7 @@ test("an unproved legacy gap is unknown and an existing Pi writer rolls back the
   expect((await f.service.artifacts.list(s, {})).items).toEqual([]);
   const { revision } = ok(await f.service.artifacts.create(s, create));
   f.auth.definition = () => undefined;
-  expect(await f.service.definitionAt(s, create.artifact, revision.rev)).toEqual(schema);
+  expect(await f.service.artifacts.definitionAt(s, create.artifact, revision.rev)).toEqual(schema);
 });
 
 test("a standalone document needs no workflow, and pagination never changes the reader or crosses an ACL epoch", async () => {
@@ -381,9 +382,20 @@ test("a standalone document needs no workflow, and pagination never changes the 
   const revision = ok(await a.create(s, create)).revision;
   const shared = ok(await a.share(s, { ...create, expectedRev: revision.rev, op: "share", aclRev: revision.aclRev, recipient: "visitor", rights: ["read"] }));
   ok(await a.create(s, { ...create, artifact: "other", op: "second" }));
+  const only = await a.list(reader, { scan: 1 });
+  expect(only).toMatchObject({ more: false, high: null, oldest: null });
+  expect(only.through).not.toBe("1");
+  expect(only.asOf).not.toMatch(/^\d+$/);
+  const extra = ok(await a.create(s, { ...create, artifact: "extra", op: "extra" })).revision;
+  expect((await a.list(reader, {})).asOf).toBe(only.asOf);
+  ok(await a.share(s, { ...create, artifact: "extra", op: "extra-share", expectedRev: extra.rev,
+    aclRev: extra.aclRev, recipient: "visitor", rights: ["read"] }));
   const first = await a.list(reader, { scan: 1 });
-  expect(first).toMatchObject({ more: true, through: "1" });
-  expect((await a.list(reader, { scan: 1, cursor: first.next })).items).toHaveLength(0);
+  expect(first).toMatchObject({ more: true, high: null, oldest: null });
+  expect(first.next).not.toMatch(/^\d+\./);
+  expect((await a.list(reader, { scan: 1, cursor: first.next })).items[0]?.artifact).toBe("extra");
+  expect((await a.list(reader, { after: first.through! })).items[0]?.artifact).toBe("extra");
+  expect((await a.list(reader, { after: "1" })).unavailable).toBe("stale");
   expect((await a.list(reader, { scan: 1, cursor: first.next + "x" })).unavailable).toBe("stale");
   expect((await a.list(s, { scan: 1, cursor: first.next })).unavailable).toBe("stale");
   expect((await a.list(s, { bytes: 1 })).unavailable).toBe("overloaded");
@@ -486,4 +498,140 @@ test("a peer refusal is durable and cannot turn positive when the missing lock a
   f.state.recoveryOnly = false;
   await expect(f.internal.prepare(s, { ...deferred, kind: "other" }, "release")).rejects.toThrow();
   expect((await f.internal.prepare(s, { ...deferred, index: 4 }, "release")).prepared).toBe(true);
+});
+
+test("a hidden basis, source, principal or definition prevents reads, returned revisions and receipt replay", async () => {
+  const f = await fixture(false);
+  const { artifacts: a, contracts: c } = f.service;
+  const readBasis = { ...basis, sources: [ref("origin")], contracts: [ref("policy")],
+    reads: [{ scope: s.path, query: ref("query"), collection: ref("set"), visibility: ref("access") }] };
+  const input = { ...create, basis: readBasis, parts: [{ ...part("x"), sources: [ref("source")] }] };
+  const first = ok(await a.create(s, input)).revision;
+  const base = { ...create, expectedRev: first.rev };
+  const shared = ok(await a.share(s, { ...base, op: "share", aclRev: first.aclRev, recipient: "visitor", rights: ["read", "interpret"] }));
+  const next = ok(await a.revise(s, { ...base, op: "revise", parts: [part("two")] })).revision;
+  await f.choose("pick", artifactRef(next));
+  const lock = { ...create, op: "lock", expectedRev: next.rev, role: "maker", parts: next.parts };
+  ok(await a.lock(s, lock));
+  for (const id of ["origin", "policy", "query", "set", "access", "source", definition.id]) {
+    f.auth.visible = r => r.id !== id;
+    expect((await a.read(reader, first.artifact, first.rev, "shade", { from: 0, to: 1 })).unavailable).toBe("forbidden");
+    expect((await a.history(reader, first.artifact, {})).items).toEqual([]);
+    expect((await a.diff(reader, first.artifact, first.rev, next.rev, {})).unavailable).toBe("forbidden");
+    await expect(a.definitionAt(reader, first.artifact, first.rev)).rejects.toThrow();
+    expect(await a.create(s, input)).toMatchObject({ ok: false, status: "forbidden" });
+  }
+  f.auth.visible = () => true;
+  f.auth.principal = id => id !== reader.principal;
+  expect((await a.list(s, {})).items).toEqual([]);
+  expect((await a.attestations(s, artifactRef(next), {})).items).toEqual([]);
+  expect(await a.lock(s, lock)).toMatchObject({ ok: false, status: "forbidden" });
+  expect(await a.share(s, { ...base, op: "late", expectedRev: next.rev, aclRev: shared.revision.aclRev,
+    recipient: "another", rights: ["read"] })).toMatchObject({ ok: false, status: "forbidden" });
+  f.auth.principal = id => id !== s.principal;
+  expect((await c.bindings(reader, work, {})).items).toEqual([]);
+  f.auth.principal = () => true;
+  f.state.role = false;
+  expect(await a.lock(s, lock)).toMatchObject({ ok: false, status: "forbidden" });
+  f.auth.definition = () => ({ ...schema, version: 3 });
+  expect(await a.definitionAt(reader, first.artifact, first.rev)).toEqual(schema);
+  f.auth.right = (_, __, right) => right !== "interpret";
+  await expect(a.definitionAt(reader, first.artifact, first.rev)).rejects.toThrow();
+});
+
+test("binding history and replay require every selected reference and the original work path", async () => {
+  const f = await fixture(false);
+  const { artifacts: a, contracts: c } = f.service;
+  const r = ok(await a.create(s, create)).revision;
+  const selection = { ...f.declared(artifactRef(r)), basis: { ...basis, sources: [ref("selection")] } };
+  const rev = ok(await c.rebind(s, "select", null, selection)).bindingRev;
+  f.auth.visible = v => v.id !== definition.id;
+  expect(await c.resolve(s, f.selection.workflow)).toEqual({ status: "forbidden" });
+  f.state.bindingRev = rev;
+  for (const id of ["selection", "none", r.artifact, f.selection.workflow.id, reference.id]) {
+    f.auth.visible = v => v.id !== id;
+    expect(await c.bindings(s, work, { at: rev })).toMatchObject({ unavailable: "forbidden", items: [], asOf: "" });
+    expect(await c.rebind(s, "select", null, selection)).toMatchObject({ ok: false, status: "forbidden" });
+    expect(await c.rebind(s, "change", rev, f.declared(undefined, rev))).toMatchObject({ ok: false, status: "forbidden" });
+    expect((await c.check(s, work, "release", rev)).owner).toBeNull();
+  }
+  f.auth.visible = () => true;
+  for (const path of [{ ...s.path, epoch: "2" }, { ...s.path, reality: "elsewhere" }, { ...s.path, branch: "east" }]) {
+    f.auth.workPath = () => path;
+    expect((await c.bindings(s, work, {})).unavailable).toBe("forbidden");
+    expect(await f.check()).toBe("forbidden");
+    expect((await a.history({ ...s, path }, r.artifact, {})).items).toEqual([]);
+    await expect(a.definitionAt({ ...s, path }, r.artifact, r.rev)).rejects.toThrow();
+  }
+  f.auth.workPath = () => s.path;
+  for (const altered of [{ ...s, user: "other" }, { ...s, host: "different" }, { ...s, chat: "room" }]) {
+    expect((await a.list(altered, {})).items).toEqual([]);
+    expect((await a.read(altered, r.artifact, r.rev, "shade", { from: 0, to: 1 })).unavailable).toBe("forbidden");
+  }
+});
+
+test("equivalent structured fields have canonical Unicode chunks and retain nested reference authorization", async () => {
+  const f = await fixture(true);
+  const stored = { version: 1, storage: "document" as const, fields: {
+    shade: { type: "record" as const, fields: { z: "text" as const, a: "ref[]" as const } },
+  } };
+  const def = definitionRef(reference, "sample", stored);
+  f.auth.definition = r => same(r, def) ? stored : undefined;
+  const nested = ref("nested");
+  const reversed = { rev: nested.rev, kind: nested.kind, space, id: nested.id, digest: nested.digest };
+  const z = "a🌕z";
+  const inputs = [{ z, a: [nested] }, { a: [reversed], z }];
+  const results = [];
+  for (const [i, value] of inputs.entries()) {
+    const key = String(i);
+    results.push(ok(await f.service.artifacts.create(s, { ...create, op: key, artifact: key, definition: def,
+      parts: [{ key: "shade", value, sources: [] }] })).revision);
+  }
+  expect(results[0]!.parts[0]?.digest).toBe(results[1]!.parts[0]?.digest);
+  await f.reopen();
+  const a = f.service.artifacts;
+  const pages = [];
+  for (const r of results) {
+    const parts = [];
+    let from = 0;
+    let cursor: string | undefined;
+    do {
+      const p = await a.read(s, r.artifact, r.rev, "shade", { from, to: 1024, scan: 1, cursor });
+      expect(p.unavailable).toBeUndefined();
+      parts.push([p.from, p.to, p.total, p.text]);
+      from = p.to;
+      cursor = p.cursor;
+    } while (cursor);
+    expect(JSON.parse(parts.map(x => x[3]).join(""))).toEqual(inputs[0]);
+    pages.push(parts);
+  }
+  expect(pages[0]).toEqual(pages[1]);
+  f.auth.visible = r => r.id !== nested.id;
+  const r = results[0]!;
+  expect((await a.read(s, r.artifact, r.rev, "shade", { from: 0, to: 12 })).unavailable).toBe("forbidden");
+  expect((await a.list(s, {})).items).toEqual([]);
+  await expect(a.definitionAt(s, r.artifact, r.rev)).rejects.toThrow();
+});
+
+test("a revoked coauthor cannot recover a receipt or an old range even after a new grant", async () => {
+  const f = await fixture(false);
+  const a = f.service.artifacts;
+  const r = ok(await a.create(s, create)).revision;
+  const grant = ok(await a.share(s, { ...create, op: "grant", expectedRev: r.rev, aclRev: r.aclRev,
+    recipient: reader.principal, rights: ["read", "write", "interpret"] })).revision;
+  const update = { ...create, expectedRev: grant.rev, op: "update", parts: [part("0123456789")] };
+  const written = ok(await a.revise(reader, update)).revision;
+  const range = { from: 0, to: 10, scan: 1 };
+  const first = await a.read(reader, written.artifact, written.rev, "shade", range);
+  expect(first.next).toBe(4);
+  const revoke = ok(await a.share(s, { ...create, op: "revoke", expectedRev: written.rev, aclRev: grant.aclRev,
+    recipient: reader.principal, rights: [] })).revision;
+  expect(await a.revise(reader, update)).toMatchObject({ ok: false, status: "forbidden" });
+  await expect(a.definitionAt(reader, written.artifact, written.rev)).rejects.toThrow();
+  ok(await a.share(s, { ...create, op: "renew", expectedRev: written.rev, aclRev: revoke.aclRev,
+    recipient: reader.principal, rights: ["read", "write", "interpret"] }));
+  expect(await a.revise(reader, update)).toMatchObject({ ok: false, status: "forbidden" });
+  expect((await a.read(reader, written.artifact, written.rev, "shade",
+    { ...range, cursor: first.cursor, from: first.next! })).unavailable).toBe("stale");
+  expect(await a.definitionAt(reader, written.artifact, written.rev)).toEqual(schema);
 });

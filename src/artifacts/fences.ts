@@ -2,9 +2,10 @@
 // same session as their writers. Only the owning commit can decide an effect.
 import { createHash } from "node:crypto";
 import type { AcceptedPart, ContractFences, EffectIntent, Fence, FenceDecision, Ref, ReplySink, TrustedScope } from "../contract";
+import { discloseReceipt } from "./disclosure";
 import { inspect } from "./bindings";
 import { fits, hash } from "./declarations";
-import { access, type Context, current, type Existing, heads, type Options, negatives, pins, requireThat, type Reservation, reservations, revisions, same } from "./store";
+import { access, authorized, type Context, current, type Existing, heads, type Options, negatives, pins, requireThat, type Reservation, reservations, revisions, same } from "./store";
 
 type Prepared = Awaited<ReturnType<ContractFences["prepare"]>>;
 type Committed = Extract<FenceDecision, { state: "committed" }>;
@@ -264,7 +265,8 @@ export function participants(o: Options) {
     live();
     const r = await access(o, s, "read", async ctx => {
       const record = await find(ctx, op, index);
-      requireThat(record && ctx.auth.work(record.intent.origin, "check") && ctx.auth.visible(part), "forbidden");
+      requireThat(record && authorized(ctx, record.intent.origin, "check") && ctx.auth.visible(part), "forbidden");
+      discloseReceipt(ctx, decision.receipt);
       return record;
     });
     requireThat(r?.confirmed && r.local && r.intent.origin.run && same(r.release, { part, order }) && r.intent.argsDigest === hash([part, order]) &&

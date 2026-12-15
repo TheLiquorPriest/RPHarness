@@ -3,7 +3,7 @@
 import { copyJson } from "@earendil-works/chord/json";
 import { defineDocFamily, type SessionDocFamilyToken, type Tx } from "@earendil-works/pi-durable";
 import type { ArtifactRevision, ArtifactRight, Attestation, Basis, Binding, CheckStatus, ContractsPort, Definition,
-  EffectIntent, Fence, FenceDecision, JsonValue, PartChange, Receipt, Ref, Resolution, Selection, TrustedScope, WorkRef } from "../contract";
+  EffectIntent, Fence, FenceDecision, JsonValue, PartChange, Receipt, Ref, Resolution, ScopeRef, Selection, TrustedScope, WorkRef } from "../contract";
 import type { HeldSeat } from "../durable/seats";
 import type { WorkflowEntry } from "../files/api";
 import { hash, type Library, type Limits, type Scalar } from "./declarations";
@@ -15,7 +15,7 @@ export type Head = {
   grants: { recipient: string; rights: ArtifactRight[]; rev: string }[];
   linked: WorkRef[]; pin?: string;
 };
-export type Part = { ref: Ref; sources: Ref[]; length: number; chunk: number; text: boolean; breaks: number[] };
+export type Part = { ref: Ref; sources: Ref[]; nested: Ref[]; length: number; chunk: number; text: boolean; breaks: number[] };
 export type Stored = { revision: ArtifactRevision; definition: Definition; parts: Part[]; window?: Ref };
 export type Witness = { proof: Attestation; authority: Ref; membership: string };
 export type Marks = { count: number; lock?: Witness; signatures: Witness[] };
@@ -42,6 +42,8 @@ export interface Authority extends Library {
   right(id: string, who: string, right: ArtifactRight): boolean;
   role(id: string, who: string, role: string): Ref | undefined;
   visible(ref: Ref): boolean;
+  principal(id: string): boolean;
+  workPath(work: WorkRef): ScopeRef | undefined;
   basis(basis: Basis): "current" | "stale" | "forbidden" | "unresolved";
   work(work: WorkRef, operation: "read" | "bind" | "check"): boolean;
   // A missing local record does not prove there were no legacy obligations.
@@ -90,8 +92,26 @@ export function membership(head: Head, who: string) {
 }
 export function current(ctx: Context, basis: Basis) {
   requireThat(same(ctx.s.path, basis.scope), "stale");
+  requireThat(visibleBasis(ctx, basis), "forbidden");
   const state = ctx.auth.basis(basis);
   if (state !== "current") throw new Refusal(state);
+}
+
+export function visible(ctx: Context, ref: Ref): boolean {
+  return !!ref && ref.space === ctx.s.path.space && [ref.kind, ref.id, ref.rev, ref.digest].every(v => typeof v === "string" && !!v)
+    && (ref.part === undefined || typeof ref.part === "string")
+    && Object.keys(ref).every(k => ["space", "kind", "id", "rev", "digest", "part"].includes(k)) && ctx.auth.visible(ref);
+}
+
+export function visibleBasis(ctx: Context, basis: Basis): boolean {
+  return same(ctx.s.path, basis.scope) && Object.keys(basis).every(k => ["scope", "sources", "contracts", "reads"].includes(k))
+    && basis.sources.every(r => visible(ctx, r)) && basis.contracts.every(r => visible(ctx, r))
+    && basis.reads.every(p => same(ctx.s.path, p.scope) && Object.keys(p).every(k => ["scope", "query", "collection", "visibility"].includes(k))
+      && [p.query, p.collection, p.visibility].every(r => visible(ctx, r)));
+}
+
+export function authorized(ctx: Context, work: WorkRef, operation: "read" | "bind" | "check") {
+  return !!work.assignment && !!work.attempt && same(ctx.auth.workPath(work), ctx.s.path) && ctx.auth.work(work, operation);
 }
 
 type Family<T> = SessionDocFamilyToken<{ data: JsonValue }, null> & { readonly valueType?: T };
@@ -110,6 +130,8 @@ export const partCount = family<number>("cardinality");
 export const bodies = family<string>("body");
 export const history = family<string>("history");
 export const catalog = family<string>("catalog");
+export const listing = family<{ count: number; version: string }>("listing");
+export const ordinal = family<number>("ordinal");
 export const marks = family<Marks>("marks");
 export const attestations = family<Attestation>("attestation");
 export const bindings = family<Book>("bindings");
@@ -118,7 +140,7 @@ export const counters = family<number>("counter");
 export const pins = family<string | null>("pin");
 export const reservations = family<Reservation>("fence");
 export const negatives = family<string>("refusal");
-export const receipts = family<{ digest: string; reply: JsonValue }>("receipt");
+export const receipts = family<{ digest: string; stamp: string; reply: JsonValue }>("receipt");
 
 export class Context {
   readonly namespace: string;

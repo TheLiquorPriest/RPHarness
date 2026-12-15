@@ -3,10 +3,11 @@
 import type { ArtifactReply, ArtifactRevision, ArtifactRight, ArtifactsApi, Attestation, Binding, ContractWrite,
   JsonValue, Receipt, Ref, Selection, TrustedScope, WorkRef } from "../contract";
 import { bind, bookAt, replace } from "./bindings";
+import { discloseAttestation, discloseBindings, discloseBook, disclosed, discloseReceipt, discloseStored } from "./disclosure";
 import { edit, validateRevision } from "./content";
 import { definitionIssue, fits, hash, type Registry } from "./declarations";
-import { access, accessHistory, artifactRef, attestations, catalog, type Context, current, type Existing, type Head, heads, history, marks, type Options,
-  membership, permitted, receipts, Refusal, requireThat, revisions, same, type Stored } from "./store";
+import { access, accessHistory, artifactRef, attestations, authorized, bindings, catalog, type Context, current, type Existing, type Head, heads, history, listing, marks, ordinal, type Options,
+  membership, permitted, receipts, Refusal, requireThat, revisions, same, type Stored, visible } from "./store";
 
 type Operation = "create" | "revise" | "lock" | "amend" | "sign" | "share" | "bind";
 type Input<K extends Operation> = Parameters<ArtifactsApi[K]>[1];
@@ -18,27 +19,47 @@ function receipt(s: TrustedScope, op: string): Receipt {
 }
 
 async function write<T>(o: Options, s: TrustedScope, existing: Existing | undefined, op: string, request: unknown,
-  authorize: (ctx: Context) => Promise<void>, apply: (ctx: Context, registry: Registry, result: Receipt) => Promise<T>): Promise<ContractWrite<T>> {
+  authorize: (ctx: Context) => Promise<string>, apply: (ctx: Context, registry: Registry, result: Receipt) => Promise<T>,
+  selection?: Selection): Promise<ContractWrite<T>> {
   const result = receipt(s, op);
   try {
     return await access(o, s, "write", async ctx => {
       requireThat(typeof op === "string" && op.trim() && fits(request, ctx.limits));
-      await authorize(ctx);
+      const stamp = await authorize(ctx);
       const digest = hash([ctx.s, request]);
       const memo = await ctx.get(receipts, op);
       if (memo) {
         requireThat(digest === memo.digest, "conflict");
+        requireThat(memo.stamp === stamp, "forbidden");
         const replay = memo.reply as unknown as ContractWrite<T>;
-        if (replay.ok && "affected" in replay) {
-          const { affected } = replay as unknown as Extract<ArtifactReply, { ok: true }>;
-          requireThat(affected.every(r => ctx.auth.work(r.work, "read")), "forbidden");
+        requireThat(replay.ok, "unresolved");
+        discloseReceipt(ctx, replay.receipt);
+        if ("affected" in replay) {
+          const { revision, affected, attestation } = replay as unknown as Extract<ArtifactReply, { ok: true }>;
+          await disclosed(ctx, revision.artifact, revision.rev);
+          for (const ref of replay.receipt.prior) if (ref.kind === "artifact") await disclosed(ctx, ref.id, ref.rev);
+          await discloseBindings(ctx, affected);
+          if (attestation) discloseAttestation(ctx, attestation);
+        } else {
+          requireThat(selection, "unresolved");
+          for (const r of [...replay.receipt.prior, ...replay.receipt.changes]) {
+            const book = await ctx.get(bindings, selection.work, r.rev);
+            requireThat(book, "unresolved");
+            await discloseBook(ctx, book, selection.work);
+            for (const row of book.rows) {
+              if (!row.artifact) continue;
+              const h = await ctx.get(heads, row.artifact.id);
+              requireThat(h && permitted(ctx, h, row.artifact.id, "bind"), "forbidden");
+            }
+          }
         }
         return replay;
       }
       const value = await apply(ctx, await o.port.registry(ctx.s), result);
-      result.seq = String(await ctx.next("receipt")) as Receipt["seq"];
+      discloseReceipt(ctx, result);
+      result.seq = String(await ctx.next("receipt." + ctx.s.principal)) as Receipt["seq"];
       const reply = { ok: true as const, ...value, receipt: result };
-      await ctx.put(receipts, { digest, reply: reply as unknown as JsonValue }, op);
+      await ctx.put(receipts, { digest, stamp: await authorize(ctx), reply: reply as unknown as JsonValue }, op);
       return reply;
     }, existing);
   } catch (error) {
@@ -55,7 +76,8 @@ function bindingRef(ctx: Context, work: WorkRef, rev: string): Ref {
 export function rebind(o: Options, s: TrustedScope, op: string, expected: string | null, selection: Selection, existing?: Existing) {
   const input = structuredClone(selection);
   return write(o, s, existing, op, ["rebind", expected, input], async ctx => {
-    requireThat(ctx.auth.work(input.work, "bind") && ctx.auth.work(input.work, "read"), "forbidden");
+    requireThat(authorized(ctx, input.work, "bind") && authorized(ctx, input.work, "read"), "forbidden");
+    return hash([ctx.s.grant, input.work]);
   }, async (ctx, registry, result) => {
     requireThat(expected === null || !!expected);
     const book = await replace(ctx, registry, expected, input);
@@ -63,7 +85,7 @@ export function rebind(o: Options, s: TrustedScope, op: string, expected: string
     result.changes.push(bindingRef(ctx, input.work, book.rev));
     result.resultRefs = [...result.changes];
     return { bindingRev: book.rev };
-  });
+  }, input);
 }
 
 async function attest(ctx: Context, registry: Registry, h: Head, stored: Stored, role: string, kind: Attestation["kind"], receipt: Receipt) {
@@ -93,6 +115,30 @@ async function attest(ctx: Context, registry: Registry, h: Head, stored: Stored,
   return proof;
 }
 
+// Maintain a compact index for each reader. A grant change never leaves a
+// visible hole or exposes an unrelated reader's catalog version.
+async function index(ctx: Context, id: string, h: Head, recipient?: string) {
+  const readers = new Set([h.owner, ...h.grants.filter(g => g.rights.includes("read")).map(g => g.recipient)]);
+  for (const who of new Set([...readers, ...(recipient ? [recipient] : [])])) {
+    let count = (await ctx.get(listing, who))?.count ?? 0;
+    const pos = await ctx.get(ordinal, who, id);
+    if (!pos && readers.has(who)) {
+      await ctx.put(catalog, id, who, ++count);
+      await ctx.put(ordinal, count, who, id);
+    } else if (pos && !readers.has(who)) {
+      const last = await ctx.get(catalog, who, count);
+      requireThat(last && pos <= count, "unresolved");
+      if (pos !== count) {
+        await ctx.put(catalog, last, who, pos);
+        await ctx.put(ordinal, pos, who, last);
+      }
+      await ctx.put(ordinal, 0, who, id);
+      count--;
+    }
+    await ctx.put(listing, { count, version: crypto.randomUUID() }, who);
+  }
+}
+
 async function change(ctx: Context, registry: Registry, cmd: Command, result: Receipt) {
   const { artifact: id, expectedRev, definition, basis } = cmd.input;
   const { s } = ctx;
@@ -104,6 +150,7 @@ async function change(ctx: Context, registry: Registry, cmd: Command, result: Re
   requireThat(d && definition.space === s.path.space && fits(d, ctx.limits) && !definitionIssue(d), "changed_definition");
   let stored = previous ? await ctx.get(revisions, id, h.rev) : undefined;
   requireThat(!previous || (stored && same(stored.definition, d) && same(stored.revision.definition, definition)), "changed_definition");
+  if (stored) discloseStored(ctx, stored);
   const prior = previous ? await ctx.get(marks, id, h.rev) : undefined;
   if (stored) result.prior.push(artifactRef(stored.revision));
   let attestation: Attestation | undefined;
@@ -123,7 +170,6 @@ async function change(ctx: Context, registry: Registry, cmd: Command, result: Re
     h.rev = revision.rev;
     await ctx.put(revisions, stored, id, h.rev);
     await ctx.put(history, h.rev, id, ++h.count);
-    if (!previous) await ctx.put(catalog, id, await ctx.next("catalog"));
     result.changes.push(artifactRef(revision));
     if (cmd.kind === "amend" && cmd.input.relock) attestation = await attest(ctx, registry, h, stored, prior!.lock!.proof.role, "lock", result);
   }
@@ -153,7 +199,7 @@ async function change(ctx: Context, registry: Registry, cmd: Command, result: Re
   const affected: Binding[] = [];
   if (cmd.kind === "bind") {
     const { bindingRev, selection } = cmd.input;
-    requireThat(same(selection.artifact, ref) && bindingRev && ctx.auth.work(selection.work, "read"), "stale");
+    requireThat(same(selection.artifact, ref) && bindingRev && authorized(ctx, selection.work, "read"), "stale");
     const rows = await bind(ctx, registry, bindingRev, selection);
     affected.push(...rows.filter(row => row.use?.id === selection.use));
     result.changes.push(bindingRef(ctx, selection.work, rows[0]!.rev));
@@ -162,13 +208,15 @@ async function change(ctx: Context, registry: Registry, cmd: Command, result: Re
       await ctx.put(accessHistory, { owner: h.owner, grants: h.grants, aclRev: h.aclRev }, id, h.aclRev);
     }
     await ctx.put(heads, h, id);
-    await ctx.next("catalogVersion");
+    await index(ctx, id, h, cmd.kind === "share" ? cmd.input.recipient : undefined);
     for (const work of h.linked) {
-      if (!ctx.auth.work(work, "read")) continue;
+      if (!authorized(ctx, work, "read")) continue;
       const book = await bookAt(ctx, work);
       if (book) affected.push(...book.rows.filter(row => row.artifact?.id === id));
     }
   }
+  discloseStored(ctx, stored);
+  if (attestation) discloseAttestation(ctx, attestation);
   result.resultRefs = [ref, ...result.changes.filter(c => c.kind !== "artifact")];
   return { revision: { ...stored.revision, aclRev: h.aclRev }, affected, ...(attestation && { attestation }) };
 }
@@ -182,5 +230,18 @@ export function mutate<K extends Operation>(o: Options, s: TrustedScope, kind: K
     const right = cmd.kind === "lock" || cmd.kind === "sign" || cmd.kind === "bind" || cmd.kind === "share" ? cmd.kind : "write";
     requireThat(h ? permitted(ctx, h, id, right) && permitted(ctx, h, id, "read")
       : kind === "create" && ctx.auth.right(id, ctx.s.principal, "write") && ctx.auth.right(id, ctx.s.principal, "read"), "forbidden");
+    requireThat(visible(ctx, cmd.input.definition) && (cmd.kind !== "share" || ctx.auth.principal(cmd.input.recipient)), "forbidden");
+    if (cmd.kind === "bind") requireThat(authorized(ctx, cmd.input.selection.work, "bind") &&
+      authorized(ctx, cmd.input.selection.work, "read"), "forbidden");
+    let role: string | undefined;
+    if (cmd.kind === "lock" || cmd.kind === "sign") role = cmd.input.role;
+    if (cmd.kind === "amend") {
+      requireThat(h && permitted(ctx, h, id, "lock") && visible(ctx, cmd.input.reasonRef), "forbidden");
+      role = (await ctx.get(marks, id, cmd.input.expectedRev))?.lock?.proof.role;
+      requireThat(role, "stale");
+    }
+    const authority = role && ctx.auth.role(id, ctx.s.principal, role);
+    requireThat(!role || authority, "forbidden");
+    return hash([h && membership(h, ctx.s.principal), authority]);
   }, (ctx, registry, result) => change(ctx, registry, cmd, result));
 }

@@ -84,10 +84,19 @@ export async function speak(db: Store, cut: Cut, text: string, from: string, sou
   return id;
 }
 
-export async function replaceParts(db: Store, t: Target, cut: Cut, changes: PartChange[], reason?: Ref) {
+export async function replaceParts(db: Store, t: Target, cut: Cut, changes: PartChange[], reason?: Ref,
+  orderedKeys?: readonly string[]) {
   check(changes.length <= db.limits.nodes && new Set(changes.map(c => c.key)).size === changes.length);
   const prior = await db.all(cut, "parts");
   const parts = new Map(prior.map(p => [p.name, p]));
+  // Only part declarations supply an order. A field edit keeps the original
+  // insertion order, including the positions of the fields it replaces.
+  const merged = new Set(parts.keys());
+  for (const change of changes) merged.add(change.key);
+  check(orderedKeys === undefined || (Array.isArray(orderedKeys) && orderedKeys.length === merged.size));
+  const keys = Array.from(orderedKeys ?? merged);
+  for (const key of keys) check(merged.delete(key));
+  check(!merged.size);
   let changed = false;
   for (const { key, value, sources } of changes) {
     check(/^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/.test(key));
@@ -104,19 +113,23 @@ export async function replaceParts(db: Store, t: Target, cut: Cut, changes: Part
   check(!cut.previous || changed);
   cut.sections.parts = index();
   cut.content = cut.ref;
-  for (const p of parts.values()) {
+  const refs: Ref[] = [];
+  for (const [i, key] of keys.entries()) {
+    const p = { ...parts.get(key)!, order: i + 1 };
     db.require(t, "read", p);
     await db.body(t, p.detail);
     await append(db, cut, p);
+    refs.push(p.detail);
   }
-  return Array.from(parts.values(), p => p.detail);
+  return refs;
 }
 
 export function writable(h: Head | undefined, t: Target) {
   check(!h || (!h.pin && !h.retired && h.cut.membership === t.membership));
 }
 
-async function write(db: Store, id: string, previous: Ref | undefined, changes: PartChange[], reason?: Ref) {
+async function write(db: Store, id: string, previous: Ref | undefined, changes: PartChange[], reason?: Ref,
+  orderedKeys?: readonly string[]) {
   const t = db.target({ artifact: id });
   check(t.name !== REPLY && !t.name.startsWith(REPLY + "/"), "forbidden");
   const h = await db.head(t);
@@ -132,7 +145,7 @@ async function write(db: Store, id: string, previous: Ref | undefined, changes: 
   } else db.require(t, h ? "revise" : "create", previous);
   const cut = h ? nextCut(db, t, h.cut) : await start(db, t);
   cut.sections.locks = index();
-  const parts = await replaceParts(db, t, cut, changes, reason);
+  const parts = await replaceParts(db, t, cut, changes, reason, orderedKeys);
   await save(db, t, cut);
   return { window: cut.content, parts };
 }
@@ -146,7 +159,7 @@ async function validate(db: Store, window: Ref, parts: Ref[], lock?: Attestation
   check(same(c.content, window) && c.membership === t.membership && c.sections.parts.count === parts.length);
   for (const [i, part] of parts.entries()) {
     const row = await db.row(c, "parts", i + 1);
-    check(same(row.detail, part));
+    check(row.order === i + 1 && row.name === part.part && same(row.detail, part));
     db.require(t, "read", row);
     await db.value(await db.body(t, part));
   }
@@ -211,8 +224,8 @@ export function windowBridge(o: WindowOptions, scope: TrustedScope, auth: Window
     return true;
   }
   return {
-    write: (tx: Tx, id: string, previous: Ref | undefined, changes: PartChange[], reason?: Ref) =>
-      run(tx, db => write(db, id, previous, changes, reason)),
+    write: (tx: Tx, id: string, previous: Ref | undefined, changes: PartChange[], reason?: Ref,
+      orderedKeys?: readonly string[]) => run(tx, db => write(db, id, previous, changes, reason, orderedKeys)),
     lock: (tx: Tx, window: Ref, parts: Ref[], proof: Attestation) => verify(tx, db => lockContent(db, window, parts, proof)),
     valid: (window: Ref, parts: Ref[], lock: Attestation | undefined, tx?: Tx) =>
       run(tx, async db => {

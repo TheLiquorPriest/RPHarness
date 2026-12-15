@@ -18,7 +18,8 @@ import type { Tx } from "@earendil-works/pi-durable";
 import { Seats } from "../../src/durable/seats";
 import { DEFAULT_SETTINGS } from "../../src/harness/settings";
 import { bench, scope as base } from "../files/support";
-import { access, hash, type Target, type WindowAuthority, WindowError } from "../../src/windows/storage";
+import { access, bytes, hash, type Target, type WindowAuthority, WindowError } from "../../src/windows/storage";
+import { sharedWindows } from "../../src/windows/shared";
 import { windowBridge } from "../../src/windows/commit";
 import { commitWindow, type Command, type WindowWriter } from "../../src/windows/actions";
 import { windowPages } from "../../src/windows/pages";
@@ -513,6 +514,44 @@ async function stock(disk: boolean) {
   };
 }
 
+test("an ordered insert reindexes only parts and requires every unchanged key exactly once", async () => {
+  const f = await stock(true);
+  const { window, parts } = await f.make();
+  const item = { key: "first", value: "start", sources: [] };
+  const insert = (keys: readonly string[]) => f.write(tx => f.bridge.write(tx, "work", window, [item], undefined, keys));
+  const order = ["first", "title", "path"] as const;
+  for (const keys of [["first"], ["first", "path", "path"], ["title", "path", "extra"], [...order, "extra"]]) {
+    await expect(insert(keys)).rejects.toThrow();
+  }
+  await f.reopen();
+  expect(await f.head()).toBe(window.rev);
+  const firstPage = await f.pages.page(trusted, f.t.name, window.rev, "parts", { limit: 1 });
+  const next = await insert(order);
+  expect(next.parts.slice(1)).toEqual(parts);
+  expect(await f.bridge.valid(next.window, next.parts, undefined)).toBe(true);
+  expect(await f.bridge.valid(next.window, [...parts, next.parts[0]!], undefined)).toBe(false);
+  const part = (cursor?: string) => f.pages.page(trusted, f.t.name, next.window.rev, "parts", { limit: 1, cursor });
+  expect((await part(firstPage.next)).unavailable).toBe("stale");
+  const page = await part();
+  await f.reopen();
+  const old = await f.pages.page(trusted, f.t.name, window.rev, "parts", { limit: 1, cursor: firstPage.next });
+  expect(old.items).toMatchObject([{ name: "path", order: 2, detail: parts[1] }]);
+  const second = await part(page.next);
+  const last = await part(second.next);
+  expect([...page.items, ...second.items, ...last.items]).toEqual(order.map((name, i) =>
+    ({ section: "parts", name, order: i + 1, version: 1, detail: next.parts[i] })));
+  expect(last.more).toBe(false);
+  const history = await f.pages.page(trusted, f.t.name, next.window.rev, "history", {});
+  expect(history.items).toMatchObject([{ detail: parts[0] }, { detail: parts[1] }, { detail: next.parts[0] }]);
+  const fields = await f.write(tx => f.bridge.write(tx, "work", next.window,
+    [{ key: "aaa", value: "new", sources: [] }, { ...item, value: "edited" }]));
+  expect(fields.parts.map(p => p.part)).toEqual([...order, "aaa"]);
+  expect(fields.parts.slice(1, 3)).toEqual(parts);
+  f.state.visible = false;
+  await expect(f.bridge.value(fields.parts[1]!)).rejects.toThrow();
+  expect((await part(page.next)).items).toMatchObject([{ name: "path", order: 3 }]);
+});
+
 test("the real content, lock and pin join one Pi writer and survive SQLite reopen with exact history", async () => {
   const f = await stock(true);
   const { bridge, write, t, pages } = f;
@@ -671,9 +710,22 @@ test("a live window, aliases, nested calls and a bare edit all reach the same Pi
   expect((await writer.run(request, { ...ctx, admission: undefined })).error).toBe(true);
   expect((await writer.run(request, { ...ctx, admission: { ...admission, parent: "other" } })).error).toBe(true);
   expect(await f.head()).toBe(window.rev);
+  const limits = f.options.limits;
+  let limited = false;
+  f.options.limits = s => limited ? { ...limits(s), nodes: 1 } : limits(s);
+  f.options.withAuthority = async (_, mode, run) => {
+    limited = mode === "read";
+    return run(f.auth);
+  };
   const result = await writer.run(request, ctx);
   expect(result.error).not.toBe(true);
+  expect(result.content).toEqual([{ type: "text", text: "shared_committed_unavailable" }]);
   expect(result.receipts?.[0]).toMatchObject({ state: "committed", op: "set" });
+  limited = false;
+  f.options.withAuthority = (_, mode, run) => run(mode === "read" ? { ...f.auth, allows: (t, right, row) =>
+    !(row && "section" in row && row.section === "parts") && f.auth.allows(t, right, row) } : f.auth);
+  expect(await writer.run(request, ctx)).toEqual(result);
+  f.options.withAuthority = (_, __, run) => run(f.auth);
   expect((await writer.run(request, ctx)).receipts).toEqual(result.receipts);
   expect(f.state.settles).toBe(1);
   expect(await f.bridge.value(parts[0]!)).toBe("abc🌗xyz");
@@ -768,4 +820,86 @@ test("membership, move, reopening and retirement cannot pass an independent pin 
   const ended = await commitWindow(o, trusted, { ...retire, expected: moved.cut.ref.rev });
   await expect(commitWindow(o, trusted, { ...reopen, expected: ended.cut.ref.rev })).rejects.toThrow();
   expect(await f.pages.head(trusted, "former")).toMatchObject({ unavailable: "removed" });
+});
+
+test("a committed speech or lock keeps its private receipt when its view is unavailable", async () => {
+  const f = await stock(true);
+  const { options, t, state } = f;
+  delete t.artifact;
+  let expected: string | null = null;
+  let speech = "say";
+  const shared = sharedWindows({
+    writer: options, reader: () => trusted, role: () => "owner", writes: async () => [t.name],
+    legacy: async () => undefined, reply() { throw new Error("draft"); }, settled: async () => {},
+    ownsMember: async () => false,
+    checkpoint: async action => ({ scope: trusted,
+      command: { op: action.kind === "say" ? speech : action.kind, index: 0, expected, sources: [] } }),
+  });
+  ok(await shared.make(GM, t.name, { life: "turn", members: [{ who: "@guest", as: "reader" }] }));
+  expected = await f.head();
+  const say = () => shared.say({ owner: true }, "former", "hello");
+  state.admitted = false;
+  expect(await say()).toEqual({ refused: "not_member", window: "former" });
+  expect(await f.head()).toBe(expected);
+  state.admitted = true;
+  const active = options.withAuthority;
+  options.withAuthority = (_, mode, run) => run(mode === "read" ? { ...f.auth, current: () => false } : f.auth);
+  const withheld = await say();
+  expect(withheld.receipt).toMatchObject({ op: "say", state: "committed" });
+  expect(withheld).toEqual({ refused: "unavailable", window: "former", receipt: withheld.receipt, replay: false });
+  options.withAuthority = active;
+  await f.reopen();
+  expect(await say()).toEqual({ ...withheld, replay: true });
+  expected = await f.head();
+  expect((await f.pages.page(trusted, t.name, expected, "speech", {})).items).toHaveLength(1);
+  speech = "next";
+  const delivered = await say();
+  expect(delivered).toMatchObject({ line: "l2", replay: false, hear: ["gm"] });
+  expect(await say()).toEqual({ refused: "unavailable", window: "former", receipt: delivered.receipt, replay: true });
+  expected = await f.head();
+  const controls = windowTool({ shared, of: () => undefined, weights: () => ({ cached: 1, write: 1 }),
+    words: async () => key => key, text: undefined });
+  const ctx: ToolCtx = { scope: base, agent: GM, signal: new AbortController().signal, callId: "call", run: "run", onUpdate() {} };
+  options.withAuthority = async (_, mode, run) => {
+    if (mode === "read") throw new Error("closed");
+    return run(f.auth);
+  };
+  const result = await controls.run({ lock: { name: "former" } }, ctx);
+  expect(result.error).toBeUndefined();
+  expect(result.receipts?.[0]).toMatchObject({ state: "committed", op: "lock" });
+  expect(result.data).toEqual({ lines: [{ line: "shared_committed_unavailable", fields: { window: "former" } }] });
+  options.withAuthority = active;
+  expect(await shared.lock(GM, "former")).toMatchObject({ replay: true, receipt: result.receipts![0] });
+  expect(state.settles).toBe(4);
+});
+
+test("UTF-16 continuations fit a single pair and resume the immutable part across later boundaries", async () => {
+  const f = await stock(true);
+  const limits = f.options.limits;
+  f.options.limits = s => ({ ...limits(s), chunk: 3 });
+  const value = "🌗\nAB🌕CD🌘";
+  const saved = await f.write(tx => f.bridge.write(tx, "work", undefined, [{ key: "title", value, sources: [] }]));
+  const part = saved.parts[0]!;
+  const q = { to: value.length, scan: 1 };
+  const first = await f.pages.range(trusted, part, "text", { ...q, from: 0 });
+  expect(first).toMatchObject({ next: 3, text: "🌗\n" });
+  const budget = bytes({ ...first, next: 2, to: 2, text: "🌗" });
+  const small = await f.pages.range(trusted, part, "text", { ...q, from: 0, bytes: budget });
+  expect(small).toMatchObject({ next: 2, text: "🌗" });
+  expect(bytes(small)).toBe(budget);
+  expect((await f.pages.range(trusted, part, "text", { ...q, from: 2, bytes: budget, cursor: small.cursor })).text).toBe("\n");
+  expect((await f.pages.range(trusted, part, "text", { ...q, from: 0, bytes: budget - 1 })).unavailable).toBe("overloaded");
+  const later = await f.write(tx => f.bridge.write(tx, "work", saved.window, [{ key: "title", value: "new", sources: [] }]));
+  await f.reopen();
+  const resume = { ...q, from: first.next!, cursor: first.cursor };
+  expect((await f.pages.range(trusted, later.parts[0]!, "text", resume)).unavailable).toBe("stale");
+  const second = await f.pages.range(trusted, part, "text", resume);
+  expect(second).toMatchObject({ next: 7, text: "AB🌕" });
+  const third = await f.pages.range(trusted, part, "text", { ...q, from: second.next!, cursor: second.cursor });
+  expect(third).toMatchObject({ next: 9, text: "CD" });
+  const last = await f.pages.range(trusted, part, "text", { ...q, from: third.next!, cursor: third.cursor });
+  expect(last.next).toBeUndefined();
+  expect([first, second, third, last].map(p => p.text).join("")).toBe(value);
+  expect((await f.pages.range(trusted, part, "text", { from: 0, to: 1 })).unavailable).toBe("stale");
+  expect((await f.pages.range(trusted, part, "text", { from: 6, to: 9 })).unavailable).toBe("stale");
 });

@@ -29,7 +29,9 @@ export type SaidLine = SharedWindowView["conversation"][number];
 /** Why a window refused a change, with its data; the words are the guidance's. `no_member`: a member named by a name the host finds nobody for (`who`, with the nearest names it gives, `near`). `released`: a part of the window `reply` written or mended after the turn's reply went out, answered as `reply_edit` answers it. `part_out`: a part of `reply` already released via `reply_release` with `through`. */
 export type WindowRefusal = "no_window" | "exists" | "not_member" | "not_writer" | "not_owner" | "owner_stays" | "locked" | "no_part" | "unmatched" | "ambiguous" | "no_reason" | "no_member" | "released" | "part_out";
 
-export type WindowAnswer = { receipt?: Receipt } & ({ ok: SharedWindowView } |
+/** A committed receipt survives refusal of the subsequent view. Neither the
+ * receipt nor its replay flag is a member grant or a new delivery request. */
+export type WindowAnswer = { receipt?: Receipt; replay?: boolean } & ({ ok: SharedWindowView } |
   { refused: WindowRefusal | "stale" | "unavailable"; window: string; part?: string; owner?: string; times?: number; who?: string; near?: string[] });
 
 /** What changed in a window between two of its versions, as one who last looked at `from` is shown it. */
@@ -66,7 +68,8 @@ export interface SharedWindows {
    * sessions its words go to, its owner and its writers that are sessions, never a reader and never
    * the speaker; `members`: the window's members as they stood when the line landed; `weighty`: set
    * where the window was made weighty. The user's words (`{ owner: true }`, through `LiveApi.tell`)
-   * may be said into any window, member or not.
+   * may be said into any window, member or not. A stock replay returns its
+   * committed receipt with the delivery view unavailable, never fresh recipients.
    */
   say(by: AgentRef | { owner: true }, name: string, text: string): Promise<{ line: string; hear: SessionKey[]; members: SharedWindowView["members"]; weighty?: true; receipt?: Receipt; replay?: boolean } | WindowAnswer>;
   /** The owner of shared window `name` as it stands on the line, or undefined where there is no such window. */

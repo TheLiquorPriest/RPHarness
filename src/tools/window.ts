@@ -104,6 +104,7 @@ async function sharedAsked(given: Readonly<Record<string, JsonValue>>, agent: Ag
   const said = (got: WindowAnswer, done: string, fields: JsonObject): void => {
     if (got.receipt) receipts.push(got.receipt);
     if ("ok" in got) lines.push(words(done, fields));
+    else if (got.receipt?.state === "committed") lines.push(words("shared_committed_unavailable", { window: got.window }));
     else {
       refused = true;
       lines.push(refusedLine(got, words));
@@ -146,8 +147,15 @@ async function sharedAsked(given: Readonly<Record<string, JsonValue>>, agent: Ag
       break;
     }
     const admitted = await shared.reopen?.(agent, name);
-    if (admitted?.receipt && "ok" in admitted) receipts.push(admitted.receipt);
-    const got = admitted && "refused" in admitted ? admitted : await window.open(name);
+    let got: WindowAnswer;
+    if (admitted && "refused" in admitted) got = admitted;
+    else if (admitted?.receipt?.state === "committed") {
+      try {
+        got = { ...await window.open(name), receipt: admitted.receipt };
+      } catch {
+        got = { refused: "unavailable", window: name, receipt: admitted.receipt };
+      }
+    } else got = await window.open(name);
     const role = "ok" in got ? shared.role(agent, name) : undefined;
     said(got, "opened", "ok" in got ? { window: name, life: got.ok.life, [got.ok.life]: true, parts: got.ok.parts.length, said: got.ok.conversation.length, ...(role !== undefined ? { role, [role]: true } : {}) } : {});
   }

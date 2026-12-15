@@ -153,9 +153,20 @@ export function windowPages(o: WindowOptions): Required<Pick<WindowsApi, "head" 
             const result = { ...base, to: next, total: b.length, missing: [], text: raw.slice(0, n) };
             return next < end ? { ...result, next, cursor: token(next) } : result;
           };
+          // A complete last span omits the cursor. For shorter spans search
+          // only at scalar boundaries, counting the signed continuation too.
           let n = raw.length;
-          while (n && bytes(make(n)) > budget) n = Math.floor(n / 2);
           if (n && /[\uD800-\uDBFF]/.test(raw[n - 1]!)) n--;
+          if (bytes(make(n)) > budget) {
+            let high = n - 1;
+            n = 0;
+            while (n < high) {
+              let mid = Math.ceil((n + high) / 2);
+              if (/[\uD800-\uDBFF]/.test(raw[mid - 1]!)) mid++;
+              if (mid <= high && bytes(make(mid)) <= budget) n = mid;
+              else high = mid - 1 - Number(/[\uDC00-\uDFFF]/.test(raw[mid - 1]!));
+            }
+          }
           check((n || from === end) && bytes(make(n)) <= budget, "overloaded");
           check(await db.head(t), "stale");
           return make(n);

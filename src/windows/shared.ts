@@ -124,31 +124,51 @@ async function since(db: Store, name: string, seen: number) {
 }
 
 export function sharedWindows(run: WindowRun, layout?: () => Promise<KeptLayout | undefined>, admission?: ToolAdmission): SharedWindows {
-  const answer = async (s: TrustedScope, name: string, rev?: string): Promise<WindowAnswer> => {
+  const answer = async (s: TrustedScope, name: string): Promise<WindowAnswer> => {
     try {
-      const view = await readShared(run.writer, s, name, run.legacy, rev);
+      const view = await readShared(run.writer, s, name, run.legacy);
       return view ? { ok: view } : { refused: "no_window", window: name };
     } catch (e) {
       if (!(e instanceof WindowError)) throw e;
       return { refused: "not_member", window: name };
     }
   };
-  const change = async (action: Action) => {
-    const request = await run.checkpoint(action, admission);
-    check(request, "forbidden");
-    const { scope, command } = request;
-    const result = await commitWindow(run.writer, scope, { ...command, action, admission });
-    return { scope, ...result };
-  };
-  const apply = async (a: Action): Promise<WindowAnswer> => {
+  type Committed = Awaited<ReturnType<typeof commitWindow>>;
+  const change = async <T>(action: Action, disclose: (db: Store, t: Target, result: Committed) => Promise<T>) => {
+    let scope: TrustedScope;
+    let result: Committed;
     try {
-      const { scope, cut, receipt } = await change(a);
-      return { ...await answer(scope, cut.name, cut.ref.rev), receipt };
+      const request = await run.checkpoint(action, admission);
+      check(request, "forbidden");
+      scope = request.scope;
+      result = await commitWindow(run.writer, scope, { ...request.command, action, admission });
     } catch (e) {
       if (!(e instanceof WindowError)) throw e;
-      return { refused: e.code === "forbidden" ? "not_writer" : e.code === "stale" ? "stale" : "unavailable", window: a.name };
+      const denied = action.kind === "say" ? "not_member" : "not_writer";
+      return { refused: e.code === "forbidden" ? denied : e.code === "stale" ? "stale" : "unavailable",
+        window: action.name } as const;
+    }
+    // Pi has committed. A second grant, seat or budget failure can withhold the
+    // projection, but must never erase the receipt or authorize another effect.
+    const { cut, receipt, replay } = result;
+    const withheld = { refused: "unavailable", window: action.name, receipt, replay } as const;
+    // Speech recipients can be derived from members even with an empty hear
+    // list. Only the first delivery may receive either set of recipients.
+    if (replay && action.kind === "say") return withheld;
+    try {
+      const projection = await access(run.writer, scope, "read", async db => {
+        const t = db.target({ name: action.name });
+        check(t.id === cut.ref.id && await db.head(t));
+        db.require(t, "read", cut.ref);
+        return disclose(db, t, result);
+      });
+      return { ...projection, receipt, replay };
+    } catch {
+      return withheld;
     }
   };
+  const apply = (a: Action): Promise<WindowAnswer> => change(a, async (db, t, { cut }) =>
+    ({ ok: await whole(db, t, await db.cut(t, cut.ref.rev)) }));
   return {
     forCall: a => sharedWindows(run, layout, a),
     async reopen(by, name) {
@@ -170,21 +190,14 @@ export function sharedWindows(run: WindowRun, layout?: () => Promise<KeptLayout 
     write: (by, name, part, edit, reason) => apply({ kind: "write", by, name, part, change: edit, reason }),
     lock: (by, name, part) => apply({ kind: "lock", by, name, part }),
     members: (by, name, change) => apply({ kind: "members", by, name, change }),
-    async say(by, name, text) {
-      try {
-        const { scope, cut, line, replay, receipt } = await change({ kind: "say", by, name, text });
-        check(line);
-        const members = await access(run.writer, scope, "read", async db => {
-          const t = db.target({ name });
-          const h = await db.head(t);
-          check(h && h.cut.membership === cut.membership);
-          return membership(db, t, cut);
-        });
-        return { line, members, receipt, replay, hear: replay ? [] : hearers(members, "owner" in by ? undefined : by.key), weighty: cut.weighty };
-      } catch (e) {
-        if (!(e instanceof WindowError)) throw e;
-        return { refused: "not_member", window: name };
-      }
+    say(by, name, text) {
+      return change({ kind: "say", by, name, text }, async (db, t, { cut, line }) => {
+        check(line && t.membership === cut.membership);
+        const row = await db.row(cut, "speech", cut.sections.speech.count);
+        check(row.id === line && await visible(db, t, row), "forbidden");
+        const members = await membership(db, t, cut);
+        return { line, members, hear: hearers(members, "owner" in by ? undefined : by.key), weighty: cut.weighty };
+      });
     },
     read: (by, name) => answer(run.reader(by), name),
     async owner(name) {

@@ -1,28 +1,32 @@
 // §5.contracts, §5.recovery. The Pi participant pins the selected revisions in the
 // same session as their writers. Only the owning commit can decide an effect.
 import { createHash } from "node:crypto";
-import type { AcceptedPart, ContractFences, EffectIntent, Fence, FenceDecision, Ref, ReplySink, TrustedScope } from "../contract";
+import type { AcceptedPart, Check, ContractFences, EffectIntent, Fence, FenceDecision, Ref, ReplySink, TrustedScope } from "../contract";
 import { discloseReceipt } from "./disclosure";
 import { inspect } from "./bindings";
 import { fits, hash } from "./declarations";
 import { access, authorized, type Context, current, type Existing, heads, type Options, negatives, pins, Refusal, requireThat, type Reservation, reservations, revisions, same } from "./store";
 
-type Prepared = Awaited<ReturnType<ContractFences["prepare"]>>;
-type AbortProof = NonNullable<Parameters<ContractFences["prepare"]>[3]>;
+type Reply = Awaited<ReturnType<ContractFences["prepare"]>>;
+type Prepared = Extract<Reply, { prepared: true }> | { prepared: false; checks: Check[] };
+type Proof = Parameters<ContractFences["prepare"]>[3];
+type AbortProof = Required<Proof>;
 type Committed = Extract<FenceDecision, { state: "committed" }>;
 
 export function fenceId(s: TrustedScope, intent: EffectIntent, action: string, bindingRev: string) {
   return hash([s, intent, action, bindingRev]);
 }
 
-function checkAbort(ctx: Pick<Context, "s" | "limits">, intent: EffectIntent, action: string, proof: AbortProof) {
+const id = (v: unknown): v is string => typeof v === "string" && v.trim().length > 0;
+const reference = (v: Ref) => v && [v.space, v.kind, v.id, v.rev, v.digest].every(id) &&
+  (v.part === undefined || id(v.part)) && Object.keys(v).every(k => ["space", "kind", "id", "rev", "digest", "part"].includes(k));
+
+function checkProof(ctx: Pick<Context, "s" | "limits">, intent: EffectIntent, action: string, proof: Proof) {
   const { s } = ctx;
-  const id = (v: unknown) => typeof v === "string" && v.trim().length > 0;
-  const ref = (v: Ref) => v?.space === s.path.space && [v.kind, v.id, v.rev, v.digest].every(id) &&
-    (v.part === undefined || id(v.part));
-  requireThat(fits([s, intent, action, proof], ctx.limits) && proof?.decision?.state === "aborted" &&
+  const ref = (v: Ref) => reference(v) && v.space === s.path.space;
+  requireThat(fits([s, intent, action, proof], ctx.limits) && proof && intent &&
     [s.host, s.user, s.principal, s.generation, s.path.space, s.path.branch, s.path.epoch, action, intent.op, intent.kind,
-      intent.origin?.assignment, intent.origin?.attempt, intent.target, intent.argsDigest, proof.bindingRev, proof.decision.cause].every(id) &&
+      intent.origin?.assignment, intent.origin?.attempt, intent.target, intent.argsDigest, proof.bindingRev].every(id) &&
     (s.chat === undefined || id(s.chat)) && ref(s.grant) && intent.actor === s.principal &&
     Object.values(s.path).every(v => v === undefined || id(v)) && Object.values(intent.origin).every(v => v === undefined || id(v)) &&
     Number.isSafeInteger(intent.index) && intent.index >= 0 && same(intent.basis?.scope, s.path) &&
@@ -32,21 +36,25 @@ function checkAbort(ctx: Pick<Context, "s" | "limits">, intent: EffectIntent, ac
     Array.isArray(intent.basis.reads) && intent.basis.reads.every(p => same(p?.scope, s.path) &&
       [p.query, p.collection, p.visibility].every(ref)), "conflict");
   const fence = fenceId(s, intent, action, proof.bindingRev);
-  requireThat(same(proof, { bindingRev: proof.bindingRev, decision: { state: "aborted", fence, cause: proof.decision.cause } }), "conflict");
+  if (Object.hasOwn(proof, "decision")) {
+    const d = proof.decision;
+    requireThat(Object.keys(proof).length === 2 && d?.state === "aborted" && id(d.cause) &&
+      Object.keys(d).length === 3 && d.fence === fence, "conflict");
+  } else requireThat(Object.keys(proof).length === 1, "conflict");
   return hash([s, intent, action, false]);
 }
 
-async function verify(ctx: Context, intent: EffectIntent, action: string) {
+async function verify(ctx: Context, intent: EffectIntent, action: string, expected?: string) {
   requireThat(fits(intent, ctx.limits) && intent.actor === ctx.s.principal && intent.op && intent.target && intent.argsDigest &&
     intent.kind && intent.origin.attempt && intent.origin.assignment && action &&
     Number.isSafeInteger(intent.index) && intent.index >= 0, "forbidden");
   const checkpoint = ctx.auth.checkpoint(intent, action);
-  requireThat(checkpoint?.bindingRev, "unresolved");
+  requireThat(id(checkpoint?.bindingRev) && (expected === undefined || checkpoint.bindingRev === expected), "unresolved");
+  checkProof(ctx, intent, action, { bindingRev: checkpoint.bindingRev });
   current(ctx, intent.basis);
   const { check, proof, targets } = await inspect(ctx, await ctx.options.port.registry(ctx.s), intent.origin, action, checkpoint.bindingRev);
   const { op, index, basis } = intent;
-  const id = fenceId(ctx.s, intent, action, checkpoint.bindingRev);
-  const fence: Fence = { id, op, index, basis, action, scope: ctx.s.path, grant: ctx.s.grant,
+  const fence: Fence = { id: fenceId(ctx.s, intent, action, checkpoint.bindingRev), op, index, basis, action, scope: ctx.s.path, grant: ctx.s.grant,
     bindingRev: checkpoint.bindingRev, pinned: [...proof, ...basis.sources, ...basis.contracts] };
   return { check, fence, targets, local: checkpoint.local };
 }
@@ -80,6 +88,18 @@ async function find(ctx: Context, op: string, index: number) {
 
 function common({ pinned: _, ...fields }: Fence) { return fields; }
 
+function list<T>(items: T[], valid: (item: T) => boolean) {
+  return Array.isArray(items) && Object.keys(items).length === items.length && items.every(valid);
+}
+
+function validCheck(c: Check, fence: Fence, intent: EffectIntent) {
+  return c && c.action === fence.action && c.bindingRev === fence.bindingRev && same(c.work, intent.origin) &&
+    (!Object.hasOwn(c, "fence") || c.fence === fence.id) && Number.isFinite(c.checkedAt) &&
+    list(c.expected, reference) && (c.actual === undefined || list(c.actual, reference)) &&
+    (c.owner === null || id(c.owner)) && list(c.fixers, id) && (c.source === null || reference(c.source)) &&
+    list(c.missing, m => m && [m.field, m.code, m.remedy].every(id) && (m.ref === undefined || reference(m.ref)));
+}
+
 async function validateDecision(ctx: Context, r: Reservation, d: FenceDecision) {
   requireThat(fits(d, ctx.limits) && d.fence === r.fence.id, "conflict");
   if (d.state === "committed") {
@@ -96,49 +116,82 @@ async function validateDecision(ctx: Context, r: Reservation, d: FenceDecision) 
 
 export function participants(o: Options) {
   let closed = false;
-  const live = () => requireThat(!closed, "unresolved");
+  const port = o.port;
+  const live = () => requireThat(!closed && o.port === port, "unresolved");
+  async function peerDecision(s: TrustedScope, op: string, index: number, fence: string) {
+    live();
+    const peer = await port.decision(structuredClone(s), op, index);
+    live();
+    if (peer === undefined) return;
+    requireThat(peer && fits(peer, o.limits(s)) && peer.fence === fence &&
+      ((peer.state === "unresolved" && Object.keys(peer).length === 2) ||
+       (peer.state === "aborted" && Object.keys(peer).length === 3 && id(peer.cause)) ||
+       (peer.state === "committed" && Object.keys(peer).length === 3 && peer.receipt?.state === "committed")), "unresolved");
+    return structuredClone(peer);
+  }
   const lookup = (s: TrustedScope, op: string, index: number) => {
     live();
     return access(o, s, "lookup", ctx => find(ctx, op, index));
   };
 
+  // An old identity without the original fence is insufficient, even for
+  // recovery. Never infer the missing revision from current authority.
+  async function denial(ctx: Context, intent: EffectIntent, action: string, local: boolean, expected?: string) {
+    const { op, index } = intent;
+    const key = await ctx.get(negatives, op, index);
+    const fence = await ctx.get(negatives, op, index, "fence");
+    const abort = await ctx.get(negatives, op, index, "abort");
+    if (key === undefined && fence === undefined && abort === undefined) return;
+    requireThat(key === hash([ctx.s, intent, action, local]) && id(fence) &&
+      (abort === undefined || (!local && typeof abort === "string" && /^[a-f0-9]{64}$/.test(abort))), "conflict");
+    const checkpoint = local ? ctx.auth.checkpoint(intent, action) : undefined;
+    const bindingRev = local ? checkpoint?.bindingRev : expected;
+    requireThat((!local || checkpoint?.local === true) && id(bindingRev) &&
+      fence === fenceId(ctx.s, intent, action, bindingRev), "conflict");
+    return { fence, abort };
+  }
+
   // Serialize the negative with admission. A competing or delayed prepare cannot
   // acquire this key after its coordinator has already observed a refusal.
-  async function reserve(s: TrustedScope, input: EffectIntent, action: string, local: boolean): Promise<Prepared> {
+  async function reserve(s: TrustedScope, input: EffectIntent, action: string, local: boolean, expected?: string): Promise<Reply> {
     try {
-      return await admit(s, input, action, local);
+      return await admit(s, input, action, local, expected);
     } catch (error) {
       if (error instanceof Refusal && error.status !== "conflict") throw new Refusal("unresolved");
       throw error;
     }
   }
 
-  async function admit(s: TrustedScope, input: EffectIntent, action: string, local: boolean): Promise<Prepared> {
+  async function admit(s: TrustedScope, input: EffectIntent, action: string, local: boolean, expected?: string): Promise<Reply> {
     live();
+    requireThat(fits([s, input, action], o.limits(s)), "conflict");
     const intent = structuredClone(input);
     const { op, index } = intent;
-    const identity = await access(o, s, "lookup", async ctx => {
-      requireThat(fits(intent, ctx.limits) && op && Number.isSafeInteger(index) && index >= 0, "conflict");
-      const key = hash([ctx.s, intent, action, local]);
-      const negative = await ctx.get(negatives, op, index);
-      if (!negative) return key;
-      requireThat(negative === key, "conflict");
-    });
-    live();
-    if (!identity) return { prepared: false, checks: [] };
+    const identity = hash([s, intent, action, local]);
+    if (!local) {
+      const prior = await access(o, s, "lookup", async ctx => {
+        requireThat(expected && identity === checkProof(ctx, intent, action, { bindingRev: expected }), "conflict");
+        if (await ctx.get(negatives, op, index) === undefined) return;
+        requireThat(!await find(ctx, op, index), "conflict");
+        return denial(ctx, intent, action, false, expected);
+      });
+      live();
+      if (prior) return { prepared: false, denied: prior.fence, checks: [] };
+    }
     return access(o, s, "write", async ctx => {
       requireThat(hash([ctx.s, intent, action, local]) === identity, "conflict");
       live();
       const previous = await find(ctx, op, index);
       if (previous) requireThat(previous.local === local && same(previous.intent, intent) &&
-        previous.fence.action === action && previous.decision.state === "unresolved", "conflict");
-      const negative = await ctx.get(negatives, op, index);
+        previous.fence.action === action && previous.decision.state === "unresolved" &&
+        (expected === undefined || expected === previous.fence.bindingRev), "conflict");
+      const negative = await denial(ctx, intent, action, local, expected);
       live();
       if (negative) {
-        requireThat(!previous && negative === identity, "conflict");
-        return { prepared: false, checks: [] };
+        requireThat(!previous, "conflict");
+        return { prepared: false, denied: negative.fence, checks: [] };
       }
-      const v = await verify(ctx, intent, action);
+      const v = await verify(ctx, intent, action, expected);
       live();
       const { check, fence, targets } = v;
       requireThat(v.local === local, "conflict");
@@ -149,7 +202,7 @@ export function participants(o: Options) {
         await ctx.put(negatives, identity, op, index);
         await ctx.put(negatives, fence.id, op, index, "fence");
         live();
-        return { prepared: false, checks: [check] };
+        return { prepared: false, denied: fence.id, checks: [check] };
       } else {
         const r: Reservation = { fence, identity: hash(ctx.s), intent, local, confirmed: false, targets,
           decision: { state: "unresolved", fence: fence.id } };
@@ -157,7 +210,7 @@ export function participants(o: Options) {
         await ctx.put(reservations, r, op, index);
       }
       live();
-      return { prepared: true, fence, checks: [{ ...check, fence: fence.id }] };
+      return { prepared: true, fence: local ? fence : { ...fence, pinned: [] }, checks: [{ ...check, fence: fence.id }] };
     });
   }
 
@@ -183,26 +236,24 @@ export function participants(o: Options) {
 
   // An already aborted owner needs to exclude a delayed prepare. Asking for
   // ordinary admission here would wait on the other owner's first pin.
-  async function exclude(scope: TrustedScope, input: EffectIntent, action: string, claim: AbortProof): Promise<Prepared> {
+  async function exclude(scope: TrustedScope, input: EffectIntent, action: string, claim: AbortProof): Promise<Reply> {
     live();
     requireThat(fits([scope, input, action, claim], o.limits(scope)), "conflict");
     const { s, intent, proof } = structuredClone({ s: scope, intent: input, proof: claim });
     const { op, index } = intent;
-    const port = o.port;
-    const identity = await access(o, s, "lookup", async ctx => checkAbort(ctx, intent, action, proof));
+    const identity = await access(o, s, "lookup", async ctx => checkProof(ctx, intent, action, proof));
     live();
     // Query the coordinator between authority scopes, outside the Pi writer.
-    const owner = await port.decision(structuredClone(s), op, index);
-    live();
-    requireThat(owner?.state === "aborted" && fits(owner, o.limits(s)) && same(owner, proof.decision), "unresolved");
+    const owner = await peerDecision(s, op, index, proof.decision.fence);
+    requireThat(owner?.state === "aborted" && same(owner, proof.decision), "unresolved");
     const verified = hash(owner);
     return access(o, s, "recover", async ctx => {
       live();
-      requireThat(port === o.port && identity === checkAbort(ctx, intent, action, proof) &&
+      requireThat(port === o.port && identity === checkProof(ctx, intent, action, proof) &&
         verified === hash(proof.decision), "conflict");
       const r = await find(ctx, op, index);
-      const negative = await ctx.get(negatives, op, index);
       const { bindingRev, decision } = proof;
+      const negative = await denial(ctx, intent, action, false, bindingRev);
       if (r) {
         // Admission won the race. Return only the existing reservation so
         // the coordinator follows the same finish path as a received prepare.
@@ -212,28 +263,30 @@ export function participants(o: Options) {
         live();
         return { prepared: true, fence: { ...common(r.fence), pinned: [] }, checks: [] };
       }
-      // Keep the existing identity key for ordinary and delayed requests.
-      // Bind the refusal to the exact fence and immutable owner decision too.
-      const fence = await ctx.get(negatives, op, index, "fence");
-      const prior = await ctx.get(negatives, op, index, "abort");
-      requireThat((negative === undefined || negative === identity) && (fence === undefined || fence === decision.fence) &&
-        (prior === undefined || prior === hash(decision)), "conflict");
-      if (!negative) await ctx.put(negatives, identity, op, index);
-      if (!fence) await ctx.put(negatives, decision.fence, op, index, "fence");
-      if (!prior) await ctx.put(negatives, hash(decision), op, index, "abort");
+      if (negative === undefined) {
+        await ctx.put(negatives, identity, op, index);
+        await ctx.put(negatives, decision.fence, op, index, "fence");
+      }
+      if (negative?.abort === undefined) await ctx.put(negatives, verified, op, index, "abort");
+      else requireThat(negative.abort === verified, "conflict");
       live();
-      return { prepared: false, checks: [] };
+      return { prepared: false, denied: decision.fence, checks: [] };
     });
   }
 
   const privatePort: ContractFences = {
-    prepare: (s, input, action, abort) => abort === undefined ? reserve(s, input, action, false) : exclude(s, input, action, abort),
+    async prepare(scope, input, action, proof) {
+      live();
+      checkProof({ s: scope, limits: o.limits(scope) }, input, action, proof);
+      if (proof.decision) return exclude(scope, input, action, { bindingRev: proof.bindingRev, decision: proof.decision });
+      return reserve(structuredClone(scope), input, action, false, proof.bindingRev);
+    },
     async decision(s, op, index) { return (await lookup(s, op, index))?.decision; },
     async finish(s, op, index, decision) {
       const r = await lookup(s, op, index);
       requireThat(r && !r.local && r.fence.id === decision.fence, "conflict");
       if (decision.state === "unresolved") return r.decision;
-      const peer = await o.port.decision(s, op, index);
+      const peer = await peerDecision(s, op, index, r.fence.id);
       requireThat(peer && same(decision, peer), "unresolved");
       return confirm(s, op, index, peer);
     },
@@ -242,20 +295,21 @@ export function participants(o: Options) {
 
   async function acquire(s: TrustedScope, fence: Fence, intent: EffectIntent, abort?: AbortProof) {
     live();
-    const port = o.port;
     const { op, index } = intent;
-    const args = [structuredClone(s), structuredClone(intent), fence.action] as const;
-    const answer = abort ? await port.prepare(...args, structuredClone(abort)) : await port.prepare(...args);
+    const proof = abort ?? { bindingRev: fence.bindingRev };
+    checkProof({ s, limits: o.limits(s) }, intent, fence.action, proof);
+    requireThat(proof.bindingRev === fence.bindingRev && fence.id === fenceId(s, intent, fence.action, proof.bindingRev), "conflict");
+    const answer = await port.prepare(structuredClone(s), structuredClone(intent), fence.action, structuredClone(proof));
     live();
-    requireThat(fits(answer, o.limits(s)) && Array.isArray(answer?.checks), "unresolved");
+    requireThat(answer && fits(answer, o.limits(s)) && Object.keys(answer).length === 3 &&
+      (answer.prepared === true || answer.prepared === false), "unresolved");
     const peer = structuredClone(answer);
-    requireThat(peer.checks.every(c => c.action === fence.action && c.bindingRev === fence.bindingRev &&
-      same(c.work, intent.origin) && (c.fence === undefined || c.fence === fence.id)), "conflict");
+    requireThat(list(peer.checks, c => validCheck(c, fence, intent)), "conflict");
     if (peer.prepared === false) {
       const known = ["satisfied", "missing", "invalid", "forbidden", "unlocked", "approval_needed", "stale", "changed_definition"];
-      requireThat(!("fence" in peer) && (!peer.checks.length || (!abort &&
+      requireThat(id(peer.denied) && peer.denied === fence.id && (!peer.checks.length || (!abort &&
         peer.checks.every(c => known.includes(c.status)) && peer.checks.some(c => c.status !== "satisfied"))) &&
-        await port.decision(structuredClone(s), op, index) === undefined, "unresolved");
+        await peerDecision(s, op, index, fence.id) === undefined, "unresolved");
     }
     live();
     return access(o, s, "recover", async ctx => {
@@ -268,7 +322,7 @@ export function participants(o: Options) {
         if (!r.confirmed) await settle(ctx, r, r.decision.state === "aborted" ? r.decision :
           { state: "aborted", cause: "contract", fence: fence.id });
       } else {
-        requireThat(peer.prepared === true && !r.confirmed && Array.isArray(peer.fence.pinned) && same(common(peer.fence), common(fence)) &&
+        requireThat(!r.confirmed && Array.isArray(peer.fence?.pinned) && same(common(peer.fence), common(fence)) &&
           peer.checks.every(c => c.status === "satisfied"), "conflict");
         if (!r.paired) await ctx.put(reservations, { ...r, paired: true }, op, index);
       }
@@ -282,28 +336,27 @@ export function participants(o: Options) {
     const r = await lookup(s, op, index);
     if (!r || r.confirmed) return r?.decision;
     live();
-    let peer = await o.port.decision(structuredClone(s), op, index);
+    let peer = await peerDecision(s, op, index, r.fence.id);
     live();
     if (r.local && !r.paired && peer === undefined) {
       requireThat(r.decision.state !== "committed", "conflict");
       const proof = r.decision.state === "aborted" ? { bindingRev: r.fence.bindingRev, decision: r.decision } : undefined;
-      if (proof) checkAbort({ s, limits: o.limits(s) }, r.intent, r.fence.action, proof);
+      if (proof) checkProof({ s, limits: o.limits(s) }, r.intent, r.fence.action, proof);
       else {
         const local = await reserve(s, r.intent, r.fence.action, true);
         requireThat(local.prepared && same(local.fence, r.fence), "conflict");
       }
       if (!(await acquire(s, r.fence, r.intent, proof)).prepared) return (await lookup(s, op, index))?.decision;
-      peer = await o.port.decision(structuredClone(s), op, index);
+      peer = await peerDecision(s, op, index, r.fence.id);
       live();
     }
-    requireThat(!peer || peer.fence === r.fence.id, "conflict");
     if (r.local && r.decision.state !== "unresolved" && peer?.state === "unresolved") {
       const answer = await o.port.finish(structuredClone(s), op, index, structuredClone(r.decision));
       live();
       requireThat(same(answer, r.decision), "unresolved");
-      peer = await o.port.decision(s, op, index);
+      peer = await peerDecision(s, op, index, r.fence.id);
     }
-    if (!peer || peer.state === "unresolved") return { state: "unresolved", fence: r.fence.id };
+    if (peer === undefined || peer.state === "unresolved") return { state: "unresolved", fence: r.fence.id };
     return confirm(s, op, index, peer);
   }
 
@@ -311,7 +364,7 @@ export function participants(o: Options) {
     const s = structuredClone(scope);
     const intent = structuredClone(input);
     const local = await reserve(s, intent, action, true);
-    if (!local.prepared) return local;
+    if (!local.prepared) return { prepared: false, checks: local.checks };
     const peer = await acquire(s, local.fence, intent);
     if (!peer.prepared) return { prepared: false, checks: peer.checks };
     const r = await lookup(s, intent.op, intent.index);
@@ -333,7 +386,7 @@ export function participants(o: Options) {
         return;
       }
       const decision = { state: "aborted" as const, fence: r.fence.id, cause };
-      if (!r.paired) checkAbort(ctx, r.intent, r.fence.action, { bindingRev: r.fence.bindingRev, decision });
+      if (!r.paired) checkProof(ctx, r.intent, r.fence.action, { bindingRev: r.fence.bindingRev, decision });
       await ctx.put(reservations, { ...r, decision }, op, index);
       live();
     });

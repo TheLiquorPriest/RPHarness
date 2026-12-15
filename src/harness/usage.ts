@@ -319,6 +319,7 @@ function errorText(error: unknown): string {
 
 /** What the usage book reaches the world through. */
 export interface UsageDeps {
+  activity?: import("../durable/activity").Activity;
   store: StorePort;
   clock: Pick<Clock, "now">;
   log: Log;
@@ -460,7 +461,7 @@ export class UsageBook implements UsageApi {
       return;
     }
     // Asked for while it is being kept, it answers from memory.
-    this.#pend(this.#keepRun(user, book).finally(() => this.#runs.delete(run)), "A run's usage could not be kept.", { run });
+    this.#pend(user, () => this.#keepRun(user, book).finally(() => this.#runs.delete(run)), "A run's usage could not be kept.", { run });
   }
 
   /**
@@ -484,7 +485,7 @@ export class UsageBook implements UsageApi {
     const unbooked = calls.filter((call) => call.key.call > (book.through.get(call.key.agent) ?? 0));
     const undayed = past !== undefined ? calls.filter((call) => call.key.call > (past[call.key.agent] ?? 0)) : calls;
     for (const call of unbooked) countIn(book, call);
-    if (live === undefined && unbooked.length > 0) this.#pend(this.#keepRun(user, book), "A run's usage could not be kept.", { run });
+    if (live === undefined && unbooked.length > 0) this.#pend(user, () => this.#keepRun(user, book), "A run's usage could not be kept.", { run });
     if (undayed.length === 0) return [];
     const day = await this.#day(user);
     const since = this.#d.clock.now() - DAY_MS;
@@ -571,8 +572,9 @@ export class UsageBook implements UsageApi {
     const now = this.#d.clock.now();
     const started: Started = { at: now, all: 1, connections: Object.fromEntries(connections.map((key) => [key, 1])), ...(job !== undefined ? { job } : {}) };
     starts.push(started);
-    const kept = this.#keepIn(user, day, now, (doc) => ({ ...doc, starts: [...(Array.isArray(doc["starts"]) ? doc["starts"] : []), startedValue(started)] }));
-    this.#pend(kept, "A job's start could not be kept in the day's count of jobs.", { at: now });
+    const kept = this.#pend(user, () =>
+      this.#keepIn(user, day, now, (doc) => ({ ...doc, starts: [...(Array.isArray(doc["starts"]) ? doc["starts"] : []), startedValue(started)] })),
+      "A job's start could not be kept in the day's count of jobs.", { at: now });
     if (job !== undefined) {
       // Count it against concurrent starts immediately, but never let a replay take an
       // in-memory place for proof that the host committed it.
@@ -602,11 +604,10 @@ export class UsageBook implements UsageApi {
 
   /** Counts a spend in the user's day at once and keeps it in its hour's document. */
   #spend(user: string, spent: Spent, failed = "A call's usage could not be kept in the day's record."): void {
-    const kept = this.#day(user).then(async (day) => {
+    this.#pend(user, () => this.#day(user).then(async (day) => {
       day.spends.push(spent);
       await this.#keepIn(user, day, spent.at, (doc) => ({ ...doc, spends: [...hourSpends(doc).map(spentValue), spentValue(spent)] }));
-    });
-    this.#pend(kept, failed, { at: spent.at });
+    }), failed, { at: spent.at });
   }
 
   /** Changes the user's document of the hour `at` falls in, the rest of it kept; once an hour, lets go of the hours that hold nothing of the last 24. */
@@ -700,10 +701,21 @@ export class UsageBook implements UsageApi {
     await Promise.all(gone.map((run) => store.delete({ user }, runKey(run))));
   }
 
-  #pend(work: Promise<unknown>, message: string, fields: Record<string, JsonValue>): void {
-    const kept = work.catch((error: unknown) => this.#d.log.error(message, { ...fields, error: errorText(error) }));
+  #pend(user: string, start: () => Promise<void>, message: string, fields: Record<string, JsonValue>): Promise<void> {
+    const release = this.#d.activity?.begin(user, "pendingWrites");
+    let work;
+    try { work = start(); } catch (error) { work = Promise.reject(error); }
+    const kept = work.catch((error: unknown) => {
+      this.#d.activity?.uncertain(user);
+      this.#d.log.error(message, { ...fields, error: errorText(error) });
+    });
     this.#writing.add(kept);
-    void kept.finally(() => this.#writing.delete(kept));
+    const finished = () => {
+      this.#writing.delete(kept);
+      release?.();
+    };
+    void kept.then(finished, finished);
+    return work;
   }
 }
 

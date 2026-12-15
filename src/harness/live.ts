@@ -21,6 +21,7 @@ import { chatSegment, idOfSegment, keySegment } from "../keys";
 import { Holds, type Activation } from "../jobs/hold";
 import type { RunHold } from "../loop";
 import type { OwnerWords } from "../standing/api";
+import type { Activity } from "../durable/activity";
 import type { Standing } from "../standing/standing";
 import type { SharedWindows, WindowLife } from "../windows/api";
 import { TRACE } from "./settings/trace";
@@ -105,7 +106,8 @@ export class LiveHub implements LiveApi {
   readonly #waiting = new Map<string, RunWait>();
   /** RunView retains every agent seen. Only active members project a live pause. */
   readonly #changes = new Map<string, { signal: AbortSignal; waits: Map<string, number>; database: number; cause?: string }>();
-  readonly #inactive = new Map<string, Set<string>>();
+  readonly #lifetimes = new Map<string, { inactive: Set<string>; release?: () => void }>();
+  activity?: Activity;
   /** The owner's hand on each run going on (C-19). */
   readonly holds = new Holds();
   readonly #subscribers = new Set<Subscriber>();
@@ -127,11 +129,11 @@ export class LiveHub implements LiveApi {
       },
       ({ scope, trace, runner }) => {
         const { run } = trace;
-        const lifetime = this.#inactive.get(run);
+        const lifetime = this.#lifetimes.get(run);
         const generation = scope.generation;
         return () => {
           const view = this.#runs.get(run);
-          return !!lifetime && this.#inactive.get(run) === lifetime && !lifetime.has(runner.agent.id)
+          return !!lifetime && this.#lifetimes.get(run) === lifetime && !lifetime.inactive.has(runner.agent.id)
             && view?.generation === generation && view.scope.user === trace.scope.user
             && view.scope.chat === trace.scope.chat && view.scope.session === trace.scope.session;
         };
@@ -200,7 +202,7 @@ export class LiveHub implements LiveApi {
         port.event(record);
         if (durable) this.#record?.(record);
         if (record.event.kind === "agent_started" && record.agent !== undefined) this.#joined(record.run, record.agent);
-        if (record.event.kind === "agent_ended" && record.agent !== undefined) this.#inactive.get(record.run)?.add(record.agent.id);
+        if (record.event.kind === "agent_ended" && record.agent !== undefined) this.#lifetimes.get(record.run)?.inactive.add(record.agent.id);
         this.#send({ type: "event", record }, record.scope, record.run, backlog);
       },
       delta: (delta) => {
@@ -212,12 +214,17 @@ export class LiveHub implements LiveApi {
   }
 
   /** A run began. */
-  started(view: Omit<RunView, "held" | "sessions">): void {
+  started(view: Omit<RunView, "held" | "sessions">): () => void {
     const previous = this.#runs.get(view.run);
     if (previous && (view.generation !== previous.generation || view.scope.user !== previous.scope.user
       || view.scope.chat !== previous.scope.chat || view.scope.session !== previous.scope.session)) this.ended(view.run);
-    this.#runs.set(view.run, structuredClone(view));
-    if (!this.#inactive.has(view.run)) this.#inactive.set(view.run, new Set());
+    const saved = structuredClone(view);
+    this.#runs.set(saved.run, saved);
+    if (!this.#lifetimes.has(saved.run)) this.#lifetimes.set(saved.run, {
+      inactive: new Set(), release: this.activity?.begin(saved.scope.user, "uncheckpointed"),
+    });
+    // A late retirement cannot end a new registration under the same id.
+    return () => { if (this.#runs.get(saved.run) === saved) this.ended(saved.run); };
   }
 
   /** Pin the actual enrolled execution before accepting any control. */
@@ -268,10 +275,11 @@ export class LiveHub implements LiveApi {
   /** A run ended. */
   ended(run: string): void {
     this.#runs.delete(run);
-    this.#inactive.delete(run);
+    const lifetime = this.#lifetimes.get(run);
+    this.#lifetimes.delete(run);
     this.#changes.delete(run);
     this.#waiting.delete(run);
-    this.holds.close(run);
+    try { this.holds.close(run); } finally { lifetime?.release?.(); }
   }
 
   /** What the hub holds now: the runs going on, the listeners, and the items waiting in their queues. */
@@ -297,7 +305,7 @@ export class LiveHub implements LiveApi {
       const sessions = this.#live?.standing.atWork(view.run) ?? [];
       if (chat !== undefined) {
         for (const agent of view.agents) {
-          if (this.#inactive.get(view.run)?.has(agent.id)) continue;
+          if (this.#lifetimes.get(view.run)?.inactive.has(agent.id)) continue;
           if (agent.agentLane && this.holds.laneHeld(user, chat, agent.agentLane)) reasons.add("lane");
           if (agent.key && this.holds.sessionHeld(user, chat, agent.key)) reasons.add("session");
         }
@@ -522,7 +530,7 @@ export class LiveHub implements LiveApi {
 
   #joined(run: string, agent: AgentRef): void {
     this.holds.joined(run, agent);
-    this.#inactive.get(run)?.delete(agent.id);
+    this.#lifetimes.get(run)?.inactive.delete(agent.id);
     const view = this.#runs.get(run);
     if (view !== undefined && !view.agents.some((known) => known.id === agent.id)) view.agents.push(agent);
   }

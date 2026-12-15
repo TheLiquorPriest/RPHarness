@@ -2780,12 +2780,12 @@ export class AgentRunner {
       const line = this.#o.texts.pastAnswerCount?.({ tool: name, max: counted.past });
       return this.#blocked(stint, { agent: this.agent, callId: id, tool: name, args }, { content: line === undefined ? [] : [{ type: "text", text: line }] }, []);
     }
-    if (this.#carriers.has(name)) return undefined;
     // A script's call of a tool it may not call (one the model alone calls, or one its agent does not hold) is answered as a call of a tool nobody holds, and never runs.
     if (this.#scripts.has(id) && !this.#scriptMay(name)) {
       const line = this.#o.texts.notFound?.({ tool: name });
       return this.#blocked(stint, { agent: this.agent, callId: id, tool: name, args }, { content: line === undefined ? [] : [{ type: "text", text: line }] }, []);
     }
+    if (this.#carriers.has(name)) return undefined;
     const call: GateCall = { agent: this.agent, callId: id, tool: name, args, ...(pass !== undefined ? { pass } : {}) };
     const gate = this.#o.gate;
     if (gate === undefined) return undefined;
@@ -3316,6 +3316,11 @@ export class AgentRunner {
     const tool = own ? this.#own.get(name) : found.tool;
     // Only a call of the work in flight runs; the engine makes no other.
     if (stint === undefined || tool === undefined) return { content: [], error: true };
+    // A parked or replayed nested call can resume at execution without another beforeTool pass.
+    if (this.#scripts.has(callId) && !this.#scriptMay(name)) {
+      const line = this.#o.texts.notFound?.({ tool: name });
+      return { content: line === undefined ? [] : [{ type: "text", text: line }], error: true };
+    }
     let answered = false;
     const telemetry = this.#pi.callTelemetry?.();
     const pi = this.#pi.piCall?.();

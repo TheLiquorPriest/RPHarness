@@ -1,4 +1,4 @@
-// What this repository's patch gives Pi Durable 1.8.0's environment and tools (`patches/@earendil-works%2Fpi-durable@1.8.0.patch`,
+// What this repository's patch gives Pi Durable 1.10.0's environment and tools (`patches/@earendil-works%2Fpi-durable@1.10.0.patch`,
 // 4.103): `withFileMutationQueue` exported from `@earendil-works/pi-durable/tools`, so that a host's own writes of a file take
 // the same turns as Pi's `write` and `edit` do; a mode for a file `writeFile` makes and for each directory `createDir`
 // makes, so that a secret is never on the disk readable by others (a file or a directory that exists keeps its own mode,

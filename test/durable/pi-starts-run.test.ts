@@ -1,4 +1,4 @@
-// The input this repository's patch gives Pi Durable 1.8.0 (`patches/@earendil-works%2Fpi-durable@1.8.0.patch`) that
+// The input this repository's patch gives Pi Durable 1.10.0 (`patches/@earendil-works%2Fpi-durable@1.10.0.patch`) that
 // starts no run of its own (`startsRun: false`): queued idle or busy, placed only with an input that starts a run, or by
 // a continue. Tested as Pi tests its inbox (a faux provider, a Harness on memory storage, the inbox and the requests read
 // back), so that a move of the pin that loses a hunk of the patch fails here. Every text is invented.

@@ -9,7 +9,7 @@ import { afterEach, expect, test } from "bun:test";
 import { join } from "node:path";
 import type { Server } from "bun";
 import type { HostTool, JsonValue, SwitchesPort } from "../../src/contract";
-import { createMcpToolName } from "@earendil-works/pi-mcp";
+import { createMcpToolName, McpMessageTooLargeError, StdioTransport } from "@earendil-works/pi-mcp";
 import { McpServers, type McpTerms } from "../../src/external/mcp/servers";
 import type { Guidance, PromptPart } from "../../src/files/api";
 import { type McpServer, parseMcp } from "../../src/files/mcp";
@@ -206,14 +206,44 @@ function serveAt(answer: (method: string, params: Record<string, JsonValue>, hea
 
 const reached = (address: string): McpServer => ({ name: "beacon", runs: { address, headers: { "x-fixture-key": [{ secret: "beacon-key" }] } }, env: {}, path: ".tools/mcp.json", level: "global" });
 
+test("fragmented oversized stdio emits one typed error and recovers at the next line before self-exit", async () => {
+  const transport = new StdioTransport({
+    command: process.execPath,
+    args: ["-e", `for (let i = 0; i < 4; i++) await Bun.write(Bun.stdout, "x".repeat(65536));
+      await Bun.write(Bun.stdout, '\\n{"jsonrpc":"2.0","method":"ok"}\\n');`],
+    inheritEnv: false,
+    maxMessageBytes: 64,
+  });
+  const errors: Error[] = [];
+  const messages: unknown[] = [];
+  const closed = Promise.withResolvers<void>();
+  transport.onError((error) => errors.push(error));
+  transport.onMessage((message) => messages.push(message));
+  transport.onClose(() => closed.resolve());
+  try {
+    await transport.start();
+    await closed.promise;
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toBeInstanceOf(McpMessageTooLargeError);
+    expect(errors[0]).toMatchObject({ maxMessageBytes: 64 });
+    expect(messages).toEqual([{ jsonrpc: "2.0", method: "ok" }]);
+  } finally {
+    await transport.close();
+  }
+});
+
 test("a server reached at its address is sent its secret as its header, and the secret is taken out of the answer", async () => {
   const address = serveAt((method, params, headers) => {
     if (method === "initialize") return { protocolVersion: params["protocolVersion"] ?? "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "fixture-beacon", version: "1" } };
-    if (method === "tools/list") return { tools: [{ name: "light", inputSchema: { type: "object", properties: {} } }] };
+    if (method === "tools/list") return { tools: [
+      { name: "other", inputSchema: { type: "object", properties: { list: { type: "array", items: { type: "object", properties: { "bad key": { type: "string" } } } } } } },
+      { name: "light", inputSchema: { type: "object", properties: {} } },
+    ] };
     if (method === "tools/call") return { content: [{ type: "text", text: `key=${headers.get("x-fixture-key") ?? "none"}` }] };
     return undefined;
   });
   const tools = await keep(ON, (name) => (name === "beacon-key" ? SECRET : undefined)).tools(USER, [reached(address)], guidance, terms(), words);
+  expect(tools).toHaveLength(1);
   expect(textOf(await toolNamed(tools, "light").run({}, ctx()))).toBe("key=[secret]");
 });
 
@@ -308,9 +338,11 @@ test("a server's description of a tool and its schema reach the model with its s
   expect(echo.description).toBe("Fixture: echo, keyed by [secret].");
   expect(JSON.stringify(echo.parameters)).not.toContain(SECRET);
   expect((echo.parameters["properties"] as Record<string, { description: string }>)["key"]?.description).toBe("Give [secret] here.");
-  // A key of the schema, and a value of an `enum` at depth, too.
+  // A data key can be redacted. A redacted argument name would be invalid and would no longer call the original argument.
+  expect(echo.parameters["examples"]).toEqual([{ "[secret]": "plain" }]);
+  expect(tools.some((tool) => tool.name.endsWith("_keyed_arg"))).toBe(false);
   const properties = echo.parameters["properties"] as Record<string, JsonValue>;
-  expect(Object.keys(properties)).toEqual(["key", "depth", "[secret]"]);
+  expect(Object.keys(properties)).toEqual(["key", "depth"]);
   expect(properties["depth"]).toEqual({ type: "object", properties: { deeper: { type: "string", enum: ["plain", "[secret]"] } } });
   await pidsOf(tools);
 });

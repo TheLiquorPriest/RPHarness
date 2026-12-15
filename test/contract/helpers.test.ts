@@ -6,13 +6,13 @@
 //
 // One entry is no breach of that rule: `rp-harness/pi`, what of Pi a host takes through the harness,
 // so that it stands on the Pi the harness pins and never pins a second one. It holds Pi's own code
-// alone, re-exported unchanged (`pi-mcp`'s protocol layer, pi-durable's ranker), nothing of the
+// alone, re-exported unchanged (`pi-mcp`'s protocol layer, pi-codemode's ranker), nothing of the
 // harness's own; so every value it offers is checked here to be the very thing Pi's own package
 // exports under that name, and a helper of the harness's offered there fails.
 
 import { expect, test } from "bun:test";
 import * as piMcp from "@earendil-works/pi-mcp";
-import * as piSearch from "@earendil-works/pi-durable/search";
+import * as piSearch from "@earendil-works/pi-codemode/discovery";
 import * as root from "rp-harness";
 import * as contract from "rp-harness/contract";
 import * as helpers from "rp-harness/helpers";
@@ -40,6 +40,7 @@ test("a host finds RPH's helpers in rp-harness/helpers alone: the contract holds
 });
 
 test("rp-harness/pi offers Pi's own code alone: each of its values is the very one Pi's own package exports under that name", () => {
+  expect(pi.rankDocuments).toBe(piSearch.rankDocuments);
   const offered = Object.entries(pi);
   expect(offered.length).toBeGreaterThan(0);
   for (const [name, value] of offered) {

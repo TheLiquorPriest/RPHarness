@@ -1,5 +1,5 @@
-// What this repository's patch gives pi-ai 1.8.0's estimate and its fitting of a reply's room
-// (`patches/@earendil-works%2Fpi-ai@1.8.0.patch`, 4.86): the characters to a token and an image's characters, or its
+// What this repository's patch gives pi-ai 1.10.0's estimate and its fitting of a reply's room
+// (`patches/@earendil-works%2Fpi-ai@1.10.0.patch`, 4.86): the characters to a token and an image's characters, or its
 // tokens, as options, a model's own (`Model.estimate`), the characters a message is estimated from
 // (`estimateMessageChars`), the tokens of a number of characters (`estimateCharsTokens`), and the margins of a reply's
 // room and the tokens left for an answer beside its thinking as options of a request. With none given, every number is
@@ -142,6 +142,8 @@ describe("a reply's room", () => {
     const anthropic = await payloadOf(anthropicSimple as never, model("anthropic-messages", { maxTokens: 3000, contextWindow: 200_000 }), short, { reasoning: "high", minAnswerTokens: 100 });
     expect(anthropic["max_tokens"]).toBe(3000);
     expect(JSON.stringify(anthropic["thinking"])).toContain('"budget_tokens":2900');
+    const zero = await payloadOf(anthropicSimple as never, model("anthropic-messages"), short, { reasoning: "high", thinkingBudgets: { high: 0 } });
+    expect(zero["thinking"]).toMatchObject({ budget_tokens: 0 });
     const fitted = await payloadOf(anthropicSimple as never, model("anthropic-messages", { contextWindow: 40_000 }), context, { reasoning: "low", contextMargin: { tokens: 0, share: 0, leastReply: 0 } });
     expect(fitted["max_tokens"]).toBe(40_000 - 10_000);
 

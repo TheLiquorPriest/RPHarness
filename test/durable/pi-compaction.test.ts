@@ -1,4 +1,4 @@
-// What this repository's patch gives Pi Durable 1.8.0's compaction (`patches/@earendil-works%2Fpi-durable@1.8.0.patch`,
+// What this repository's patch gives Pi Durable 1.10.0's compaction (`patches/@earendil-works%2Fpi-durable@1.10.0.patch`,
 // 4.86): the hook for a failed attempt is asked before an overflow compacts, with whether a compaction would take it
 // (`compactable`), and may ask for a compaction itself (`compact`), after its delay, as many times as it asks, one it
 // asked for that places nothing letting the attempt go; a `beforeCompact` hook's summary may give the messages its entry

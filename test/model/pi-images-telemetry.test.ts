@@ -1,4 +1,4 @@
-// What this repository's patch gives pi-ai 1.8.0 (`patches/@earendil-works%2Fpi-ai@1.8.0.patch`): a picture call
+// What this repository's patch gives pi-ai 1.10.0 (`patches/@earendil-works%2Fpi-ai@1.10.0.patch`): a picture call
 // through `Models.generateImages` is observed as a request is, so the caller's telemetry holds a `pi.ai.request` span
 // of it with its stop, its usage and its cost, a failed one with its error; and its answer is the provider's, as
 // before. Tested as pi-ai tests its telemetry (a provider of the test's own, pi-telemetry's recorder in memory), so

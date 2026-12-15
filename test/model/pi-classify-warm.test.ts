@@ -1,5 +1,5 @@
-// What this repository's patch gives pi-ai 1.8.0 for keeping a cache warm and for a classifier's yes-or-no question
-// (`patches/@earendil-works%2Fpi-ai@1.8.0.patch`, 4.94): `evaluateCacheWarming` takes the least saving a refresh must
+// What this repository's patch gives pi-ai 1.10.0 for keeping a cache warm and for a classifier's yes-or-no question
+// (`patches/@earendil-works%2Fpi-ai@1.10.0.patch`, 4.94): `evaluateCacheWarming` takes the least saving a refresh must
 // be reckoned to bring and the chance of a real request while idle as options, each pi-ai's own number where absent; and
 // OpenAI's Decisions API is sent a bool question's meanings joined to its instructions as the caller gave them, with no
 // words of pi-ai's; and a classification through `Models.classify` is observed as a request is, as a picture call has

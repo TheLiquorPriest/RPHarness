@@ -21,7 +21,7 @@
 // server that waits, the words of every answer (pi-mcp's `toLlmContent`, `toMcpModelContent` and
 // `limitMcpContent` write words of their own and cut at a size of their own, so none is used).
 
-import { type CallToolResult, createMcpToolName, McpAuthRequiredError, McpClient, McpConnectionClosedError, McpMessageTooLargeError, McpTimeoutError, mcpNamespace, normalizeMcpInputSchema, STATELESS_PROTOCOL_VERSION, StdioTransport, StreamableHttpTransport, type Tool } from "@earendil-works/pi-mcp";
+import { type CallToolResult, createMcpToolName, McpAuthRequiredError, McpClient, McpConnectionClosedError, McpMessageTooLargeError, McpTimeoutError, isMcpInputSchemaDeclarable, mcpNamespace, normalizeMcpInputSchema, STATELESS_PROTOCOL_VERSION, StdioTransport, StreamableHttpTransport, type Tool } from "@earendil-works/pi-mcp";
 import { McpOAuthAuthorizationRequiredError } from "@earendil-works/pi-mcp/oauth";
 import type { HostTool, JsonObject, JsonValue, Log, SwitchesPort, ToolContent, ToolCtx, ToolResult } from "../../contract";
 import type { Guidance, PromptPart } from "../../files/api";
@@ -343,13 +343,16 @@ export class McpServers {
         continue;
       }
       if (!("running" in running)) continue;
-      const names = running.running.tools.map((tool) => {
-        const name = createMcpToolName(server.name, tool.name, isTaken);
-        named.add(name);
-        return name;
-      });
       // What the server says of its tools is cleaned of its secrets as all it says is.
       const clean = (text: string): string => redact(text, running.secrets, { ...terms.secrets, wordsMost: Number.MAX_SAFE_INTEGER });
+      // Reserve names before filtering so an undeclarable schema cannot redirect an existing name.
+      const namedTools = running.running.tools.flatMap((tool) => {
+        const name = createMcpToolName(server.name, tool.name, isTaken);
+        named.add(name);
+        if (!isMcpInputSchemaDeclarable(tool.inputSchema)) return [];
+        const parameters = cleanedJson(normalizeMcpInputSchema(tool.inputSchema), clean) as JsonObject;
+        return isMcpInputSchemaDeclarable(parameters) ? [{ name, tool, parameters }] : [];
+      });
       // Its guide under its name, else under the name it bore before, where no tool bears that name: a name that is a tool's own stands for that tool alone.
       const guide = async (names: readonly string[]): Promise<PromptPart | undefined> => {
         for (const one of names) {
@@ -360,8 +363,7 @@ export class McpServers {
       };
       out.push(
         ...(await Promise.all(
-          running.running.tools.map(async (tool, at): Promise<OwnerTool> => {
-            const name = names[at] ?? tool.name;
+          namedTools.map(async ({ name, tool, parameters }): Promise<OwnerTool> => {
             // Its name before Pi's naming, made from its own name as the server gives it: exactly, cut and all.
             const was = formerToolName(server.name, tool.name);
             const formerly = was === name ? [] : [was];
@@ -372,7 +374,7 @@ export class McpServers {
               family: server.name,
               tier: "external",
               description: text?.description ?? clean(tool.description ?? ""),
-              parameters: cleanedJson(normalizeMcpInputSchema(tool.inputSchema), clean) as JsonObject,
+              parameters,
               switchable: { kind: "mcp-server", name: server.name, target: McpServers.target(server) },
               // One its server marks as reading only is a reading tool (the harness gives it `whole` and `into`), and touches nothing another call changes: it may run beside them. Any other runs alone.
               ...(tool.annotations?.readOnlyHint === true ? { reading: true as const, parallel: true as const } : {}),

@@ -1,9 +1,6 @@
-// Pi's search text, as its own `tool_search` gives the ranker it, exported for a host that ranks its own
-// tool records with `rankDocuments`: the description, the arguments' names and descriptions, read
-// through a local `$ref`; the same text ranks the same tools alike. Every tool here is invented.
+// The public discovery API and the ranker exposed to hosts share Pi's ordering.
 import { expect, test } from "bun:test";
-import { rankDocuments } from "@earendil-works/pi-durable/search";
-import { searchText } from "@earendil-works/pi-durable/tool-search";
+import { rankDocuments, searchCatalog } from "@earendil-works/pi-codemode/discovery";
 
 const BELL = {
   description: "Tolls the drowned bell.",
@@ -11,14 +8,23 @@ const BELL = {
 };
 const LEDGER = { description: "Opens a ledger for a holder.", parameters: { type: "object", properties: { holder: { type: "string", description: "Who keeps it." } } } };
 
-test("a tool's search text is its description and its arguments' names and descriptions, read through a local $ref", () => {
-  expect(searchText(BELL)).toBe("Tolls the drowned bell. when The hour at which it tolls, by the harbor clock.");
+const harbor = { name: "harbor" };
+const tools = [
+  { name: "ledger_open", namespace: harbor.name, description: LEDGER.description, inputSchema: LEDGER.parameters },
+  { name: "bell_toll", namespace: harbor.name, description: BELL.description, inputSchema: BELL.parameters },
+];
+const catalog = { tools, namespaces: [harbor] };
+
+test("search indexes argument names and follows local references, omitting shared namespace words within a namespace", () => {
+  expect(searchCatalog(catalog, "when", 5).map((tool) => tool.name)).toEqual(["bell_toll"]);
+  expect(searchCatalog(catalog, "harbor", 5, [harbor]).map((tool) => tool.name)).toEqual(["bell_toll"]);
+  expect(searchCatalog(catalog, "harbor", 5)).toHaveLength(2);
 });
 
-test("a host's records ranked with that text are found by the words of an argument's description", () => {
-  const documents = [
-    { name: "ledger_open", text: searchText(LEDGER) },
-    { name: "bell_toll", text: searchText(BELL) },
-  ];
-  expect(rankDocuments("harbor clock", documents, 5)).toEqual(["bell_toll"]);
+test("discovery and the public ranker keep input order for Unicode ties", () => {
+  const tied = tools.map((tool) => ({ ...tool, description: "Écluse", inputSchema: {} }));
+  const documents = tied.map(({ name, description }) => ({ name, text: description }));
+  const found = searchCatalog({ ...catalog, tools: tied }, "écluse", 5).map((tool) => tool.name);
+  expect(found).toEqual(["ledger_open", "bell_toll"]);
+  expect(found).toEqual(rankDocuments("écluse", documents, 5));
 });

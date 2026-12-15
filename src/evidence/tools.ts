@@ -1,7 +1,7 @@
 // §5.recovery. Pi's tool task owns invocation identity, including nested and resumed
 // calls. Memoize the operation before reserving its units on the same Pi mutation line.
-import type { Basis, EffectIntent, Receipt, Ref, TrustedRunScope } from "../contract/evidence";
-import type { ContractFences, FenceDecision } from "../contract/contracts";
+import type { Basis, EffectIntent, Receipt, Ref, TrustedRunScope, TrustedScope } from "../contract/evidence";
+import type { ActionId, Check, Fence, FenceDecision } from "../contract/contracts";
 import type { JsonValue } from "../contract/json";
 import type { ToolAdmission } from "../contract/tools";
 import type { WorkRef } from "../contract/work";
@@ -30,7 +30,9 @@ export interface ToolEvidence {
   plan(call: ProtectedCall, op: string, identity: { invocation: string; parent?: string }): Promise<AdmissionPlan>;
   // Use the owning coordinator's paired prepare. On recovery it must establish
   // the original decision, including an exact negative for a lost prepare reply.
-  prepare?: ContractFences["prepare"];
+  prepare?(scope: TrustedScope, intent: EffectIntent, action: ActionId): Promise<
+    { prepared: true; fence: Fence; checks: Check[] } | { prepared: false; checks: Check[] }
+  >;
   reconcile?(scope: TrustedRunScope, intent: EffectIntent, action: string, fence: string,
     mode: "cancel" | "recover"): Promise<FenceDecision>;
   // Only the destination may attest an unpaired operation never committed.

@@ -80,9 +80,10 @@ async function fixture(disk: boolean, header: ContractHeader | undefined = data)
     port: {
       registry: async () => ({ rev: "1", actions: ["release"], roles: ["maker", "judge"], predicates: ["count"] }),
       connect(h) { internal = h; },
-      async prepare(scope, intent, action) {
+      async prepare(scope, intent, action, proof) {
         const { op, index, basis } = intent;
         const bindingRev = state.bindingRev;
+        if (proof.bindingRev !== bindingRev) throw new Error("conflict");
         const id = createHash("sha256").update(JSON.stringify([scope, intent, action, bindingRev], (_, v) =>
           v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v)
             .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) : v)).digest("hex");
@@ -90,7 +91,7 @@ async function fixture(disk: boolean, header: ContractHeader | undefined = data)
         if (old && (old.fence !== id || old.state !== "unresolved")) throw new Error("conflict");
         if (!old && (state.refuse || denied.has(id))) {
           denied.add(id);
-          return { prepared: false, checks: [] };
+          return { prepared: false, denied: id, checks: [] };
         }
         peer.set(op, { state: "unresolved", fence: id });
         if (state.lose) throw new Error("timeout");
@@ -344,7 +345,7 @@ test("a deferred host effect stays fenced through timeout until the peer records
   ok(await a.lock(s, { ...base, op: "lock", parts: revision.parts, role: "maker" }));
   f.state.local = false;
   const intent = { op: "later", index: 2, kind: "deferred", actor: s.principal, origin: work, basis, target: "note", argsDigest: "digest" };
-  const p = await f.internal.prepare(s, intent, "release");
+  const p = await f.internal.prepare(s, intent, "release", { bindingRev: f.state.bindingRev });
   if (!p.prepared) throw new Error(JSON.stringify(p));
   const abort = { state: "aborted" as const, cause: "cancelled", fence: p.fence.id };
   await expect(f.internal.finish(s, "later", 2, abort)).rejects.toThrow();
@@ -458,12 +459,12 @@ test("only the coordinator can abort after a lost prepare and a rolled back effe
 
 test("existing peer pins survive stale proof, mismatched requests and invalid receipts under the same key", async () => {
   const f = await paired(false);
-  const prepare = () => f.internal.prepare(s, deferred, "note");
+  const prepare = () => f.internal.prepare(s, deferred, "note", { bindingRev: f.state.bindingRev });
   const result = await prepare();
   if (!result.prepared) throw new Error("refused");
   expect(await prepare()).toEqual(result);
-  await expect(f.internal.prepare(s, { ...deferred, target: "other" }, "note")).rejects.toThrow();
-  await expect(f.internal.prepare({ ...s, generation: "other" }, deferred, "note")).rejects.toThrow();
+  await expect(f.internal.prepare(s, { ...deferred, target: "other" }, "note", { bindingRev: f.state.bindingRev })).rejects.toThrow();
+  await expect(f.internal.prepare({ ...s, generation: "other" }, deferred, "note", { bindingRev: f.state.bindingRev })).rejects.toThrow();
   f.state.valid = false;
   await expect(prepare()).rejects.toThrow("unresolved");
   await f.reopen();
@@ -489,15 +490,23 @@ test("a peer refusal is durable and cannot turn positive when the missing lock a
   const { revision } = ok(await f.service.artifacts.create(s, create));
   await f.choose("pick", artifactRef(revision));
   f.state.local = false;
-  const prepare = () => f.internal.prepare(s, deferred, "release");
+  const prepare = () => f.internal.prepare(s, deferred, "release", { bindingRev: f.state.bindingRev });
   expect((await prepare()).prepared).toBe(false);
   await f.reopen();
   ok(await f.service.artifacts.lock(s, { ...create, op: "lock", expectedRev: revision.rev, parts: revision.parts, role: "maker" }));
   f.state.recoveryOnly = true;
   expect((await prepare()).prepared).toBe(false);
+  const wrong = cancellation("other", deferred, "release");
+  f.peer.set(deferred.op, wrong.decision);
+  await expect(f.internal.prepare(s, deferred, "release", wrong)).rejects.toThrow("conflict");
+  const proof = cancellation(f.state.bindingRev, deferred, "release");
+  f.peer.set(deferred.op, proof.decision);
+  expect(await f.internal.prepare(s, deferred, "release", proof)).toEqual({ prepared: false, denied: proof.decision.fence, checks: [] });
+  await f.reopen();
+  expect(await f.internal.prepare(s, deferred, "release", proof)).toEqual({ prepared: false, denied: proof.decision.fence, checks: [] });
   f.state.recoveryOnly = false;
-  await expect(f.internal.prepare(s, { ...deferred, kind: "other" }, "release")).rejects.toThrow();
-  expect((await f.internal.prepare(s, { ...deferred, index: 4 }, "release")).prepared).toBe(true);
+  await expect(f.internal.prepare(s, { ...deferred, kind: "other" }, "release", { bindingRev: f.state.bindingRev })).rejects.toThrow();
+  expect((await f.internal.prepare(s, { ...deferred, index: 4 }, "release", { bindingRev: f.state.bindingRev })).prepared).toBe(true);
 });
 
 test("a hidden basis, source, principal or definition prevents reads, returned revisions and receipt replay", async () => {
@@ -664,4 +673,342 @@ test("a missing prepare acknowledgement never proves acceptance or refusal", asy
   f.options.port.prepare = prepare;
   f.state.refuse = true;
   expect(await f.service.commits.recover(s, deferred.op, 3)).toMatchObject({ state: "aborted", cause: "contract" });
+});
+
+function cancellation(bindingRev: string, intent = deferred, action = "note", scope = s) {
+  const fence = hash([scope, intent, action, bindingRev]);
+  return { bindingRev, decision: { state: "aborted" as const, fence, cause: "cancelled" } };
+}
+
+test("opposite owners abort after contention without acquiring one another's pins, even after restart", async () => {
+  const f = await fixture(true);
+  const rev = ok(await f.service.artifacts.create(s, create)).revision;
+  await f.choose("pick", artifactRef(rev));
+  const base = { ...create, expectedRev: rev.rev };
+  const locked = ok(await f.service.artifacts.lock(s, { ...base, op: "lock", role: "maker", parts: rev.parts }));
+  const amend = { ...base, op: "amend", lock: locked.attestation.ref, parts: [part("red")] as [ReturnType<typeof part>], reasonRef: ref("reason") };
+  const incoming = { ...deferred, op: "incoming", index: 1 };
+  const outgoing = { ...deferred, op: "outgoing", index: 2 };
+  f.auth.checkpoint = intent => ({ bindingRev: f.state.bindingRev, local: intent.op === outgoing.op });
+  const remote = cancellation(f.state.bindingRev, incoming, "release");
+  const local = cancellation(f.state.bindingRev, outgoing, "release");
+  let refused = false;
+  let loseAnswer = true;
+  f.peer.set(incoming.op, { state: "unresolved", fence: remote.decision.fence });
+  f.options.port.prepare = async (scope, intent, action, abort) => {
+    if (!abort.decision) throw new Error("contended");
+    expect([scope, intent, action, abort]).toEqual([s, outgoing, "release", local]);
+    expect(await f.internal.decision(scope, intent.op, intent.index)).toEqual(abort.decision);
+    refused = true;
+    if (loseAnswer) throw new Error("lost");
+    return { prepared: false, denied: local.decision.fence, checks: [] };
+  };
+  await expect(f.service.commits.prepare(s, outgoing, "release")).rejects.toThrow("contended");
+  await expect(f.internal.prepare(s, incoming, "release", { bindingRev: f.state.bindingRev })).rejects.toThrow("conflict");
+  await f.reopen();
+  await expect(f.service.commits.recover(s, outgoing.op, 2)).rejects.toThrow("contended");
+  expect(refused).toBe(false);
+  f.state.recoveryOnly = true;
+  await expect(f.service.commits.recover(s, outgoing.op, 2)).rejects.toThrow("revoked");
+  await expect(f.service.commits.abort(s, outgoing.op, 2, "cancelled")).rejects.toThrow("lost");
+  expect(refused).toBe(true);
+  f.peer.set(incoming.op, remote.decision);
+  const registry = f.options.port.registry;
+  f.options.port.registry = async () => { throw new Error("revoked"); };
+  const exclude = () => f.internal.prepare(s, incoming, "release", remote);
+  expect(await exclude()).toEqual({ prepared: false, denied: remote.decision.fence, checks: [] });
+  expect(await f.internal.decision(s, incoming.op, 1)).toBeUndefined();
+  await f.reopen();
+  expect(await exclude()).toEqual({ prepared: false, denied: remote.decision.fence, checks: [] });
+  f.state.recoveryOnly = false;
+  f.options.port.registry = registry;
+  expect(await f.service.artifacts.amend(s, amend)).toMatchObject({ status: "conflict" });
+  loseAnswer = false;
+  f.state.recoveryOnly = true;
+  expect(await f.service.commits.recover(s, outgoing.op, 2)).toEqual(local.decision);
+  await f.reopen();
+  f.state.recoveryOnly = false;
+  expect(await f.internal.prepare(s, incoming, "release", { bindingRev: f.state.bindingRev })).toEqual({ prepared: false, denied: remote.decision.fence, checks: [] });
+  expect(await f.service.commits.recover(s, outgoing.op, 2)).toEqual(local.decision);
+  ok(await f.service.artifacts.amend(s, amend));
+});
+
+test("only a matching bounded coordinator decision can exclude the original prepare", async () => {
+  const f = await paired(false);
+  const proof = cancellation(f.state.bindingRev);
+  const exclude = () => f.internal.prepare(s, deferred, "note", proof);
+  const original = f.options.port.decision;
+  f.state.recoveryOnly = true;
+  await expect(exclude()).rejects.toThrow("unresolved");
+  f.options.port.decision = async () => { throw new Error("offline"); };
+  await expect(exclude()).rejects.toThrow("offline");
+  f.options.port.decision = original;
+  for (const d of [{ ...proof.decision, cause: "other" }, { ...proof.decision, fence: "other" },
+    { state: "unresolved" as const, fence: proof.decision.fence },
+    { state: "committed" as const, fence: proof.decision.fence, receipt: destination }]) {
+    f.peer.set(deferred.op, d);
+    await expect(exclude()).rejects.toThrow("unresolved");
+  }
+  f.peer.set(deferred.op, proof.decision);
+  for (const scope of [{ ...s, generation: "new" }, { ...s, grant: ref("other") }, { ...s, chat: "other" },
+    { ...s, path: { ...s.path, epoch: "next" } }, { ...s, host: "other" }]) {
+    await expect(f.internal.prepare(scope, deferred, "note", proof)).rejects.toThrow();
+  }
+  for (const input of [{ ...deferred, target: "elsewhere" }, { ...deferred, actor: "visitor" }, { ...deferred, index: -1 },
+    { ...deferred, argsDigest: "0".repeat(65537) }, { ...deferred, origin: { ...work, attempt: "other" } }]) {
+    await expect(f.internal.prepare(s, input, "note", proof)).rejects.toThrow("conflict");
+  }
+  await expect(f.internal.prepare(s, deferred, "other", proof)).rejects.toThrow("conflict");
+  await expect(f.internal.prepare(s, deferred, "note", { ...proof, bindingRev: "other" })).rejects.toThrow("conflict");
+  await expect(f.internal.prepare(s, deferred, "note", { ...proof, decision: { ...proof.decision, cause: " " } })).rejects.toThrow("conflict");
+  f.state.recoveryOnly = false;
+  expect((await f.internal.prepare(s, deferred, "note", { bindingRev: f.state.bindingRev })).prepared).toBe(true);
+  f.state.recoveryOnly = true;
+  expect(await f.internal.finish(s, deferred.op, 3, proof.decision)).toEqual(proof.decision);
+  await expect(exclude()).rejects.toThrow("conflict");
+});
+
+test("a racing prepare returns only its prior reservation and finishes on the ordinary recovery path", async () => {
+  const f = await paired(false);
+  const proof = cancellation(f.state.bindingRev);
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  f.options.port.decision = async () => { entered.resolve(); await resume.promise; return proof.decision; };
+  const recovering = f.internal.prepare(s, deferred, "note", proof);
+  await entered.promise;
+  const prepared = await f.internal.prepare(s, deferred, "note", { bindingRev: f.state.bindingRev });
+  if (!prepared.prepared) throw new Error("refused");
+  f.state.recoveryOnly = true;
+  resume.resolve();
+  expect(prepared.fence.pinned).toEqual([]);
+  expect(await recovering).toEqual({ prepared: true, fence: { ...prepared.fence, pinned: [] }, checks: [] });
+  expect(await f.internal.decision(s, deferred.op, 3)).toEqual({ state: "unresolved", fence: proof.decision.fence });
+  await f.reopen();
+  expect(await f.internal.finish(s, deferred.op, 3, proof.decision)).toEqual(proof.decision);
+  await expect(f.internal.prepare(s, deferred, "note", proof)).rejects.toThrow("conflict");
+});
+
+test("recovery rechecks the connection and authority after the owner lookup, before recording a negative", async () => {
+  const f = await paired(false);
+  const proof = cancellation(f.state.bindingRev);
+  const authority = f.options.withAuthority;
+  let allowed = true;
+  f.options.withAuthority = (...args) => {
+    if (!allowed) throw new Error("revoked");
+    return authority(...args);
+  };
+  f.options.port.decision = async () => { allowed = false; return proof.decision; };
+  await expect(f.internal.prepare(s, deferred, "note", proof)).rejects.toThrow("revoked");
+  allowed = true;
+  f.options.port.decision = async () => { f.service.commits.close(); return proof.decision; };
+  await expect(f.internal.prepare(s, deferred, "note", proof)).rejects.toThrow("unresolved");
+  await f.reopen();
+  expect((await f.internal.prepare(s, deferred, "note", { bindingRev: f.state.bindingRev })).prepared).toBe(true);
+});
+
+test("a durable peer exclusion survives a lost reply and refuses a different binding or owner", async () => {
+  const f = await paired(false);
+  const proof = cancellation(f.state.bindingRev);
+  f.peer.set(deferred.op, proof.decision);
+  f.state.recoveryOnly = true;
+  await f.internal.prepare(s, deferred, "note", proof);
+  await f.reopen();
+  expect(await f.internal.prepare(s, deferred, "note", proof)).toEqual({ prepared: false, denied: proof.decision.fence, checks: [] });
+  const altered = cancellation("other");
+  f.peer.set(deferred.op, altered.decision);
+  await expect(f.internal.prepare(s, deferred, "note", altered)).rejects.toThrow("conflict");
+  f.state.bindingRev = "other";
+  f.state.recoveryOnly = false;
+  await expect(f.internal.prepare(s, deferred, "note", { bindingRev: f.state.bindingRev })).rejects.toThrow("conflict");
+  expect(await f.internal.prepare(s, deferred, "note", { bindingRev: proof.bindingRev })).toEqual({
+    prepared: false, denied: proof.decision.fence, checks: [],
+  });
+  await expect(f.service.commits.prepare(s, deferred, "note")).rejects.toThrow("conflict");
+});
+
+test("a delayed ordinary admission observes the refusal even if its earlier snapshot was empty", async () => {
+  const f = await paired(false);
+  const proof = cancellation(f.state.bindingRev);
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const authority = f.options.withAuthority;
+  f.options.withAuthority = async (scope, mode, run) => {
+    if (mode === "write") {
+      entered.resolve();
+      await resume.promise;
+    }
+    return authority(scope, mode, run);
+  };
+  const delayed = f.internal.prepare(s, deferred, "note", { bindingRev: f.state.bindingRev });
+  await entered.promise;
+  f.peer.set(deferred.op, proof.decision);
+  expect((await f.internal.prepare(s, deferred, "note", proof)).prepared).toBe(false);
+  resume.resolve();
+  expect(await delayed).toEqual({ prepared: false, denied: proof.decision.fence, checks: [] });
+  expect(await f.internal.decision(s, deferred.op, 3)).toBeUndefined();
+});
+
+test("a late negative cannot release an existing reservation and a late affirmative cannot revive a cancelled one", async () => {
+  const f = await paired(true);
+  const original = f.options.port.prepare;
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  f.options.port.prepare = async (...args) => {
+    const answer = await original(...args);
+    entered.resolve();
+    await resume.promise;
+    return answer;
+  };
+  const late = f.service.commits.prepare(s, deferred, "note");
+  await entered.promise;
+  f.options.port.prepare = async () => ({ prepared: false, denied: cancellation(f.state.bindingRev).decision.fence, checks: [] });
+  await expect(f.service.commits.prepare(s, deferred, "note")).rejects.toThrow("unresolved");
+  expect((await f.internal.decision(s, deferred.op, 3))?.state).toBe("unresolved");
+  await expect(f.service.commits.prepare(s, { ...deferred, op: "later" }, "note")).rejects.toThrow("conflict");
+  const answer = await f.service.commits.abort(s, deferred.op, 3, "cancelled");
+  expect(answer).toEqual(cancellation(f.state.bindingRev).decision);
+  resume.resolve();
+  await expect(late).rejects.toThrow("conflict");
+  await f.reopen();
+  expect(await f.service.commits.recover(s, deferred.op, 3)).toEqual(answer);
+});
+
+test("a raced peer reservation finishes after the coordinator loses the acknowledgement under revoked rights", async () => {
+  const f = await paired(true);
+  const original = f.options.port.prepare;
+  f.options.port.prepare = async () => { throw new Error("offline"); };
+  await expect(f.service.commits.prepare(s, deferred, "note")).rejects.toThrow("offline");
+  await f.reopen();
+  f.state.recoveryOnly = true;
+  const proof = cancellation(f.state.bindingRev);
+  f.options.port.prepare = async (scope, intent, action, abort) => {
+    expect(abort).toEqual(proof);
+    expect(await f.internal.decision(scope, intent.op, intent.index)).toEqual(proof.decision);
+    // An earlier ordinary prepare won just before the peer's exclusion writer.
+    const raced = await original(scope, intent, action, { bindingRev: abort.bindingRev });
+    if (!raced.prepared) throw new Error("refused");
+    return { ...raced, fence: { ...raced.fence, pinned: [] } };
+  };
+  f.state.lostFinish = true;
+  await expect(f.service.commits.abort(s, deferred.op, 3, "cancelled")).rejects.toThrow("timeout");
+  expect(f.peer.get(deferred.op)).toEqual(proof.decision);
+  await f.reopen();
+  expect(await f.service.commits.recover(s, deferred.op, 3)).toEqual(proof.decision);
+  f.state.recoveryOnly = false;
+  f.options.port.prepare = original;
+  expect((await f.service.commits.prepare(s, { ...deferred, op: "new" }, "note")).prepared).toBe(true);
+});
+
+test("only a definitive scoped refusal clears the first pin with mixed peer checks", async () => {
+  const f = await paired(true);
+  const check = await f.service.contracts.check(s, work, "note", f.state.bindingRev);
+  expect(check.status).toBe("satisfied");
+  const denied = cancellation(f.state.bindingRev).decision.fence;
+  const prepare = () => f.service.commits.prepare(s, deferred, "note");
+  f.options.port.prepare = async () => ({ prepared: false, denied, checks: [check, { ...check, status: "unresolved" }] });
+  await expect(prepare()).rejects.toThrow("unresolved");
+  f.options.port.prepare = async () => ({ prepared: false, denied, checks: [{ ...check, status: "missing", bindingRev: "other" }] });
+  await expect(prepare()).rejects.toThrow("conflict");
+  expect((await f.internal.decision(s, deferred.op, 3))?.state).toBe("unresolved");
+  f.options.port.prepare = async () => ({ prepared: false, denied, checks: [check, { ...check, status: "missing" }] });
+  expect((await prepare()).prepared).toBe(false);
+  await f.reopen();
+  expect((await f.internal.decision(s, deferred.op, 3))?.state).toBe("aborted");
+});
+
+test("a local reservation cannot masquerade as the missing peer of an abort", async () => {
+  const f = await paired(true);
+  const proof = cancellation(f.state.bindingRev);
+  f.options.port.prepare = async () => { throw new Error("offline"); };
+  await expect(f.service.commits.prepare(s, deferred, "note")).rejects.toThrow("offline");
+  f.peer.set(deferred.op, proof.decision);
+  await expect(f.internal.prepare(s, deferred, "note", proof)).rejects.toThrow("conflict");
+  expect((await f.internal.decision(s, deferred.op, 3))?.state).toBe("unresolved");
+  await expect(f.service.commits.abort(s, deferred.op, 3, " ")).rejects.toThrow("conflict");
+});
+
+test("the peer must agree on the original binding before either pinning or refusing", async () => {
+  const f = await paired(false);
+  const { bindingRev } = f.state;
+  const ordinary = () => f.internal.prepare(s, deferred, "note", { bindingRev });
+  for (const bad of [undefined, null, {}, { bindingRev: "" }, { bindingRev: " " }, { bindingRev: 9 },
+    { bindingRev, decision: undefined }, { bindingRev, decision: null }, { bindingRev, extra: "other" },
+    { bindingRev, decision: { state: "unresolved", fence: "other" } }]) {
+    await expect(f.internal.prepare(s, deferred, "note", bad as Parameters<ContractFences["prepare"]>[3])).rejects.toThrow();
+  }
+  f.state.bindingRev = "other";
+  await expect(ordinary()).rejects.toThrow("unresolved");
+  expect(await f.internal.decision(s, deferred.op, 3)).toBeUndefined();
+  await f.reopen();
+  f.state.bindingRev = bindingRev;
+  await expect(f.internal.prepare(s, deferred, "note", { bindingRev: "other" })).rejects.toThrow("unresolved");
+  const positive = await ordinary();
+  expect(positive).toMatchObject({ prepared: true, fence: { bindingRev, pinned: [] } });
+  f.state.bindingRev = "other";
+  await expect(ordinary()).rejects.toThrow("unresolved");
+  await expect(f.internal.prepare(s, deferred, "note", { bindingRev: "other" })).rejects.toThrow("conflict");
+  const proof = cancellation(bindingRev);
+  f.peer.set(deferred.op, proof.decision);
+  f.state.recoveryOnly = true;
+  expect(await f.internal.finish(s, deferred.op, 3, proof.decision)).toEqual(proof.decision);
+});
+
+test("the coordinator retries the same binding after divergence and loss of an exact refusal", async () => {
+  const f = await paired(true);
+  const { bindingRev } = f.state;
+  const denied = cancellation(bindingRev).decision.fence;
+  const prepare = () => f.service.commits.prepare(s, deferred, "note");
+  const original = f.options.port.prepare;
+  let approval = "other", lost = true;
+  f.options.port.prepare = async (scope, intent, action, proof) => {
+    expect(proof).toEqual({ bindingRev });
+    if (proof.bindingRev !== approval) throw new Error("conflict");
+    const answer = await original(scope, intent, action, proof);
+    expect(answer).toEqual({ prepared: false, denied, checks: [] });
+    if (lost) throw new Error("timeout");
+    return answer;
+  };
+  await expect(prepare()).rejects.toThrow("conflict");
+  expect(await f.internal.decision(s, deferred.op, 3)).toEqual({ state: "unresolved", fence: denied });
+  await f.reopen();
+  approval = bindingRev;
+  f.state.refuse = true;
+  await expect(f.service.commits.recover(s, deferred.op, 3)).rejects.toThrow("timeout");
+  await f.reopen();
+  lost = f.state.refuse = false;
+  expect(await prepare()).toEqual({ prepared: false, checks: [] });
+  expect(await f.service.commits.recover(s, deferred.op, 3)).toEqual({ state: "aborted", cause: "contract", fence: denied });
+});
+
+test("unscoped, contradictory or malformed replies and lookups never unwind the coordinator pin", async () => {
+  const f = await paired(true);
+  const { bindingRev } = f.state;
+  const denied = cancellation(bindingRev).decision.fence;
+  const prepare = () => f.service.commits.prepare(s, deferred, "note");
+  const check = await f.service.contracts.check(s, work, "note", bindingRev);
+  const denial = { prepared: false, denied, checks: [] };
+  const fence = { id: denied, op: deferred.op, index: 3, scope: s.path, action: "note", bindingRev, basis, grant: s.grant, pinned: [] };
+  const yes = { prepared: true, fence, checks: [] };
+  const stale = { ...check, status: "stale" };
+  for (const bad of [{ prepared: false, checks: [] }, { ...denial, denied: "" }, { ...denial, denied: "other" },
+    { ...denial, prepared: 0 }, { ...denial, fence }, { ...yes, denied }, { ...yes, prepared: 1 }, { ...yes, checks: [stale] },
+    { ...yes, fence: { ...fence, index: 4 } }, { ...yes, fence: { ...fence, pinned: null } },
+    ...[null, check, { ...stale, action: "other" }, { ...stale, status: "unknown" }, { ...stale, expected: null },
+      { ...stale, work: { ...work, attempt: "other" } }, { ...stale, fence: "" }, { ...stale, fence: "other" }]
+      .map(c => ({ ...denial, checks: [c] }))]) {
+    f.options.port.prepare = async () => bad as Awaited<ReturnType<ContractFences["prepare"]>>;
+    await expect(prepare()).rejects.toThrow();
+    expect(await f.internal.decision(s, deferred.op, 3)).toEqual({ state: "unresolved", fence: denied });
+  }
+  const lookup = f.options.port.decision;
+  f.options.port.prepare = async () => ({ prepared: false, denied, checks: [] });
+  for (const bad of [null, false, 0, "", {}, { state: "aborted", cause: " ", fence: denied }]) {
+    f.options.port.decision = async () => bad as FenceDecision;
+    await expect(prepare()).rejects.toThrow("unresolved");
+    await expect(f.service.commits.recover(s, deferred.op, 3)).rejects.toThrow("unresolved");
+  }
+  await f.reopen();
+  await expect(f.service.commits.prepare(s, { ...deferred, op: "next" }, "note")).rejects.toThrow("conflict");
+  f.options.port.decision = lookup;
+  expect(await prepare()).toEqual({ prepared: false, checks: [] });
 });

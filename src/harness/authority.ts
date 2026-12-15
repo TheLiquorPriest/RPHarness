@@ -1,0 +1,143 @@
+// §5.revisions, §5.recovery. Pi owns the seat, task and transaction. The
+// host supplies the caller separately. Keep its grant through durability and
+// compare the actual destination again inside the writer.
+import { copyJson } from "@earendil-works/chord/json";
+import { createHash } from "node:crypto";
+import type {
+  AuthorityLease, AuthorityLimits, AuthorityUse, Basis, Environment, HostUserScope, InventoryState,
+  OwnerCandidate, Ref, TrustedScope,
+} from "../contract";
+import type { HeldSeat, Seats, SeatSettings } from "../durable/seats";
+import type { Seat } from "../durable/seat";
+
+export function digest(value: unknown): string {
+  const json = copyJson(value, { omitUndefinedProperties: true });
+  const text = JSON.stringify(json, (_, v) => v && typeof v === "object" && !Array.isArray(v)
+    ? Object.fromEntries(Object.keys(v).sort().map(k => [k, v[k]])) : v);
+  return createHash("sha256").update(text).digest("hex");
+}
+
+export const same = (a: unknown, b: unknown) => digest([a]) === digest([b]);
+export const named = (v: unknown): v is string => typeof v === "string" && !!v.trim();
+export const reference = (ref: Ref, space: string) => ref?.space === space && [ref.kind, ref.id, ref.rev, ref.digest].every(named)
+  && (ref.part === undefined || named(ref.part));
+
+export function validLimits(limits: AuthorityLimits) {
+  const fields: (keyof AuthorityLimits)[] = ["rows", "bytes", "scan", "preview", "chunk", "nodes", "depth", "documentBytes",
+    "pieces", "observers", "graph", "inputBytes", "minCheckMs", "maxCheckMs", "retryMs"];
+  return fields.every(k => Number.isSafeInteger(limits[k]) && limits[k] > 0) && limits.minCheckMs <= limits.maxCheckMs;
+}
+
+export function sameScope(actual: TrustedScope, expected: TrustedScope) {
+  return Object.hasOwn(actual, "chat") && Object.hasOwn(expected, "chat") && same(actual, expected);
+}
+
+export function validBasis(scope: TrustedScope, basis: Basis) {
+  const valid = (ref: Ref) => reference(ref, scope.path.space);
+  return same(scope.path, basis.scope) && basis.sources.every(valid) && basis.contracts.every(valid) &&
+    basis.reads.every(p => same(scope.path, p.scope) && [p.collection, p.query, p.visibility].every(valid));
+}
+
+export function commandDigest({ scope, control, variant }: Omit<OwnerCandidate, "argsDigest">) {
+  return digest({ scope, control, variant });
+}
+
+export function inventory(env: Environment, scope: HostUserScope): InventoryState {
+  if (!env.authority || !env.durable || env.durable.readOnly || env.id !== scope.host || ![scope.host, scope.user, scope.principal, scope.generation].every(named)) return "forbidden";
+  try { return env.authority.inventory(scope); } catch { return "unavailable"; }
+}
+
+function complete(lease: AuthorityLease) {
+  const { scope, root, store, use, actor, origin, basis, agent, run } = lease;
+  const { path, grant, chat } = scope;
+  if (![scope.user, scope.host, scope.principal, scope.session, root, store, scope.generation, actor, lease.checkpoint,
+    path.space, path.epoch, path.branch].every(named) || !Object.values(path).every(named) || scope.turn !== path.turn ||
+    (chat === undefined ? scope.turn !== undefined : !named(chat)) || !reference(grant, path.space) ||
+    !validBasis(scope, basis) || !validLimits(lease.limits) || !(lease.cursorKey instanceof Uint8Array) ||
+    lease.cursorKey.length < 32 || (agent && ![agent.id, agent.definition, run].every(named))) return false;
+  if ("root" in origin ? !reference(origin.root, path.space) : ![origin.assignment, origin.attempt].every(named)) return false;
+  switch (use.kind) {
+    case "recover": return named(use.op) && Number.isSafeInteger(use.index) && use.index >= 0;
+    case "effect": {
+      const { intent } = use;
+      return [use.action, use.bindingRev, intent.op, intent.kind, intent.argsDigest, intent.target].every(named) &&
+        typeof use.local === "boolean" && Number.isSafeInteger(intent.index) && intent.index >= 0 &&
+        intent.actor === scope.principal && same(origin, intent.origin) && same(basis, intent.basis);
+    }
+    case "command": return named(use.op) && named(use.action) && reference(use.target, path.space);
+    case "summary": case "detail": return reference(use.target, path.space) && (use.field === undefined || named(use.field));
+    case "artifact": case "work": case "evidence": return named(use.action) && reference(use.target, path.space);
+    default: return false;
+  }
+}
+
+function denied(): never { throw new Error("forbidden"); }
+
+/** Internal adapters are per operation. Never expose one on Harness or
+ * retain it as the active caller of a shared service. */
+export async function withAuthority<T>(env: Environment, scope: TrustedScope, use: AuthorityUse,
+  run: (binding: Binding) => Promise<T>): Promise<T> {
+  if (!env.authority || !env.durable || env.durable.readOnly || env.id !== scope.host || !Object.hasOwn(scope, "chat") ||
+    !env.evidence || !env.owner || !env.work || !env.approvals || !env.contracts || !env.trace.record || !env.trace.stream) denied();
+  const identity = digest([scope, use]);
+  const lease = await env.authority.acquire();
+  if (!lease) denied();
+  const holds = new Set<HeldSeat>();
+  let live = true;
+  try {
+    const stamp = () => digest([lease.scope, lease.use, lease.root, lease.store, lease.actor, lease.checkpoint, lease.basis,
+      lease.origin, lease.agent ?? null, lease.run ?? null, lease.limits]);
+    const snapshot = stamp();
+    const current = () => {
+      try {
+        return live && lease.current() && sameScope(lease.scope, scope) && same(lease.use, use) &&
+          identity === digest([lease.scope, lease.use]) && stamp() === snapshot;
+      } catch { return false; }
+    };
+    if (!current() || !complete(lease)) denied();
+    if (use.kind !== "recover" && (await env.evidence?.validate(scope, lease.basis))?.status !== "current") denied();
+    if (!current()) denied();
+    const binding: Binding = {
+      lease, current,
+      async hold(seats, settings, signal) {
+        if (!current()) denied();
+        const { user, chat } = lease.scope;
+        const owner = { user, chat, session: lease.root };
+        const seat = await seats.hold(owner, settings, "step", signal);
+        if (!current() || signal?.aborted || seat.seat.closing || seat.seat.chat !== chat) {
+          await seat.letGo();
+          denied();
+        }
+        holds.add(seat);
+        return {
+          ...seat,
+          release() { if (holds.delete(seat)) seat.release(); },
+          async letGo() { if (holds.delete(seat)) await seat.letGo(); },
+          async close() { if (holds.delete(seat)) await seat.close(); },
+        };
+      },
+      allowed(s, seat, depth) {
+        return current() && !seat.closing && [...holds].some(h => h.seat === seat) && sameScope(lease.scope, s) &&
+          (use.kind === depth || (depth === "summary" && use.kind === "detail"));
+      },
+      async authorize(candidate, phase) {
+        return current() && use.kind === "command" && use.action === candidate.variant.kind &&
+          use.op === candidate.control.op && use.target.rev === candidate.control.expectedRev &&
+          sameScope(lease.scope, candidate.scope) && commandDigest(candidate) === candidate.argsDigest &&
+          await env.owner?.authorize(candidate, phase) === true && current();
+      },
+    };
+    return await run(binding);
+  } finally {
+    live = false;
+    try { await Promise.all([...holds].map(h => h.letGo())); } finally { lease.release(); }
+  }
+}
+
+export interface Binding {
+  readonly lease: AuthorityLease;
+  current(): boolean;
+  hold(seats: Pick<Seats, "hold">, settings: SeatSettings, signal?: AbortSignal): Promise<HeldSeat>;
+  allowed(scope: TrustedScope, seat: Seat, depth: "summary" | "detail"): boolean;
+  authorize(candidate: OwnerCandidate, phase: "admission" | "effect"): Promise<boolean>;
+}

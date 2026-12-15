@@ -42,6 +42,8 @@
 
 import { join } from "node:path";
 import type { Clock, Environment, Harness, Log, Scope } from "../../contract/index";
+import type { FolderAuthorityOptions } from "./authority-scope";
+import { attachAuthority } from "./authority";
 import { folderApprovals } from "./approvals";
 import packageJson from "../../../package.json";
 import { fileLog, machineClock } from "./basics";
@@ -68,10 +70,13 @@ import { folderTools } from "./tools";
 import { folderTrace } from "./trace";
 import { folderWeb } from "./web";
 
+export type { FolderAuthorityOptions, FolderController, FolderEnrollment, FolderGrant } from "./authority-scope";
 export type { GivenMessage, GivenPrompt } from "./shape";
 export type { ToolHandler } from "./tools";
 
 export interface FolderHostOptions {
+  /** Local trusted attachment for the paired APIs. Omit for standalone use. */
+  authority?: FolderAuthorityOptions;
   /** The directory. */
   dir: string;
   /** The users the host serves (one, or several); a scope of anyone else's is refused. The first is whom its command line acts for. */
@@ -124,7 +129,7 @@ export async function createFolderHost(options: FolderHostOptions): Promise<Fold
   const turns = folderTurns(site, () => clock.now());
   const approvals = folderApprovals(site, log);
 
-  return {
+  const host: FolderHost = {
     id: "folder",
     version: packageJson.version,
     dir: options.dir,
@@ -199,4 +204,6 @@ export async function createFolderHost(options: FolderHostOptions): Promise<Fold
 
     close: () => appender.flush(),
   };
+  if (options.authority) attachAuthority(host, site, appender, options.authority);
+  return host;
 }

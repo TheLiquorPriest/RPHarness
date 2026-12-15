@@ -90,3 +90,51 @@ test("the people an entry is known only to are named once in its head and in its
     expect(laid([{ type: "entry", entry: none, letGo: { tokens: 12 } }], words)).not.toContain("Known only to");
   }
 });
+
+test("overlapping prompt names use one activation snapshot, preserve variants and propagate refusal and cancellation", async () => {
+  const host = memoryHost();
+  const ids = Array.from({ length: 107 }, (_, i) => "e-" + (i + 1));
+  const built = presetA({ history: 1, lore: ["e-1"] });
+  host.set(built, [...ids, "e-1"]);
+  const prompt = await TurnPrompt.read({ env: host.env, scope: SCOPE, messages: built.messages });
+  const tool = promptTool({ prompt: async () => prompt, guidance: shippedParts(), texts: new Map(), env: host.env, reading: { sizes: () => SIZES } });
+  const stop = new AbortController();
+  const ctx = { ...ctxOf(), signal: stop.signal };
+  const requests: string[][] = [];
+  host.env.lore.read = async (_, asked, reader, signal, purpose) => {
+    expect(reader).toEqual(ctx.agent);
+    expect(signal).toBe(stop.signal);
+    expect(purpose).toBe("activation");
+    requests.push(asked);
+    return asked.toReversed().flatMap((id): LoreEntry[] => id === "e-2" ? [] : (id === "e-1" ? ["East", "West"] : ["South"]).map((source) => ({
+      id, source, title: id, text: source + "/" + id, keys: [], knowing: { by: "characters", names: [source + "er"] },
+    })));
+  };
+  const read = async (names: string[]) => (await tool.run({ names }, ctx)).content.map((part) => part.type === "text" ? part.text : "").join("");
+  expect(await read(["lore[e-1]", "lore[absent]"])).toMatch(/East.*Easter.*East\/e-1.*West.*Wester.*West\/e-1/s);
+  const whole = await read(["kind(lore)", "lore[e-1]"]);
+  expect(whole.indexOf("East/e-1")).toBeLessThan(whole.indexOf("South/e-3"));
+  expect(whole.match(/West\/e-1\b/g)).toHaveLength(2);
+  expect(whole).toContain("South/e-107");
+  expect(whole).not.toMatch(/South\/e-2\b/);
+  expect(requests).toEqual([["e-1"], ids]);
+  const hidden = await tool.run({ names: ["lore[e-2]"] }, ctx);
+  expect(hidden.error).toBe(true);
+  host.env.lore.read = async () => { throw Object.assign(new Error("private-detail"), { name: "ReadRefused", reason: "oversized" }); };
+  for (const names of [[], ["lore[e-1]"]]) {
+    const result = await tool.run({ names }, ctx);
+    expect(result.error).toBe(true);
+    expect(JSON.stringify(result)).toContain("oversized");
+    expect(JSON.stringify(result)).not.toContain("private-detail");
+  }
+  stop.abort();
+  await expect(read(["kind(lore)"])).rejects.toMatchObject({ name: "AbortError" });
+});
+
+test("activation discovery refuses safely instead of substituting an empty list", async () => {
+  const host = memoryHost();
+  host.env.lore.activated = async () => { throw new Error("private-detail"); };
+  await expect(TurnPrompt.read({ env: host.env, scope: SCOPE, messages: [] })).rejects.toMatchObject({
+    name: "ReadRefused", message: "unavailable", fields: { reason: "unavailable", retryable: true },
+  });
+});

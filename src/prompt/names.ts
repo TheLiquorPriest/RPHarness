@@ -13,6 +13,7 @@
 // A name the prompt does not have finds nothing. Lore goes through the host's lore, which leaves out
 // what a character the reader plays may not know (§9.4).
 import type { AgentRef, LoreEntry, PromptRole, SliceKind } from "../contract";
+import { loreBatch, shareable } from "../tools/base/lore";
 import { type SizesOf, tokensOf } from "../tools/pull";
 import type { Piece } from "./cut";
 import type { Slice, TurnPrompt } from "./prompt";
@@ -23,6 +24,7 @@ import type { Slice, TurnPrompt } from "./prompt";
  * read whole.
  */
 export interface Reading {
+  signal?: AbortSignal;
   /** Whether the lead keeps an entry whole: false where it let it go, or where its window found no place for the entry and the lead holds none of the prompt it was given, or none of the prompt's lore; undefined where its window holds no such entry otherwise. Absent: no lead's window is followed. */
   kept?(id: string): boolean | undefined;
   /** The lead's note on an entry it let go, where it wrote one: on the entry, or on what it let go that holds it. */
@@ -54,9 +56,10 @@ const LORE = /^lore\[\s*(.+?)\s*\]$/i;
 const MESSAGE = /^message\[(\d+)\]$/i;
 
 /** The prompt's text for a name, as items, read as `reading` says; none when the prompt has nothing of that name. */
-export async function findName(prompt: TurnPrompt, name: string, reader: AgentRef, reading?: Reading): Promise<Item[] | undefined> {
+export async function findName(prompt: TurnPrompt, name: string, reader: AgentRef, reading?: Reading, signal = reading?.signal): Promise<Item[] | undefined> {
   const wanted = name.trim();
-  const found = await find(prompt, wanted, reader, reading);
+  const batch = await namedBatch(prompt, [wanted], reader, signal);
+  const found = find(prompt, wanted, reader, reading, batch);
   return found === undefined || found.length === 0 ? undefined : found;
 }
 
@@ -65,7 +68,28 @@ export function promptName(ref: string): string | undefined {
   return ref.startsWith("prompt:") ? ref.slice("prompt:".length) : undefined;
 }
 
-async function find(prompt: TurnPrompt, name: string, reader: AgentRef, reading: Reading | undefined): Promise<Item[] | undefined> {
+/** A prompt tool call asks the host once, and only for the activated ids its names select. */
+async function namedBatch(prompt: TurnPrompt, names: string[], reader: AgentRef, signal?: AbortSignal) {
+  const ids: string[] = [];
+  for (const name of names) {
+    if (KIND.exec(name.trim())?.[1]?.toLowerCase() === "lore") {
+      return activatedBatch(prompt, prompt.facts.activated.map((entry) => entry.id), reader, signal);
+    }
+    const id = LORE.exec(name.trim())?.[1];
+    if (id) ids.push(id);
+  }
+  return activatedBatch(prompt, ids, reader, signal);
+}
+
+export async function findNames(prompt: TurnPrompt, names: string[], reader: AgentRef, reading: Reading) {
+  const batch = await namedBatch(prompt, names, reader, reading.signal);
+  return names.map((name) => {
+    const items = find(prompt, name.trim(), reader, reading, batch);
+    return { name, items: items?.length ? items : undefined };
+  });
+}
+
+function find(prompt: TurnPrompt, name: string, reader: AgentRef, reading: Reading | undefined, batch: Map<string, LoreEntry[]>): Item[] | undefined {
   // `*(as sent, …)`: what follows the star is a note for whoever reads the definition.
   if (name.startsWith("*")) return whole(prompt);
   if (name.toLowerCase() === "layout") return layout(prompt);
@@ -74,13 +98,13 @@ async function find(prompt: TurnPrompt, name: string, reader: AgentRef, reading:
     if (!(SLICE_KINDS as readonly string[]).includes(kind)) return undefined;
     // Lore that activated is given entry by entry, as the reader may read it, and each the lead let go as its line; a slice of kind lore the preset itself holds is given as it stands.
     const own = prompt.slices.filter((slice) => slice.kind === kind && slice.from !== "lore").map((slice) => sliceItem(prompt, slice));
-    return kind === "lore" ? [...own, ...(await entries(prompt, prompt.facts.activated.map((entry) => entry.id), reader, reading))] : own;
+    return kind === "lore" ? [...own, ...entries(prompt.facts.activated.map((entry) => entry.id), reader, reading, batch)] : own;
   }
   const history = HISTORY.exec(name);
   if (history !== null) return historyItems(prompt, history[1]?.trim());
   // An entry asked for by name is given whole, whatever the lead did with it.
   const lore = LORE.exec(name)?.[1];
-  if (lore !== undefined) return prompt.facts.activated.some((entry) => entry.id === lore) ? entries(prompt, [lore], reader, undefined) : undefined;
+  if (lore !== undefined) return entries([lore], reader, undefined, batch);
   const marked = byMarker(prompt.slices, name);
   if (marked !== undefined) return [sliceItem(prompt, marked)];
   const message = MESSAGE.exec(name)?.[1];
@@ -164,22 +188,27 @@ function historyItems(prompt: TurnPrompt, range: string | undefined): Item[] | u
 }
 
 /** Entries that activated for this prompt, in the order named, as the reader may read them: each the lead let go, as `reading` has it, to be laid out as its line. */
-async function entries(prompt: TurnPrompt, ids: readonly string[], reader: AgentRef, reading: Reading | undefined): Promise<Item[]> {
-  return (await activatedEntries(prompt, ids, reader)).map((entry) => {
-    if (reading?.kept?.(entry.id) !== false) return { type: "entry" as const, entry };
-    const note = reading.note?.(entry.id);
-    return { type: "entry" as const, entry, letGo: { tokens: tokensOf(entry.text.length, reading.sizes(reader, "prompt")), ...(note !== undefined ? { note } : {}) } };
+function entries(ids: readonly string[], reader: AgentRef, reading: Reading | undefined, grouped: Map<string, LoreEntry[]>): Item[] {
+  return [...new Set(ids)].flatMap((id) => {
+    const variants = grouped.get(id) ?? [];
+    return variants.map((entry): Item => {
+      if (reading?.kept?.(id) !== false) return { type: "entry", entry };
+      // A lead's note belongs to one reading only.
+      const note = shareable(variants, reader) ? reading.note?.(id) : undefined;
+      return { type: "entry", entry, letGo: { tokens: tokensOf(entry.text.length, reading.sizes(reader, "prompt")), ...(note !== undefined ? { note } : {}) } };
+    });
   });
 }
 
-/** The entries of `ids` that activated for this prompt, in the order named, as the reader may read them: one it may not read, or the host does not know, is left out. */
-export async function activatedEntries(prompt: TurnPrompt, ids: readonly string[], reader: AgentRef): Promise<LoreEntry[]> {
-  if (ids.length === 0) return [];
+async function activatedBatch(prompt: TurnPrompt, ids: readonly string[], reader: AgentRef, signal?: AbortSignal) {
+  if (!ids.length) return new Map<string, LoreEntry[]>();
+  const active = new Set(prompt.facts.activated.map((entry) => entry.id));
   const { env, scope } = prompt.sources;
-  const read = await env.lore.read(scope, [...ids], reader);
-  const byId = new Map(read.map((entry) => [entry.id, entry]));
-  return ids.flatMap((id) => {
-    const entry = byId.get(id);
-    return entry === undefined ? [] : [entry];
-  });
+  return loreBatch(env.lore, scope, ids.filter((id) => active.has(id)), reader, signal);
+}
+
+/** Each requested activation once, in request order, with every authorized reading. */
+export async function activatedEntries(prompt: TurnPrompt, ids: readonly string[], reader: AgentRef, signal?: AbortSignal): Promise<LoreEntry[]> {
+  const byId = await activatedBatch(prompt, ids, reader, signal);
+  return [...new Set(ids)].flatMap((id) => byId.get(id) ?? []);
 }

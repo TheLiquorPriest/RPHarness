@@ -8,8 +8,10 @@ import type { AgentRef, Environment, JsonValue, SliceBehaviour, SliceKind, ToolC
 import type { KindSlice } from "../agents/attachments";
 import type { Guidance } from "../files/api";
 import { answer, argumentsOf, fieldsOf, type OwnTool, text, type ToolText, type Words } from "../tools/kit";
+import { wordsOf } from "../tools/base/deps";
+import { LoreRefused } from "../tools/base/lore";
 import { BEHAVIOURS, learn, type WrittenSlice } from "./learn";
-import { activatedEntries, findName, promptName, type Reading, SLICE_KINDS } from "./names";
+import { activatedEntries, findName, findNames, promptName, type Reading, SLICE_KINDS } from "./names";
 import { keepSceneMap, type SceneMap } from "./memory";
 import type { TurnPrompt } from "./prompt";
 import { laid, type ListedEntry, listing, noticeWords, promptWords } from "./words";
@@ -32,13 +34,10 @@ export interface PromptToolsDeps {
   sceneMap?: SceneMap;
 }
 
-/** The map as `prompt` lays it out for `reader`: with each activated entry it may read, which the host is asked for; where it cannot give them, the map names their ids alone. */
-async function mapFor(deps: PromptToolsDeps, prompt: TurnPrompt, words: Words, notices: Words, reader: AgentRef): Promise<string> {
+/** The map as `prompt` lays it out for `reader`: with each activated entry it may read, which the host is asked for; a refusal never lists hidden ids. */
+async function mapFor(deps: PromptToolsDeps, prompt: TurnPrompt, words: Words, notices: Words, reader: AgentRef, signal: AbortSignal): Promise<string> {
   const ids = prompt.facts.activated.map((entry) => entry.id);
-  const entries = await activatedEntries(prompt, ids, reader).catch((error: unknown) => {
-    prompt.sources.env.log.warn("The lore that activated could not be read for the prompt map; it names their ids alone.", { error: error instanceof Error ? error.message : String(error) });
-    return [];
-  });
+  const entries = await activatedEntries(prompt, ids, reader, signal);
   const lore: ListedEntry[] = entries.map((entry) => {
     const kept = deps.reading.kept?.(entry.id);
     return { entry, ...(kept !== undefined ? { kept } : {}) };
@@ -64,8 +63,14 @@ export function promptTool(deps: PromptToolsDeps): OwnTool {
       if (prompt === undefined) return answer(words("no_prompt"), true);
       const given = fieldsOf(args)["names"];
       const names = [...new Set(Array.isArray(given) ? given.filter((name): name is string => typeof name === "string" && name.trim() !== "") : [])];
-      if (names.length === 0) return answer(await mapFor(deps, prompt, words, notices, ctx.agent));
-      const found = await Promise.all(names.map(async (name) => ({ name, items: await findName(prompt, name, ctx.agent, deps.reading) })));
+      let found;
+      try {
+        if (names.length === 0) return answer(await mapFor(deps, prompt, words, notices, ctx.agent, ctx.signal));
+        found = await findNames(prompt, names, ctx.agent, { ...deps.reading, signal: ctx.signal });
+      } catch (error) {
+        if (!(error instanceof LoreRefused)) throw error;
+        return answer((await wordsOf(deps.guidance))("lore_refused", error.fields), true);
+      }
       const texts = found.map(({ name, items }) => (items === undefined ? words("no_part", { name }) : laid(items, words)));
       const shown = texts.filter((text): text is string => text !== undefined && text !== "");
       return answer(shown.length === 0 ? undefined : shown.join("\n\n"), found.every(({ items }) => items === undefined));
@@ -131,7 +136,10 @@ export function promptMapWrite(deps: PromptToolsDeps & { signatureHead: number }
       const said = [
         words("write_saved", { preset: name, count: learned.map.slices.length }),
         learned.kept.length > 0 ? words("write_kept", { markers: learned.kept }) : undefined,
-        await mapFor(deps, prompt, words, notices, ctx.agent),
+        await mapFor(deps, prompt, words, notices, ctx.agent, ctx.signal).catch(async (error: unknown) => {
+          if (!(error instanceof LoreRefused)) throw error;
+          return (await wordsOf(deps.guidance))("lore_refused", error.fields);
+        }),
       ].filter((line): line is string => line !== undefined && line !== "");
       return answer(said.length === 0 ? undefined : said.join("\n"));
     },
@@ -145,12 +153,12 @@ export function promptMapWrite(deps: PromptToolsDeps & { signatureHead: number }
  * undefined when the prompt has nothing of that name, which the attachment then lists as not found.
  * This is the `slice` a team and its attachments are made with.
  */
-export function promptSlice(prompt: () => Promise<TurnPrompt | undefined>, guidance: Pick<Guidance, "part">, reading?: Reading): (ref: string, reader: AgentRef) => Promise<string | undefined> {
-  return async (ref, reader) => {
+export function promptSlice(prompt: () => Promise<TurnPrompt | undefined>, guidance: Pick<Guidance, "part">, reading?: Reading): (ref: string, reader: AgentRef, signal?: AbortSignal) => Promise<string | undefined> {
+  return async (ref, reader, signal) => {
     const name = promptName(ref);
     if (name === undefined) return undefined;
     const [turn, words] = await Promise.all([prompt(), promptWords(guidance)]);
-    const items = turn === undefined ? undefined : await findName(turn, name, reader, reading);
+    const items = turn === undefined ? undefined : await findName(turn, name, reader, reading, signal);
     return items === undefined ? undefined : laid(items, words);
   };
 }

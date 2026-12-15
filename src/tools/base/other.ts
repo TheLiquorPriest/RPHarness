@@ -97,6 +97,8 @@ export function suggest(deps: BaseToolsDeps): OwnTool {
         checkLoreAbort(ctx.signal);
         if (!Array.isArray(entries)) return answer(words("lore_refused", entries), true);
         if (!entries.length) return answer(words("no_entry", { id: lore }), true);
+        const was = text(given, "was");
+        if (was && !entries.some((entry) => entry.text.includes(was))) return answer(words("lore_refused", { reason: "stale", retryable: true }), true);
       }
       let handed = target;
       if (file !== undefined) {
@@ -111,8 +113,16 @@ export function suggest(deps: BaseToolsDeps): OwnTool {
       const keys = textsOf(given["keys"]).map((key) => key.trim()).filter((key) => key !== "");
       const draft = "newLore" in handed ? { ...(book !== undefined ? { book } : {}), ...(title !== undefined ? { title } : {}), ...(keys.length > 0 ? { keys } : {}) } : {};
       const was = "lore" in handed ? text(given, "was") : undefined;
-      const filed = await deps.env.events.suggestion(at.scope, ctx.agent, { target: handed, text: text(given, "text") ?? "", reason: text(given, "reason") ?? "", ...(Object.keys(draft).length > 0 ? { draft } : {}), ...(was !== undefined && was !== "" ? { was } : {}) });
-      return filed.kept ? answer(words("suggested")) : answer(words("suggest_full", { most: filed.openMost }), true);
+      if ("lore" in handed || "newLore" in handed) checkLoreAbort(ctx.signal);
+      try {
+        const filed = await deps.env.events.suggestion(at.scope, ctx.agent, { target: handed, text: text(given, "text") ?? "", reason: text(given, "reason") ?? "", ...(Object.keys(draft).length > 0 ? { draft } : {}), ...(was !== undefined && was !== "" ? { was } : {}) });
+        return filed.kept ? answer(words("suggested")) : answer(words("suggest_full", { most: filed.openMost }), true);
+      } catch (error) {
+        if ("file" in handed) throw error;
+        // An ambiguous write outcome is never a retryable read refusal.
+        checkLoreAbort(ctx.signal, error);
+        return answer((await noticesOf(deps.guidance))("failed", { tool: "suggest" }), true);
+      }
     },
   };
 }

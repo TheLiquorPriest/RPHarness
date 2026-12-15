@@ -92,10 +92,10 @@ export interface LoreHit {
  * an entry it may not know is left out of a read and found by no search, as if the host had none.
  */
 export interface LorePort {
-  /** The entries asked for, in full and in the order asked, as `reader` may read them. A group may receive several readings of one id, each with its own knowing and source. Unknown or hidden ids are left out. */
-  read(scope: Scope, ids: string[], reader: AgentRef, signal?: AbortSignal): Promise<LoreEntry[]>;
+  /** The entries asked for, in full and in the order asked, as `reader` may read them. A group may receive several readings of one id, each with its own knowing and source. Unknown or hidden ids are left out. An activation is one coherent host-bounded read of system context. Tool requests also obey the per-call limit. */
+  read(scope: Scope, ids: string[], reader: AgentRef, signal?: AbortSignal, purpose?: "tool" | "activation"): Promise<LoreEntry[]>;
   /** Searches every source attached to the chat (§9.4) for what `reader` may read. */
-  search(scope: Scope, query: LoreQuery, reader: AgentRef): Promise<LoreHit[]>;
+  search(scope: Scope, query: LoreQuery, reader: AgentRef, signal?: AbortSignal): Promise<LoreHit[]>;
   /** The entries that activated for the prompt of `scope.turn` (§4.2); none when the scope names no turn. */
   activated(scope: Scope): Promise<ActivatedLore[]>;
 }

@@ -6,7 +6,7 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { ReplySink } from "../contract";
 import type { ChannelMarks, TextChannel } from "../loop/channel";
 import type { StreamRules } from "../loop/rules";
-import { HELD_WHOLE, Release, type ReleaseCheck } from "./release";
+import { beforeOutput, HELD_WHOLE, Release, type ReleaseCheck } from "./release";
 import { lastSentences } from "./sentences";
 import { type ReplyTags, type TagPart, TagParser } from "./tags";
 
@@ -81,7 +81,7 @@ export class TagReply implements TextChannel {
     this.#o = options;
     this.marks = { form: { tags: true }, tags: options.tags };
     this.#parser = new TagParser(options.tags);
-    this.#release = new Release((text) => options.sink.content(text), options.beforeRelease !== undefined ? HELD_WHOLE : options.heldSentences, () => this.#claim());
+    this.#release = new Release((text) => { if (!options.beforeRelease?.place) options.sink.content(text); }, options.beforeRelease !== undefined ? HELD_WHOLE : options.heldSentences, () => this.#claim());
   }
 
   /** Whether the reply was released. */
@@ -132,6 +132,7 @@ export class TagReply implements TextChannel {
   }
 
   goOn(shown: string): void {
+    if (shown && this.#o.beforeRelease?.place) throw new Error("unavailable");
     if (shown === "" || !this.#claim()) return;
     this.#release.goOnFrom(shown);
     this.#state = "open";
@@ -171,9 +172,7 @@ export class TagReply implements TextChannel {
     this.#state = "checking";
     const at = ++this.#checks;
     hooks.waits();
-    this.#checking = hooks
-      .check(this.#release.held)
-      .catch(() => undefined)
+    this.#checking = beforeOutput(hooks, this.#release.held, () => at === this.#checks && this.#state === "checking")
       .then((reason) => {
         if (at !== this.#checks || this.#state !== "checking") return;
         if (reason === undefined) {

@@ -82,7 +82,7 @@ export type Body = {
   row: Row<"history"> | Row<"speech">; n: number;
 };
 type Family<T> = SessionDocFamilyToken<{ value: JsonValue }, null> & { readonly data?: T };
-function family<T>(name: string): Family<T> {
+export function family<T>(name: string): Family<T> {
   return defineDocFamily<{ value: JsonValue }, null>({
     kind: "rph.shared." + name, scope: "session", family: true, version: 1,
     initial: () => ({ value: null }), checkpointWhen: () => true,

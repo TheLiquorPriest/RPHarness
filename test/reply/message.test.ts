@@ -1,6 +1,6 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { describe, expect, test } from "bun:test";
-import { MessageReply, ReplyDesk } from "../../src/reply";
+import { MessageReply, ReplyDesk, TagReply } from "../../src/reply";
 
 const anyMessage = { content: [] } as unknown as AssistantMessage;
 
@@ -52,4 +52,43 @@ describe("the reply as a message's text", () => {
       expect({ sent, released, answers: channel.answers() }).toEqual({ sent: ["Wren shakes her head."], released: ["Wren shakes her head."], answers: [] });
     }
   });
+});
+
+for (const form of ["message", "live", "tags"]) test("protected " + form + " waits for one exact placement", async () => {
+  for (const outcome of ["blocked", "failed", "stopped", "uncertain", "placed"]) {
+    const placed: string[] = [];
+    const sent: string[] = [];
+    const finished: string[] = [];
+    const options = {
+      sink: { content: (text: string) => sent.push(text) },
+      heldSentences: 0, tailSentences: 2, onReleased: (text: string) => finished.push(text),
+      beforeRelease: {
+        waits() {},
+        async check() {
+          if (outcome === "failed") throw new Error("failed");
+          return outcome === "blocked" ? "blocked" : undefined;
+        },
+        async place(text: string, current: () => boolean) {
+          expect(current()).toBe(true);
+          placed.push(text);
+          if (outcome === "uncertain") throw new Error("uncertain");
+        },
+      },
+    };
+    const channel = form === "tags" ? new TagReply({ ...options, tags: { reply: "reply", intent: "intent" } }) :
+      new MessageReply({ ...options, stream: form === "live" });
+    expect(() => channel.goOn("prior")).toThrow();
+    channel.begin();
+    channel.write(form === "tags" ? "<reply>Harbor.</reply>" : "Harbor.");
+    channel.release();
+    expect(placed).toEqual([]);
+    channel.end(anyMessage);
+    if (outcome === "stopped") channel.cut();
+    if (outcome === "uncertain" || outcome === "failed") await expect(channel.settled()).rejects.toThrow(outcome);
+    else await channel.settled();
+    expect(sent).toEqual([]);
+    expect(placed).toEqual(outcome === "placed" || outcome === "uncertain" ? ["Harbor."] : []);
+    expect(finished).toEqual(outcome === "placed" ? ["Harbor."] : []);
+    expect(channel.released).toBe(outcome === "placed");
+  }
 });

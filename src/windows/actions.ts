@@ -32,7 +32,7 @@ export interface WindowWriter extends WindowOptions {
   artifact?(existing: Existing, target: Target, command: Command): Promise<Ref>;
   // The real draft producer must verify the accepted part, release state and fence
   // and checkpoint its pointer here. No file writes, rendering or emission in a Tx.
-  draft?(existing: Existing, command: Command, window: Ref, parts: Ref[]): Promise<boolean>;
+  draft?(existing: Existing, command: Command, window: Ref, parts: Ref[], options: WindowOptions): Promise<boolean>;
 }
 
 function changed(list: WindowMember[], add: WindowMember[], remove: string[]) {
@@ -133,7 +133,7 @@ export async function transact(o: WindowWriter, existing: Existing, request: Com
     } else {
       cut = await plain(db, t, before, a, cmd);
       await save(db, t, cut);
-      if (draft) check(await o.draft!(existing, cmd, cut.ref, (await db.all(cut, "parts")).map(p => p.detail)), "forbidden");
+      if (draft) check(await o.draft!(existing, cmd, cut.ref, (await db.all(cut, "parts")).map(p => p.detail), o), "forbidden");
     }
   } else {
     check(before && !before.sections.locks.count);

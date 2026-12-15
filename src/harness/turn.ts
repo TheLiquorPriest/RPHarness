@@ -45,7 +45,7 @@ import { heldSentences, KeepAlive, MessageReply, outsideTags, ReplyDesk, TagRepl
 import { SILENCE_MOST_MS } from "../reply/progress";
 import type { ReleaseCheck } from "../reply/release";
 import { SilentReply } from "../reply/silent";
-import { isPartName, type PartEdit, RELEASED_FILE, readDraft, WHOLE_PART } from "../reply/draft";
+import { isPartName, lineAt, mend, type PartEdit, RELEASED_FILE, readDraft, WHOLE_PART } from "../reply/draft";
 import { SwitchedReply } from "../reply/switched";
 import { sessionScope, type Unreadable } from "../sessions/book";
 import { type LoadedSession, type PiSessionStore, readConversationCache } from "../durable/session-record";
@@ -196,6 +196,7 @@ const REPLY_PART = "reply-part";
 
 /** The turn's one writer (RPH 1.2.1.3.05), made at the first `write_reply` and gone on with at every later one. */
 interface TurnWriter {
+  conversation(): ConversationId | undefined;
   ref: AgentRef;
   definition: AgentDefinition;
   runner: AgentRunner;
@@ -330,6 +331,7 @@ export class LeftStops {
 export interface TurnCore {
   evidence?: StockEvidence;
   contractTools?: import("./stock-contract-tools").ContractMount;
+  replies?: import("./stock-reply").ReplyOwner;
   env: Environment;
   ids(): string;
   /** The models agents run on: the model layer's, or scripted ones. */
@@ -647,6 +649,8 @@ export class Turn {
   #loreRead = new Map<string, string>();
   /** The lead's last message that ended whole with any text outside every mark, that text, trimmed: what a run with no reply hands the host. */
   #lastText: string | undefined;
+  #accepted: NonNullable<Release["accepted"]> = [];
+  #placement?: Awaited<ReturnType<NonNullable<TurnCore["replies"]>["release"]>>;
   #notices = 0;
   /** What the turn knows that the model layer places the cache's marks by (plan 3.2 §5.1): whether the chat is in play, and the texts a mark at the end of the prompt's shared front goes by. */
   #inPlay = false;
@@ -866,7 +870,15 @@ export class Turn {
     // Its cause keeps for the words that still carry it only what they need of it: nothing of the turn.
     this.#cause?.ended();
     // A run that went on with the turn and ended without sending its draft keeps it as its own, named in what it went on from.
-    const unsent = this.#released?.parts === undefined ? (this.#draft?.parts().map((part) => part.name) ?? []) : [];
+    let unsent: string[] = [];
+    try {
+      if (this.#resumed && !this.#released?.parts) unsent = this.#draft?.parts().map(part => part.name) ?? [];
+    } catch (error) {
+      if (!this.#c.replies) throw error;
+      // A withdrawn grant withholds even the names of the remaining parts.
+    } finally {
+      if (this.#draft) this.#c.replies?.detach(this.#draft);
+    }
     const resumed = this.#resumed === undefined ? undefined : { ...this.#resumed, ...(unsent.length > 0 ? { draft: unsent } : {}) };
     return { ...outcome, reply: this.#released?.text ?? "", ...(this.#released !== undefined ? { form: this.#released.form } : {}), ...(resumed !== undefined ? { resumed } : {}) };
   }
@@ -1292,7 +1304,8 @@ export class Turn {
     if (definition === undefined) return this.#outcome({ status: "failed", error: { code: "no-definition", agent: req.lead } });
     // The window `reply`: the lead its owner, its writers the definition its `writer:` names and every definition that holds `reply_edit`.
     const replyWriters = (await guidance.definitions()).filter((view) => !view.off && view.tools.includes("reply_edit")).map((view) => view.name);
-    this.#draft.made(this.#lead, [...new Set([...(definition.writer !== undefined ? [definition.writer] : []), ...replyWriters])]);
+    if (this.#c.replies) await this.#c.replies.change(scope, { by: this.#lead, run: this.run }, "make");
+    else this.#draft.made(this.#lead, [...new Set([...(definition.writer !== undefined ? [definition.writer] : []), ...replyWriters])]);
 
     const session = this.#c.sessions.of(scope);
     // When the session's turn before this one began: the chat is in play where this one began within the cache's long lifetime of it, judged once the lead's model is known.
@@ -3038,12 +3051,14 @@ export class Turn {
     this.#keep?.sink.finish(this.#standingLead !== undefined ? { ...this.#limits.used } : { ...this.#budget.used });
     const release: Release = { by, form, ...(path !== undefined ? { path } : {}), ...(parts !== undefined ? { parts } : {}), length: text.length, ...(this.#pictures.length > 0 ? { pictures: this.#pictures.map((picture) => picture.path) } : {}) };
     trace.event(by, this.#parents.get(by.id), { kind: "released", release });
-    this.#tell(env.events.released(this.scope, release));
+    const placed = this.#placement;
+    this.#tell(env.events.released(this.scope, placed ? { ...release, accepted: this.#accepted,
+      receipt: placed.receipt, sources: placed.sources } : release));
     const turn = this.#places?.turn;
-    if (turn !== undefined) this.#tell(env.files.write(this.scope, `${turn}${RELEASED_FILE}`, { op: "write", text }, "harness"));
+    if (!this.#c.replies && turn !== undefined) this.#tell(env.files.write(this.scope, `${turn}${RELEASED_FILE}`, { op: "write", text }, "harness"));
     // Capture the turn's release mark synchronously for turn windows (before any post-reply tool calls in the same message can run) plus lead/standing entry cursors & queued `rph.said` IDs (RPE 4.75).
     const syncWindows = this.#shared?.turnWatermarks();
-    const recording = this.#recordRelease(syncWindows, form, trace.run, this.#leadCall);
+    const recording = this.#c.replies ? Promise.resolve() : this.#recordRelease(syncWindows, form, trace.run, this.#leadCall);
     this.#releaseRecorded = recording.catch(() => undefined);
     this.#tell(recording);
     for (const answer of this.#judges?.released(by, text) ?? []) {
@@ -3381,7 +3396,7 @@ export class Turn {
       const wroteViaWindow = afterPart !== undefined && afterPart.text.trim() !== "" && (this.#draft?.revision(part) ?? 0) > beforeRev;
       if (outcome.status !== "done" || (!wroteViaWindow && outcome.text.trim() === "")) return answer(words(unwritten, failedWords), true);
       const prose = wroteViaWindow ? afterPart.text : outcome.text;
-      const stood = wroteViaWindow ? this.#adoptPart(part, ref, parent, hadBefore, call.beats) : this.#keepPart(part, outcome.text, ref, parent, call.beats);
+      const stood = wroteViaWindow ? this.#adoptPart(part, ref, parent, hadBefore, call.beats) : await this.#keepPart(part, outcome.text, ref, parent, call.beats);
       const head = words("part_written", { writer: ref.definition, agent: ref.id, part, order: stood.order, count: stood.count, ...(stood.file !== undefined ? { file: stood.file } : {}), ...(stood.again ? { again: true } : {}) });
       return { content: [{ type: "text", text: joined([head ?? "", prose, ...attached.reports]) }] };
     } finally {
@@ -3432,7 +3447,7 @@ export class Turn {
     const by: AgentRef = writing.ref ?? { id: writer.key, definition: name, key: writer.key, ...laneOf(writer.definition) };
     const parent: ParentCall = { agent: ctx.agent.id, run: this.run, call: ctx.callId };
     const prose = wroteViaWindow ? afterPart.text : back.words;
-    const stood = wroteViaWindow ? this.#adoptPart(part, by, parent, hadBefore, call.beats) : this.#keepPart(part, back.words, by, parent, call.beats);
+    const stood = wroteViaWindow ? this.#adoptPart(part, by, parent, hadBefore, call.beats) : await this.#keepPart(part, back.words, by, parent, call.beats);
     const head = words("part_written", { writer: name, agent: by.id, part, order: stood.order, count: stood.count, ...(stood.file !== undefined ? { file: stood.file } : {}), ...(stood.again ? { again: true } : {}) });
     return { content: [{ type: "text", text: joined([head ?? "", prose, ...said.reports]) }] };
   }
@@ -3633,7 +3648,7 @@ export class Turn {
     });
     const enrolled = runnerControls(this.#trace, { runner, model, connection });
     if (enrolled) await enrolled;
-    const writer: TurnWriter = { ref, definition, runner, channel, stream, session, window, tools: tools.length, layout: start.layout, handed: start.handed, briefGiven: definition.given.includes(WRITER_BRIEF), live: false, ...(contextWindow !== undefined ? { contextWindow } : {}) };
+    const writer: TurnWriter = { conversation: () => loop.conversation, ref, definition, runner, channel, stream, session, window, tools: tools.length, layout: start.layout, handed: start.handed, briefGiven: definition.given.includes(WRITER_BRIEF), live: false, ...(contextWindow !== undefined ? { contextWindow } : {}) };
     return { writer, messages, given, sent };
   }
 
@@ -3683,7 +3698,7 @@ export class Turn {
     const part = this.#parted ? this.#owed : WHOLE_PART;
     if (part === undefined) return;
     this.#owed = undefined;
-    this.#keepPart(part, outcome.text, writer.ref, parent);
+    this.#tell(this.#keepPart(part, outcome.text, writer.ref, parent));
   }
 
   /**
@@ -3691,10 +3706,13 @@ export class Turn {
    * again in its place; the trace told; and the call's answer, which holds the part whole, named
    * `reply:<part>` in the caller's window.
    */
-  #keepPart(name: string, text: string, by: AgentRef, parent: ParentCall, beats?: readonly string[]): { order: number; count: number; file?: string; again: boolean } {
+  async #keepPart(name: string, text: string, by: AgentRef, parent: ParentCall, beats?: readonly string[]): Promise<{ order: number; count: number; file?: string; again: boolean }> {
     const draft = this.#draft;
     if (draft === undefined) return { order: 0, count: 0, again: false };
-    const { part, again } = draft.write(name, text, by, undefined, beats);
+    const had = draft.part(name);
+    const owner = this.#c.replies;
+    if (owner) await owner.change(this.scope, { by, run: this.run, call: parent.call }, "write", name, { text }, beats);
+    const { part, again } = owner ? { part: draft.part(name)!, again: !!had } : draft.write(name, text, by, undefined, beats);
     const file = draft.file(part);
     this.#trace.event(by, this.#parents.get(by.id), { kind: "reply_part", part: name, order: part.order, op: again ? "rewritten" : "written", by, callId: parent.call, length: text.length, ...(file !== undefined ? { file } : {}) });
     this.#wholeIn(parent.agent, name, `call:${parent.call}`);
@@ -3755,7 +3773,13 @@ export class Turn {
     if (draft.isReleased(call.part)) return answer(words("part_out", { part: call.part }), true);
     const edit: PartEdit | undefined = call.text !== undefined ? { text: call.text } : call.old !== undefined && call.new !== undefined ? { old: call.old, new: call.new, all: call.all } : undefined;
     if (edit === undefined) return answer(words("part_unasked", { part: call.part }), true);
-    const edited = draft.edit(call.part, edit, ctx.agent);
+    const owner = this.#c.replies;
+    if (owner && (!ctx.admission || ctx.signal.aborted)) return answer(words("not_held", { tool: "reply_edit" }), true);
+    const result = owner && mend(draft.part(call.part)!.text, edit);
+    if (owner && result?.ok) await owner.change(this.scope, { by: ctx.agent, run: ctx.run, call: ctx.callId, admission: ctx.admission }, "edit", call.part, edit);
+    const edited = !result ? draft.edit(call.part, edit, ctx.agent) : !result.ok ? result :
+      { ok: true as const, part: draft.part(call.part)!, times: result.times, at: result.at === undefined ? undefined :
+        lineAt(result.text, result.at) };
     if (!edited.ok) {
       if (edited.why === "part_out") return answer(words("part_out", { part: call.part }), true);
       return answer(words(edited.why === "ambiguous" ? "part_several" : "part_unmatched", { part: call.part, ...(edited.times !== undefined ? { times: edited.times } : {}) }), true);
@@ -3786,7 +3810,7 @@ export class Turn {
       if (ctx.signal.aborted || this.#stopped) return { content: [] };
       if (kept !== undefined) return answer(kept, true);
       if (!this.#desk.claim("file")) return answer(words("second_reply"), true);
-      this.#keep?.sink.content(read.text);
+      await this.#place(read.text, "file", ctx.agent, [], true, () => !ctx.signal.aborted, ctx, { path: read.path, hash: read.hash });
       this.#release(read.text, "file", ctx.agent, read.path, undefined, trace);
       return answer(words("released"));
     }
@@ -3810,7 +3834,8 @@ export class Turn {
       if (ctx.signal.aborted || this.#stopped) return { content: [] };
       if (kept !== undefined) return answer(kept, true);
       if (!this.#desk.taken && !this.#desk.claim("narrator")) return answer(words("second_reply"), true);
-      this.#keep?.sink.content(hadStreamed ? `${joiner}${chunk}` : chunk);
+      await this.#place(hadStreamed ? `${joiner}${chunk}` : chunk, "narrator", ctx.agent,
+        pending.map(p => p.name), false, () => !ctx.signal.aborted, ctx);
       draft.markReleased(
         pending.map((part) => part.name),
         this.#c.env.clock.now(),
@@ -3826,7 +3851,7 @@ export class Turn {
         };
         const partBy = part.by ?? by;
         trace.event(partBy, this.#parents.get(partBy.id), { kind: "part_released", ...releasedPart });
-        this.#tell(Promise.resolve(this.#c.env.events.partReleased?.(this.scope, releasedPart)));
+        this.#tell(Promise.resolve(this.#c.env.events.partReleased?.(this.scope, this.#placedPart(releasedPart))));
       }
       return answer(words("released_through", { through: call.through, parts: pending.map((part) => part.name) }));
     }
@@ -3846,8 +3871,9 @@ export class Turn {
       if (kept !== undefined) return answer(kept, true);
     }
     if (!this.#desk.taken && !this.#desk.claim("narrator")) return answer(words("second_reply"), true);
+    if (remaining.length || this.#c.replies) await this.#place(hadStreamed && remaining.length ? `${joiner}${chunk}` : chunk,
+      "narrator", ctx.agent, remaining.map(p => p.name), true, () => !ctx.signal.aborted, ctx);
     if (remaining.length > 0) {
-      this.#keep?.sink.content(hadStreamed ? `${joiner}${chunk}` : chunk);
       draft.markReleased(
         remaining.map((part) => part.name),
         this.#c.env.clock.now(),
@@ -3863,20 +3889,39 @@ export class Turn {
         };
         const partBy = part.by ?? by;
         trace.event(partBy, this.#parents.get(partBy.id), { kind: "part_released", ...releasedPart });
-        this.#tell(Promise.resolve(this.#c.env.events.partReleased?.(this.scope, releasedPart)));
+        this.#tell(Promise.resolve(this.#c.env.events.partReleased?.(this.scope, this.#placedPart(releasedPart))));
       }
     }
     this.#release(text, "narrator", by, undefined, parts.map((part) => part.name), trace);
     return answer(words("released"));
   }
 
-  /** His before-release hooks for a reply `by` writes in `form`, when one is in force (§5.4 "Hooks"): they see it whole before it goes out, and the UI is told it waits for them. */
+  #placedPart(part: ReleasedPart): ReleasedPart {
+    const placed = this.#placement;
+    return placed ? { ...part, accepted: placed.accepted, receipt: placed.receipt, sources: placed.sources } : part;
+  }
+
+  async #place(text: string, form: ReleaseForm, by: AgentRef, names: string[], final: boolean,
+    current: () => boolean, ctx?: ToolCtx, file?: { path: string; hash: string }) {
+    const owner = this.#c.replies;
+    if (!owner) { this.#keep?.sink.content(text); return; }
+    const lead = this.#conversation;
+    const seat = this.#seat?.seat;
+    if (!lead || !seat || ctx && !ctx.admission || !this.#desk.claim(form)) throw new Error("forbidden");
+    this.#placement = await owner.release(this.scope, { text, file, form, names, final, by, run: ctx?.run ?? this.run, call: ctx?.callId, admission: ctx?.admission,
+      seat, lead, writer: this.#writer?.conversation(), sink: this.#sink, joiner: "\n".repeat(this.#settings.partsJoin + 1),
+      current: () => !this.#stopped && !this.#left && !this.#halt.signal.aborted && !this.#desk.released && current() });
+    this.#accepted.push(this.#placement.accepted);
+  }
+
   async #releaseCheck(by: AgentRef, form: ReleaseForm): Promise<ReleaseCheck | undefined> {
     const hooks = this.#hooks;
-    if (hooks === undefined || !(await hooks.any("before-release"))) return undefined;
+    const active = hooks && await hooks.any("before-release");
+    if (!active && !this.#c.replies) return undefined;
     return {
-      waits: () => this.#say("hook_waits"),
-      check: async (text) => (await hooks.run("before-release", { scope: scopeJson(this.scope), reply: { form, text, by: agentJson(by) } }, { agent: by })).blocked?.reason,
+      ...(this.#c.replies && { place: (text: string, current: () => boolean) => this.#place(text, form, by, [], true, current) }),
+      waits: () => { if (active) this.#say("hook_waits"); },
+      check: async (text) => !active ? undefined : (await hooks.run("before-release", { scope: scopeJson(this.scope), reply: { form, text, by: agentJson(by) } }, { agent: by })).blocked?.reason,
     };
   }
 
@@ -3959,7 +4004,7 @@ export class Turn {
           // In the tag form, its marked parts (the intent record, a reply) taken out: never the record into the chat.
           const tags = this.#opening?.form === "tags" ? this.#opening.tags : this.#standingLead?.form === "tags" ? this.#standingLead.tags : undefined;
           const plain = (tags !== undefined ? outsideTags(event.text, tags) : event.text).trim();
-          if (plain !== "") this.#lastText = plain;
+          if (!this.#c.replies && plain !== "") this.#lastText = plain;
         }
         const then: RuleThen | undefined = event.toolCalls.length > 0 ? { did: "called", tools: event.toolCalls.map((call) => call.name) } : event.text !== "" ? { did: "wrote" } : undefined;
         if (then !== undefined) this.#then(agent, (firing) => event.call > firing.call, then);
@@ -4012,7 +4057,7 @@ export class Turn {
         if (this.#standingLead !== undefined && agent === this.#standingLead.ref?.id && event.error === undefined && event.stop !== "cut" && event.stop !== "error" && event.stop !== "aborted") {
           const tags = this.#standingLead.form === "tags" ? this.#standingLead.tags : undefined;
           const plain = (tags !== undefined ? outsideTags(event.text, tags) : event.text).trim();
-          if (plain !== "") this.#lastText = plain;
+          if (!this.#c.replies && plain !== "") this.#lastText = plain;
         }
         return;
       case "agent_ended":

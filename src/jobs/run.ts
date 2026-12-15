@@ -173,7 +173,7 @@ export interface JobAsk {
   /** Work owed (4.45 (c)): a standing session's piece tied to `scope.turn`; stopping it stops its own stretch and helpers, leaving woken standing sessions to finish. */
   owed?: true;
   /** A standing job a restart left parked on its session's conversation (`standing:<key>`): take up `runKey` instead of sending the brief again. */
-  resumeStanding?: { runKey: SubmissionId };
+  resumeStanding?: { key: SessionKey; runKey: SubmissionId };
   /**
    * A run of its own for a standing session's stretch, whoever woke it (`StandingDeps.ownerRun`),
    * its scope where the words that woke it were said, tagged with their turn, and `call.agent` its
@@ -1073,6 +1073,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   const call = starting.added.length > 0 ? { ...ask.call, brief: joined([ask.call.brief, ...starting.added]) } : ask.call;
   // A job whose agent's definition stands is that session's stretch, caused by the job: the job says its brief to the session and waits, and its report is the stretch's last words.
   const session = ask.talk === undefined && standing !== undefined && scope.chat !== undefined ? await standing.route(scope, ask.call.agent, ask.call.plays, ask.by ?? asJob) : undefined;
+  // A parked job cannot become a one-off job or take up another session after a cast edit.
+  if (ask.resumeStanding !== undefined && session?.key !== ask.resumeStanding.key) return { content: [], error: true };
   // The job runs the stretch of the session it is for itself: it is that stretch's own run.
   if (session !== undefined) {
     firstAt.key = session.key;

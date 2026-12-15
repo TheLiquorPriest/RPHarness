@@ -5,6 +5,8 @@
 // job started from a turn holds that turn's prompt (R-16): its prompt tools and `prompt:` names read
 // the prompt RPH kept for that turn, so a mapper run as a job maps it. A job of a chat that no turn
 // started (the owner's own, as his "Map again") holds the chat's newest kept prompt instead.
+import { jobPin } from "./controls";
+import { beginControls, endControls } from "../harness/stock-controls";
 import type { SubmissionId } from "@earendil-works/pi-durable";
 import type { Watches } from "../harness/watches";
 import type { Message } from "@earendil-works/pi-ai";
@@ -45,6 +47,7 @@ import { BASE_TOOLS, baseTools } from "../tools/base";
 import type { PullSizes } from "../tools/pull";
 import { pullSizes } from "../harness/door";
 import { SEARCH_TOOLS, searchTools } from "../tools/search";
+import { CONTRACT_TOOLS } from "../tools/artifact";
 import { WINDOW, windowTool } from "../tools/window";
 import { WINDOW_WRITE, windowWriteTool } from "../tools/window-write";
 import { type PictureMeans, pictureDraw, picturesNamed, type PictureToolDeps } from "../tools/picture";
@@ -76,6 +79,8 @@ const REPLY_TOOLS = ["write_reply", "reply_edit", "reply_release"] as const;
 export interface JobCore {
   evidence?: StockEvidence;
   workTools?: StockWorkTools;
+  contractTools?: import("../harness/stock-contract-tools").ContractMount;
+  controlProducer?: import("../harness/stock-evidence").EvidenceProducer;
   env: Environment;
   ids(): string;
   models: ModelSource;
@@ -203,6 +208,7 @@ export interface JobHooked {
 
 /** A job's run, made and ready: the settings and connection its limits are read from, its trace, what its agents spend against its limits, and the user's day, held to its settings. */
 export interface PreparedJob {
+  control?: Awaited<ReturnType<typeof jobPin>>;
   settings: Settings;
   connection: { id: string | null; name: string | null };
   /** How many jobs whose first agent is of its definition run at once, as its files set it for the job's run (`jobs.atOnce`); none where they set none. */
@@ -848,7 +854,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   // A stretch's own run made while the turn it is tagged with is open holds the reply's tools, as the pieces the turn ran as its guests did: the turn's draft is theirs while its run is open, and after, a call of one is answered as one after the reply went out is.
   const replying = turn() !== undefined;
   const own = new Map<string, ToolText>();
-  for (const [name, part] of await Promise.all([...JOB_TOOLS, ...(core.workTools ? WORK_TOOLS : []), ...(replying ? REPLY_TOOLS : [])].map(async (name) => [name, await guidance.tool(name)] as const))) {
+  for (const [name, part] of await Promise.all([...JOB_TOOLS, ...(core.contractTools ? CONTRACT_TOOLS : []), ...(core.workTools ? WORK_TOOLS : []), ...(replying ? REPLY_TOOLS : [])].map(async (name) => [name, await guidance.tool(name)] as const))) {
     const text = toolTextOf(part);
     if (text !== undefined) own.set(name, text);
   }
@@ -885,6 +891,15 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
         now: () => env.clock.now(),
       }
     : undefined;
+  const reach: import("../tools/search").ToolReach = {
+    of: async (agent) => {
+      const definition = await guidance.definition(agent.definition, runOf(agent));
+      const canUse = definition === undefined ? undefined : (tool: { name: string; family: string; right?: string }) => canUseTool(definition, tool, { ...(registry !== undefined ? { registry } : {}), played: agent.plays !== undefined });
+      return { tools: registry?.all() ?? [], fixed: definition?.tools ?? [], outOfReach: definition?.outOfReach ?? [], ...(definition?.toolStates !== undefined ? { states: definition.toolStates } : {}), ...(canUse !== undefined ? { canUse } : {}) };
+    },
+    run: runAs,
+  };
+  const registered = (tool: OwnTool) => core.contractTools?.window(tool) ?? tool;
   const tools: OwnTool[] = [
     fileRead({ files: env.files, words, texts: own, most: settings.perCall, sizes, pictures: core.pictures.images }),
     fileFind({ files: env.files, words, texts: own, most: settings.perCall, sizes }),
@@ -966,14 +981,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       ...(piece !== undefined ? { keptSessions: (at: Scope) => core.sessions.searchableSessions(at), keepLore: (ctx: ToolCtx, entry: LoreEntry) => turn()?.keepLore(ctx, entry) } : {}),
     }),
     ...searchTools({
-      reach: {
-        of: async (agent) => {
-          const definition = await guidance.definition(agent.definition, runOf(agent));
-          const canUse = definition === undefined ? undefined : (tool: { name: string; family: string; right?: string }) => canUseTool(definition, tool, { ...(registry !== undefined ? { registry } : {}), played: agent.plays !== undefined });
-          return { tools: registry?.all() ?? [], fixed: definition?.tools ?? [], outOfReach: definition?.outOfReach ?? [], ...(definition?.toolStates !== undefined ? { states: definition.toolStates } : {}), ...(canUse !== undefined ? { canUse } : {}) };
-        },
-        run: runAs,
-      },
+      reach,
       ...(env.switches !== undefined ? { switches: env.switches } : {}),
       guidance,
       notices: words,
@@ -982,8 +990,9 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       perCall: settings.perCall,
       schemaShown: settings.schemaShown,
     }),
-    windowTool({ of: (agent) => windows.of(agent), words: async () => (await windows.words()).lines, text: own.get(WINDOW), weights: () => ({ cached: settings.cachedWeight, write: settings.cacheWriteWeight }), ...(shared !== undefined ? { shared } : {}), ...(standing !== undefined && chat !== undefined ? { member: (who: string) => standing.member({ ...scope, chat }, who) } : {}) }),
-    windowWriteTool({ ...(shared !== undefined ? { shared } : {}), words: async () => (await windows.words()).lines, notices: words, text: own.get(WINDOW_WRITE) }),
+    ...(core.contractTools?.tools({ texts: own, guidance, reach }) ?? []),
+    registered(windowTool({ of: (agent) => windows.of(agent), words: async () => (await windows.words()).lines, text: own.get(WINDOW), weights: () => ({ cached: settings.cachedWeight, write: settings.cacheWriteWeight }), ...(shared !== undefined ? { shared } : {}), ...(standing !== undefined && chat !== undefined ? { member: (who: string) => standing.member({ ...scope, chat }, who) } : {}) })),
+    registered(windowWriteTool({ ...(shared !== undefined ? { shared } : {}), words: async () => (await windows.words()).lines, notices: words, text: own.get(WINDOW_WRITE) })),
     // Held only where a connection and a model are named for pictures. A picture goes with a reply only from a stretch's own run, while the turn it is tagged with is open.
     ...(drawing !== undefined ? [pictureDraw(drawing)] : []),
     ...(scripts !== undefined ? [codemodeTool({ scripts, guidance, text: own.get(CODEMODE), terms: settings.codemode, searchHits: settings.searchHits, ratioOf: (agent) => trace.ratioOf(agent.id) ?? settings.tokens.charsPerToken, models: scriptModels(settings, drawing, core.models.classifyWhole) })] : []),
@@ -1014,6 +1023,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   if (piece !== undefined) {
     // A stretch's own run: the stretch, which the standing sessions begin, trace and end, is its work; it is over once the stretch is.
     core.hub.started({ run: ask.id, scope, what: "stretch", agents: [], started: env.clock.now() });
+    beginControls(core.hub, trace, "stretch");
     core.usage.begin(ask.id);
     trace.watch((record) => core.usage.record(record));
     // While the turn it is tagged with is open, the chat is told what its agents do as it is told what the turn's own agents do: their tools, their calls made again or refused, and their thinking.
@@ -1039,6 +1049,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
           while (pending.size > 0) await Promise.allSettled([...pending]);
         } finally {
           core.usage.end(ask.id);
+          const retiring = endControls(trace);
+          if (retiring) await retiring;
           core.hub.ended(ask.id);
         }
       },
@@ -1074,6 +1086,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     });
   }
   let first: FirstAgent | undefined;
+  let control: PreparedJob["control"];
   let connection: { id: string | null; name: string | null };
   let atOnce: number | undefined;
   try {
@@ -1087,6 +1100,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       }
       first = made;
       firstAt.id = made.ref.id;
+      if (seated && core.controlProducer)
+        control = await jobPin(env, core.controlProducer, core.seats, settings.durable, seated, scope, made.ref, ask.id);
     }
     const definition = await guidance.definition(ask.call.agent, firstRun());
     // Its first agent's, in its run: a job's, a piece of its own session's too where its agent stands; the agent the user talks with's, a talk's.
@@ -1131,6 +1146,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     ...(atOnce !== undefined ? { atOnce } : {}),
     ...(purposeBound !== undefined ? { purposeBound } : {}),
     agent: ref,
+    control,
     trace,
     limits: bounds,
     ...(calls !== undefined ? { callLimit: calls } : {}),
@@ -1164,6 +1180,15 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     async run(signal, hearing) {
       const startedAt = env.clock.now();
       core.hub.started({ run: ask.id, scope, what: ask.talk !== undefined ? "talk" : "job", agents: [], started: startedAt });
+      try {
+        const enrolled = beginControls(core.hub, trace, ask.talk !== undefined ? "talk" : "job", first?.runner);
+        if (enrolled) await enrolled;
+      } catch (error) {
+        await endControls(trace);
+        core.hub.ended(ask.id);
+        await seated?.end();
+        throw error;
+      }
       core.usage.begin(ask.id);
       heard = hearing;
       trace.watch((record) => {
@@ -1383,6 +1408,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
         // Its cause keeps nothing of the run for the words that still carry it.
         cause?.ended();
         core.usage.end(ask.id);
+        const retiring = endControls(trace);
+        if (retiring) await retiring;
         core.hub.ended(ask.id);
       }
       const reached = outcome.limit ?? timeUp;

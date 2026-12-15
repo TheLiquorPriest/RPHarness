@@ -220,6 +220,18 @@ export class LiveHub implements LiveApi {
     if (!this.#inactive.has(view.run)) this.#inactive.set(view.run, new Set());
   }
 
+  /** Pin the actual enrolled execution before accepting any control. */
+  admit(run: string, scope: RunScope, generation: string, rev: string) {
+    const view = this.#runs.get(run);
+    if (!view || view.scope.user !== scope.user || view.scope.chat !== scope.chat || view.scope.session !== scope.session ||
+      view.scope.turn !== scope.turn || (view.generation && view.generation !== generation)) return false;
+    view.generation = generation;
+    view.rev ??= rev;
+    view.waits ??= [];
+    view.asking ??= [];
+    return true;
+  }
+
   #project(scope: TrustedScope, { state: { record, ask }, change }: WaitProjection, pin: Activation): void {
     const view = this.#runs.get(record.run);
     if (!view || scope.generation !== view.generation || view.scope.user !== scope.user || view.scope.chat !== scope.chat

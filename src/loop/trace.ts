@@ -4,7 +4,7 @@
 // in `thinking`; only the completed provider item kept for replay distinguishes them.
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { TelemetryContext, TelemetrySpan } from "@earendil-works/pi-telemetry";
-import type { AgentOperation, AgentRef, RunOutcome, RunScope, TraceEvent, TracePort, TraceRecord } from "../contract";
+import type { AgentOperation, AgentRef, ControlEvent, RunOutcome, RunScope, TraceEvent, TracePort, TraceRecord } from "../contract";
 import { isRecord } from "../contract/json";
 import { rphSpans } from "./telemetry";
 import { type ConnectionRatios, ratioOn } from "../model/ratio";
@@ -97,6 +97,11 @@ export class RunTrace {
   /** Also gives every piece of an agent's text to `watcher`, after the port, as it streams: a talk's answer follows it. */
   watchText(watcher: (agent: AgentRef, call: number, text: string) => void): void {
     this.#writers.push(watcher);
+  }
+
+  /** Stock control events share this run's sequence with ordinary events. */
+  control(agent: AgentRef, event: ControlEvent, publish: (record: Omit<AgentRecord, "event"> & { event: ControlEvent }) => void) {
+    publish({ seq: ++this.#seq, run: this.run, scope: this.scope, at: this.clock.now(), agent, event });
   }
 
   event(agent: AgentRef, parent: ParentCall | undefined, event: TraceEvent): void {

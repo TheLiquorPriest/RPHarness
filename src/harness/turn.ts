@@ -17,6 +17,7 @@
 // briefing, laid out by the given part.
 import type { StockWorkTools } from "./stock-work-tools";
 import { stockRunner, type StockEvidence } from "./stock-evidence";
+import { beginControls, endControls, runnerControls } from "./stock-controls";
 import type { Watches } from "./watches";
 import { layAgain, pinsAgain } from "./pins";
 import { type Context, withAbortSignal } from "@earendil-works/chord/context";
@@ -330,6 +331,7 @@ export class LeftStops {
 export interface TurnCore {
   evidence?: StockEvidence;
   workTools?: StockWorkTools;
+  contractTools?: import("./stock-contract-tools").ContractMount;
   env: Environment;
   ids(): string;
   /** The models agents run on: the model layer's, or scripted ones. */
@@ -765,6 +767,7 @@ export class Turn {
     const { env, hub, usage } = this.#c;
     this.#startedAt = env.clock.now();
     hub.started({ run: this.run, scope: this.scope, what: "turn", agents: [], started: this.#startedAt });
+    beginControls(hub, this.#trace, "turn");
     usage.begin(this.run);
     // The run's first record, `run_started`, waits until what the request goes on with is known (`#begin`).
     const onAbort = (): void => this.stop();
@@ -859,6 +862,8 @@ export class Turn {
     await this.#tell(env.events.ended(this.scope, outcome));
     usage.end(this.run);
     this.#unwatch();
+    const retiring = endControls(this.#trace);
+    if (retiring) await retiring;
     hub.ended(this.run);
     // Its cause keeps for the words that still carry it only what they need of it: nothing of the turn.
     this.#cause?.ended();
@@ -1201,6 +1206,8 @@ export class Turn {
     const standingLeadKey = leadStanding !== undefined && "key" in leadStanding ? leadStanding.key : undefined;
     if (standingLeadKey !== undefined && definition !== undefined) {
       this.#standingLead = { key: standingLeadKey, definition, channel: new SwitchedReply(new SilentReply()), laid: false };
+      const retiring = endControls(this.#trace);
+      if (retiring) await retiring;
       this.#c.hub.ended(this.run);
     }
     // The run's first record says what it goes on with: why the run it resumes had stopped, and the call it goes back to.
@@ -1331,7 +1338,7 @@ export class Turn {
     this.#rules = rules;
     for (const problem of rules.problems) env.log.warn("A rule cannot be used.", { path: problem.path, problem: problem.message });
 
-    const texts = await ownTexts(guidance, !!this.#c.workTools);
+    const texts = await ownTexts(guidance, this.#c.contractTools, !!this.#c.workTools);
     for (const [name, text] of texts) this.#doing.set(name, text.doing);
     // A `prompt:` name, given by `delegate` or a definition's `given:`, the lead's or a sub-agent's, read as the prompt tool reads it: `prompt:kind(lore)` as the lead keeps the lore.
     const slice = promptSlice(async () => this.#prompt, guidance, this.#reading());
@@ -1935,6 +1942,15 @@ export class Turn {
       cancelParked: team.parkCleanup(leadOptions, loop),
       ...(inboxPart !== undefined ? { inboxPart } : {}),
     });
+    const enrolled = runnerControls(this.#trace, {
+      runner, model, connection: leadOn,
+      turn: {
+        current: selected => this.#leadRunner === runner && !this.#ended() &&
+          [...this.#working].every(entry => selected.has(entry.runner)),
+        stop: () => this.stop(),
+      },
+    });
+    if (enrolled) await enrolled;
     this.#leadRunner = runner;
     // While its run works the lead is the session `<its definition>`: words said to it while no run of it worked are laid out in its first request (`.prompts/inbox.md`).
     const asLead = this.#cause === undefined ? undefined : this.#c.standing.lead(scope, this.#lead, runner, this.#cause, conversation);
@@ -2404,6 +2420,7 @@ export class Turn {
   #ownTools(texts: ReadonlyMap<string, ToolText>, team: TeamWork, guidance: Guidance, scripts?: Scripts): OwnTool[] {
     return ownTools({
       assignmentTools: this.#c.workTools?.tools(guidance, texts, () => this.#seat?.seat),
+      contractTools: this.#c.contractTools,
       // The agents' tools read through the turn's files, so a view still being written is waited for.
       env: this.#env,
       guidance,
@@ -3618,6 +3635,8 @@ export class Turn {
       resumeParked: () => (loop.conversation !== undefined && this.#team !== undefined ? this.#team.resumeParked(loop.conversation) : Promise.resolve()),
       cancelParked: this.#team?.parkCleanup({ agent: ref, operation: "writer", session }, loop),
     });
+    const enrolled = runnerControls(this.#trace, { runner, model, connection });
+    if (enrolled) await enrolled;
     const writer: TurnWriter = { ref, definition, runner, channel, stream, session, window, tools: tools.length, layout: start.layout, handed: start.handed, briefGiven: definition.given.includes(WRITER_BRIEF), live: false, ...(contextWindow !== undefined ? { contextWindow } : {}) };
     return { writer, messages, given, sent };
   }

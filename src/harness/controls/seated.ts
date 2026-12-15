@@ -71,7 +71,7 @@ export function bindActor(actor: ControlActor, owner: object, ports: ControlPort
     owner, binding,
     current() {
       const next = ports.activation(scope);
-      return !released && active() && !closing() && !pin.signal.aborted && next?.signal === pin.signal && next.lifetime === pin.lifetime;
+      return !released && actor.current?.() !== false && active() && !closing() && !pin.signal.aborted && next?.signal === pin.signal && next.lifetime === pin.lifetime;
     },
     held() {
       const hold = holds.of(run);
@@ -150,8 +150,8 @@ export function bindActor(actor: ControlActor, owner: object, ports: ControlPort
               }
             }, seat.own).then(() => {
               reserved = false;
-              if (again) actor.event({ kind: "tried_again", how: "now", call });
-              if (first && on) actor.event({ kind: "runs_on", call, ...on });
+              if (again && allowed()) actor.event({ kind: "tried_again", how: "now", call });
+              if (first && on && selected.current()) actor.event({ kind: "runs_on", call, ...on });
             }));
           }));
         },

@@ -375,12 +375,16 @@ export async function shapeOf(deps: Pick<CallDeps, "pi" | "book">, choice: Agent
   return { connection, kind, model, limits, reasoning: level === "off" ? undefined : level, asked, providerDefault: false };
 }
 
+/** An owner selection must resolve without a connection stand-in. */
+export const exactRoute = Symbol("exactRoute");
+
 /**
  * The shape of an agent's call. Where the connection its definition names is no longer there, the
  * default connection stands in, with the default's own model, as today's build ran it (LumiAH
  * provider.ts:925-957); with no default either, it rejects in words that say so.
  */
 export async function agentShapeOf(deps: Pick<CallDeps, "pi" | "book">, choice: AgentChoice): Promise<CallShape> {
+  if (exactRoute in choice) return shapeOf(deps, choice);
   if (choice.connectionId === null || (await deps.book.connection(choice.connectionId)) !== null) return shapeOf(deps, choice);
   const standIn = await deps.book.connection(null);
   if (standIn === null) throw new Error(`The connection "${choice.connectionId}" this agent runs on is no longer there, and there is no default connection to run it on instead: add one, or pick another for this agent, on the Connections page.`);
@@ -1466,7 +1470,11 @@ export function streamFunction(deps: CallDeps, choice: UserChoice): StreamFn {
         const terms = await termsOf(deps, scope);
         // The shape last, and confirmed against the connections as the book holds them after its last await, with nothing awaited between that and the request: a connection removed while the call was made ready is met as one removed before it.
         let shape = await agentShapeOf(deps, choice);
-        while (!deps.book.holds(shape.connection.id)) shape = await agentShapeOf(deps, choice);
+        const exact = (choice as UserChoice & { [exactRoute]?: (model: string, effort: string) => boolean })[exactRoute];
+        if (exact) {
+          if (!deps.book.holds(shape.connection.id) || shape.connection.id !== choice.connectionId ||
+              shape.model.id !== model.id || !exact(shape.model.id, shape.reasoning ?? "off")) throw new Error("request_lost");
+        } else while (!deps.book.holds(shape.connection.id)) shape = await agentShapeOf(deps, choice);
         if (shape.standIn !== undefined) options.heard?.({ kind: "connection_stand_in", ...shape.standIn });
         await forward(onConnection(deps, shape, context, askOf(options, choice, shape, terms.settings, () => deps.settings(scope)), terms, options.signal, options.telemetry), out);
       } catch (error) {

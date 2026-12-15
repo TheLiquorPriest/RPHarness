@@ -84,7 +84,11 @@ export function validCommand({ scope, control, variant: v }: OwnerCandidate): bo
     || !fields(control, ["op", "expectedRev", "epoch", "run", "turn", "attempt", "sessionIncarnation"])
     || ![control.run, control.turn, control.attempt, control.sessionIncarnation].every((id) => id === undefined || named(id))
     || !validScope(scope) || ![scope.intent?.id, scope.intent?.rev, scope.intent?.digest, control.op, control.expectedRev].every(named)
-    || scope.path.epoch !== control.epoch || (scope.path.attempt !== undefined && control.attempt !== scope.path.attempt)
+    || scope.path.epoch !== control.epoch
+    // The producer's assignment attempt is part of the signed scope. A Pi
+    // attempt is a separate observation of the actual placed submission.
+    || (scope.path.attempt !== undefined && control.attempt !== scope.path.attempt &&
+      !((v.kind === "retry" || v.kind === "runOn") && named(control.attempt) && /^[0-9a-f]{64}$/.test(control.attempt)))
     || (scope.path.turn !== undefined && control.turn !== scope.path.turn)
     || ("run" in v && (!named(v.run) || v.run !== control.run))
     || ("turn" in v && v.turn !== undefined && v.turn !== control.turn)

@@ -118,6 +118,7 @@ export async function acceptStanding(tx: Tx, intent: Intent) {
 
 export interface FinishStanding {
   current(): boolean;
+  verifyWriter(seat: Seat): Promise<void>;
   reader(seat: Seat): StandingReader;
   /** Idempotent exact-key cleanup, including the private standing cache. */
   outside(seat: Seat, intent: Intent): Promise<void>;
@@ -141,6 +142,7 @@ export async function finishStanding(seat: Seat, intent: Intent, hooks: FinishSt
   if (current !== undefined) {
     requireSame(current === incarnation && await seat.find(`standing:${key}`, own) === removal.head);
     for (const { conversation, id } of removal.passive) {
+      await hooks.verifyWriter(seat);
       requireSame(hooks.current());
       const answer = await harness.abortSubmission(id, own, conversation);
       if (answer === "aborted") continue;
@@ -153,6 +155,7 @@ export async function finishStanding(seat: Seat, intent: Intent, hooks: FinishSt
     const plan = await planStanding(seat, reader, key, intent.scan, new Set(intent.aliases));
     requireSame(!plan.removal.passive.length && digest(plan.removal.conversations) === digest(removal.conversations) &&
       digest(plan.removal.documents) === digest(removal.documents));
+    await hooks.verifyWriter(seat);
     await harness.commit(plan.compare, own);
     requireSame(hooks.current());
     const answer = await harness.forget(removal.conversations, { documents: removal.documents }, own);
@@ -160,8 +163,10 @@ export async function finishStanding(seat: Seat, intent: Intent, hooks: FinishSt
   }
   requireSame(await reader.incarnation(seat, user, key) === undefined);
   requireSame(await seat.find(`standing:${key}`, own) === undefined);
+  await hooks.verifyWriter(seat);
   requireSame(hooks.current());
   await hooks.outside(seat, intent);
+  await hooks.verifyWriter(seat);
   const result: ForgetStandingResult = {
     forgot: true, cutoff, letGo: removal.letGo,
     receipt: { ...receipt, state: "effective", affected: [key], effectiveAt: hooks.now() },

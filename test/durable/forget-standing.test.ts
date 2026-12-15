@@ -2,13 +2,13 @@
 // including the original key's fork, passive inbox and a reopened SQLite seat.
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createHarness } from "../../src/harness";
+import { createHarness, type OwnerPort } from "../../src";
+import { createLiveHub, stockControls } from "../../src/harness/stock-controls";
 import { putWait } from "../../src/harness/controls/waits";
 import { candidateOf } from "../../src/harness/controls/identity";
-import type { RetirementAuthority } from "../../src/harness/stock-forget";
 import type { AuthorityLease, AuthorityUse, Control, DurablePort, Environment, OwnerCandidate, OwnerScope } from "../../src/contract";
 import { StandingAdmissions } from "../../src/durable/forget-admission";
 import { pendingStanding, standingCutoff, useStanding } from "../../src/durable/forget-intent";
@@ -69,7 +69,7 @@ async function fixture(memory = false) {
       && s.principal === scope.principal && s.generation === scope.generation && s.grant.rev === grant.rev && s.path.epoch === scope.path.epoch,
     hold: () => seats.hold(address, settings),
     reader: (s) => s.standingReader,
-    writer: () => ({ store: "book", root: "scene", physical: "original" }),
+    writer: () => ({ store: "book", root: "scene", physical: "original" }), verifyWriter: async () => {},
     activity: () => { busy.active++; return () => { busy.active--; }; },
     pending: (_, op, active) => { if (active) busy.unresolved.add(op); else busy.unresolved.delete(op); },
     resolve: async (_, name) => name === key ? target : undefined,
@@ -398,11 +398,12 @@ async function mounted() {
     allowed: true, inventory: true, owner: true, released: 0, active: false, dependent: false, host: scope.host,
     pinned: () => true, generation: scope.generation, proof: candidate, root: address.session, store: "book", recoveries: 0,
     before: undefined as (() => Promise<void>) | undefined,
+    admission: async () => {}, onRelease: () => {},
     use: { kind: "command", action: "forgetStanding", op: control.op, target } as AuthorityUse,
     authorized: candidate,
   };
   const stop = new AbortController();
-  const retirement: RetirementAuthority = {
+  const retirement: NonNullable<OwnerPort["retirement"]> = {
     async pin() {
       return { key, aliases: [alias], rev: target.rev,
         current: () => flag.dependent ? "dependent" : flag.owner && flag.pinned() ? "ready" : "forbidden", release() { flag.released++; } };
@@ -418,6 +419,7 @@ async function mounted() {
     retirement,
     async authorize(c: OwnerCandidate, phase: "admission" | "effect") {
       if (phase === "effect") await flag.before?.();
+      else await flag.admission();
       return flag.allowed && c.argsDigest === flag.authorized.argsDigest;
     },
     live: {
@@ -428,6 +430,7 @@ async function mounted() {
   };
   const env: Environment = {
     ...host, id: flag.host, durable: f.port, owner,
+    chat: { ...host.chat, line: async (_, turns) => turns.map(() => 0) },
     authority: {
       inventory: () => flag.inventory ? "ready" : "unavailable",
       async acquire(): Promise<AuthorityLease | undefined> {
@@ -439,7 +442,7 @@ async function mounted() {
             nodes: 64, depth: 5, documentBytes: 8192, pieces: 10, observers: 10, graph: 5, inputBytes: 8192,
             minCheckMs: 1, maxCheckMs: 10, retryMs: 5 },
           current: () => flag.allowed && flag.generation === generation && generation === scope.generation,
-          release() {}, held: () => false, confirmed: () => false };
+          release() { flag.onRelease(); }, held: () => false, confirmed: () => false };
       },
     },
     trace: { ...host.trace, record() {}, stream() {} },
@@ -468,7 +471,7 @@ async function mounted() {
     expect(h.activity!(scope)).toMatchObject({ state: "busy", unresolved: 1 });
     await h.close();
   };
-  return { ...f, h, flag, read, start, press, target, candidate, interrupt };
+  return { ...f, env, h, flag, read, start, press, target, candidate, interrupt };
 }
 
 test("mounted standing retirement checks the live owner, activity, generation and other command ids", async () => {
@@ -499,6 +502,9 @@ test("mounted standing retirement checks the live owner, activity, generation an
   flag.authorized = candidateOf(scope, control, variant);
   flag.use = { kind: "command", action: variant.kind, op: control.op, target: f.target };
   expect((await h.live.command!(scope, control, variant)).receipt.reason).toBe("conflict");
+  flag.authorized = f.candidate;
+  flag.use = { kind: "command", action: "forgetStanding", op: control.op, target: f.target };
+  expect(await f.press()).toEqual(result);
   expect(await hostKeys(f)).toEqual([other]);
   expect(h.activity!(scope)).toMatchObject({ state: "idle" });
 });
@@ -591,12 +597,18 @@ test("a mounted control owns its id before a competing retirement", async () => 
   const use = flag.use;
   flag.authorized = candidateOf(scope, control, variant);
   flag.use = { kind: "command", action: variant.kind, op: control.op, target: f.target };
-  expect((await h.live.command!(scope, control, variant)).receipt.requested).toBe("stopSession");
+  const prior = await h.live.command!(scope, control, variant);
+  expect(prior.receipt.requested).toBe("stopSession");
+  const approved = flag.use;
   flag.authorized = f.candidate;
   flag.use = use;
   expect(await f.press()).toMatchObject({ why: "stale" });
   expect(await f.read()).toBe(incarnation);
   expect(await h.live.receipt!(scope, control.op)).toBeUndefined();
+  flag.authorized = candidateOf(scope, control, variant);
+  flag.use = approved;
+  expect(await h.live.command!(scope, control, variant)).toEqual(prior);
+  expect(await h.live.receipt!(scope, control.op)).toEqual(prior.receipt);
 });
 
 test("revocation after acceptance conceals the reply but keeps the original decision recoverable", async () => {
@@ -699,3 +711,182 @@ test("an earlier database cannot fill in an accepted cut on the original chat", 
   await expect(restored.sessions.standing(scope.user, scope.chat)).rejects.toThrow();
   expect(await hostKeys(f)).toEqual([other]);
 });
+
+test("retirement stays busy from owner admission through release of the authenticated lease", async () => {
+  const f = await mounted();
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const seen: string[] = [];
+  f.flag.admission = async () => {
+    seen.push(f.h.activity!(scope).state);
+    entered.resolve();
+    await resume.promise;
+  };
+  f.flag.onRelease = () => { seen.push(f.h.activity!(scope).state); };
+  const result = f.press();
+  await entered.promise;
+  seen.push(f.h.activity!(scope).state);
+  resume.resolve();
+  expect(await result).toMatchObject({ forgot: true });
+  expect(seen).toEqual(["busy", "busy", "busy"]);
+  expect(f.h.activity!(scope)).toMatchObject({ state: "idle" });
+});
+
+test("closing during the deferred host cut keeps the decision for the next original opening", async () => {
+  const f = await mounted();
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const set = f.host.store.set;
+  f.host.store.set = async (...args) => {
+    if (args[1].endsWith("/cutoff")) {
+      entered.resolve();
+      await resume.promise;
+    }
+    return set.apply(f.host.store, args);
+  };
+  const result = f.press();
+  await entered.promise;
+  const busy = f.h.activity!(scope);
+  const closing = f.h.close();
+  resume.resolve();
+  try {
+    expect(busy).toMatchObject({ state: "busy", unresolved: 1 });
+    expect(await result).toMatchObject({ forgot: false, receipt: { state: "uncertain" } });
+    await closing;
+  } finally { f.host.store.set = set; }
+  expect(f.h.activity!(scope)).toEqual({ state: "unknown", reason: "closed" });
+  expect(await f.press()).toMatchObject({ forgot: false, why: "forbidden" });
+  const reopened = f.start();
+  expect(await f.press(reopened)).toMatchObject({ forgot: true });
+  expect(reopened.activity!(scope)).toMatchObject({ state: "idle" });
+});
+
+test("an unconfigured paired owner cannot start a retirement or bypass an accepted one", async () => {
+  const f = await mounted();
+  await f.h.close();
+  const without = () => createHarness({ ...f.env, owner: { ...f.env.owner!, retirement: undefined } });
+  const first = without();
+  try {
+    expect(await f.read(first)).toBeUndefined();
+    expect(await f.press(first)).toMatchObject({ forgot: false, why: "forbidden" });
+    expect((await first.sessions.standing(scope.user, scope.chat)).map(s => s.key).sort()).toEqual([other, key].sort());
+    expect(first.activity!(scope)).toMatchObject({ state: "idle" });
+  } finally { await first.close(); }
+  const original = f.start();
+  f.flag.pinned = () => {
+    const state = original.activity!(scope);
+    return state.state !== "busy" || !state.unresolved;
+  };
+  expect(await f.press(original)).toMatchObject({ forgot: false, receipt: { state: "uncertain" } });
+  await original.close();
+  const denied = without();
+  try {
+    await expect(denied.sessions.standing(scope.user, scope.chat)).rejects.toThrow();
+    expect(denied.activity!(scope)).toMatchObject({ state: "busy", unresolved: 1 });
+    expect(await hostKeys(f)).toContain(key);
+  } finally { await denied.close(); }
+  expect(await f.press(f.start())).toMatchObject({ forgot: true });
+});
+
+test("the unpaired factory keeps ordinary file and memory sessions independent of retirement", async () => {
+  const f = await fixture();
+  await f.detach();
+  for (const durable of [undefined, f.port]) {
+    const h = createHarness({ ...f.host, durable });
+    try {
+      expect(h.sessions.forgetStanding).toBeUndefined();
+      expect(h.sessions.incarnation).toBeUndefined();
+      expect((await h.sessions.open(address)).id).toBe(address.session);
+      expect((await h.sessions.standing(address.user, address.chat)).length).toBe(durable ? 2 : 0);
+      expect((await h.sessions.copyStore({ user: address.user, chat: address.chat }, join(f.dir, "view.sqlite"))).copied).toBe(!!durable);
+    } finally { await h.close(); }
+  }
+});
+
+test("retargeting a held chat file during owner authorization cannot accept a cut", async () => {
+  const f = await mounted();
+  await f.h.close();
+  const file = await f.port.file(address);
+  const copy = join(f.dir, "other.sqlite");
+  const link = join(f.dir, "active.sqlite");
+  await copyFile(file, copy);
+  await symlink(file, link);
+  const linked = f.start(link);
+  expect(await f.read(linked)).toBe(f.incarnation);
+  f.flag.before = async () => {
+    await unlink(link);
+    await symlink(copy, link);
+  };
+  try {
+    expect(await f.press(linked)).toMatchObject({ forgot: false, why: "unresolved", receipt: { state: "refused" } });
+    expect(await hostKeys(f)).toContain(key);
+  } finally {
+    await unlink(link);
+    await symlink(file, link);
+    await linked.close();
+  }
+  f.flag.before = undefined;
+  for (const path of [file, copy]) {
+    const h = f.start(path);
+    expect(await f.read(h)).toBe(f.incarnation);
+    expect(await h.live.receipt!(scope, f.control.op)).toBeUndefined();
+    await h.close();
+  }
+});
+
+for (const first of ["retirement", "actions"]) {
+  test(`stock controls retain approval, tell and retirement receipt when attaching ${first} first`, async () => {
+    const f = await mounted();
+    await f.h.close();
+    const { flag, env, control, target } = f;
+    const seats = new Seats(undefined, env.log, settings);
+    seats.settingsOf = async () => settings;
+    const { owner, authority } = env;
+    const approve = { ...control, op: "confirm", run: "r" };
+    const ask = { id: "ask", generation: scope.generation, run: approve.run, rev: target.rev,
+      agent: "one", callId: "call", lane: "work", tool: "test", argsDigest: "args" };
+    const tell = { kind: "tell" as const, to: "@guide", text: "4" };
+    const hosted: Environment = {
+      ...env,
+      authority: { ...authority!, async acquire() {
+        const lease = await authority!.acquire();
+        return lease && { ...lease, run: flag.authorized.control.run };
+      } },
+      owner: { ...owner!, live: { ...owner!.live!, head: () => ({
+        ...flag.authorized.control, generation: scope.generation, rev: target.rev, members: [],
+        ...(flag.authorized.variant.kind === "approval" ? { target: ask.id, approval: ask } : { target: tell.to }),
+      }) } },
+    };
+    const hub = createLiveHub(hosted, true, () => seats, { agentModel: async () => { throw new Error("unexpected"); } }, () => false);
+    const controls = stockControls(hub)!;
+    const seen: string[] = [];
+    const actions = () => controls.attach({
+      async approval() { seen.push("approval"); return { state: "effective", value: { answered: true } }; },
+      async tell() { seen.push("tell"); return { state: "effective", value: "inbox" }; },
+    });
+    const receipts = () => controls.attach({
+      async forgetReceipt(_, op) {
+        seen.push("receipt");
+        return { op, requested: "forgetStanding", argsDigest: f.candidate.argsDigest, generation: scope.generation,
+          target: key, state: "pending", observed: target.rev, affected: [], survivors: [] };
+      },
+    });
+    try {
+      for (const attach of first === "retirement" ? [receipts, actions] : [actions, receipts]) attach();
+      expect(await hub.receipt(scope, control.op)).toMatchObject({ op: control.op, state: "pending" });
+      const answer = { go: true } as const;
+      flag.authorized = candidateOf(scope, approve, { kind: "approval", target: ask, answer });
+      flag.use = { kind: "command", op: approve.op, action: "approval", target: { ...target, kind: "approval", id: ask.id } };
+      const approved = await controls.hooks.decide(scope, approve, ask, answer);
+      expect(approved.delivery).toEqual({ answered: true });
+      expect(await controls.hooks.decide(scope, approve, ask, answer)).toEqual(approved);
+      const send = { ...control, op: "tell" };
+      flag.authorized = candidateOf(scope, send, tell);
+      flag.use = { kind: "command", op: send.op, action: "tell", target: { ...target, id: tell.to } };
+      const sent = await hub.command(scope, send, tell);
+      expect(sent.value).toBe("inbox");
+      expect(await hub.command(scope, send, tell)).toEqual(sent);
+      expect(seen).toEqual(["receipt", "approval", "tell"]);
+    } finally { await seats.close(); }
+  });
+}

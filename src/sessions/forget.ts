@@ -42,6 +42,7 @@ export interface StandingForgetDeps {
   scan(scope: TrustedScope): number;
   reader(seat: Seat): StandingReader;
   writer(seat: Seat, scope: TrustedScope): Writer;
+  verifyWriter(seat: Seat): Promise<void>;
   hold(scope: TrustedScope): Promise<HeldSeat>;
   /** Validate the authenticated scope including current grant, path and generation. */
   current(scope: TrustedScope): boolean;
@@ -89,12 +90,14 @@ export async function listedStanding(seat: Seat, key: string) {
 
 export function standingDeletion(d: StandingForgetDeps) {
   const hooks = {
-    reader: (seat: Seat) => d.reader(seat), now: () => d.now(),
+    reader: (seat: Seat) => d.reader(seat), now: () => d.now(), verifyWriter: (seat: Seat) => d.verifyWriter(seat),
     async outside(seat: Seat, intent: Intent, valid: () => boolean) {
       const { user, chat, key, cutoff } = intent;
       await d.store.set({ user }, `${base(chat, key)}/cutoff`, { ...cutoff });
+      await d.verifyWriter(seat);
       if (!valid()) throw new StandingRefusal("unresolved");
       await d.store.set({ user }, lastCut(chat), { ...cutoff });
+      await d.verifyWriter(seat);
       // standingSession() normalizes punctuation. Its result is not a key:
       // two distinct records can share a root id. Keep lead mail and files.
       if (!valid()) throw new StandingRefusal("unresolved");
@@ -105,6 +108,7 @@ export function standingDeletion(d: StandingForgetDeps) {
         const { [key]: _removed, ...others } = current;
         return others;
       });
+      await d.verifyWriter(seat);
       if (!valid()) throw new StandingRefusal("unresolved");
       await d.invalidate(seat, { user, chat }, key, intent.removal.conversations);
     },
@@ -255,6 +259,7 @@ export function standingDeletion(d: StandingForgetDeps) {
       if (await d.owner.authorize(candidate, "effect") !== true) return refuse("forbidden");
       if (await reader.incarnation(seat, user, key) !== expected
         || await seat.find(`standing:${key}`, seat.own) !== plan.removal.head) return refuse("stale");
+      await d.verifyWriter(seat);
       await seat.harness.commit(async (tx) => {
         await plan.compare(tx);
         await acceptStanding(tx, intent);

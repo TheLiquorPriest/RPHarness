@@ -1,42 +1,27 @@
 // §5.1. Pi owns the decision, the shared command address and removal. Only
 // the host can attest the current cast and the original physical writer
 // after an interrupted retirement. Neither port is exposed on Harness.
-import { realpathSync, statSync } from "node:fs";
-import type { Environment, ForgetStandingResult, OwnerCandidate, OwnerPort, OwnerScope, SessionsApi, TrustedScope } from "../contract";
+import { realpath, stat } from "node:fs/promises";
+import type { Environment, ForgetStandingResult, OwnerScope, SessionsApi, TrustedScope } from "../contract";
 import { StandingAdmissions } from "../durable/forget-admission";
 import { type Address, pendingStanding, standingCutoff, type Writer } from "../durable/forget-intent";
 import { type Refusal, StandingRefusal } from "../durable/forget-standing";
 import type { Seat } from "../durable/seat";
 import type { Seats } from "../durable/seats";
 import type { StandingRecords } from "../durable/standing";
-import { lastCut, listedStanding, standingDeletion, type StandingTarget } from "../sessions/forget";
+import { lastCut, listedStanding, standingDeletion } from "../sessions/forget";
 import type { Standing } from "../standing/standing";
 import { commandDigest, digest, inventory, same, sameScope, withAuthority, type Binding } from "./authority";
 import { matches } from "./controls/targets";
 import { validCommand, validScope } from "./controls/identity";
 
-interface Held {
-  release(): void;
-}
-
-export interface RetirementAuthority {
-  /** Complete aliases and external dependencies under the current membership
-   * and owner revision. No I/O in current, including inside Pi's transaction. */
-  pin(candidate: OwnerCandidate): Promise<(StandingTarget & Held & { current(): "ready" | Refusal }) | undefined>;
-  /** Independently look up the original decision under exclusive inventory.
-   * The identifiers are locators. An ordinary grant is insufficient here. */
-  recover(user: string, chat: string, op: string): Promise<(Held & {
-    candidate: OwnerCandidate; root: string; store: string; current(): boolean;
-  }) | undefined>;
-}
-
-function physical(file: string) {
-  const { dev, ino } = statSync(file, { bigint: true });
-  return digest([realpathSync.native(file), String(dev), String(ino)]);
+async function physical(file: string) {
+  const [path, { dev, ino }] = await Promise.all([realpath(file), stat(file, { bigint: true })]);
+  return digest([path, String(dev), String(ino)]);
 }
 
 export function stockForget(env: Environment, seats: Seats, records: StandingRecords, standing: Standing, paired: boolean, closing: () => boolean) {
-  const owner = env.owner as (OwnerPort & { retirement?: RetirementAuthority }) | undefined;
+  const owner = env.owner;
   const port = owner?.retirement;
   const { durable, authority, store } = env;
   const activity = seats.activity!;
@@ -57,9 +42,15 @@ export function stockForget(env: Environment, seats: Seats, records: StandingRec
       unresolved.delete(id);
     }
   }
+  // The inventory pin protects the held writer. Probe its path at the
+  // effect boundaries, never from the synchronous Pi transaction checks.
+  async function verifyWriter(seat: Seat) {
+    const file = files.get(seat);
+    if (!file || file.stamp !== await physical(file.file) || seat.closing) throw new StandingRefusal("unresolved");
+  }
   function original(seat: Seat, source: Pick<Writer, "root" | "store">): Writer {
     const file = files.get(seat);
-    if (!file || seat.closing || file.stamp !== physical(file.file)) throw new StandingRefusal("unresolved");
+    if (!file || seat.closing) throw new StandingRefusal("unresolved");
     return { root: source.root, store: source.store, physical: file.stamp };
   }
 
@@ -70,7 +61,7 @@ export function stockForget(env: Environment, seats: Seats, records: StandingRec
       sameScope(binding.lease.scope, scope) && (!seat || !seat.closing);
     return standingDeletion({
       store, readOnly: !!durable?.readOnly, digest: commandDigest, now: () => env.clock.now(),
-      reader: seat => seat.standingReader, writer: s => original(s, lease!),
+      reader: seat => seat.standingReader, writer: s => original(s, lease!), verifyWriter,
       scan: () => lease!.limits.scan, activity: ({ user }) => activity.begin(user, "pendingWrites"), pending,
       current,
       owner: {
@@ -88,7 +79,7 @@ export function stockForget(env: Environment, seats: Seats, records: StandingRec
         if (!await seats.stored({ user: scope.user, chat: scope.chat, session: binding.lease.root })) throw new StandingRefusal("none");
         const held = await binding.hold(seats, settings);
         seat = held.seat;
-        original(seat, binding.lease);
+        await verifyWriter(seat);
         return held;
       },
       async resolve(scope, key) {
@@ -102,7 +93,8 @@ export function stockForget(env: Environment, seats: Seats, records: StandingRec
         if (!target) return "unresolved";
         let end: (() => void) | undefined;
         try {
-          if (target.aliases.length >= lease.limits.scan) throw new StandingRefusal("unresolved");
+          if (!Array.isArray(target.aliases) || target.aliases.length >= lease.limits.scan)
+            throw new StandingRefusal("unresolved");
           const { user, chat } = candidate.scope;
           if (!chat) throw new StandingRefusal("forbidden");
           const selected = { key: target.key, aliases: [...target.aliases], rev: target.rev };
@@ -113,7 +105,8 @@ export function stockForget(env: Environment, seats: Seats, records: StandingRec
           const activation = live?.activation(candidate.scope);
           const check = (): "ready" | Refusal => {
             if (!current(candidate.scope) || inventory(env, candidate.scope) !== "ready" || !same(original(held, lease), writer)) return "forbidden";
-            if (target.key !== selected.key || target.rev !== selected.rev || !same(target.aliases, selected.aliases)) return "stale";
+            if (target.key !== selected.key || target.rev !== selected.rev || target.aliases.length !== selected.aliases.length ||
+              !same(target.aliases, selected.aliases)) return "stale";
             const now = live?.activation(candidate.scope);
             const head = live?.head();
             if (!activation || !live || owner?.live !== live || activation.signal.aborted ||
@@ -146,7 +139,7 @@ export function stockForget(env: Environment, seats: Seats, records: StandingRec
 
   // Invoked inside Seat.open before restart repair, carry or worker resume.
   seats.beforeStandingResume = async (seat, address, file) => {
-    files.set(seat, { file, stamp: physical(file) });
+    if (paired && port) files.set(seat, { file, stamp: await physical(file) });
     const { user, chat } = address;
     if (!chat) throw new StandingRefusal("unresolved");
     const intent = await pendingStanding(seat).catch(error => {
@@ -207,9 +200,13 @@ export function stockForget(env: Environment, seats: Seats, records: StandingRec
       target: key, affected: [], survivors: [], state: "refused", reason: "forbidden",
     } });
     if (!scope || !control || !installed() || !validScope(scope)) return denied();
+    let release: (() => void) | undefined;
     try {
       return await withAuthority(env, scope, use => use.kind === "command" && use.action === "forgetStanding" &&
         use.op === control.op && use.target.kind === "session" && use.target.id === key, async b => {
+          // Account for owner admission and the original lease's release,
+          // including the intervals outside the Pi write hold.
+          release = activity.begin(b.lease.scope.user, "uncheckpointed");
           const result = await service(b).forgetStanding(user, chat, key, expected, control, scope);
           if (b.current() && installed()) return result;
           const hidden = denied();
@@ -217,6 +214,7 @@ export function stockForget(env: Environment, seats: Seats, records: StandingRec
           return hidden;
         });
     } catch { return denied(); }
+    finally { release?.(); }
   };
   async function receipt(scope: OwnerScope, op: string) {
     if (!installed() || !validScope(scope)) return;

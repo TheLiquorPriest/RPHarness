@@ -1,9 +1,11 @@
 // §5.delegation. An existing Team owns an existing Pi member. The link
 // lives only for this opening. Custody and the submission survive in Pi.
 import type { ConversationId, JsonObject, SubmissionId, TaskId, Tx } from "@earendil-works/pi-durable";
+import type { AgentRunner } from "../loop/runner";
 import type { AssignmentMember, WorkLimits } from "../contract";
 import { KEYS, type Seat } from "../durable/seat";
 import { ownedInput, type rejoin } from "./pi";
+import { digest } from "./records";
 
 export type Placement = NonNullable<Awaited<ReturnType<typeof rejoin>>>;
 export interface WorkTeam {
@@ -14,7 +16,10 @@ export interface WorkTeam {
 export type AttachWork = (parent: ConversationId, actor: string, team: WorkTeam) => Promise<() => void>;
 
 export class WorkTeams {
-  readonly #teams = new Map<ConversationId, { parent: ConversationId; actor: string; team: WorkTeam }>();
+  readonly #teams = new Map<ConversationId, {
+    parent: ConversationId; actor: string; team: WorkTeam;
+    retiring?: { previous?: AgentRunner; proof: string; request: string; input: SubmissionId; checking?: boolean };
+  }>();
   readonly #pins = new Map<ConversationId, { placed: Placement; task: TaskId; current(): boolean }>();
   attached(conversation: ConversationId) { return this.#teams.has(conversation); }
   pin(conversation: ConversationId, placed: Placement, task: TaskId, current: () => boolean) {
@@ -26,6 +31,35 @@ export class WorkTeams {
   accepts(conversation: ConversationId, input?: SubmissionId, task?: TaskId) {
     const pin = this.#pins.get(conversation);
     return !pin || pin.placed.id === input && (task === undefined || pin.task === task) && pin.current();
+  }
+
+  // The old observer must disappear before the new one can be installed.
+  // Retain comparison facts on this attachment until publication succeeds.
+  handoff(conversation: ConversationId, placed: Placement, previous: AgentRunner | undefined, prior: boolean, selection: string) {
+    const owner = this.#teams.get(conversation);
+    const pin = this.#pins.get(conversation);
+    if (!owner || pin?.placed !== placed || !pin.current()) throw new Error("work_claim");
+    const proof = digest([pin.task, placed, selection]);
+    const pending = owner.retiring;
+    if (pending) {
+      if (prior || pending.previous !== previous || pending.proof !== proof) throw new Error("work_claim");
+    } else if (!!previous !== prior) throw new Error("work_claim");
+    const marker = owner.retiring ??= { previous, proof, request: placed.request, input: placed.id };
+    return () => {
+      if (owner.retiring === marker) delete owner.retiring;
+    };
+  }
+
+  // A matching command replay can notify an unclaimed input once more.
+  // The original writer still has to independently acquire and check it.
+  recheck(conversation: ConversationId, request: string) {
+    const marker = this.#teams.get(conversation)?.retiring;
+    if (!marker || marker.request !== request || marker.checking || this.#pins.has(conversation) ||
+        this.seat.closing || this.seat.isTaken(conversation)) return;
+    marker.checking = true;
+    void this.ready(conversation, marker.input).catch(() => {
+      if (!this.seat.closing) this.seat.activity?.uncertain();
+    }).finally(() => { marker.checking = false; });
   }
 
   async owns(conversation: ConversationId, input: SubmissionId) {

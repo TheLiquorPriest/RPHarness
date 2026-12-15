@@ -401,14 +401,19 @@ function mount(env: Environment, seats: () => Seats, models: ModelSource, closin
           same(prior.child, setup.child) && prior.current() && prior.completed();
         const parentId = setup.child?.agent.parent;
         const parent = parentId ? actors.get(key(trace.run, parentId)) : undefined;
-        if (!live || !current() || (prior ? !replaceable() : placement?.previous) ||
+        if (!live || !current() || (prior && !replaceable()) ||
           setup.child?.kept && (!parent || !enrolled.has(parent))) throw new Error("control_actor");
+        let published: (() => void) | undefined;
         const actor = await enroll({ env, live, trace, setup, what, hooks, models, seats: seats(), current, parent,
           run: (ctx, call) => calls.run(ctx, call), admit: (scope, rev) => hub.admit(trace.run, trace.scope, scope.generation, rev),
           async retire(seat, member) {
-            if (ending || !current() || actors.get(id) !== prior) throw new Error("control_actor");
+            const conversation = setup.runner.conversation;
+            if (ending || !current() || actors.get(id) !== prior || !placement || !conversation || !seat.workTeams ||
+                prior && (prior.seat !== seat || !same(prior.member, member) || !replaceable())) throw new Error("control_actor");
+            published = seat.workTeams.handoff(conversation, placement.placed, placement.previous, !!prior,
+              digest([member, setup.child]));
             if (!prior) return;
-            if (prior.seat !== seat || !same(prior.member, member) || !replaceable()) throw new Error("control_actor");
+            placement.retire();
             // Keep run-scoped decisions. Only the old runner's observer,
             // gate and approval routing are retired at this boundary.
             enrolled.delete(prior);
@@ -417,14 +422,24 @@ function mount(env: Environment, seats: () => Seats, models: ModelSource, closin
             await prior.close(false);
           },
         });
-        if (ending || !current() || actors.has(id)) {
+        if (ending || !current() || actors.has(id) || placement && (!actor.current() || !parent?.current())) {
           await actor.close(false);
           throw new Error("control_actor");
         }
-        try { approvals?.add(actor); }
-        catch (error) { await actor.close(false); throw error; }
-        actors.set(id, actor);
-        enrolled.add(actor);
+        try {
+          approvals?.add(actor);
+          actors.set(id, actor);
+          enrolled.add(actor);
+          // No yield between the last custody check and taking this runner.
+          placement?.start();
+          published?.();
+        } catch (error) {
+          approvals?.remove(actor);
+          if (actors.get(id) === actor) actors.delete(id);
+          enrolled.delete(actor);
+          await actor.close(false);
+          throw error;
+        }
       }
       executions.set(trace, run);
     },

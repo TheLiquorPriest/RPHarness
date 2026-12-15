@@ -10,6 +10,7 @@ import { randomBytes } from "node:crypto";
 import { createFolderHost, type FolderController, type FolderHost, type FolderEnrollment } from "../../src/hosts/folder";
 import { Budget, delivery, effect, key, partition, snapshot } from "../../src/evidence/storage";
 import type { Operation } from "../../src/evidence/operations";
+import { EvidenceTransaction } from "../../src/evidence/transaction";
 import { createStockEvidence } from "../../src/harness/stock-evidence";
 import { evidenceTarget, stockProducer } from "../../src/harness/stock-producer";
 import { artifactTarget } from "../../src/harness/authority-artifacts";
@@ -787,7 +788,25 @@ test("the factory binds signed talk requests and nested tool calls to the active
     const bridge = f.active.authority!.producer!;
     const authorize = bridge.authorize.bind(bridge);
     const seen: import("../../src/contract").ToolAdmission[] = [];
-    bridge.authorize = async (call, admission) => {
+    const emitted: unknown[] = [];
+    const record = f.active.trace.record!;
+    f.active.trace.record = value => { emitted.push(structuredClone(value)); return record(value); };
+    const verified = new Map<string, { identity: string; argsDigest: string }[]>();
+    bridge.authorize = async (call, admission, proof) => {
+      if (!proof) throw new Error("missing-proof");
+      expect(Object.keys(proof).sort()).toEqual(["argsDigest", "identity"]);
+      expect(proof.argsDigest).toBe(hash(call.gateArgs === undefined ? [call.args] : [call.args, call.gateArgs]));
+      expect(call).not.toHaveProperty("identity");
+      expect(call).not.toHaveProperty("argsDigest");
+      if (call.parent) {
+        expect(call.parent).toBe(seen[0]!.invocation);
+        expect(call.gateArgs).toBeDefined();
+      }
+      const facts = verified.get(call.op) ?? [];
+      facts.push({ ...proof });
+      verified.set(call.op, facts);
+      // The host cannot substitute its copy for the original Pi fact.
+      proof.identity = proof.argsDigest = "changed";
       const result = await authorize(call, admission);
       if (result && admission) seen.push(admission);
       return result;
@@ -795,9 +814,12 @@ test("the factory binds signed talk requests and nested tool calls to the active
     await ticket.run(() => h.talk!(THREAD, "keeper", "Beacon", sink));
     expect(sink.text).toBe("Green");
     expect(sent).toHaveLength(2);
+    expect(emitted.length).toBeGreaterThan(0);
     expect(seen.length).toBeGreaterThanOrEqual(2);
+    expect(verified.size).toBe(2);
     expect(seen[1]!.parent).toBe(seen[0]!.invocation);
     expect(seen[1]!.op).not.toBe(seen[0]!.op);
+    expect(verified.get(seen[0]!.op)![0]!.identity).not.toBe(verified.get(seen[1]!.op)![0]!.identity);
     for (const row of seen) {
       expect(JSON.stringify(sent)).not.toContain(row.op);
       expect(JSON.stringify(sent)).not.toContain(row.invocation);
@@ -826,6 +848,15 @@ test("the factory binds signed talk requests and nested tool calls to the active
       const read = snapshot(hold.seat, new Budget({ scan: 8, bytes: 65536 }));
       const rows = await Promise.all(seen.slice(0, 2).map(a => read<Operation>(effect, key(ticket.store, "operation", a.op))));
       expect(rows.every(row => row?.phase === "closed" && row.fact.custody && row.answer?.actual)).toBe(true);
+      for (const row of rows) {
+        const { identity, argsDigest } = row!.fact;
+        const passes = seen.filter(admission => admission.op === row!.admission.op);
+        expect(verified.get(row!.admission.op)).toEqual(Array(1 + passes.length).fill({ identity, argsDigest }));
+        if (!row!.fact.parent) expect(passes.length).toBeGreaterThan(1);
+        for (const digest of [identity, argsDigest]) {
+          expect(JSON.stringify([sent, emitted, row!.admission, sink])).not.toContain(digest);
+        }
+      }
       const root = partition(ticket.scope, ticket.store);
       const id = key(root, "request", ticket.scope.path, ticket.scope.generation, work, recipient, request);
       const claim = await read<{ results: { entry: number; op: string }[]; entries: number[] }>(delivery, id);
@@ -838,7 +869,8 @@ test("the factory binds signed talk requests and nested tool calls to the active
   } finally { await f.close(); }
 });
 
-test("revoking the signed producer after planning bars dispatch and leaves only the closed Pi reservation", async () => {
+for (const change of ["revocation", "identity", "argsDigest", "denial"] as const)
+test(`a signed producer change after planning bars dispatch and closes the Pi reservation on ${change}`, async () => {
   let requests = 0;
   const fetch = Object.assign(async () => {
     requests++;
@@ -864,21 +896,33 @@ test("revoking the signed producer after planning bars dispatch and leaves only 
     const bridge = f.active.authority!.producer!;
     const authorize = bridge.authorize.bind(bridge);
     let op: string | undefined;
-    bridge.authorize = async (call, admission) => {
+    const corrupt = change === "identity" || change === "argsDigest";
+    const insert = EvidenceTransaction.prototype.invocation;
+    const reservation = spyOn(EvidenceTransaction.prototype, "invocation").mockImplementation(function (this: EvidenceTransaction, row) {
+      return insert.call(this, corrupt ? { ...row, fact: { ...row.fact, [change]: hash("changed") } } : row);
+    });
+    let dispatches = 0;
+    bridge.authorize = async (call, admission, proof) => {
+      if (!proof) throw new Error("missing-proof");
+      op = call.op;
       const plan = await authorize(call, admission);
       if (plan && admission) {
-        op = admission.op;
+        dispatches++;
+        if (change === "denial") return;
         await grant.revoke();
       }
       return plan;
     };
     const sink = new WatchedSink();
-    await grant.run(() => h.talk!(THREAD, "keeper", "Beacon", sink)).catch(error => {
-      expect(error.message).toMatch(/forbidden|talk-authority/);
-    });
-    expect(requests).toBe(1);
+    try {
+      await grant.run(() => h.talk!(THREAD, "keeper", "Beacon", sink)).catch(error => {
+        expect(error.message).toMatch(/forbidden|talk-authority/);
+      });
+    } finally { reservation.mockRestore(); }
+    expect(dispatches).toBe(corrupt ? 0 : 1);
+    expect(requests).toBe(change === "revocation" ? 1 : 2);
     expect(op).toBeDefined();
-    expect(sink.text).toBe("");
+    expect(sink.text).toBe(change === "revocation" ? "" : "Green");
     await h.close();
     const seats = new Seats(f.active.durable, f.active.log, DEFAULT_SETTINGS.durable);
     const hold = await seats.hold(THREAD, seats.latest);
@@ -894,7 +938,8 @@ test("revoking the signed producer after planning bars dispatch and leaves only 
   } finally { await f.close(); }
 });
 
-test("the authenticated job registry commits exact window and artifact destinations once and reopens their original receipts", async () => {
+for (const carried of [false, true])
+test(`the authenticated job registry commits exact ${carried ? "nested" : "direct"} window and artifact destinations once and reopens their original receipts`, async () => {
   const session = THREAD.session;
   const run = "morning";
   const agent = { id: "keeper-1", definition: "keeper" };
@@ -924,6 +969,8 @@ test("the authenticated job registry commits exact window and artifact destinati
     artifact_sign: lane("sign"), artifact_share: lane("share"), artifact_bind: lane("bind"), contract_rebind: lane("rebind") } };
   const nested = new AsyncLocalStorage<AuthorityUse>();
   const operations = new Map<string, ToolAdmission>();
+  const planned = new Map<string, { identity: string; argsDigest: string; intent: string }>();
+  const prepared: string[] = [];
   const plans = new Map<string, WindowPlan>();
   const sent: string[] = [];
   const make = { name, life: "scene" as const, parts: [{ name: "row", text: "one" }] };
@@ -931,7 +978,7 @@ test("the authenticated job registry commits exact window and artifact destinati
   const steps: { name: string; input: Record<string, unknown> }[] = [
     { name: "contract_check", input: { mode: "resolve", name: "roster" } },
     { name: "window", input: { make } },
-    { name: "window_write", input: write },
+    carried ? { name: "tool_use", input: { name: "window_write", args: write } } : { name: "window_write", input: write },
   ];
   let expected: string | null = null;
   let readHead!: () => Promise<string>;
@@ -965,6 +1012,8 @@ test("the authenticated job registry commits exact window and artifact destinati
     const peer = host.contracts!;
     peer.prepare = async (scope, intent, action, proof) => {
       if (action !== "record" || proof.bindingRev !== bindingRev || decision) throw new Error("conflict");
+      if (planned.get(intent.op)?.intent !== intent.argsDigest || operations.has(intent.op)) throw new Error("unbound");
+      prepared.push(intent.op);
       const { op, index, basis } = intent;
       const id = key(scope, intent, action, proof.bindingRev);
       decision = { state: "unresolved", fence: id };
@@ -1017,7 +1066,8 @@ test("the authenticated job registry commits exact window and artifact destinati
       },
     };
     Object.assign(producer, { contractTools: facet });
-    producer.authorize = async (call, admission) => {
+    producer.authorize = async (call, admission, proof) => {
+      if (carried && call.name === "tool_use" && call.from === "rph") return { approvals: [], units: [] };
       if (!held?.current() || call.requiredRight !== "start" || call.from !== "rph") return;
       const { scope } = held;
       const { op } = call;
@@ -1039,11 +1089,18 @@ test("the authenticated job registry commits exact window and artifact destinati
       const plan: WindowPlan = { actionId: "record", action, expected, index: 0, id: "book", sources: [] };
       plans.set(op, plan);
       const unit = windowUnit(scope, op, plan);
-      return { approvals: action.kind === "write" ? [approval] : [], units: [action.kind === "write" ? { ...unit, local: true, bindingRev } : unit] };
+      if (action.kind !== "write") return { approvals: [], units: [unit] };
+      if (!proof || proof.argsDigest !== hash(call.gateArgs === undefined ? [call.args] : [call.args, call.gateArgs])) return;
+      const target = { target: unit.target, action: unit.action, local: true, bindingRev };
+      const intent = hash([proof.identity, proof.argsDigest, unit.resolved, target, hash([[approval]])]);
+      if (!admission) planned.set(op, { ...proof, intent });
+      else if (!same(planned.get(op), { ...proof, intent }) || admission.intents[0]?.argsDigest !== intent) return;
+      return { approvals: [approval], units: [{ ...unit, local: true, bindingRev }] };
     };
   };
   const f = await protectedTalk([], fetch, { install, files: {
-    ".agents/keeper.md": KEEPER.replace("[todo]", "[contract_check, window, window_write, artifact_create, artifact_list]"),
+    ".agents/keeper.md": KEEPER.replace("[todo]", carried ? "[contract_check, window, tool_search, tool_use, artifact_create, artifact_list]" :
+      "[contract_check, window, window_write, artifact_create, artifact_list]"),
     ".workflows/roster.md": "---\ncontracts: " + JSON.stringify(header) + "\n---\n",
   } });
   try {
@@ -1124,6 +1181,11 @@ test("the authenticated job registry commits exact window and artifact destinati
     expect(finishes).toBe(1);
     const writes = [...operations.values()].filter(a => a.intents.length);
     expect(writes).toHaveLength(4);
+    const bound = writes.find(a => a.fences.length)!;
+    expect(prepared).toEqual([bound.op]);
+    expect(!!bound.parent).toBe(carried);
+    expect(planned.size).toBe(1);
+    for (const digest of Object.values(planned.get(bound.op)!)) expect(sent.join("")).not.toContain(digest);
     expect(drift).toBe(writes[3]!.op);
     for (const a of writes) expect(sent.join("")).not.toContain(a.op);
     const next = await f.reopen();

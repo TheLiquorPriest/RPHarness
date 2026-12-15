@@ -2,14 +2,14 @@
 // generation, submission and (when present) tool checkpoint on its seat.
 import { LiveDoc, type ConversationId, type TaskId, type ToolTaskCheckpoint, type ToolTaskInput, type Tx } from "@earendil-works/pi-durable";
 import type { ExecutorScope } from "../contract/executor";
-import type { AssignmentMember, AuthorityLease, Environment, Ref, TrustedScope } from "../contract";
+import type { AssignmentMember, AuthorityLease, Environment, Ref, ToolAdmission, TrustedScope } from "../contract";
 import type { ProducerCall, ProducerPart } from "../contract/producer";
 import { get, key as indexKey, source } from "../durable/read-index";
 import { attempts, decode, digest as workDigest } from "../work/records";
 import { ownedInput } from "../work/pi";
 import { bounded, check, effect, key, type Budget } from "../evidence/storage";
 import type { Operation } from "../evidence/operations";
-import type { ProtectedCall } from "../evidence/tools";
+import { toolFact, type ProtectedCall } from "../evidence/tools";
 import { refsOf, requestGeneration } from "../evidence/transaction";
 import { digest, named, reference, same, sameScope, validBasis } from "./authority";
 import type { EvidenceProducer } from "./stock-evidence";
@@ -459,42 +459,55 @@ export function stockProducer(env: Environment, closing: () => boolean,
         lineage: () => [],
       };
     },
-    tools(binding, seat) {
+    tools(binding, seat, execution) {
       const local = destination?.(binding, seat);
       const { lease } = binding;
       const work = assignment(lease);
       const { scope, use, limits, basis } = lease;
-      const resolve = async (call: ProducerCall, admission?: import("../contract").ToolAdmission) => {
-        check(port && ready() && binding.current() && use.kind === "evidence" && use.action === "record", "forbidden");
-        const plan = await port.authorize(call, admission);
+      const resolve = async (call: ProtectedCall, op: string, ids: Pick<ToolAdmission, "invocation" | "parent">,
+        admitted?: { admission: ToolAdmission; phase: "dispatched" | "closed" }) => {
+        check(port && execution && ready() && binding.current() && use.kind === "evidence" && use.action === "record", "forbidden");
+        const actual = () => toolFact(call, scope, execution.stamp, custody(lease));
+        const { fact, ids: observed } = actual();
+        check(observed.invocation === ids.invocation && observed.parent === ids.parent, "forbidden");
+        const { identity, argsDigest } = fact;
+        const verify = () => seat.harness.commit(async tx => {
+          const { task, checkpoint } = await toolCheckpoint(tx, fact.conversation, fact.task, fact.tool, fact.call, limits.scan, fact.parent);
+          check(task.memos?.["rph.effect.op"] === op && task.memos?.["rph.effect.identity"] === identity &&
+            same(checkpoint.arguments, call.args), "forbidden");
+          if (admitted) {
+            const row = await execution.service.transaction(scope, tx).operation(op);
+            check(row?.phase === admitted.phase && same(row.admission, admitted.admission) && same(row.fact, fact), "forbidden");
+          }
+          check(binding.current() && ready() && same(actual().fact, fact), "forbidden");
+        }, seat.own);
+        await verify();
+        check(binding.current() && ready(), "forbidden");
+        // The host gets a detached comparison, never a handle to the recorded fact.
+        const plan = await port.authorize(input(call, op, observed), admitted && structuredClone(admitted.admission),
+          { identity, argsDigest });
         check(plan && binding.current() && ready(), "forbidden");
         bounded(plan, limits.bytes);
         check(plan.units.length <= limits.scan && plan.approvals.length <= limits.scan &&
           plan.approvals.every(r => reference(r, scope.path.space)) && plan.units.every(u => named(u.kind) &&
             named(u.action) && reference(u.target, scope.path.space) && (!u.consentRef || reference(u.consentRef, scope.path.space)) &&
             (!u.bindingRev || typeof u.local === "boolean")), "forbidden");
-        return structuredClone(plan);
+        const saved = structuredClone(plan);
+        await verify();
+        check(binding.current() && ready(), "forbidden");
+        return { plan: saved, identity, argsDigest };
       };
       return {
         async plan(call, op, ids) {
-          return { ...await resolve(input(call, op, ids)), work, basis };
+          return { ...(await resolve(call, op, ids)).plan, work, basis };
         },
-        async dispatch(call, admission) {
-          const plan = await resolve(input(call, admission.op, admission), structuredClone(admission));
-          const api = call.ctx.pi!.api;
-          const fact = await seat.harness.commit(async tx => {
-            const parent = api.parent;
-            const { task } = await toolCheckpoint(tx, api.conversationId, api.taskId, call.tool.name, api.callId,
-              limits.scan, parent && { task: parent.taskId, call: parent.callId, keyDigest: key(parent.key) });
-            return task.memos?.["rph.effect.identity"];
-          }, seat.own);
-          check(named(fact) && binding.current() && same(plan.approvals, admission.approvals) &&
-            plan.units.length === admission.intents.length && same(scope, admission.scope) &&
-            admission.invocation === key(scope, api.conversationId, api.taskId), "forbidden");
-          const args = call.gateArgs === undefined ? key(call.args) : key(call.args, call.gateArgs);
+        async dispatch(call, admission, phase) {
+          const { plan, identity, argsDigest } = await resolve(call, admission.op, admission, { admission, phase });
+          check(binding.current() && same(plan.approvals, admission.approvals) &&
+            plan.units.length === admission.intents.length && same(scope, admission.scope), "forbidden");
           return plan.units.every(({ kind, consentRef, resolved, action, bindingRev, target, local }, index) => {
             const expected = { op: admission.op, index, actor: scope.principal, origin: work, basis, kind, target: target.id,
-              consentRef, argsDigest: key(fact, args, resolved, { action, bindingRev, target, local }, key(plan.approvals)) };
+              consentRef, argsDigest: key(identity, argsDigest, resolved, { action, bindingRev, target, local }, key(plan.approvals)) };
             return same(expected, admission.intents[index]);
           });
         },

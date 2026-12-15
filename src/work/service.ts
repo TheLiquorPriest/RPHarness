@@ -1,6 +1,6 @@
 // §5.delegation. The Pi writer reserves the assignment, receipts, attempts,
 // wait edges and delivery tasks as one decision. No tool owns an assignment.
-import type { Tx } from "@earendil-works/pi-durable";
+import type { ConversationId, Tx } from "@earendil-works/pi-durable";
 import type { Seat } from "../durable/seat";
 import type { ExecutorScope, WorkExecutor } from "../contract/executor";
 import type { Ref, TrustedScope } from "../contract/evidence";
@@ -40,7 +40,8 @@ export function createWork(host: WorkHost) {
   const runtime = new Runtime(host);
   const reader = new Reader(host);
 
-  async function run<T>(scope: TrustedScope, tx: Tx | undefined, op: string, change: (tx: Tx) => Promise<T>): Promise<T | WorkReply<never>> {
+  async function run<T>(scope: TrustedScope, tx: Tx | undefined, op: string, change: (tx: Tx) => Promise<T>,
+    after?: (seat: Seat) => void): Promise<T | WorkReply<never>> {
     // Inside an existing commit a refusal must propagate to roll it back.
     const guarded = async (writer: Tx) => {
       host.writer?.check();
@@ -53,6 +54,7 @@ export function createWork(host: WorkHost) {
     try {
       const result = await held.seat.harness.commit(guarded, held.seat.own);
       if (!host.writer) runtime.install(held.seat);
+      else after?.(held.seat);
       return result;
     } catch (error) {
       if (error instanceof Refusal) return fail(op, error);
@@ -67,6 +69,7 @@ export function createWork(host: WorkHost) {
       const input = { command, args, existing };
       if (!trusted(scope) || !op || size(input) > host.limits.inputBytes ||
         (!bound && !await host.preflight(scope, action, input))) return fail(op, new Refusal("forbidden"));
+      const unclaimed: ExecutorScope[] = [];
       return run(scope, bound, op, async tx => {
         check(op && size(input) <= host.limits.inputBytes, "invalid");
         const caller = await host.caller(scope, action, input, tx);
@@ -88,6 +91,16 @@ export function createWork(host: WorkHost) {
           check(memo.hash === hash, "conflict");
           const current = await heads.get(tx, memo.assignment);
           check(current && await reader.allowed(scope, current, action, memo.selected));
+          // Only the original authenticated start can reoffer its own
+          // interrupted handoff. The operation and Pi submission stay put.
+          if (!bound && action === "start" && memo.proof === proof && !current.stopped &&
+              current.slots.length <= host.limits.pieces) {
+            for (const slot of current.slots) {
+              if (slot.placement && slot.receipt.op === op && same(slot.owner, scope) &&
+                  slot.view.state === "running" && slot.view.freshness === "current")
+                unclaimed.push(slot.placement.executor);
+            }
+          }
           return memo.reply as WorkReply<T>;
         }
         let selected: string[] | undefined;
@@ -165,6 +178,11 @@ export function createWork(host: WorkHost) {
         await memos.put(tx, { hash, proof, assignment: state.summary.assignment, reply, selected,
           transferCheckpoint: action === "transfer" ? caller.checkpoint : undefined }, ...key);
         return reply;
+      }, seat => {
+        if (!unclaimed.length) return;
+        host.writer?.check();
+        for (const { work, submission } of unclaimed)
+          seat.workTeams?.recheck(Number(work.conversation) as ConversationId, submission);
       });
     }
 

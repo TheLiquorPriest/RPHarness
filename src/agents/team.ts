@@ -346,6 +346,7 @@ interface Member {
   waiting: boolean;
   /** A sponsored placement is taking custody of this idle runner. */
   replacing?: boolean;
+  retired?: boolean;
   /** The agent that started it asked to keep it past the turn's reply (`keep`). */
   kept: boolean;
   /** It ends once the stretch of work under way does: the reply went out while it worked. */
@@ -4091,6 +4092,7 @@ export class Team implements TeamWork {
     // One the reply ended while it worked outside the team's own calls (the writer) is over once that work is.
     if (member.ending && !member.runner.working && !member.waiting) this.#finish(member);
     if (member.over) return answer(loaded.words("ended", fieldsOf(member.ref)), true);
+    if (member.retired) return answer(loaded.words("busy", fieldsOf(member.ref)), true);
     // On a seat, a kept agent at work, or waiting for a place to work, takes the message into its work as an `rph.said` Pi `input` submission admitted inside the caller's commit when called from a tool call.
     if (member.anchor !== undefined && (member.runner.working || member.waiting)) {
       if (member.most !== undefined && member.messages >= member.most) return answer((await d.texts(ctx.agent.definition)).pastMessageCount?.({ agent: member.ref.definition, max: member.most }), true);
@@ -4146,7 +4148,7 @@ export class Team implements TeamWork {
       }
     }
     // Nothing is awaited between this and its place in line, so two messages to one agent cannot both begin.
-    if (member.replacing || member.runner.working || member.waiting || this.#members.get(call.agent) !== member)
+    if (member.retired || member.replacing || member.runner.working || member.waiting || this.#members.get(call.agent) !== member)
       return answer(loaded.words("busy", fieldsOf(member.ref)), true);
     if (ctx.signal.aborted) return said("");
     // A message past its definition's count after its first answer is answered, and the agent is not run.
@@ -4175,7 +4177,7 @@ export class Team implements TeamWork {
       await this.#saveMember(pi.api.conversationId, member, "sub", false);
       const room = this.#room(member.ref, member.ref.definition, member.limits, again.atHand ?? [], () => member.door?.ratio() ?? this.#ratioOf(member.ref), loaded);
       if (call.consent !== undefined) await this.#consent(member.ref, call.consent, ctx);
-      if (member.replacing || this.#members.get(call.agent) !== member) return answer(loaded.words("busy", fieldsOf(member.ref)), true);
+      if (member.retired || member.replacing || this.#members.get(call.agent) !== member) return answer(loaded.words("busy", fieldsOf(member.ref)), true);
       this.#parkAway(pi.api.taskId, ctx, "agent_message");
       const key = "helper:0";
       const requestId = `message:${pi.api.taskId}:${ctx.callId}:0`;
@@ -5089,14 +5091,17 @@ export class Team implements TeamWork {
         const entry: ParkedHelperEntry = { key: placed.notify.key, requestId: placed.request, conversation,
           agent: ref, session: saved.session, cacheSession: saved.cacheSession, level: saved.level,
           kept: saved.kept, task: saved.task, for: saved.for, operation: saved.operation, fork: saved.fork, reports: [] };
-        const member = await this.#reconstructHelper(entry, cp, { placement: placed, limits: placed.limits, current, validate, loops });
-        if (!member || !current() || loops.isTaken?.(conversation) || this.#outcomes.has(placed.request)) return;
-        member.messages = saved.messages;
-        member.owed = route.owed;
-        const begun = this.#beginAsync(member, { resume: true }, { parent, resumed: true }, placed.request,
-          undefined, { agent: ref, callId: parent.call, signal: new AbortController().signal }, "agent_message",
-          false, trace.scope.turn ?? "", parent.agent);
-        await begun.done;
+        let done: Promise<AgentOutcome> | undefined;
+        await this.#reconstructHelper(entry, cp, { placement: placed, limits: placed.limits, current, validate, loops,
+          start: member => {
+            member.messages = saved.messages;
+            member.owed = route.owed;
+            done = this.#beginAsync(member, { resume: true }, { parent, resumed: true }, placed.request,
+              undefined, { agent: ref, callId: parent.call, signal: new AbortController().signal }, "agent_message",
+              false, trace.scope.turn ?? "", parent.agent).done;
+          },
+        });
+        await done;
       }
     });
     this.#workReleases.set(id, release);
@@ -5111,7 +5116,8 @@ export class Team implements TeamWork {
   /** Reconstruct over the existing Pi conversation. */
   async #reconstructHelper(h: ParkedHelperEntry,
     cp: Pick<ParkedCallCheckpoint, "parent" | "callId"> & { caller?: AgentRef },
-    assignment?: { placement: Placement; limits: Placement["limits"]; loops: TeamLoops; current(): boolean; validate(): Promise<boolean> }): Promise<Member | undefined> {
+    assignment?: { placement: Placement; limits: Placement["limits"]; loops: TeamLoops; current(): boolean; validate(): Promise<boolean>;
+      start(member: Member): void }): Promise<Member | undefined> {
     const existing = this.#members.get(h.agent.id);
     if (existing !== undefined && !assignment) return existing;
     const available = () => this.#members.get(h.agent.id) === existing &&
@@ -5239,7 +5245,8 @@ export class Team implements TeamWork {
     const point = agentWindow !== undefined ? agentWindow.point(room) : undefined;
     const conv = h.conversation as ConversationId;
     const hooks = await this.#hooks(options, resumed.loop, loops, cp.parent);
-    const current = () => !!assignment && assignment.current() && available() && !loops.isTaken?.(conv);
+    const current = () => !!assignment && assignment.current() && available() && !loops.isTaken?.(conv) &&
+      !this.#outcomes.has(assignment.placement.request);
     if (assignment && (!await assignment.validate() || existing?.replacing || !current())) return;
     const runner = new AgentRunner({
       ...options,
@@ -5249,18 +5256,6 @@ export class Team implements TeamWork {
       loop: resumed.loop,
       placeAt: () => placeHolder.gate?.(),
     });
-    if (assignment && existing) existing.replacing = true;
-    try {
-      const enrolled = runnerControls(d.trace, {
-        runner, connection, model, child: this.#children.get(ref.id),
-        placement: assignment && { placed: assignment.placement, previous: existing?.runner, validate: assignment.validate,
-          current: assignment.current },
-      });
-      if (enrolled) await enrolled;
-      if (assignment && !current()) return;
-    } finally {
-      if (assignment && existing) existing.replacing = false;
-    }
     const holds = tools.some((tool) => tool.name === "window") && agentWindow !== undefined;
     const member: Member = {
       ref,
@@ -5288,18 +5283,42 @@ export class Team implements TeamWork {
       ...(h.cacheSession !== undefined ? { cacheSession: h.cacheSession } : {}),
     };
     placeHolder.gate = () => this.#placeGate(member);
-    if (assignment) {
-      this.#recordHandle(ref);
-      this.#runs.set(ref.id, run);
+    const start = () => {
+      if (assignment) {
+        if (!current()) throw new Error("work_claim");
+        this.#recordHandle(ref);
+        this.#runs.set(ref.id, run);
+        if (existing) {
+          member.anchor = existing.anchor;
+          member.ended = existing.ended;
+          member.before = existing.before;
+        }
+      }
+      this.#members.set(ref.id, member);
+      try {
+        d.gauge?.(ref, model.limits);
+        assignment?.start(member);
+      } catch (error) {
+        if (!runner.working && this.#members.get(ref.id) === member) {
+          if (existing) this.#members.set(ref.id, existing);
+          else this.#members.delete(ref.id);
+        }
+        throw error;
+      }
+    };
+    if (assignment && existing) existing.replacing = true;
+    try {
+      const enrolled = runnerControls(d.trace, {
+        runner, connection, model, child: this.#children.get(ref.id),
+        placement: assignment && { placed: assignment.placement, previous: existing?.runner, validate: assignment.validate,
+          current: assignment.current, retire() { if (existing) existing.retired = true; }, start },
+      });
+      if (enrolled) await enrolled;
+      if (!assignment || !enrolled) start();
+      return member;
+    } finally {
+      if (assignment && existing) existing.replacing = false;
     }
-    if (assignment && existing) {
-      member.anchor = existing.anchor;
-      member.ended = existing.ended;
-      member.before = existing.before;
-    }
-    this.#members.set(ref.id, member);
-    d.gauge?.(ref, model.limits);
-    return member;
   }
 
   /** Persists a member's summary on its caller's conversation so later `agent_message` / `agent_drop` calls after a restart find it. */

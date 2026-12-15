@@ -27,7 +27,7 @@ const run = "take";
 const args = { pieces: [{ agent: "helper", brief: "Amber", keep: true }] };
 
 type Fault = "absent" | "late" | "twice" | "mismatch" | "stale" | "rotated" | "changed" | "missing" |
-  "writer" | "parent" | "grant" | "role" | "conversation" | "scope" | "revocation" | "withdrawal";
+  "writer" | "parent" | "grant" | "role" | "conversation" | "scope" | "revocation" | "withdrawal" | "observe" | "lease";
 async function fixture(job = false, fault?: Fault, live = false) {
   const traced = new Set<string | undefined>();
   let late: (() => void) | undefined;
@@ -102,6 +102,8 @@ async function fixture(job = false, fault?: Fault, live = false) {
   let selected: LiveSelection | undefined;
   let head: LiveObservation | undefined;
   let withdrawn = false;
+  let failure = fault;
+  let replacedLease = true;
   let releases = 0;
   const approvals = new Map<string, string>();
   const approved = (c: OwnerCandidate) => approvals.get(c.control.op) === c.argsDigest;
@@ -140,14 +142,15 @@ async function fixture(job = false, fault?: Fault, live = false) {
           }
           return {
             member, lease: { ...record,
-              current: () => record.current() && !(agent.parent && !replacement && fault === "revocation" && readers.length > 0 && calls.includes("take")),
+              current: () => record.current() && (!replacement || replacedLease) && !(agent.parent && !replacement && fault === "revocation" && readers.length > 0 && calls.includes("take")),
               release() { if (agent.parent) releases++; record.release(); }
             }, approved,
             observe(read) {
               if (observed.has(agent.id)) throw Error("duplicate");
+              if (replacement && failure === "observe") throw Error("observer");
               observed.add(agent.id);
               if (agent.parent) {
-                if (replacement && fault === "withdrawal") withdrawn = true;
+                if (replacement && failure === "withdrawal") withdrawn = true;
                 selected = member;
                 readers.push(read);
               }
@@ -170,7 +173,7 @@ async function fixture(job = false, fault?: Fault, live = false) {
             ownerConversation ??= t.conversation;
             if (ownerConversation === t.conversation) return "owned";
             if (t.conversation !== child?.conversation) return "unknown";
-            if (t.task === generation && job && !reopened) { entered.resolve(); return "held"; }
+            if (t.task === generation && job && !reopened && fault !== "observe") { entered.resolve(); return "held"; }
             return "owned";
           },
           until: () => release.opened, interrupted: () => false,
@@ -253,9 +256,12 @@ async function fixture(job = false, fault?: Fault, live = false) {
         request() { const use = storage.getStore()?.use; return use?.kind === "work" ? use : undefined; },
         edge: (_s, _action, callback) => callback(),
         async invocation(s) { return { node: s.principal }; },
-        member: async actor => actor === lead.id ? parent :
-          actor !== child?.agent.id || !member || withdrawn || fault === "missing" ? undefined :
-          fault === "changed" ? { ...member, custody: ref("changed"), agent: { ...child.agent, parent: "other" } } : member,
+        async member(actor) {
+          if (actor === lead.id) return parent;
+          if (actor !== child?.agent.id || !member || withdrawn || fault === "missing") return;
+          if (failure === "lease" && readers.length === 2) replacedLease = false;
+          return fault === "changed" ? { ...member, custody: ref("changed"), agent: { ...child.agent, parent: "other" } } : member;
+        },
         material: async (_, refs) => refs.map(r => ({ name: r.id, text: r.id, source: source(r) })),
         async producer(locator, callback) {
           const { event, action, checkpoint } = locator;
@@ -304,8 +310,8 @@ async function fixture(job = false, fault?: Fault, live = false) {
   const start: Start = { op: "launch", origin: root, basis, pieces: [
     { ...ceiling, slot: 0, target: "helper-1", reportTo: lead.id, briefRef, material: [] }
   ] };
-  const begin = async (op = "launch") => {
-    const r = await storage.run(sponsor("start", op), () => h.work!.start(supervisor, { ...start, op }));
+  const begin = async (op = "launch", checkpoint = op) => {
+    const r = await storage.run(sponsor("start", checkpoint), () => h.work!.start(supervisor, { ...start, op }));
     if (!r.ok) throw Error(r.cause);
     const input = r.pieces.items[0].current;
     if (!input && r.pieces.items[0].state === "refused") {
@@ -362,7 +368,7 @@ async function fixture(job = false, fault?: Fault, live = false) {
     await storage.run(ticket, () => h.jobs.list({ user: USER }));
   };
   return { s, talk, begin, steer, view, get settled() { return settled; }, calls, hold, traced, startJob, entered, restart, jobEnd,
-    another, repeat,
+    another, repeat, restore() { failure = undefined; withdrawn = false; replacedLease = true; },
     first, placed, readers, observed, waiting, proceed, route, releases: () => releases, busy: () => h.activity!(supervisor).state,
     denied, reported, late: () => late?.() };
 }
@@ -539,5 +545,62 @@ test("two sponsored submissions retire only their own Live bindings", async () =
   await done;
   expect(f.calls.filter(c => c === "settle")).toHaveLength(2);
   expect(f.releases()).toBe(3);
+  expect(f.observed.size).toBe(0);
+});
+
+for (const fault of ["observe", "withdrawal", "lease"] as const)
+  test("a failed Live handoff can rejoin only the original guarded placement after " + fault, async () => {
+    const f = await fixture(false, fault, true);
+    const done = f.talk();
+    f.first.open();
+    await f.s.model.received(3);
+    const first = await f.begin();
+    await Promise.race([f.denied.promise, f.s.model.received(4)]);
+    expect(f.s.model.requests).toHaveLength(3);
+    expect(f.observed.has("helper-1")).toBeFalse();
+    expect(f.releases()).toBe(2);
+    for (const read of f.readers) expect(await read()).toBeUndefined();
+    f.restore();
+    await f.begin("launch", "other");
+    expect(f.calls.filter(c => c === "take")).toHaveLength(1);
+    expect(await Promise.all([f.begin(), f.begin()])).toEqual([first, first]);
+    await f.s.model.received(4);
+    expect(f.calls.filter(c => c === "take")).toHaveLength(2);
+    expect(f.calls.filter(c => c === "admit")).toHaveLength(1);
+    const active = await f.readers.at(-1)!();
+    expect(active).toBeDefined();
+    expect((await f.route("current", active!)).receipt.state).toBe("pending");
+    f.placed.open();
+    await f.settled.promise;
+    expect((await f.view(first.assignment)).state).toBe("completed");
+    f.hold.open();
+    await done;
+    expect(f.calls.filter(c => c === "settle")).toHaveLength(1);
+    expect(f.releases()).toBe(3);
+    expect(f.observed.size).toBe(0);
+  });
+
+test("SQLite reopens the original guarded submission after Live retirement failed to publish", async () => {
+  const f = await fixture(true, "observe", true);
+  await f.startJob();
+  f.first.open();
+  await f.s.model.received(3);
+  const start = await f.begin();
+  await Promise.race([f.denied.promise, f.s.model.received(4)]);
+  expect(f.observed.has("helper-1")).toBeFalse();
+  expect(f.calls).not.toContain("settle");
+  f.restore();
+  await f.restart();
+  await f.s.model.received(5);
+  expect(f.readers).toHaveLength(2);
+  expect(await f.readers[0]!()).toBeUndefined();
+  expect(await f.readers[1]!()).toBeDefined();
+  f.placed.open();
+  await f.settled.promise;
+  expect((await f.view(start.assignment)).state).toBe("completed");
+  f.hold.open();
+  expect(await f.jobEnd.promise).toBe("done");
+  expect(f.calls.filter(c => c === "admit")).toHaveLength(1);
+  expect(f.calls.filter(c => c === "settle")).toHaveLength(1);
   expect(f.observed.size).toBe(0);
 });

@@ -44,7 +44,7 @@ type Tools = Omit<ToolEvidence, "recover" | "unit"> & {
   // The owning coordinator must attest an exact durable negative. An empty
   // checks list or a failed peer call is never proof of refusal.
   refused?(use: Effect, id: string): Promise<boolean>;
-  dispatch(call: ProtectedCall, admission: ToolAdmission): Promise<boolean>;
+  dispatch(call: ProtectedCall, admission: ToolAdmission, phase: "dispatched" | "closed"): Promise<boolean>;
 };
 
 // The host resolves these from verified producer checkpoints, never from
@@ -59,7 +59,7 @@ export interface EvidenceProducer {
   recovery<T>(source: { caller: Caller; task: TaskId } | { scope: TrustedRunScope; op: string; index: number },
     run: (scope: TrustedRunScope, use: Recovery) => Promise<T>): Promise<T>;
   proofs(binding: Binding, seat: Seat, launch?: ChildPin): Proofs;
-  tools(binding: Binding, seat: Seat): Tools;
+  tools(binding: Binding, seat: Seat, execution?: { service: Service; stamp: string }): Tools;
   // For a separately held Talk or window, prove ownership of this exact loop.
   owns?(binding: Binding, caller: Caller, loop: WorkMaker, seat: Seat): boolean | Promise<boolean>;
   withdrawn(binding: Binding, caller: Caller): readonly string[];
@@ -366,7 +366,7 @@ export function createStockEvidence(deps: {
               ctx.right = right;
             }
             const original = identity();
-            const tools = producer.tools(binding, seat);
+            const tools = producer.tools(binding, seat, { service, stamp });
             let targets: Target[] = [];
             const decision = await toolAdmission(service, scope, {
               producer: stamp,
@@ -380,7 +380,7 @@ export function createStockEvidence(deps: {
                 return plan;
               },
               async replay(admission, receipts) {
-                if (producer.authenticate) check(await tools.dispatch(call, structuredClone(admission)) && binding.current() &&
+                if (producer.authenticate) check(await tools.dispatch(call, structuredClone(admission), "closed") && binding.current() &&
                   handler === tool.run && original === identity(), "forbidden");
                 return tools.replay(admission, receipts);
               },
@@ -429,13 +429,14 @@ export function createStockEvidence(deps: {
                   await w.verify({ scope: scope.path, reads: [], contracts: [],
                     sources: [...admission.approvals, ...admission.intents.flatMap(i => i.consentRef ? [i.consentRef] : [])] });
                 });
-                check(await producer.tools(a.binding, seat).dispatch(call, structuredClone(admission)) &&
+                const owner = producer.tools(a.binding, seat, { service: a.service, stamp });
+                check(await owner.dispatch(call, structuredClone(admission), "dispatched") &&
                   a.binding.current() && handler === tool.run && tool === call.tool && original === identity(), "forbidden");
                 ctx.signal.throwIfAborted();
                 return invoke();
               }, stamp),
               execute: invoke => enter(next, async a => {
-                const owner = producer.tools(a.binding, seat);
+                const owner = producer.tools(a.binding, seat, { service: a.service, stamp });
                 await a.service.verify(scope, admission.basis);
                 for (const fence of ctx.pi?.api.wake ? [] : admission.fences) {
                   const intent = admission.intents[fence.index]!;
@@ -446,7 +447,7 @@ export function createStockEvidence(deps: {
                     check(sameOwner(a.binding, pin.binding) && pin.seat === seat && pin.binding.lease.store === store && pin.binding.lease.held(fence), "forbidden");
                   });
                 }
-                check(await owner.dispatch(call, structuredClone(admission)) && a.binding.current() &&
+                check(await owner.dispatch(call, structuredClone(admission), "dispatched") && a.binding.current() &&
                   handler === tool.run && tool === call.tool && original === identity(), "forbidden");
                 return invoke();
               }, stamp),

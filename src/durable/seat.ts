@@ -105,6 +105,7 @@ import { HELPER, HELPER_OUTCOME, HELPER_REPORTER, type HelperReporterInput } fro
 import type { SaidStatus, SessionKey } from "../standing/api";
 import type { PromptPart } from "../files/api";
 import type { Joins, KeptAt, KeptDocs, LoopClock } from "../loop/types";
+import type { SeatActivity } from "./activity";
 import type { KeptWindow } from "../loop/window";
 
 /** Pi's telemetry a seat opens Pi with: the host's context, or one the harness keeps for the seat (a recorder of a file beside its database, or one in memory), with its reader and, for one it keeps, its close after Pi's. */
@@ -116,6 +117,7 @@ export interface SeatTelemetry {
 
 /** What every seat is opened with: the user's settings for pi durable's own pacing and limits, and what it is told. */
 interface SeatRunOptions {
+  activity?: SeatActivity;
   /** The session whose seat it is, where the seat is a session's own (a root session's database of no chat, a seat in memory): what the id of a question asked of a call on it names (`questionId`). A chat's database's seat is named by its chat. */
   owner?: { chat?: string; session: string };
   /**
@@ -534,6 +536,8 @@ export async function openSeatStore(options: SeatStoreOptions): Promise<{ db: No
 }
 
 export class Seat {
+  #activity?: SeatActivity;
+  get activity() { return this.#activity; }
   #readOnly = false;
   get readOnly(): boolean { return this.#readOnly; }
   readonly harness: Harness;
@@ -694,6 +698,7 @@ export class Seat {
     const readOnly = "file" in options && options.readOnly === true;
     if ("file" in options) ({ db, storage } = await openSeatStore(options));
     else storage = new MemoryStorage();
+    if (!readOnly) options.activity?.observeStorage(storage);
     const telemetry = await options.telemetry?.();
     const own = withCancel(BACKGROUND_CONTEXT);
     const registry = createRegistry();
@@ -753,6 +758,7 @@ export class Seat {
     });
     const seat = new Seat(harness, storage, registry, options.report, db, own, options.runs, options.chat, telemetry);
     seat.#readOnly = readOnly;
+    if (!readOnly) seat.#activity = options.activity;
     seat.#restartLimit = options.restartLimit;
     seat.#misfit = options.misfit;
     holder.dropped = (task) => seat.#dropped.delete(task);
@@ -777,6 +783,7 @@ export class Seat {
     if (!readOnly && !("ownCopy" in options && options.ownCopy === true)) {
       seat.#recovered = seat.#recover(storage, options);
       await seat.#recovered;
+      seat.activity?.ready();
     }
     return seat;
   }
@@ -791,6 +798,7 @@ export class Seat {
     const { ended, cutOff, stopsAtOpen, stopped } = options;
     const context = this.own;
     const inspection = await this.harness.inspect(context);
+    this.activity?.observe(this.harness, inspection);
     const { tasks, submissions } = inspection;
     const generations = tasks.filter((task) => task.record.kind === "pi.generation");
     if (generations.length === 0 && !tasks.some(({ record }) => record.kind === HELPER)) {
@@ -1740,6 +1748,7 @@ export class Seat {
     const entry = { kind: INPUT, data: { as } };
     const waiting = { type: "input" as const, content: message.content, startsRun: false as const, onAbort: "keep" as const, entry };
     // Stored under the seat's own context: a message given is kept whatever its giver does next.
+    const written = this.activity?.begin("pendingWrites");
     const admitted = before.then(async () => {
       await this.#ready.get(loop);
       const handle = await this.#conversation(loop.conversation, this.own);
@@ -1751,7 +1760,7 @@ export class Seat {
         return { id: (await handle.submit(waiting, this.own)).id, passive: true };
       }
     });
-    const settled = admitted.catch((error: unknown) => {
+    const settled = admitted.finally(written).catch((error: unknown) => {
       this.#report({ kind: "storage_failed", error });
       return undefined;
     });
@@ -1820,13 +1829,14 @@ export class Seat {
   async give(conversation: ConversationId, message: Message, context: Context): Promise<void> {
     if (message.role !== "user") throw new Error("Only a user's message begins a run of its own.");
     const before = this.#queued.get(conversation) ?? Promise.resolve();
+    const written = this.activity?.begin("pendingWrites");
     const stored = before.then(async () => {
       const handle = await this.#conversation(conversation, this.own);
       await handle.submit({ type: "input", content: message.content, startsRun: false, onAbort: "keep", entry: { kind: INPUT, data: { as: "message" } } }, this.own);
     });
     this.#queued.set(
       conversation,
-      stored.catch(() => undefined),
+      stored.finally(written).catch(() => undefined),
     );
     await awaitWithContext(stored, context);
   }
@@ -2889,11 +2899,16 @@ export class Seat {
   /** Closes it under no caller's context, as pi durable's own application closes its harness: a close is owed whole. Every kept agent's hold still pending ends first, as its turn's end ends it. Its own context is cancelled after. */
   async close(): Promise<void> {
     this.#closing = true;
+    const finished = this.activity?.closing();
     try {
       closeAnchors(this);
       await endKept(this);
       await this.harness.close(BACKGROUND_CONTEXT);
+    } catch (error) {
+      this.activity?.uncertain();
+      throw error;
     } finally {
+      finished?.();
       this.#cancel();
       // What Pi recorded to its close is stored before the recorder goes.
       await this.telemetry?.close?.();
@@ -2907,7 +2922,7 @@ export class Seat {
    * seat's own context, whole: the runner that asked never waits on it past a stop (its stretch ends
    * at the stop).
    */
-  async run(loop: SeatWork, messages: Message[] | undefined, submit?: HelperSubmit): Promise<void> {
+  async run(loop: SeatWork, messages: Message[] | undefined, submit?: HelperSubmit, checkpoint?: () => void): Promise<void> {
     const context = this.own;
     const conversation = loop.conversation;
     // Re-register loop in case a previously evicted unkept conversation is explicitly continued.
@@ -3014,6 +3029,7 @@ export class Seat {
         }
         submit?.onAdmitted?.();
         const runSub = claimedRun !== undefined ? await this.harness.submission(claimedRun, context) : undefined;
+        checkpoint?.();
         const settled = runSub !== undefined ? await runSub.wait(context) : undefined;
         if (settled?.status === "unanswered" && settled.reason === "aborted") loop.markAborted();
         if (runSub === undefined) await handle.waitForIdle(context);
@@ -3077,6 +3093,7 @@ export class Seat {
         await this.#takeUp(conversation, context);
         loop.requeue(held);
         submit?.onAdmitted?.();
+        checkpoint?.();
         const settled = await submitted.wait(context);
         if (settled.status === "unanswered" && settled.reason === "aborted") loop.markAborted();
       };

@@ -92,10 +92,10 @@ export const TRACE_TURN = defineDocFamily<JsonObject, null>({
   checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 64,
 });
 
-type PendingItem =
+type PendingItem = { written?: () => void } & (
   | { kind: "stream"; run: string; scope: TrustedRunScope; piece: StreamPiece; limits: ReadLimits }
   | { kind: "record"; record: TraceRecord; order: number; indexed?: TraceInput }
-  | { kind: "agent"; run: string; scope: RunScope; agent: AgentRef; conversation: number };
+  | { kind: "agent"; run: string; scope: RunScope; agent: AgentRef; conversation: number });
 
 interface SeatQueue {
   owner: SeatOwner;
@@ -330,7 +330,8 @@ export class TraceRecorder {
     this.#rememberOwner(record.scope.user, record.run, owner);
     if (this.#seats.readOnly || this.#closed) return;
     const queue = this.#queue(owner);
-    queue.pending.push({ kind: "record", record, order: ++this.#nextOrder, indexed: this.#project?.(record) });
+    const indexed = this.#project?.(record);
+    queue.pending.push({ written: this.#seats.activity?.begin(queue.owner.user, "pendingWrites"), kind: "record", record, order: ++this.#nextOrder, indexed });
     this.#schedule(queue);
   }
 
@@ -338,7 +339,7 @@ export class TraceRecorder {
   stream(scope: TrustedRunScope, piece: StreamPiece, limits: ReadLimits): void {
     if (this.#seats.readOnly || this.#closed || this.#seats.ended) throw new Error("trace-closed");
     const queue = this.#queue(seatOwnerOf(scope));
-    queue.pending.push({ kind: "stream", run: piece.run, scope, piece, limits });
+    queue.pending.push({ written: this.#seats.activity?.begin(queue.owner.user, "pendingWrites"), kind: "stream", run: piece.run, scope, piece, limits });
     this.#schedule(queue);
   }
 
@@ -362,7 +363,7 @@ export class TraceRecorder {
     }
     if (this.#seats.readOnly || this.#closed) return;
     const queue = this.#queue(owner);
-    queue.pending.push({ kind: "agent", run: info.run, scope: info.scope, agent: info.agent, conversation: info.conversation as number });
+    queue.pending.push({ written: this.#seats.activity?.begin(queue.owner.user, "pendingWrites"), kind: "agent", run: info.run, scope: info.scope, agent: info.agent, conversation: info.conversation as number });
     this.#schedule(queue);
   }
 
@@ -400,7 +401,9 @@ export class TraceRecorder {
       q.pending = q.pending.filter((item) => {
         const scope = item.kind === "record" ? item.record.scope : item.scope;
         const run = item.kind === "record" ? item.record.run : item.run;
-        return !sessions.has(scope.session) && !forgottenRuns.has(run);
+        const keep = !sessions.has(scope.session) && !forgottenRuns.has(run);
+        if (!keep) item.written?.();
+        return keep;
       });
     }
   }
@@ -434,6 +437,7 @@ export class TraceRecorder {
     this.#closed = true;
     for (const queue of this.#queues.values()) {
       this.#clearTimer(queue);
+      for (const item of queue.pending) item.written?.();
       queue.pending.length = 0;
     }
   }
@@ -697,7 +701,10 @@ export class TraceRecorder {
   }
 
   async #commitBatch(queue: SeatQueue, batch: PendingItem[]): Promise<void> {
-    if (batch.length === 0 || this.#seats.readOnly || this.#seats.ended || this.#closed) return;
+    if (batch.length === 0 || this.#seats.readOnly || this.#seats.ended || this.#closed) {
+      for (const item of batch) item.written?.();
+      return;
+    }
     const held = await this.#seats.holdIfOpen(queue.owner);
     if (held === undefined) {
       // No writable seat is currently open for `owner` (e.g. memory-only `tagCheck`, failed open,
@@ -709,11 +716,15 @@ export class TraceRecorder {
       }
       const kept = batch.filter((item) => {
         const run = item.kind === "record" ? item.record.run : item.run;
+        if (endedRuns.has(run)) item.written?.();
         return !endedRuns.has(run);
       });
       if (kept.length > 0) {
         queue.pending.unshift(...kept);
-        if (queue.pending.length > 256) queue.pending.splice(0, queue.pending.length - 256);
+        if (queue.pending.length > 256) {
+          this.#seats.activity?.uncertain(queue.owner.user);
+          for (const item of queue.pending.splice(0, queue.pending.length - 256)) item.written?.();
+        }
       }
       return;
     }
@@ -837,6 +848,7 @@ export class TraceRecorder {
         }
       }, seat.own);
     } catch (error) {
+      this.#seats.activity?.uncertain(queue.owner.user);
       if (!queue.warned) {
         queue.warned = true;
         this.#log.warn("Trace records could not be written to the seat database.", {
@@ -846,6 +858,8 @@ export class TraceRecorder {
           error: error instanceof Error ? error.message : String(error),
         });
       }
+    } finally {
+      for (const item of batch) item.written?.();
     }
   }
 }

@@ -37,6 +37,7 @@ import type { ImageProcessor } from "@earendil-works/pi-durable/tools";
 import type { AgentRef, ApprovalSettled, ApprovalsPort, CarryProgress, CompactView, DurablePort, EarlierStore, ForgetView, Log, RunScope, SeatUnkept, StoreCopy } from "../contract";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import type { DataMisfit } from "../loop/check";
+import { type Activity, SeatActivity } from "./activity";
 import type { RunRecords } from "./runs";
 import { compactChat, finishForgets, type ForgetHooks, forgetSession, type Owners, takenBy, type TakenOutside } from "./forget";
 import { type DeadRun, type RunEntry, Seat, type SeatOptions, type SeatTelemetry } from "./seat";
@@ -200,6 +201,7 @@ function realFile(file: string, make: boolean): string {
 }
 
 export class Seats {
+  readonly activity?: Activity;
   readonly #port: DurablePort | undefined;
   readonly #log: Log;
   /** The tools whose data did not fit their schema, said once each in this process. */
@@ -334,7 +336,8 @@ export class Seats {
    * `models`: each user's pi-ai models (the model source's `models`). `refused`: the error a hold is refused with once the harness is closing (one for new work) or has closed (any). `records`: where what is at work
    * or waits on each database is kept. `approvals`: the host's questions' port, told a question taken down. `pictures`: the harness's picture processor for each user, which each of his seats fits its calls' pictures with. `telemetry`: the host's own telemetry (`Environment.telemetry`); none, and the harness keeps its own.
    */
-  constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options), means: { models?: (user: string) => Models; records?: RunRecords; approvals?: ApprovalsPort; telemetry?: TelemetryContext; pictures?: (user: string) => ImageProcessor; refused?: (owner: SeatOwner) => Promise<Error>; onAgentConversation?: (info: { run: string; scope: RunScope; agent: AgentRef; conversation: ConversationId }) => void } = {}) {
+  constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options), means: { activity?: Activity; models?: (user: string) => Models; records?: RunRecords; approvals?: ApprovalsPort; telemetry?: TelemetryContext; pictures?: (user: string) => ImageProcessor; refused?: (owner: SeatOwner) => Promise<Error>; onAgentConversation?: (info: { run: string; scope: RunScope; agent: AgentRef; conversation: ConversationId }) => void } = {}) {
+    this.activity = port?.readOnly ? undefined : means.activity;
     this.#pictures = means.pictures;
     this.#refused = means.refused;
     this.#port = port;
@@ -344,6 +347,7 @@ export class Seats {
     this.latest = settings;
     this.#open = open;
     this.records = means.records;
+    if (this.records && this.activity) this.records.activity = this.activity;
     this.roots = undefined;
     this.named = undefined;
     this.outside = undefined;
@@ -491,11 +495,20 @@ export class Seats {
    * it was found.
    */
   async hold(owner: SeatOwner, settings: SeatSettings, holdFor: HoldFor = "step", signal?: AbortSignal): Promise<HeldSeat> {
-    if (this.#port === undefined) return this.memory(owner, settings);
     // Once the harness is closing no seat is held for new work, and once it has closed no database is opened at all.
     if (this.#ended || (this.#begun && holdFor === "work")) throw this.#refused !== undefined ? await this.#refused(owner) : new Error("The harness is closed.");
+    const finish = this.activity?.begin(owner.user, "opening");
+    if (this.#port === undefined) return this.memory(owner, settings).finally(finish);
     let held: HeldSeat;
-    const holding = this.#holding(this.#port, owner, settings, holdFor);
+    const holding = this.#holding(this.#port, owner, settings, holdFor).then((hold) => {
+      const attached = hold.seat.activity;
+      if (this.activity && (attached?.ledger !== this.activity || attached.user !== owner.user)) {
+        this.activity.uncertain(owner.user);
+        hold.release();
+        throw new Error("seat-owner");
+      }
+      return hold;
+    }).finally(finish);
     try {
       // A stop ends the wait at once (for another process, or a carry): the open goes on for whoever else waits on it, and what it holds for this one is let go.
       held = signal === undefined ? await holding : await Promise.race([holding, stoppedBy(signal)]);
@@ -928,6 +941,7 @@ export class Seats {
         ...(owner.chat !== undefined ? { chat: owner.chat } : {}),
         telemetry: this.#telemetryOf(settings, undefined, false),
         ...this.#questionsOf(owner),
+        ...(this.activity ? { activity: new SeatActivity(this.activity, owner.user) } : {}),
         restartLimit: settings.restartLimit ?? Number.POSITIVE_INFINITY,
         progressMs: settings.progressMs,
         persistWithinMs: settings.persistWithinMs,
@@ -1041,6 +1055,7 @@ export class Seats {
         ...(owner.chat !== undefined ? { chat: owner.chat } : {}),
         telemetry: this.#telemetryOf(settings, file, readOnly),
         ...this.#questionsOf(owner),
+        ...(this.activity ? { activity: new SeatActivity(this.activity, owner.user) } : {}),
         restartLimit: settings.restartLimit ?? Number.POSITIVE_INFINITY,
         progressMs: settings.progressMs,
         persistWithinMs: settings.persistWithinMs,
@@ -1423,7 +1438,10 @@ export class Seats {
     // What the seats told of their runs is kept before the close is done.
     await this.records?.settled();
     this.#files.clear();
-    if (last) this.#ended = true;
+    if (last) {
+      this.#ended = true;
+      this.activity?.close();
+    }
   }
 }
 

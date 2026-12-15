@@ -4,6 +4,7 @@
 // nothing kept on disk or to copy. Every text is invented.
 import { expect, test } from "bun:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { Activity } from "../../src/durable/activity";
 import type { Log } from "../../src/contract";
 import { Seats, type SeatSettings } from "../../src/durable/seats";
 import { entriesOf } from "../../src/durable/view";
@@ -39,4 +40,45 @@ test("a seat with no port is in memory, shared across turns until close, gone af
   await seats.close();
   expect(seats.inMemory).toBe(0);
   expect(await seats.stored(OWNER)).toBe(false);
+});
+
+test("shutdown sees all seats of an authenticated user, durable receipts, concurrent effects and revoked ownership", async () => {
+  const scope = { user: OWNER.user, host: "fixture", generation: "1", principal: "owner",
+    grant: { space: "fixture", id: "g", rev: "1", kind: "grant", digest: "d" } };
+  const activity = new Activity("fixture", (s) => s.generation !== "1" ? "stale" : s.grant.id !== "g" || s.principal !== "owner" ? "forbidden" : "ready");
+  const seats = new Seats(undefined, LOG, SETTINGS, undefined, { activity });
+  const opening = seats.hold(OWNER, SETTINGS);
+  expect(activity.snapshot(scope).state).toBe("unknown");
+  const a = await opening;
+  const b = await seats.hold({ ...OWNER, chat: "elsewhere", session: "other" }, SETTINGS);
+  try {
+    expect(activity.snapshot(scope).state).toBe("idle");
+    const conversation = await a.seat.conversation("notes", BACKGROUND_CONTEXT);
+    const gate = Promise.withResolvers<void>();
+    const queued = a.seat.harness.commit(() => gate.promise, BACKGROUND_CONTEXT);
+    expect(activity.snapshot(scope)).toMatchObject({ state: "busy", pendingWrites: 1 });
+    gate.resolve();
+    await queued;
+    const pending = a.seat.give(conversation, { role: "user", content: "Fixture lantern", timestamp: 1 }, BACKGROUND_CONTEXT);
+    const done = b.seat.activity!.begin("unresolved");
+    const checkpoint = a.seat.activity!.begin("uncheckpointed");
+    expect(activity.snapshot(scope)).toMatchObject({ state: "busy", unresolved: 1, uncheckpointed: 1, pendingWrites: 1 });
+    expect(activity.snapshot({ ...scope, user: "else" }).state).toBe("idle");
+    await pending;
+    checkpoint();
+    checkpoint();
+    expect(activity.snapshot(scope)).toEqual({ state: "busy", unresolved: 1, uncheckpointed: 0, pendingWrites: 0 });
+    done();
+    expect(activity.snapshot(scope).state).toBe("idle");
+    for (const invalid of [{ host: "else" }, { principal: "else" }, { grant: { ...scope.grant, id: "else" } }, { generation: "2" }]) {
+      expect(activity.snapshot({ ...scope, ...invalid }).state).toBe("unknown");
+    }
+    a.seat.activity!.uncertain();
+    expect(activity.snapshot(scope)).toEqual({ state: "unknown", reason: "unresolved" });
+  } finally {
+    a.release();
+    b.release();
+    await seats.close(true);
+  }
+  expect(activity.snapshot(scope)).toEqual({ state: "unknown", reason: "closed" });
 });

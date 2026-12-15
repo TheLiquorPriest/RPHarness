@@ -159,7 +159,7 @@ export class Read {
     const { host, scope, budget } = this;
     if (budget.signal?.aborted) return fail("cancelled");
     if (![this.bytes, this.scan].every(n => Number.isSafeInteger(n) && n > 0) || (budget.cursor?.length ?? 0) > host.limits(scope).bytes) return fail("overloaded");
-    if (!Object.hasOwn(scope, "chat") || !scope.host || !scope.user || !scope.principal || !scope.path?.space || !scope.path.epoch || !scope.generation || !host.signingKey.length) return fail("forbidden");
+    if (!Object.hasOwn(scope, "chat") || !scope.host || !scope.user || !scope.principal || !scope.grant?.id || !scope.grant.rev || !scope.grant.digest || !scope.path?.space || !scope.path.epoch || !scope.generation || !host.signingKey.length) return fail("forbidden");
     let held: HeldSeat | undefined;
     try {
       const holding = host.hold(scope);

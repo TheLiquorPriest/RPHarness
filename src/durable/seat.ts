@@ -186,6 +186,7 @@ interface SeatRunOptions {
   tokens?: { charsPerToken: number; pictureTokens: number };
   /** Told as a dead run (or a dead job run ended rather than resumed) is made up from Pi's record (`DeadRun`). */
   dead?(run: DeadRun, seat: Seat): Promise<void> | void;
+  talkAborted?(seat: Seat, about: RunAbout, dead: DeadRun | undefined, status: "stopped" | "failed", settle: () => Promise<void>): Promise<void>;
   /** The chat whose seat it is; none for a root session's of no chat. What its log lines name. */
   chat?: string;
   /** Pi's telemetry it opens Pi with, made once its store is open (`SeatTelemetry`); none, or none made: Pi's own no-op. */
@@ -669,6 +670,7 @@ export class Seat {
   #tokens: { charsPerToken: number; pictureTokens: number } = { charsPerToken: 4, pictureTokens: 1600 };
   /** Listener told whenever a dead run (or a dead job run ended rather than resumed) is made up (`SeatRunOptions.dead`). */
   #dead: SeatOptions["dead"];
+  #talkAborted: SeatOptions["talkAborted"];
   /** Dead non-takeable runs of live `rph.job` tasks aborted at `#recover`, buffered by job id until the job resumes or ends. */
   readonly #jobDead = new Map<string, DeadRun[]>();
   /** Dead runs already settled on this seat instance. */
@@ -783,6 +785,7 @@ export class Seat {
     seat.#clock = options.clock;
     if (options.tokens !== undefined) seat.#tokens = options.tokens;
     seat.#dead = options.dead;
+    seat.#talkAborted = options.talkAborted;
     seat.#onAgentConversation = options.onAgentConversation;
     holder.loops = () => seat.#loops.values();
     holder.waiting = (provider, id) => seat.#waitingModels.has(`${provider}/${id}`);
@@ -878,7 +881,7 @@ export class Seat {
         return false;
       }
       await this.harness.abortTask(task, context);
-      if (snap) preAborted.push(snap);
+      if (snap) preAborted.push({ ...snap, task });
       aborted.push(task);
       return true;
     };
@@ -1024,6 +1027,10 @@ export class Seat {
     await Promise.all(aborted.map((id) => this.harness.waitForTask(id, context)));
     for (const snap of preAborted) {
       const dead = await this.#collectDead(snap.conversation, snap, false);
+      if (snap.meta?.what === "talk") {
+        await this.#afterAbort(snap, dead, this.#stoppedAtOpen.has(snap.conversation) ? "stopped" : "failed");
+        continue;
+      }
       if (dead === undefined) continue;
       const jobId = dead.agent.job ?? ("job" in dead.scope && typeof dead.scope.job === "string" ? dead.scope.job : undefined);
       if (jobId !== undefined && parkedJobRuns.has(jobId)) {
@@ -2785,7 +2792,7 @@ export class Seat {
         this.#ended(conversation);
         if (captured !== undefined) {
           const dead = await this.#collectDead(conversation, captured, false);
-          if (dead !== undefined) await this.#notifyDead(dead);
+          await this.#afterAbort(captured, dead, "stopped");
         }
       }
       return runs.length > 0;
@@ -3304,7 +3311,7 @@ export class Seat {
     const meta = await this.#meta(conversation);
     const live = await this.harness.snapshot(LiveDoc, conversation, this.own);
     const state = task.state as { checkpoint?: { phase?: string; attempt?: number; model?: { provider: string; modelId: string }; cutoff?: number } } | undefined;
-    return { conversation, meta, live, ...(state?.checkpoint !== undefined ? { checkpoint: state.checkpoint } : {}), ...(task.memos !== undefined ? { memos: task.memos } : {}) };
+    return { conversation, task: task.id, meta, live, ...(state?.checkpoint !== undefined ? { checkpoint: state.checkpoint } : {}), ...(task.memos !== undefined ? { memos: task.memos } : {}) };
   }
 
   async #madeUpDoc(conversation: ConversationId): Promise<{ runs: string[]; cuts: number[] }> {
@@ -3326,6 +3333,18 @@ export class Seat {
       doc["runs"] = runs;
       doc["cuts"] = cuts;
     }, this.own);
+  }
+
+  // A parked run may have no call to account for. Only its generation's own
+  // abort receipt proves Stop. A close, a gate and a take-up never reach here.
+  async #afterAbort(snap: PreAbortCapture, dead: DeadRun | undefined, status: "stopped" | "failed") {
+    const settle = async () => { if (dead) await this.#notifyDead(dead); };
+    const { task, meta, conversation } = snap;
+    if (task === undefined || meta?.what !== "talk" || !this.#talkAborted || this.#readOnly) return settle();
+    const terminal = await this.harness.getTask(task, this.own);
+    if (terminal?.conversationId !== conversation || terminal.kind !== "pi.generation" ||
+        terminal.state.status !== "terminal" || terminal.state.outcome.status !== "aborted") return settle();
+    await this.#talkAborted(this, { ...meta, what: "talk" }, dead, status, settle);
   }
 
   async #notifyDead(dead: DeadRun): Promise<void> {
@@ -4737,6 +4756,7 @@ interface StoredMeta {
 }
 
 interface PreAbortCapture {
+  task?: TaskId;
   conversation: ConversationId;
   meta: StoredMeta | undefined;
   live: { generation?: { message?: unknown; model?: { provider: string; modelId: string }; deferred?: unknown } } | undefined;

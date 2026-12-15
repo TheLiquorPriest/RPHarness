@@ -206,6 +206,9 @@ function realFile(file: string, make: boolean): string {
 export class Seats {
   readonly activity?: Activity;
   recovery?: (owner: SeatOwner) => import("./recovery").Recovery;
+  talkAborted?: SeatOptions["talkAborted"];
+  parkedThrough?: (about: import("./seat").RunAbout) => Promise<number>;
+  endTalk?: (about: import("./seat").RunAbout, dead: DeadRun | undefined, status: "stopped" | "failed", seq: number) => void;
   readonly #port: DurablePort | undefined;
   readonly #log: Log;
   /** The tools whose data did not fit their schema, said once each in this process. */
@@ -1070,6 +1073,7 @@ export class Seats {
         user: owner.user,
         ...(tokens !== undefined ? { tokens } : {}),
         ...(this.dead !== undefined ? { dead: this.dead } : {}),
+        talkAborted: this.talkAborted,
         ...(this.onAgentConversation !== undefined ? { onAgentConversation: (info) => this.onAgentConversation?.(info) } : {}),
         retry: this.#retryFor(owner.user),
         compaction: this.#compactionFor(owner.user),

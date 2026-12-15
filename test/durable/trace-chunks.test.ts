@@ -174,7 +174,8 @@ test("legacy pre-4.14 inline TRACE_RUN records and new chunked records read back
   held.release();
 });
 
-import { appendStream, appendTraces, traceReads } from "../../src/durable/trace-index";
+import { emptyUsage } from "../../src/loop";
+import { appendStream, appendTraces, parkRun, traceReads } from "../../src/durable/trace-index";
 import { beginTalk, TalkIndex, talkReads } from "../../src/durable/talk-index";
 import { talkEntries } from "../../src/harness/talk";
 import type { ReadHost } from "../../src/durable/read-index";
@@ -215,6 +216,30 @@ test("scoped Pi pages pin the cut, seek past filtered gaps and retain independen
         await beginTalk(tx, { ...scope, session }, { session, chat: owner.chat, opened: 100, last: 101, state: "open", agent: "a", first: "🙂".repeat(24) }, limits);
       }
     }, seat.own);
+    const execution = "talk-current";
+    const view = { session: scope.session, chat: scope.chat, opened: 100, last: 101, state: "open" as const, agent: "a", first: "🙂".repeat(24) };
+    await seat.harness.commit(tx => beginTalk(tx, scope, view, limits, execution), seat.own);
+    const recorder = new TraceRecorder({ seats, store: host.store, log: host.log, project: record => {
+      const { event, ...common } = record;
+      if (event.kind === "run_started" || event.kind === "run_ended") return { scope, limits, record: { ...common, path, generation: "g", event } };
+    } });
+    const active = talkReads(read, () => "active");
+    const parked = talkReads(read, () => "parked");
+    const start = { ...trace(1).record, run: execution, event: { kind: "run_started" as const, run: "talk" as const, lead: "a" } };
+    recorder.record(start);
+    await recorder.flush(owner);
+    expect(await active.head(scope)).toMatchObject({ view: { run: execution }, stoppable: { run: execution, generation: "g" } });
+    await seat.harness.commit(tx => parkRun(tx, scope, execution), seat.own);
+    expect((await watches.runHeads(scope, execution, {})).items[0]?.state).toBe("parked");
+    const resting = await parked.head(scope);
+    expect(resting).toMatchObject({ stoppable: { run: execution, generation: "g" } });
+    if ("view" in resting) expect(resting.view.run).toBeUndefined();
+    recorder.record({ ...start, seq: 3, event: { kind: "run_ended", outcome: { status: "stopped", released: false, usage: emptyUsage() } } });
+    await recorder.flush(owner);
+    recorder.close();
+    const ended = await parked.head(scope);
+    if ("view" in ended) expect(ended.stoppable).toBeUndefined();
+    expect((await watches.runHeads(scope, execution, {})).items[0]?.state).toBe("ended");
     const conversation = await seat.conversation("talk:s-1:a", seat.own);
     const index = new TalkIndex(seat, scope, conversation, "a", { scope: () => scope, limits: () => limits, writable: () => true }, talkEntries);
     const finish = index.follow();
@@ -234,11 +259,23 @@ test("scoped Pi pages pin the cut, seek past filtered gaps and retain independen
     const observed = { ...target, scope: { ...scope, principal: "observer" } };
     expect((await reader.tracePage(observed, { limit: 1 })).items[0]?.seq).toBe(1);
     expect((await reader.tracePage(observed, { fields: "all" })).unavailable).toBe("forbidden");
+    const delayed = Promise.withResolvers<typeof held>();
+    const cancel = new AbortController();
+    const aborted = traceReads({ ...read, hold: () => delayed.promise }).tracePage(target, { signal: cancel.signal });
+    cancel.abort();
+    expect((await aborted).unavailable).toBe("cancelled");
+    const released = Promise.withResolvers<void>();
+    delayed.resolve({ ...held, release: () => released.resolve() });
+    await released.promise;
+    expect((await watches.tracePage(target, { bytes: 32 })).unavailable).toBe("overloaded");
     expect((await watches.streamRange(target, "a", 1, 1, "text", 0, 11)).missing).toEqual([{ from: 0, to: 6 }]);
     await seat.harness.commit(async tx => {
       await appendStream(tx, scope, { ...piece, text: "hello wo", textAt: 0 }, limits);
       await appendStream(tx, scope, { ...piece, text: "hello wo", textAt: 0 }, limits);
+      await appendStream(tx, scope, { ...piece, attempt: 3, text: "hello wo", textAt: 0 }, limits);
+      await appendStream(tx, scope, { ...piece, attempt: 3, text: "foo", textAt: 2 }, limits);
     }, seat.own);
+    expect((await watches.streamRange(target, "a", 1, 3, "text", 0, 8)).unavailable).toBe("unreadable");
   } finally {
     held.release();
   }

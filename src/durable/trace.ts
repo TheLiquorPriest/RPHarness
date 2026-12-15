@@ -37,6 +37,8 @@ export interface StoredRunTrace {
   lead?: string;
   agents: Record<string, number>;
   aliases?: Record<string, number>;
+  high?: number;
+  terminal?: number;
   /** Legacy pre-4.14 inline records (always read before chunk pages for backward compatibility). */
   records: TraceRecord[];
   /** Parallel `[epoch, order]` pairs for legacy inline `records`. */
@@ -154,6 +156,13 @@ export function withoutTrafficRecord(record: TraceRecord): TraceRecord {
     default:
       return record;
   }
+}
+
+function highOf(doc?: StoredRunTrace): number {
+  let high = 0;
+  for (const record of doc?.records ?? []) high = Math.max(high, record.seq);
+  for (const chunk of doc?.chunks ?? []) high = Math.max(high, chunk.maxSeq);
+  return high;
 }
 
 function asStoredRunTrace(raw: JsonObject | undefined): StoredRunTrace | undefined {
@@ -313,6 +322,7 @@ export class TraceRecorder {
   readonly #runAgents = new Map<string, { lead?: string; agents: Map<string, number>; aliases: Map<string, number> }>();
   readonly #epoch = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   #nextOrder = 0;
+  readonly #recovering = new Map<string, { high: number }>();
   #closed = false;
 
   readonly #project?: (record: TraceRecord) => TraceInput | undefined;
@@ -322,6 +332,27 @@ export class TraceRecorder {
     this.#seats = deps.seats;
     this.#store = deps.store;
     this.#log = deps.log;
+    this.#seats.talkAborted = async (seat, about, dead, status, settle) => {
+      if (this.#closed || seat.readOnly || !this.#seats.endTalk) return settle();
+      const owner = seatOwnerOf(about.scope);
+      await this.flushOnSeat(seat, owner);
+      const doc = asStoredRunTrace(await seat.harness.snapshot(TRACE_RUN, about.run, seat.own));
+      if (doc && (doc.terminal !== undefined || doc.run !== about.run ||
+          doc.scope?.user !== owner.user || doc.scope.chat !== owner.chat || doc.scope.session !== owner.session)) return settle();
+      // .21 recorded a prefix and chunk extrema. Never load historical chunks to
+      // number the recovery. The active generation proves this was still open.
+      const published = await this.#seats.parkedThrough?.(about) ?? 0;
+      const state = { high: Math.max(doc?.high ?? highOf(doc), published) };
+      const id = JSON.stringify([queueKey(owner), about.run]);
+      this.#recovering.set(id, state);
+      try {
+        await settle();
+        this.#seats.endTalk(about, dead, status, state.high + 1);
+        await this.flushOnSeat(seat, owner);
+      } finally {
+        this.#recovering.delete(id);
+      }
+    };
   }
 
   /** Records one `TraceRecord` synchronously into the seat's queue and schedules a durable commit. */
@@ -330,6 +361,8 @@ export class TraceRecorder {
     this.#rememberOwner(record.scope.user, record.run, owner);
     if (this.#seats.readOnly || this.#closed) return;
     const queue = this.#queue(owner);
+    const recovery = this.#recovering.get(JSON.stringify([queueKey(owner), record.run]));
+    if (recovery) record = { ...record, seq: ++recovery.high };
     const indexed = this.#project?.(record);
     queue.pending.push({ written: this.#seats.activity?.begin(queue.owner.user, "pendingWrites"), kind: "record", record, order: ++this.#nextOrder, indexed });
     this.#schedule(queue);
@@ -805,6 +838,7 @@ export class TraceRecorder {
           }
           if (doc.records === undefined) doc.records = [];
           if (group.records.length > 0) {
+            doc.high ??= highOf(doc);
             if (doc.chunks === undefined) doc.chunks = [];
             let chunkIdx = doc.chunks.length === 0 ? 0 : doc.chunks.length - 1;
             if (doc.chunks[chunkIdx] !== undefined && doc.chunks[chunkIdx]!.count >= TRACE_CHUNK_SIZE) {
@@ -827,6 +861,8 @@ export class TraceRecorder {
                 if (chunkDoc.orders === undefined) chunkDoc.orders = [];
               }
               const seq = entry.record.seq;
+              doc.high = Math.max(doc.high, seq);
+              if (entry.record.event.kind === "run_ended") doc.terminal = seq;
               if (meta === undefined) {
                 doc.chunks[chunkIdx] = { minSeq: seq, maxSeq: seq, count: chunkDoc.records.length };
                 meta = doc.chunks[chunkIdx]!;

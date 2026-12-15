@@ -134,6 +134,21 @@ export async function appendTraces(tx: Tx, records: readonly TraceInput[]): Prom
   for (const [name, edits] of trees) await updateTree(tx, name, edits);
 }
 
+/** Called on the same seat, after flushing its prefix and before leaving the run. */
+export async function parkRun(tx: Tx, scope: TrustedRunScope, run: string): Promise<void> {
+  const name = traceKey({ scope, run, generation: scope.generation });
+  const headKey = key(name, "head");
+  const head = await current<Head>(tx, headKey);
+  if (!head || !head.talk || head.terminal || head.state !== "active") return;
+  head.state = "parked";
+  head.rev = digest([head.rev, head.state]);
+  await put(tx, headKey, head);
+  const id = key(headKey, head.rev);
+  await put(tx, id, { run, generation: head.generation, rev: head.rev, high: head.high, state: head.state });
+  await updateTree(tx, runKey(scope, run), new Map([[head.pos, id]]));
+  await noteRun(tx, scope, head);
+}
+
 export function traceReads(host: ReadHost): Required<Pick<WatchesApi, "runHeads" | "tracePage" | "streamRange">> {
   return {
     runHeads: (scope, run, request) => new Read(host, scope, request).page<RunHead>(runKey(scope, run), request, {

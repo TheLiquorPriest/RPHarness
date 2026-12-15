@@ -44,3 +44,26 @@ test("a talk's run mid-call when the host stops RPH is left parked, its message 
     await again.close();
   }
 });
+
+test("two Stops after reopening end a parked talk once and leave a durable terminal after the prior sequence", async () => {
+  const s = (open = await stage({ durable: true, files: { ".agents/keeper.md": KEEPER }, answers: [{ pieces: [{ hold: gate() }] }] }));
+  const talk = s.harness.talk!(THREAD, "keeper", "Fixture lantern", new WatchedSink());
+  await s.trace.seen(r => r.event.kind === "call_started");
+  const run = s.trace.of("run_started")[0]!.run;
+  await s.restart(true);
+  await talk;
+  const prior = Math.max(...s.trace.records.filter(r => r.run === run).map(r => r.seq));
+  expect(s.trace.of("run_ended")).toHaveLength(0);
+  const stopped = await Promise.all([s.harness.talks!.stop(THREAD), s.harness.talks!.stop(THREAD)]);
+  expect(stopped.filter(Boolean)).toHaveLength(1);
+  const ends = s.trace.of("run_ended").filter(r => r.run === run);
+  expect(ends).toHaveLength(1);
+  expect(ends[0]?.event).toMatchObject({ outcome: { status: "stopped" } });
+  expect(ends[0]!.seq).toBeGreaterThan(prior);
+  await s.restart(true);
+  const records = await s.harness.watches.runRecords(USER, { chat: CHAT, session: THREAD.session, run });
+  expect(records.filter(r => r.event.kind === "run_ended")).toEqual(ends);
+  expect(records.every((record, i) => !i || record.seq > records[i - 1]!.seq)).toBe(true);
+  expect(await s.harness.talks!.stop(THREAD)).toBe(false);
+  expect(s.trace.of("run_ended").filter(r => r.run === run)).toHaveLength(1);
+});

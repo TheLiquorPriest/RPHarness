@@ -4,6 +4,8 @@
 // cannot be watched).
 
 import type { AgentRef, Effort, RunScope, Usage } from "./common";
+import type { Id, Ref, Revision, ScopeRef } from "./evidence";
+import type { WorkRef } from "./work";
 import type { RuleFiring } from "./events";
 import type { JobView } from "./harness";
 import type { JsonValue } from "./json";
@@ -655,6 +657,45 @@ export type TraceEvent =
 /** Every kind of event. */
 export type TraceKind = TraceEvent["kind"];
 
+/** §5.1. Keep the .13 mirrored union stable until both writers switch together. */
+export type ControlEvent =
+  | { kind: "player_answered"; call: Id; text: string }
+  | { kind: "tried_again"; call: number; how: "now" | "again" }
+  | { kind: "runs_on"; call: number; connection?: string; model?: string; effort?: Effort };
+
+/** Null is reserved for old rows without a proven invocation or result. Only
+ * publish allowlisted fields. Never spread a host ToolResult into a trace. */
+type PublicResult = Omit<ToolResult, "sources" | "receipts"> & { sources?: never; receipts?: never };
+type ToolEvent = Extract<TraceEvent, { kind: "tool_started" | "tool_update" | "tool_ended" }>;
+export type StockTraceEvent = Exclude<TraceEvent, ToolEvent> | ControlEvent
+  | (Extract<ToolEvent, { kind: "tool_started" }> & { invocation: Id | null })
+  | (Extract<ToolEvent, { kind: "tool_update" }> & { invocation: Id | null; partial: PublicResult })
+  | (Extract<ToolEvent, { kind: "tool_ended" }> & { invocation: Id | null; result: PublicResult; resultRef: Ref | null });
+export type StockTraceKind = StockTraceEvent["kind"];
+export type StockTraceRecord = Omit<TraceRecord, "event"> & {
+  event: StockTraceEvent;
+  path: ScopeRef;
+  generation: Id;
+  attempt?: number;
+  work?: WorkRef;
+  sources?: Ref[];
+  revision?: Revision;
+};
+
+/** Offsets are independent UTF-16 positions. Absent fields consume no offset. */
+export type StreamPiece = Pick<TraceDelta, "run" | "agent" | "call" | "at" | "key"> & {
+  scope: RunScope;
+  path: ScopeRef;
+  generation: Id;
+  attempt: number;
+  fromSeq: number;
+  toSeq: number;
+} & (
+  | { text: string; textAt: number; thinking?: never; thinkingAt?: never }
+  | { thinking: string; thinkingAt: number; text?: never; textAt?: never }
+  | { text: string; textAt: number; thinking: string; thinkingAt: number }
+);
+
 /**
  * How far the carry of a chat's earlier databases is: `root`, the root session it carries now (at its
  * end, the last it carried), `bytes`, the size of that root's earlier database, and `done` of the
@@ -699,6 +740,9 @@ export interface TraceDelta {
 }
 
 export interface TracePort {
+  /** Paired host sinks replace legacy delivery for the same records once qualified. */
+  record?(record: StockTraceRecord): void;
+  stream?(piece: StreamPiece): void;
   /** One event, in order. Never answered; the host keeps it. */
   event(record: TraceRecord): void;
   /** A piece of streaming text, in order, before its call's `call_ended`. The host may show it and drop it. */

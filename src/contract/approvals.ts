@@ -5,12 +5,27 @@
 
 import type { AgentRef, RunScope } from "./common";
 import type { JsonValue } from "./json";
+import type { Id, Revision } from "./evidence";
+
+/** Bind the host question to its original call. Approval is distinct from a player answer. */
+export interface ApprovalTarget {
+  id: Id;
+  run: Id;
+  generation: Id;
+  agent: Id;
+  callId: Id;
+  argsDigest: string;
+  tool: string;
+  lane: string;
+  rev: Revision;
+}
 
 /** The user's setting for a lane: writes go ahead; wait for the user's word; never go ahead. */
 export type LanePermission = "auto" | "confirm" | "never";
 
 /** A call held for the user's word. */
 export interface ApprovalAsk {
+  target?: ApprovalTarget;
   /**
    * RPH's id of the question: the host keeps the question by it and answers it with `ApprovalsApi.answer`.
    * The same question is told again with the same id (after a restart, say). URL-safe characters, opaque to the host.

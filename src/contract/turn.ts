@@ -5,6 +5,9 @@ import type { AgentRef, Effort, Scope, Usage } from "./common";
 import type { ContextBlock } from "./events";
 import type { PromptMessage } from "./prompt";
 import type { CallFailureKind } from "./trace";
+import type { Basis, Id, Receipt, Ref, ScopeRef, Span } from "./evidence";
+import type { FenceDecision } from "./contracts";
+import type { WorkRef } from "./work";
 
 /** What a generation asks for (§10.10): a new reply, another attempt at one, more of one, or a draft for the player's own character. */
 export type TurnKind = "new" | "swipe" | "regenerate" | "continue" | "impersonate";
@@ -63,6 +66,9 @@ export interface SessionBeginPoint {
 
 /** One request to answer. */
 export interface TurnRequest {
+  /** Trusted input and pinned workflow evidence for this particular attempt. */
+  basis?: Basis;
+  work?: WorkRef;
   /** Where the turn is played; `turn` is the turn being answered, made by the host before it asks (§10.1 step 4). */
   scope: Scope & { turn: string };
   /**
@@ -208,6 +214,9 @@ export type ReleaseForm = "tags" | "message" | "narrator" | "narrator-live" | "f
 
 /** The reply's release, as the host is told it (once per generation). */
 export interface Release {
+  accepted?: Ref[];
+  receipt?: Receipt;
+  sources?: Ref[];
   /** The agent whose text was released, or who released a file. */
   by: AgentRef;
   form: ReleaseForm;
@@ -299,6 +308,18 @@ export interface ReplyError {
   broke?: { failure: CallFailureKind; tries: number; category?: string; connection?: string };
 }
 
+/** One durable acceptance for an immutable part (including its separators).
+ * Before forwarding a span the host verifies this decision and the exact bytes. */
+export interface AcceptedPart {
+  scope: ScopeRef;
+  run: Id;
+  generation: Id;
+  work: WorkRef;
+  part: Ref;
+  order: number;
+  decision: Extract<FenceDecision, { state: "committed" }>;
+}
+
 /**
  * Where the reply goes as it is written. `progress` lines go to the chat's thinking block (§10.7),
  * and with them, where the host takes it, the agents' thinking as the setting `progress.thinking`
@@ -313,6 +334,10 @@ export interface ReplySink {
    * once that stretch ends). Absent: the host shows no thinking, and none is sent.
    */
   thinking?(piece: ThinkingPiece): void;
+  /** Required on paired sinks. Await durable placement before the next span or finish.
+   * Refusal or uncertain placement stops emission, with no fallback to content. */
+  accepted?(part: AcceptedPart, span: Span, delta: string): Promise<"placed" | "duplicate" | "refused" | "uncertain">;
+  /** Legacy sinks only. */
   content(delta: string): void;
   /** The reply is complete; `usage` is the turn's so far. The lead's run may go on after it (§10.9). */
   finish(usage: Usage): void;

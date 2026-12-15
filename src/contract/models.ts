@@ -244,6 +244,9 @@ export interface ModelPreviewAsk {
 
 /** A model a connection offers, for a picker. */
 export interface ModelChoice {
+  /** Effective output token limit for this choice. Both fields are absent when unknown. */
+  maxReply?: number;
+  maxReplySource?: "override" | "provider" | "catalog";
   id: string;
   name: string;
   /** Thinking effort levels supported by this model when known (empty array if it takes none; omitted when unknown so all efforts remain available). */

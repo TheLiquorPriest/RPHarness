@@ -63,6 +63,23 @@ kit; each change and its sign-off are recorded, with the date, in the project's 
 outside this repository. Each member's own comment in `src/contract/`
 is its exact duty; this page is the map.
 
+## Build identity
+
+At packaging time, import `buildIdentity` from `rp-harness/contract`. Pass a `BuildProvenance`
+with the expected five-part `version`, `type` (alpha, beta, rc or stable), full lowercase Git
+`commit` from the locked pin, published `tag` and its independently verified peeled `tagCommit`.
+Verify the installed tree against that commit before loading the contract. Bun's short install
+marker alone cannot establish the full commit.
+
+The function checks the installed package's VERSION, manifest, names.json, newest changelog
+heading and Bun marker against that provenance. The tag is `v<version>-<type>` for prereleases
+and `v<version>` for stable builds. A mismatch throws. For a local checkout or an unverified
+installation, omit the identity.
+
+Embed the returned frozen `BuildIdentity` in the host. It contains `version`, `type`, `commit`,
+`tag`, `series`, `release` and `build`. Build names start at one in each release and wrap after
+the final name. Patches retain their build's name. The running host needs only this value.
+
 ## The ports
 
 Every member names the user it acts for (`Scope`, `RunScope` or `UserScope`) and works on his data

@@ -194,3 +194,80 @@ test("words into a window go to each member the host finds and are answered by e
   expect(s.trace.of("stretch_began").map((record) => record.event.stretch.key)).toEqual(["gm"]);
   expect((await s.harness.sessions.standing(USER, CHAT)).map((one) => one.key)).toEqual(["gm"]);
 });
+
+test("a recast uses the scoped group before the old key, including after reopening the seat", async () => {
+  const played: NonNullable<NonNullable<Environment["names"]>["played"]> = async (scope, words, definition) => {
+    const group = { id: "watch", name: "Reed", playedBy: { definition: "ensemble", key: "ensemble:watch" }, membershipRev: "m2" };
+    if (definition === "ensemble") return ["Reed", "watch"].includes(words) ? group : undefined;
+    if (words === "Reed" || words === "c-8") return { id: "c-8", name: "Reed", playedBy: { definition: "character", key: "character:c-8" }, membershipRev: "m2" };
+    if (words !== "Tamsin" && words !== "c-7") return undefined;
+    if (scope.turn === "t1") return { id: "c-7", name: "Tamsin", playedBy: { definition: "character", key: "character:c-7" }, membershipRev: "m1" };
+    return definition === undefined ? group : undefined;
+  };
+  const s = (open = await stage({
+    durable: true,
+    files: { ".agents/chief.md": CHIEF, ".agents/character.md": CHARACTER, ".agents/ensemble.md": CHARACTER.replace("name: character", "name: ensemble") },
+    names: { agent: () => ({}), played },
+    answers: [
+      { pieces: [{ call: "say", args: { to: "@character:Tamsin", text: "private", wait: true }, id: "before" }] },
+      { pieces: [{ text: "solo" }] },
+      { pieces: [{ text: "<reply>one</reply>" }] },
+      { pieces: [{ call: "say", args: { to: "@character:Tamsin", text: "invalid", wait: true }, id: "invalid" }] },
+      { pieces: [{ call: "delegate", args: { agent: "character", plays: "c-7", brief: "A" }, id: "invalid-start" }] },
+      { pieces: [{ call: "say", args: { to: "@character:c-7", text: "after", wait: true }, id: "old" }] },
+      (request) => {
+        expect(JSON.stringify(request.messages)).not.toContain("private");
+        return { pieces: [{ text: "group" }] };
+      },
+      { pieces: [{ call: "window", args: { make: { name: "campfire", life: "chat", members: [{ who: "@Tamsin", as: "writer" }, { who: "@Reed", as: "reader" }] } }, id: "seat" }] },
+      { pieces: [{ call: "say", args: { to: "campfire", text: "together", wait: true }, id: "fire" }] },
+      { pieces: [{ text: "group again" }] },
+      { pieces: [{ call: "listen", args: { until: ["@character:c-7", "@ensemble:Reed"] }, id: "heard" }] },
+      { pieces: [{ text: "<reply>two</reply>" }] },
+    ],
+  }));
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  expect((await s.turn(request("t2", { lead: "chief" }))).outcome.status).toBe("released");
+  expect(resultOf(s, "invalid")).not.toContain("group");
+  expect(resultOf(s, "invalid-start")).toContain("@character:c-7");
+  expect(resultOf(s, "old")).toContain("group");
+  expect(resultOf(s, "fire")).toContain("group again");
+  expect(s.trace.of("stretch_began").map(({ event }) => event.stretch.key)).toEqual(["character:c-7", "ensemble:watch", "ensemble:watch"]);
+  const fire = await s.harness.windows.read(request("t2").scope, "campfire");
+  expect(fire?.members.writers).toEqual(["@ensemble:watch"]);
+  expect(fire?.members.readers).toEqual(["@character:c-8"]);
+  await s.restart(true);
+  expect(await s.harness.live.tell(USER, CHAT, "@character:c-7", "new", { wake: false, session: "s1", turn: "t2" })).toBe("inbox");
+  expect(await s.harness.live.tell(USER, CHAT, "@character:c-7", "old", { wake: false, session: "s1", turn: "t1" })).toBe("inbox");
+  expect((await s.harness.sessions.standing(USER, CHAT)).map((one) => [one.key, one.waiting.payloads]).sort()).toEqual([["character:c-7", 1], ["ensemble:watch", 1]]);
+});
+
+test("a permission for a former personal key cannot deliver to its ensemble", async () => {
+  const s = (open = await stage({
+    durable: true,
+    files: {
+      ".agents/chief.md": SPEAKER.replace("Tamsin Reed", "c-7"),
+      ".agents/character.md": CHARACTER,
+      ".agents/ensemble.md": CHARACTER.replace("name: character", "name: ensemble"),
+    },
+    names: {
+      agent: () => ({}),
+      async played(scope, name, definition) {
+        if (scope.turn === "t1" && name === "c-7") return { id: name, name, playedBy: { definition: "character", key: "character:c-7" }, membershipRev: "1" };
+        if ((definition === undefined && name === "c-7") || (definition === "ensemble" && name === "watch")) {
+          return { id: "watch", name: "Watch", playedBy: { definition: "ensemble", key: "ensemble:watch" }, membershipRev: "2" };
+        }
+        return undefined;
+      },
+    },
+    answers: [
+      { pieces: [{ call: "say", args: { to: "@character:c-7", text: "one", wake: false }, id: "first" }] },
+      { pieces: [{ text: "<reply>one</reply>" }] },
+      { pieces: [{ call: "say", args: { to: "@character:c-7", text: "two", wait: true }, id: "second" }] },
+      { pieces: [{ text: "<reply>two</reply>" }] },
+    ],
+  }));
+  for (const turn of ["t1", "t2"]) expect((await s.turn(request(turn, { lead: "chief" }))).outcome.status).toBe("released");
+  expect(s.trace.of("stretch_began")).toEqual([]);
+  expect((await s.harness.sessions.standing(USER, CHAT)).map((one) => [one.key, one.waiting.payloads])).toEqual([["character:c-7", 1]]);
+});

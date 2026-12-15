@@ -21,8 +21,8 @@ import {
   type TaskId,
 } from "@earendil-works/pi-durable";
 import { arr, bool, lit, num, obj, opt, str, union } from "@earendil-works/pi-schema";
-import type { AgentRef } from "../contract";
-import type { CauseIds, Heard, InboxItem, SaidStatus, SayAnswer, SessionKey, Speaker } from "../standing/api";
+import type { AgentRef, Receipt } from "../contract";
+import type { CauseIds, DirectAnswer, Heard, InboxItem, ReverseMatch, SaidStatus, SayAnswer, SessionKey, Speaker } from "../standing/api";
 import type { InboxEntry } from "../standing/inbox";
 
 /** Entry kind for words said to a session, lead, helper, or kept member (`rph.said`). */
@@ -240,6 +240,8 @@ export const SAID_UPDATE = defineSignal({
 /** Durable checkpoint held on a parked `say` / `ask_author` `pi.tool` task while sleeping on `SAID_SIGNAL`. */
 export interface ParkedSayCheckpoint {
   rphSay: 1;
+  authenticated?: true;
+  receipt?: Receipt;
   tool: "say" | "ask_author" | "delegate" | "agent_message";
   callId: string;
   caller: AgentRef;
@@ -277,6 +279,7 @@ export const HEARD_SIGNAL = defineSignal({
 /** Durable checkpoint held on a parked `listen` `pi.tool` task while sleeping on `HEARD_SIGNAL`. */
 export interface ParkedListenCheckpoint {
   rphListen: 1;
+  authenticated?: true;
   callId: string;
   caller: AgentRef;
   callerKey: SessionKey;
@@ -298,6 +301,14 @@ export function isParkedListenCheckpoint(value: unknown): value is ParkedListenC
     strings(value["from"]) && strings(value["until"]) && strings(value["windows"]) && strings(value["unfound"]) &&
     (value["untilHelpers"] === undefined || strings(value["untilHelpers"]));
 }
+
+export type ParkedSpeech = ParkedSayCheckpoint | ParkedListenCheckpoint;
+export type ReverseGuard = (tx: Tx, wait: {
+  task: TaskId;
+  conversation: ConversationId;
+  checkpoint: ParkedSpeech;
+  selected: SessionKey;
+}, source: ReverseMatch | DirectAnswer) => Promise<(() => boolean) | undefined>;
 
 /** Pi keeps a signal sent before sleep. Arm the next key before polling so a change between poll and park is not lost. */
 export function heardSequence(task: { state: { status: string; checkpoint?: unknown }; memos?: Readonly<Record<string, unknown>> }, onlyOpenBusy = false): number | undefined {
@@ -340,6 +351,8 @@ export interface SaidReporterTarget {
 }
 
 export interface SaidReporterInput {
+  /** A protected late answer requires its original writer on recovery too. */
+  authenticated?: true;
   callerTaskId: TaskId;
   callerConversation: ConversationId;
   callerKey: SessionKey;
@@ -379,7 +392,9 @@ function definitionOfKey(key: SessionKey): string {
  * If the caller already closed, aborted, or woke early, delivers each non-empty answer back to
  * `callerConversation` as a passive `rph.said` input with `waitedBefore: true`.
  */
-export const SAID_REPORTER = defineTask<SaidReporterInput, SaidReporterState, null>({
+export const saidReporter = (
+  late?: (tx: Tx, input: SaidReporterInput, target: SaidReporterTarget) => Promise<(() => boolean) | undefined>,
+) => defineTask<SaidReporterInput, SaidReporterState, null>({
   name: "rph.said",
   version: 1,
   initial: (input) => ({
@@ -508,8 +523,10 @@ export const SAID_REPORTER = defineTask<SaidReporterInput, SaidReporterState, nu
           };
           const draft = saidDraft(lateData, { passive: true, requestId: `late:${task.id}:${i}` });
           await runtime.commit(async (tx) => {
+            const current = input.authenticated ? await late?.(tx, input, input.targets[i]!) : undefined;
+            if ((input.authenticated || late) && !current?.()) return;
             await callerHandle.admit(tx, draft);
-            return undefined;
+            if (current && !current()) throw new Error("speech_revoked");
           }, phaseContext);
           lateDelivered[idx] = true;
         }
@@ -562,6 +579,8 @@ export const SAID_REPORTER = defineTask<SaidReporterInput, SaidReporterState, nu
     await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), abortContext);
   },
 });
+
+export const SAID_REPORTER = saidReporter();
 
 async function settledAnswerOf(
   runtime: Parameters<Parameters<typeof defineTask<SaidReporterInput, SaidReporterState, null>>[0]["phases"]["wait"]>[1],

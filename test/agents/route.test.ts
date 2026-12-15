@@ -209,3 +209,53 @@ describe("calls that reach a standing session", () => {
     expect(fake.said.length).toBe(before + 1);
   });
 });
+
+test("a committed window wait keeps a single receipt on immediate, vanished, failed and cancelled delivery", async () => {
+  const { api } = sessions();
+  const { windows } = campfire();
+  const receipt: Receipt = { op: "window", index: 0, seq: "2", attempt: "first", state: "committed",
+    changes: [], resultRefs: [], prior: [] };
+  const key = "character:c-12";
+  const ready = Promise.withResolvers<void>();
+  const parked = Promise.withResolvers<void>();
+  const results = new Map<string, readonly Receipt[] | undefined>();
+  const cases = ["empty", "gone", "failed", "cancel"];
+  windows.forCall = () => ({ ...windows, delivery: async () => true, say: async () => ({
+    receipt, line: "l1", hear: [key], members: { owner: "@character:c-12", writers: ["@gm"], readers: [] },
+  }) });
+  let dropped = 0;
+  api.prepareParkedSay = async ({ text, callerConversation: conversation, requestId }) => {
+    if (text === "empty") return { kind: "immediate", answer: { kind: "off", why: "no-session" } };
+    if (text === "failed") throw Error("lost");
+    const direct = text === "cancel";
+    return { kind: "park", callerKey: "gm", session: "s1", turn: "t1", window: "campfire",
+      waitingOn: [key], directTargets: direct ? [key] : [], targets: direct ? [] : [{
+        key, conversation, requestId, who: key, signalKey: "t:0",
+        eligible: async () => false, drop() { dropped++; },
+        data: { id: key, to: key, from: { owner: true }, text, attached: [], turn: "t1", wake: true, urgent: false, waits: true, at: 1 },
+      }] };
+  };
+  const s = open = await stage({
+    lead: { key: "gm" }, team: { standing: api, sharedWindows: windows },
+    files: { ".agents/lead.md": definition("lead", { model: "lead-model", tools: ["say"] }, "A"),
+      ".agents/character.md": CHARACTER, ".agents/gm.md": GM },
+    models: { "lead-model": cases.map(id => async () => {
+      await ready.promise;
+      return { pieces: [{ call: "say", args: { to: "campfire", text: id, wake: true, wait: true }, id }] };
+    }) },
+  });
+  const turn = await s.play("A");
+  const say = turn.team.say.bind(turn.team);
+  turn.team.say = async (call, ctx) => {
+    const result = await say(call, ctx);
+    results.set(ctx.callId, result.receipts);
+    if (result.park) parked.resolve();
+    return result;
+  };
+  ready.resolve();
+  await Promise.race([parked.promise, turn.done]);
+  turn.stop();
+  await turn.done;
+  expect(dropped).toBe(1);
+  expect(Object.fromEntries(results)).toEqual(Object.fromEntries(cases.map(id => [id, [receipt]])));
+});

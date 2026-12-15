@@ -6,7 +6,7 @@
 
 import { afterEach, expect, test } from "bun:test";
 import { loadGuidance } from "../../src/files/index";
-import { effectiveWorkflow } from "../../src/files/workflows";
+import { effectiveWorkflow, parseWorkflow } from "../../src/files/workflows";
 import { resolveHeader, type Library } from "../../src/artifacts/declarations";
 import type { Bench } from "./support";
 import { bench, scope } from "./support";
@@ -147,4 +147,19 @@ test("declaration checks reject drift, unsupported conditions, cyclic data and a
   }
   expect(resolve({ ...data, uses: [use, use] }).status).toBe("invalid");
   expect(resolve(undefined)).toMatchObject({ status: "resolved", effective: { uses: [] } });
+});
+
+test("existing descriptions and ordinary front matter survive a contract between header fields", async () => {
+  for (const path of [".tools/write_reply.md", ".tools/file_write.guide.md", ".rules/improvising.md"]) {
+    const original = (await Bun.file(new URL("../../guidance/" + path, import.meta.url)).text()).split("\n---")[0]!;
+    const lines = original.split("\n");
+    const expected = Bun.YAML.parse(lines.slice(1).join("\n")) as Record<string, unknown>;
+    lines.splice(2, 0, "contracts: " + JSON.stringify(data));
+    lines.push("---");
+    const text = lines.join("\n");
+    const result = parseWorkflow({ path, status: "read", text, kind: "yours", level: "global", start: 1, end: lines.length,
+      lines: lines.length, bytes: Buffer.byteLength(text), hash: "test", modified: 1 }, "test", []);
+    expect(result.problems).toEqual([]);
+    expect(result.workflow?.header).toEqual({ ...expected, contracts: data });
+  }
 });

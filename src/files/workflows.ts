@@ -131,12 +131,17 @@ function ambiguousKeys(lines: string[], original: unknown): boolean {
     return Object.fromEntries(fields);
   }
   try {
-    const marked = lines.join("\n").replace(/"(?:\\.|[^"\\])*"|'(?:''|[^'])*'|#[^\n]*|[\w.-]+/g, (word, at, text) => {
-      if (word.startsWith("#") || !/^[ \t]*:/.test(text.slice(at + word.length))) return word;
+    // Quotes in ordinary descriptions can be apostrophes. Only a key in
+    // mapping position can be numbered, and a quote cannot eat the next line.
+    const marked = lines.map(line => line.replace(/"(?:\\.|[^"\\])*"|'(?:''|[^'])*'|#.*|[\w.-]+/g, (word, at) => {
+      if (word.startsWith("#") || !/^[ \t]*:/.test(line.slice(at + word.length))) return word;
+      let i = at - 1;
+      while (i >= 0 && (line[i] === " " || line[i] === "\t")) i--;
+      if (i >= 0 && !"{,-".includes(line[i]!)) return word;
       const token = "key" + keys.size;
       keys.set(token, /^["']/.test(word) ? String(Bun.YAML.parse(word)) : word);
       return JSON.stringify(token);
-    });
+    })).join("\n");
     const parsed = Bun.YAML.parse(marked);
     if (!isMapping(parsed)) return true;
     const matches = Object.keys(parsed).filter(k => keys.get(k) === "contracts");

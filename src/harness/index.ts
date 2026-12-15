@@ -18,6 +18,8 @@ import { filterPermittedTools, listFacts, loadGuidance, PartFields, partsApi } f
 import { shareTreeWatches, treeScopeKey } from "../files/tree";
 import { GeneralRuns } from "./general-runs";
 import { participating } from "./authority";
+import { createStockEvidence } from "./stock-evidence";
+import { stockProducer } from "./stock-producer";
 import { stockArtifacts } from "./stock-artifacts";
 import { limitsWritten } from "../files/definitions";
 import { readMoves } from "../files/moved";
@@ -179,8 +181,11 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     },
   });
   shareTreeWatches(watchedFiles, files);
+  // The talk core overlays this exact environment with its own trace port.
+  const installation = Symbol();
   const env: Environment = new Proxy(given, {
     get: (target, key) => {
+      if (key === installation) return env;
       if (key === "files") return files;
       // The host's own members, on the host's own object, as a host of a class needs them.
       const value: unknown = Reflect.get(target, key, target);
@@ -546,13 +551,18 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   // Tracks runs whose agent's files had no section for their way or purpose and fell back to general keys (`4.01-definitions.md`, section 4).
   const generalRuns = new GeneralRuns();
   const recordGeneralRun = (entry: GeneralRunView): void => generalRuns.record(entry);
-  const jobs = new Jobs({ env, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios, recordGeneralRun, onTurnJobStarted: markTurnTagged, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) });
-  const jobCore: JobCore = { env, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, jobs, ratios, recordGeneralRun, onTurnJobStarted: markTurnTagged, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) };
+  const producers = paired ? stockProducer(env, () => closing) : undefined;
+  const evidence = producers && storageReads ? createStockEvidence({
+    env, seats, settings: scope => seats.settingsOf!(scope.user), producer: producers.producer,
+    traceDetail: producers.trace(storageReads), talkEnv: candidate => Reflect.get(candidate, installation) === env,
+  }) : undefined;
+  const jobs = new Jobs({ env, evidence, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios, recordGeneralRun, onTurnJobStarted: markTurnTagged, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) });
+  const jobCore: JobCore = { env, evidence, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, jobs, ratios, recordGeneralRun, onTurnJobStarted: markTurnTagged, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) };
   // The owner's stops of the turns a close leaves: waited for before the seats close, and none counts after.
   const leftStops = new LeftStops();
-  const core: TurnCore = { env, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: new Sessions(), sessionStore, jobs, external, fields, seats, watches, standing, windows: inProcess, ratios, leftStops, recordGeneralRun };
+  const core: TurnCore = { env, evidence, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: new Sessions(), sessionStore, jobs, external, fields, seats, watches, standing, windows: inProcess, ratios, leftStops, recordGeneralRun };
   // A talk with an agent keeps its thread in a database of its own, so there is one only where the host gives each root session a place for one.
-  const talks = env.durable !== undefined ? new Talks({ stock: storageReads, core: { env, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, jobs, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios, recordGeneralRun }, seats, starting: (user) => layer.turnStarting(user) }) : undefined;
+  const talks = env.durable !== undefined ? new Talks({ stock: storageReads, core: { env, evidence, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, jobs, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios, recordGeneralRun }, seats, starting: (user) => layer.turnStarting(user) }) : undefined;
   /** The harness's close has begun: nothing new starts, and nothing more is written for the owner's word (`ApprovalsApi.answer`). */
   let closing = false;
   /** The error a closed harness answers with, in the words of the user's file (`.prompts/harness-closed.md`, `line` of it, filled with `fields`): its code and what it refused alone where that file says nothing or cannot be read. */
@@ -766,6 +776,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   const stock = paired ? stockArtifacts(env, seats) : undefined;
 
   return {
+    ...(evidence && { evidence: evidence.api }),
     ...(stock && { artifacts: stock.artifacts, contracts: stock.contracts }),
     ...(storageReads ? { activity: storageReads.activity.snapshot } : {}),
     kept() {
@@ -794,6 +805,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
       ? {
           talk: async (scope: RunScope, agent: string, message: string, sink: ReplySink, signal?: AbortSignal, options?: Parameters<NonNullable<Harness["talk"]>>[5]) => {
             if (closing) return sink.error({ code: "closed", agent });
+            await producers?.talk();
             watches.invalidate(scope);
             return talks.talk(scope, agent, message, sink, signal, options);
           },

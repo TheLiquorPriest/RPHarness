@@ -662,6 +662,8 @@ export interface LoopToolResult extends ToolResult {
 
 /** A tool call as the gate sees it: who made it, the model's id for it, the tool, and its arguments. */
 export interface GateCall {
+  /** Non-enumerable on the private after-call gate only. */
+  readonly admission?: import("../contract").ToolAdmission;
   agent: AgentRef;
   callId: string;
   tool: string;

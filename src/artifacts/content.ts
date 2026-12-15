@@ -1,8 +1,8 @@
 // §5.contracts. Pi documents keep immutable content once per digest. Window bodies
 // stay with the window writer. Part references and dependencies are product semantics.
-import type { ArtifactRevision, Definition, Field, JsonValue, PartChange, Ref } from "../contract";
+import type { ArtifactRevision, Attestation, Definition, Field, JsonValue, PartChange, Ref } from "../contract";
 import { encode, expand, fits, hash, matches } from "./declarations";
-import { bodies, type Context, type Part, partCount, partIndex, positions, requireThat, type Stored, visible } from "./store";
+import { artifactRef, bodies, type Context, type Part, partCount, partIndex, positions, requireThat, same, type Stored, visible } from "./store";
 
 function checkField(ctx: Context, field: Field, value: JsonValue | undefined, edges: string[], path: string, nested: Ref[]) {
   const spec = expand(field);
@@ -52,7 +52,9 @@ function validate(ctx: Context, d: Definition, values: PartChange[], complete: b
       const min = p.required === false ? 0 : 1;
       if (complete) requireThat(matched.length >= (p.repeat ? p.min ?? min : min), "missing", p.key);
       requireThat(matched.length <= (p.repeat ? p.max ?? Infinity : 1));
-      for (const v of matched) fields.set(v.key, p);
+      // Repeats of one declaration have a common prefix and fixed-width
+      // decimal suffix. Lexical order is exact even beyond safe integer range.
+      for (const key of matched.map(v => v.key).sort()) fields.set(key, p);
     }
   }
   const nested = new Map<string, Ref[]>();
@@ -79,7 +81,7 @@ function validate(ctx: Context, d: Definition, values: PartChange[], complete: b
     done.add(key);
   }
   for (const key of graph.keys()) walk(key);
-  return nested;
+  return { nested, keys: d.parts ? [...fields.keys()] : [...graph.keys()] };
 }
 
 export function block(p: Part, from: number) {
@@ -108,13 +110,25 @@ export async function slice(ctx: Context, p: Part, from: number, to: number, win
   return text;
 }
 
-async function contents(ctx: Context, stored: Stored): Promise<PartChange[]> {
+function digest(revision: ArtifactRevision, parts: Part[], window?: Ref) {
+  return hash([revision.definition, parts.map(p => [p.ref, p.sources]), window]);
+}
+
+async function contents(ctx: Context, stored: Stored, lock?: Attestation): Promise<PartChange[]> {
+  const { revision, window, parts } = stored;
+  requireThat((stored.definition.storage === "window") === !!window &&
+    same(revision.parts, parts.map(p => p.ref)) &&
+    revision.contentDigest === digest(revision, parts, window), "stale");
+  if (lock) requireThat(lock.kind === "lock" && same(lock.artifact, artifactRef(revision)) &&
+    same(lock.definition, revision.definition), "stale");
+  if (window) requireThat(await ctx.auth.windows?.valid(window, revision.parts, lock, ctx.tx), "stale");
   const values: PartChange[] = [];
   for (const p of stored.parts) {
     let value: JsonValue;
     if (stored.window) {
       requireThat(ctx.auth.windows, "unresolved");
       value = await ctx.auth.windows.value(p.ref, ctx.tx);
+      requireThat(p.ref.id === stored.window.id && value !== undefined && hash(value) === p.ref.digest, "stale");
     } else {
       const raw = await slice(ctx, p, 0, p.length, false);
       value = p.text ? raw : JSON.parse(raw);
@@ -125,17 +139,27 @@ async function contents(ctx: Context, stored: Stored): Promise<PartChange[]> {
   return values;
 }
 
-export async function validateRevision(ctx: Context, stored: Stored, lock?: import("../contract").Attestation) {
+// Compare a persisted revision in place. Historical evidence cannot be
+// repaired by reordering either the references or their resolved values.
+async function completeContents(ctx: Context, stored: Stored, lock?: Attestation) {
+  const values = await contents(ctx, stored, lock);
+  const { keys } = validate(ctx, stored.definition, values, true);
+  requireThat(keys.every((key, i) => key === values[i]!.key), "stale");
+  return values;
+}
+
+export async function validateRevision(ctx: Context, stored: Stored, lock?: Attestation) {
   const status = ctx.auth.basis(stored.revision.basis);
   if (status !== "current") requireThat(false, status);
-  if (stored.window) requireThat(await ctx.auth.windows?.valid(stored.window, stored.revision.parts, lock, ctx.tx), "stale");
-  validate(ctx, stored.definition, await contents(ctx, stored), true);
+  await completeContents(ctx, stored, lock);
 }
 
 export async function edit(ctx: Context, revision: ArtifactRevision, definition: Definition, previous: Stored | undefined,
-  changes: PartChange[], complete: boolean): Promise<Stored> {
+  changes: PartChange[], lock?: Attestation): Promise<Stored> {
   requireThat(Array.isArray(changes) && (changes.length || !previous));
-  const values = new Map((previous ? await contents(ctx, previous) : []).map(v => [v.key, v]));
+  const prior = !previous ? [] : lock ? await completeContents(ctx, previous, lock) : await contents(ctx, previous);
+  const values = new Map(prior.map(v => [v.key, v]));
+  const oldParts = new Map(previous?.parts.map(p => [p.ref.part, p]));
   const touched = new Set<string>();
   let changed = false;
   for (const item of changes) {
@@ -146,13 +170,23 @@ export async function edit(ctx: Context, revision: ArtifactRevision, definition:
     values.set(item.key, item);
   }
   requireThat(!previous || changed);
-  const nested = validate(ctx, definition, [...values.values()], complete);
+  const { nested, keys } = validate(ctx, definition, [...values.values()], !!lock);
   const window = definition.storage === "window"
-    ? await ctx.auth.windows?.write(ctx.tx!, revision.artifact, previous?.window, changes, revision.reasonRef) : undefined;
-  requireThat(definition.storage === "document" || (window && window.parts.length === values.size), "unresolved");
+    ? await ctx.auth.windows?.write(ctx.tx!, revision.artifact, previous?.window,
+      definition.parts ? keys.filter(k => touched.has(k)).map(k => values.get(k)!) : changes,
+      revision.reasonRef, definition.parts ? [...keys] : undefined)
+    : undefined;
+  requireThat(definition.storage === "document" || window, "unresolved");
+  if (window) {
+    requireThat(window.window.space === revision.space && (!previous?.window ||
+      (window.window.id === previous.window.id && window.window.rev !== previous.window.rev)) &&
+      window.parts.length === keys.length && window.parts.every((p, i) => p.part === keys[i]) &&
+      await ctx.auth.windows!.valid(window.window, window.parts, undefined, ctx.tx), "stale");
+  }
   const parts: Part[] = [];
   const chunk = ctx.limits.chunk;
-  for (const { key, value, sources } of values.values()) {
+  for (const key of keys) {
+    const { value, sources } = values.get(key)!;
     const text = typeof value === "string";
     const raw = text ? value : encode(value);
     const breaks: number[] = [];
@@ -163,9 +197,13 @@ export async function edit(ctx: Context, revision: ArtifactRevision, definition:
     }
     let ref: Ref;
     if (window) {
-      const actual = window.parts.find(p => p.part === key);
-      requireThat(actual && actual.space === revision.space &&
-        hash(await ctx.auth.windows!.value(actual, ctx.tx)) === hash(value), "stale");
+      const actual = window.parts[parts.length]!;
+      const old = oldParts.get(key);
+      requireThat(actual.space === revision.space && actual.id === window.window.id && actual.digest === hash(value), "stale");
+      if (!touched.has(key)) requireThat(same(actual, old?.ref), "stale");
+      if (old && actual.rev === old.ref.rev) requireThat(same(actual, old.ref) && same(sources, old.sources), "stale");
+      const body = await ctx.auth.windows!.value(actual, ctx.tx);
+      requireThat(body !== undefined && hash(body) === actual.digest, "stale");
       ref = actual;
     } else {
       const digest = hash(value);
@@ -178,10 +216,20 @@ export async function edit(ctx: Context, revision: ArtifactRevision, definition:
     const part = { ref, sources, nested: nested.get(key)!, length: raw.length, chunk, text, breaks };
     parts.push(part);
     await ctx.put(partIndex, { part, window: !!window }, revision.artifact, revision.rev, key);
-    await ctx.put(positions, key, revision.artifact, revision.rev, parts.length);
   }
+  // Diff scans stable ordinals across revisions. Inserting an earlier part
+  // changes presentation order only, never the ordinal of an existing key.
+  const positionsForDiff = new Set<string>();
+  if (definition.parts && previous) for (let i = 1; i <= previous.parts.length; i++) {
+    const key = await ctx.get(positions, revision.artifact, previous.revision.rev, i);
+    requireThat(key && oldParts.has(key) && !positionsForDiff.has(key), "unresolved");
+    positionsForDiff.add(key);
+  }
+  for (const key of keys) positionsForDiff.add(key);
+  let position = 0;
+  for (const key of positionsForDiff) await ctx.put(positions, key, revision.artifact, revision.rev, ++position);
   await ctx.put(partCount, parts.length, revision.artifact, revision.rev);
   revision.parts = parts.map(p => p.ref);
-  revision.contentDigest = hash([revision.definition, parts.map(p => [p.ref, p.sources]), window?.window]);
+  revision.contentDigest = digest(revision, parts, window?.window);
   return { revision, definition, parts, ...(window ? { window: window.window } : {}) };
 }

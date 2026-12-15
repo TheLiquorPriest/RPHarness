@@ -24,7 +24,10 @@ export type Reservation = { fence: Fence; identity: string; intent: EffectIntent
 
 export interface WindowBridge {
   // All writes join the supplied Tx. The adapter checks real membership, version and namespace.
-  write(tx: Tx, id: string, previous: Ref | undefined, changes: PartChange[], reason?: Ref): Promise<{ window: Ref; parts: Ref[] }>;
+  // When present, orderedKeys covers every merged part. Reindex rows in the same
+  // Tx, retaining the exact body references and sources of untouched parts.
+  write(tx: Tx, id: string, previous: Ref | undefined, changes: PartChange[], reason?: Ref,
+    orderedKeys?: readonly string[]): Promise<{ window: Ref; parts: Ref[] }>;
   lock(tx: Tx, window: Ref, parts: Ref[], proof: Attestation): Promise<boolean>;
   valid(window: Ref, parts: Ref[], lock: Attestation | undefined, tx?: Tx): Promise<boolean>;
   identified(window: Ref, name: string): boolean;

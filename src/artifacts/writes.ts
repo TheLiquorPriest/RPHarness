@@ -36,7 +36,12 @@ async function write<T>(o: Options, s: TrustedScope, existing: Existing | undefi
         discloseReceipt(ctx, replay.receipt);
         if ("affected" in replay) {
           const { revision, affected, attestation } = replay as unknown as Extract<ArtifactReply, { ok: true }>;
-          await disclosed(ctx, revision.artifact, revision.rev);
+          const stored = await disclosed(ctx, revision.artifact, revision.rev);
+          if (attestation || revision.state === "amended") {
+            requireThat(same(stored.revision.parts, revision.parts) && same(artifactRef(stored.revision), artifactRef(revision)), "stale");
+            const evidence = await ctx.get(marks, revision.artifact, revision.rev);
+            await validateRevision(ctx, stored, evidence?.lock?.proof);
+          }
           for (const ref of replay.receipt.prior) if (ref.kind === "artifact") await disclosed(ctx, ref.id, ref.rev);
           await discloseBindings(ctx, affected);
           if (attestation) discloseAttestation(ctx, attestation);
@@ -166,7 +171,7 @@ async function change(ctx: Context, registry: Registry, cmd: Command, result: Re
       aclRev: h.aclRev, parts: [], contentDigest: "", basis, origin: null, state: cmd.kind === "amend" ? "amended" : "draft",
       ...(stored && { parent: h.rev }), ...(cmd.kind === "amend" && { reasonRef: cmd.input.reasonRef }),
     };
-    stored = await edit(ctx, revision, d, stored, cmd.input.parts, cmd.kind === "amend");
+    stored = await edit(ctx, revision, d, stored, cmd.input.parts, cmd.kind === "amend" ? prior!.lock!.proof : undefined);
     h.rev = revision.rev;
     await ctx.put(revisions, stored, id, h.rev);
     await ctx.put(history, h.rev, id, ++h.count);

@@ -15,6 +15,7 @@ type BodyChange =
 export type Action = { name: string; by: AgentRef | { owner: true } } & (BodyChange
   | { kind: "members"; change: Parameters<SharedWindows["members"]>[2] }
   | { kind: "say"; text: string }
+  | { kind: "into"; part: string; text: string; life: Target["life"] }
   | { kind: "move"; to: string }
   | { kind: "retire" | "reopen" });
 export type Command = {
@@ -25,6 +26,7 @@ export interface WindowWriter extends WindowOptions {
   // Compare the entire persisted request, actor, generation, basis, authority and any
   // required action fence. A replay only grants access to an existing receipt.
   authorize(existing: Existing, target: Target, command: Command, replay: boolean): Promise<boolean>;
+  receipt?(existing: Existing, command: Command, proposed: Receipt, cut: Cut): Promise<Receipt>;
   settle(existing: Existing, target: Target, command: Command, receipt: Receipt, cut: Cut): Promise<boolean>;
   // Optional typed translation into the private artifact service. No raw string fallback.
   artifact?(existing: Existing, target: Target, command: Command): Promise<Ref>;
@@ -83,7 +85,11 @@ export async function transact(o: WindowWriter, existing: Existing, request: Com
   const db = new Store(o, scope, auth, seat, tx);
   check(bytes(request) <= db.limits.documentBytes, "overloaded");
   const cmd = structuredClone(request);
-  const { action: a, op, index, admission } = cmd;
+  const { action, op, index, admission } = cmd;
+  // Keep the admitted into request intact for replay, including the original CAS.
+  const a: Action = action.kind !== "into" ? action : cmd.expected === null
+    ? { kind: "make", name: action.name, by: action.by, made: { life: action.life, parts: [{ name: action.part, text: action.text }] } }
+    : { kind: "write", name: action.name, by: action.by, part: action.part, change: { text: action.text } };
   check(op && Number.isSafeInteger(index) && index >= 0 && isWindowName(a.name) && (a.kind === "say" || !("owner" in a.by)), "forbidden");
   if (admission) check(same(scope, admission.scope) && op === admission.op && admission.invocation &&
     admission.intents.some(i => i.op === op && i.index === index && i.actor === scope.principal && same(i.basis, admission.basis) &&
@@ -107,6 +113,11 @@ export async function transact(o: WindowWriter, existing: Existing, request: Com
   db.require(t, right, before?.ref);
   // A reply requires its own admitted producer. Never create a competing draft here.
   const draft = t.name === REPLY || t.name.startsWith(REPLY + "/");
+  if (action.kind === "into") {
+    check(!draft && !t.artifact && admission && !("owner" in a.by), "forbidden");
+    const who = memberOf(a.by);
+    if (before) check((await db.all(before, "members")).some(m => m.as === "owner" && m.who === who), "forbidden");
+  }
   if (draft) check(t.name === REPLY && !t.artifact && o.draft && (a.kind === "make" || a.kind === "write"), "forbidden");
   let cut: Cut;
   let line: string | undefined;
@@ -148,9 +159,11 @@ export async function transact(o: WindowWriter, existing: Existing, request: Com
     }
     await save(db, t, cut, a.kind === "retire" ? true : undefined);
   }
-  const receipt: Receipt = { op, index, attempt: admission?.work.attempt ?? scope.path.attempt ?? scope.generation,
+  const proposed: Receipt = { op, index, attempt: admission?.work.attempt ?? scope.path.attempt ?? scope.generation,
     state: "committed", changes: [cut.ref], prior: before ? [before.ref] : [], resultRefs: [cut.ref], seq: String(cut.n) as Receipt["seq"] };
-  await db.put(receipts, { digest, ref: cut.ref, line, receipt }, op, index);
+  const receipt = o.receipt ? await o.receipt(existing, cmd, proposed, cut) : proposed;
+  check(receipt.op === op && receipt.index === index && receipt.attempt === proposed.attempt && receipt.state === "committed");
+  await db.put(receipts, { digest, ref: cut.ref, line, receipt, identity: hash(scope), intent: admission?.intents[index] }, op, index);
   check(await o.settle(existing, t, cmd, receipt, cut), "forbidden");
   db.live();
   return { cut, line, replay: false, receipt };

@@ -52,6 +52,10 @@ export interface WindowChange {
 export interface SharedWindows {
   /** Bind the actual Pi tool checkpoint for direct and nested calls, never the JSON arguments. */
   forCall?(admission?: ToolAdmission): SharedWindows;
+  /** One admitted destination, chosen before dispatch. Never infer creation from a failed read. */
+  into?(by: AgentRef, name: string, part: string, text: string, life: WindowLife): Promise<WindowAnswer>;
+  /** Recheck a first delivery after resolving attachments, before waking anyone. */
+  delivery?(name: string, receipt: Receipt, by: AgentRef): Promise<boolean>;
   /** Admit a managed seat before the tool opens it into a context. */
   reopen?(by: AgentRef, name: string): Promise<WindowAnswer>;
   /** Makes a window, its maker its owner. `weighty`: what is done in it carries much, kept in its record, so that a piece woken through it runs on its purpose's weighty profile (`RunAs.weighty`, `4.01-definitions.md`, section 3.2). */
@@ -101,6 +105,7 @@ export interface EarlierTurnFolder {
 export interface OpenWindowsDeps {
   /** Matched host. File-only windows remain available through its read adapter. */
   stock?: WindowRun;
+  matched?: boolean;
   files: FilesPort;
   scope: Scope;
   turn?: string;

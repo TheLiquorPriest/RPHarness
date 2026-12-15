@@ -7,7 +7,7 @@ import { isWindowName, REPLY } from "./kept";
 import { access, bytes, check, encode, hash, published, same, Store, type WindowOptions } from "./storage";
 
 export async function projectWindow(o: WindowOptions, scope: TrustedChatScope, name: string,
-  files: Pick<FilesPort, "places" | "readBytes" | "write">) {
+  files: Pick<FilesPort, "places" | "readBytes" | "write">, revision?: string) {
   const s = structuredClone(scope);
   check(s.chat && s.session && s.path.turn === s.turn && isWindowName(name), "forbidden");
   return access(o, s, "project", async db => {
@@ -16,6 +16,7 @@ export async function projectWindow(o: WindowOptions, scope: TrustedChatScope, n
     const h = await db.head(t);
     check(h, "unknown");
     const { cut } = h;
+    check(revision === undefined || cut.ref.rev === revision);
     db.require(t, "project", cut.ref);
     const places = await files.places(s);
     const base = t.life === "turn" ? places.turn : t.life === "chat" ? places.windows ?? places.session : places.session;

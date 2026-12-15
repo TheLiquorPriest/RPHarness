@@ -3529,37 +3529,63 @@ export class Team implements TeamWork {
 
   /** Words into a shared window: a line of its conversation (with monotonic id), then to the resolved wakeable members (`hear`, or owner + writers when omitted; never a reader, never the speaker). */
   async #intoWindow(name: string, words: Spoken, ctx: ToolCtx, scope: Scope, standing: StandingApi, loaded: Loaded, tool: ParkedSayCheckpoint["tool"] = "say"): Promise<LoopToolResult> {
-    const windows = this.#d.sharedWindows;
+    const shared = this.#d.sharedWindows;
+    const windows = shared?.forCall ? shared.forCall(ctx.admission) : shared;
     const lines = loaded.words;
     if (windows === undefined) return answer(lines("said_refused", { window: name, no_window: true }), true);
     const into = await windows.say(ctx.agent, name, words.text);
-    if ("refused" in into) return answer(lines("said_refused", { window: name, [into.refused]: true, ...(into.owner !== undefined ? { owner: into.owner } : {}) }), true);
-    if (!("hear" in into)) return answer(lines("said_refused", { window: name, no_window: true }), true);
-    const { line, members, weighty } = into;
-    const { hear, notices: hearNotices } = await this.#resolveWindowHear(name, words.hear, words.wake, into.hear, members, ctx.agent, scope, standing, loaded);
-    const { attached, reports } = await this.#handed(words, ctx.agent, ctx, loaded);
-    const notices = [...hearNotices];
-    const attachedBy = new Map<SessionKey, { name: string; text: string }[]>();
-    if (words.attach.length > 0 && hear.length > 0) {
-      for (const key of hear) {
-        const reader = await this.#sessionRef({ key });
-        if (reader.plays === undefined) continue;
-        const playedName = this.#d.shared?.names?.get(reader.plays) ?? reader.plays;
-        const filtered = await this.#handedFor(words, reader, playedName, ctx, scope, loaded);
-        attachedBy.set(key, filtered.attached);
-        notices.push(...filtered.notices);
+    const receipt = into.receipt;
+    const withheld = () => answer(lines("said_committed_unavailable", { window: name }));
+    const deliver = async (): Promise<LoopToolResult> => {
+      if ("refused" in into) return answer(lines("said_refused", { window: name, [into.refused]: true, ...(into.owner !== undefined ? { owner: into.owner } : {}) }), true);
+      if (!("hear" in into)) return answer(lines("said_refused", { window: name, no_window: true }), true);
+      const { line, members, weighty } = into;
+      const { hear, notices: hearNotices } = await this.#resolveWindowHear(name, words.hear, words.wake, into.hear, members, ctx.agent, scope, standing, loaded);
+      const { attached, reports } = await this.#handed(words, ctx.agent, ctx, loaded);
+      const notices = [...hearNotices];
+      const attachedBy = new Map<SessionKey, { name: string; text: string }[]>();
+      if (words.attach.length > 0 && hear.length > 0) {
+        for (const key of hear) {
+          const reader = await this.#sessionRef({ key });
+          if (reader.plays === undefined) continue;
+          const playedName = this.#d.shared?.names?.get(reader.plays) ?? reader.plays;
+          const filtered = await this.#handedFor(words, reader, playedName, ctx, scope, loaded);
+          attachedBy.set(key, filtered.attached);
+          notices.push(...filtered.notices);
+        }
       }
-    }
-    this.#spoke(ctx, name, true, words, attached);
-    const meta = { line, ...(notices.length > 0 ? { notices } : {}) };
-    if (hear.length === 0) {
-      return this.#sayAnswer({ kind: "window", window: name, answers: [] }, name, reports, loaded, meta);
-    }
-    const pi = (ctx as LoopToolCtx).pi;
-    const cause = this.#d.cause?.();
-    const requestId = pi !== undefined ? `said:${pi.api.taskId}:${ctx.callId}` : undefined;
-    if (words.wait && pi !== undefined && standing.prepareParkedSay !== undefined) {
-      const plan = await standing.prepareParkedSay({
+      if (receipt && !await windows.delivery?.(name, receipt, ctx.agent)) return withheld();
+      this.#spoke(ctx, name, true, words, attached);
+      const meta = { line, ...(notices.length > 0 ? { notices } : {}) };
+      if (hear.length === 0) {
+        return this.#sayAnswer({ kind: "window", window: name, answers: [] }, name, reports, loaded, meta);
+      }
+      const pi = (ctx as LoopToolCtx).pi;
+      const cause = this.#d.cause?.();
+      const requestId = pi !== undefined ? `said:${pi.api.taskId}:${ctx.callId}` : undefined;
+      if (words.wait && pi !== undefined && standing.prepareParkedSay !== undefined) {
+        const plan = await standing.prepareParkedSay({
+          scope,
+          ...(cause !== undefined ? { cause } : {}),
+          from: this.#speaker(ctx.agent),
+          to: { window: name, hear },
+          text: words.text,
+          attached,
+          ...(attachedBy.size > 0 ? { attachedBy } : {}),
+          wait: true,
+          wake: words.wake,
+          urgent: words.urgent,
+          ...(weighty === true ? { weighty: true as const } : {}),
+          ...(words.onBehalfOf !== undefined ? { onBehalfOf: words.onBehalfOf } : {}),
+          ...(words.purpose !== undefined ? { purpose: words.purpose } : {}),
+          ...(words.leave !== undefined ? { leave: words.leave } : {}),
+          callerConversation: pi.api.conversationId,
+          requestId: requestId!,
+          signal: ctx.signal,
+        });
+        return this.#commitParkedSay(plan, name, reports, tool, ctx, loaded, pi, meta);
+      }
+      const saying = standing.say({
         scope,
         ...(cause !== undefined ? { cause } : {}),
         from: this.#speaker(ctx.agent),
@@ -3567,40 +3593,28 @@ export class Team implements TeamWork {
         text: words.text,
         attached,
         ...(attachedBy.size > 0 ? { attachedBy } : {}),
-        wait: true,
+        wait: words.wait,
         wake: words.wake,
         urgent: words.urgent,
         ...(weighty === true ? { weighty: true as const } : {}),
         ...(words.onBehalfOf !== undefined ? { onBehalfOf: words.onBehalfOf } : {}),
         ...(words.purpose !== undefined ? { purpose: words.purpose } : {}),
         ...(words.leave !== undefined ? { leave: words.leave } : {}),
-        callerConversation: pi.api.conversationId,
-        requestId: requestId!,
+        ...(pi !== undefined ? { callerConversation: pi.api.conversationId } : {}),
+        ...(requestId !== undefined ? { requestId } : {}),
         signal: ctx.signal,
       });
-      return this.#commitParkedSay(plan, name, reports, tool, ctx, loaded, pi, meta);
+      const answered = words.wait ? await this.#waited(ctx, "say", saying) : await this.#hold(saying);
+      return this.#sayAnswer(answered, name, reports, loaded, meta);
+    };
+    if (!receipt || receipt.state !== "committed") return deliver();
+    // A committed line cannot be submitted again after a lost answer or a lost grant.
+    try {
+      const result = into.replay || !("hear" in into) ? withheld() : await deliver();
+      return { ...result, receipts: [...(result.receipts ?? []), receipt] };
+    } catch {
+      return { ...withheld(), receipts: [receipt] };
     }
-    const saying = standing.say({
-      scope,
-      ...(cause !== undefined ? { cause } : {}),
-      from: this.#speaker(ctx.agent),
-      to: { window: name, hear },
-      text: words.text,
-      attached,
-      ...(attachedBy.size > 0 ? { attachedBy } : {}),
-      wait: words.wait,
-      wake: words.wake,
-      urgent: words.urgent,
-      ...(weighty === true ? { weighty: true as const } : {}),
-      ...(words.onBehalfOf !== undefined ? { onBehalfOf: words.onBehalfOf } : {}),
-      ...(words.purpose !== undefined ? { purpose: words.purpose } : {}),
-      ...(words.leave !== undefined ? { leave: words.leave } : {}),
-      ...(pi !== undefined ? { callerConversation: pi.api.conversationId } : {}),
-      ...(requestId !== undefined ? { requestId } : {}),
-      signal: ctx.signal,
-    });
-    const answered = words.wait ? await this.#waited(ctx, "say", saying) : await this.#hold(saying);
-    return this.#sayAnswer(answered, name, reports, loaded, meta);
   }
 
   /**

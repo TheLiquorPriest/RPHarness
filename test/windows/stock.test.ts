@@ -605,7 +605,7 @@ for (const disk of [false, true]) test("conditional window release and recovery 
 });
 
 for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite", "tools SQLite", "registration SQLite", "fresh SQLite", "refused SQLite"]) test("protected reply tools and exact release carry on " + mode, async () => {
-  const toolsTurn = mode === "tools SQLite";
+  const toolsTurn = mode === "tools SQLite" || mode === "fresh SQLite" || mode === "refused SQLite";
   const disk = mode !== "memory";
   const dir = await mkdtemp(join(tmpdir(), "placed-"));
   const where = KIT_SEED.scope;
@@ -630,6 +630,12 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
   const plans = new Map<string, WindowPlan>();
   const firstPart = { window: "reply", part: "tide", text: "red" };
   const editPart = { part: "tide", text: "amber" };
+  const script = [
+    { pieces: [{ call: "window_write", args: firstPart, id: "write" }] },
+    { pieces: [{ call: "reply_edit", args: editPart, id: "change" }] },
+    { pieces: [{ call: "reply_release", args: {}, id: "publish" }] },
+  ];
+  const planned = new Map<string, string>();
   let lose = false;
   let substituted = false;
   let switchUse = false;
@@ -676,20 +682,42 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
       return value && { ...value, lead: opened, proofs: [...proofs.values()] };
     };
     port.effect = (u, fn) => use.run(u, fn);
-    port.authorize = async (call, admission) => {
-      if (!toolsTurn || !active?.current() || call.from !== "rph") return;
-      if (admission) operations.set(call.op, admission);
+    port.authorize = async (call, admission, proof) => {
+      if (!toolsTurn || !active?.current() || !active.agent || !active.scope.turn || call.from !== "rph" ||
+        !proof || proof.argsDigest !== hash(call.gateArgs === undefined ? [call.args] : [call.args, call.gateArgs])) return;
+      const stamp = hash([active.scope, active.agent, active.run, opened, call, proof]);
+      if (!admission) {
+        if (planned.has(call.op)) return;
+        planned.set(call.op, stamp);
+      } else if (planned.get(call.op) !== stamp || call.op !== admission.op || call.invocation !== admission.invocation ||
+        call.parent !== admission.parent || !same(admission.scope, active.scope) || !same(admission.work, active.origin) ||
+        !same(admission.basis, active.basis) || admission.approvals.length) return;
       if (call.name === "reply_edit" && call.requiredRight === "reply.mend" && same(call.args, editPart) ||
-        call.name === "reply_release" && call.requiredRight === "reply.release" && same(call.args, {}))
+        call.name === "reply_release" && call.requiredRight === "reply.release" && same(call.args, {})) {
+        if (admission?.intents.length) return;
+        if (admission) operations.set(call.op, admission);
         return { approvals: [], units: [] };
+      }
       if (call.name !== "window_write" || call.requiredRight !== "start" || !same(call.args, firstPart)) return;
-      const id = entry(to.turn, "reply").target.id;
+      const id = entry(active.scope.turn, "reply").target.id;
       const rev = [...proofs.values()].find(r => r.kind === "window" && r.id === id)?.rev;
       if (!rev) return;
       const plan: WindowPlan = { id, actionId: "record", index: 0, expected: rev, sources: [],
-        action: { kind: "write", name: "reply", part: firstPart.part, by, change: { text: firstPart.text } } };
-      plans.set(call.op, plan);
-      return { approvals: [], units: [windowUnit(active.scope, call.op, plan)] };
+        action: { kind: "write", name: "reply", part: firstPart.part, by: active.agent, change: { text: firstPart.text } } };
+      const { host, user, chat, principal, path, generation } = active.scope;
+      const resolved = hash(plan);
+      const unit = { action: plan.actionId, kind: plan.actionId, resolved, target: { space: path.space, id,
+        kind: "window-effect", rev: hash([call.op, plan.index]),
+        digest: hash([host, user, chat, principal, path, generation, call.op, plan.index, resolved]) } };
+      if (!admission) plans.set(call.op, plan);
+      else {
+        const target = { action: unit.action, target: unit.target };
+        const intent = hash([proof.identity, proof.argsDigest, unit.resolved, target, hash([[]])]);
+        if (!same(plans.get(call.op), plan) || !same(admission.intents, [{ op: call.op, index: plan.index, actor: principal,
+          origin: active.origin, basis: active.basis, kind: unit.kind, target: id, argsDigest: intent }])) return;
+        operations.set(call.op, admission);
+      }
+      return { approvals: [], units: [unit] };
     };
     const peer = host.contracts!;
     peer.prepare = async (scope, intent, action, proof) => {
@@ -776,7 +804,8 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
     const runs = new Set<string>();
     try {
       for (const variant of mode === "fresh SQLite" ? ["first", "reopen", "replace"] :
-        ["absent", "missing", "request", "deny", "stale", "abort", "actor", "conversation", "incarnation", "replaced", "roster"]) {
+        ["absent", "missing", "request", "deny", "stale", "abort", "actor", "conversation", "incarnation",
+          "replaced", "roster", "later", "dispatch"]) {
         const { host, under } = await open();
         const authority = host.authority!;
         const port = authority.producer!;
@@ -784,7 +813,8 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
         wrongRoster = variant === "roster";
         const good = mode === "fresh SQLite";
         const live = variant !== "replace";
-        const authorized = good || wrongRoster;
+        const late = variant === "dispatch" || variant === "later";
+        const authorized = good || wrongRoster || late;
         const at = first ? where : { ...where, turn: "turn-" + variant };
         const prompt = KIT_SEED.prompts[0]!.messages;
         await host.givePrompt(at, { messages: prompt }, null);
@@ -804,7 +834,19 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
         let actor: AuthorityLease | undefined;
         let stalePlay: (() => Promise<void>) | undefined;
         opened = undefined;
-        const model = scriptedModel([{ pieces: [{ text: "Amber" }] }]);
+        const before = operations.size;
+        const manual = (good && live) || late;
+        let changed = false;
+        const authorize = port.authorize.bind(port);
+        port.authorize = async (call, admission, proof) => {
+          const decision = await authorize(call, admission, proof);
+          if (decision && admission && call.name === (variant === "later" ? "window_write" : "reply_release") && late) {
+            changed = true;
+            opened = { ...opened!, turnId: "substitute" };
+          }
+          return decision;
+        };
+        const model = scriptedModel([...(manual ? script : []), { pieces: [{ text: "Amber" }] }]);
         const sent: string[] = [];
         const sink: ReplySink = { progress() {}, finish() {}, error() {}, content() { throw new Error("legacy"); },
           async accepted(part, _span, delta) {
@@ -884,22 +926,41 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
           expect(actors).toBe(0);
           if (stalePlay) await expect(stalePlay()).rejects.toThrow();
           if (good) {
-            expect(result).toMatchObject({ status: "released", released: true, reply: "Amber" });
+            const reply = manual ? "amber" : "Amber";
+            expect(result).toMatchObject({ status: "released", released: true, reply });
             expect(observed).toBe(live ? 1 : 0);
             if (live) expect(actor?.current()).toBe(false);
             expect(events[0]).toBe("run_started");
             expect(events).toContain("call_started");
             expect(events.at(-1)).toBe("run_ended");
-            expect(model.requests).toHaveLength(1);
-            expect(sent).toEqual(["Amber"]);
+            expect(operations.size - before).toBe(manual ? 3 : 0);
+            expect(model.requests).toHaveLength(manual ? 4 : 1);
+            if (manual) {
+              const results = (index: number) => model.requests[index]!.messages.filter(m => m.role === "toolResult");
+              // Reopening the same conversation with no carry starts this
+              // request without any answer from the previous turn.
+              expect(results(0)).toHaveLength(0);
+              for (const [i, step] of script.entries()) {
+                const next = results(i + 1);
+                expect(next).toHaveLength(i + 1);
+                expect(next.at(-1)).toMatchObject({ toolName: step.pieces[0]!.call, isError: false });
+              }
+              for (const admission of [...operations.values()].slice(before)) {
+                expect(admission.work.conversation).toBe(String(opened!.conversation));
+                expect(admission.scope.turn).toBe(at.turn);
+                expect(admission.work.attempt).toBe(variant);
+              }
+            }
+            expect(sent).toEqual([reply]);
             expect(opened!.firstEntry).toBeGreaterThan(0);
             sessions.push(opened!);
           } else {
             expect(result.released).toBe(false);
-            expect(model.requests).toHaveLength(wrongRoster ? 1 : 0);
+            expect(changed).toBe(late);
+            expect(model.requests).toHaveLength(variant === "dispatch" ? 3 : authorized ? 1 : 0);
             expect(sent).toEqual([]);
-            expect(observed).toBe(wrongRoster ? 1 : 0);
-            if (!wrongRoster) expect(proofs.size).toBe(0);
+            expect(observed).toBe(authorized ? 1 : 0);
+            if (!authorized) expect(proofs.size).toBe(0);
           }
         } finally {
           lifetime.abort();
@@ -1114,11 +1175,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
       interrupted: () => false,
     } : undefined;
     const model = scriptedModel([
-      ...toolsTurn ? [
-        { pieces: [{ call: "window_write", args: firstPart, id: "write" }] },
-        { pieces: [{ call: "reply_edit", args: editPart, id: "change" }] },
-        { pieces: [{ call: "reply_release", args: {}, id: "publish" }] },
-      ] : [],
+      ...toolsTurn ? script : [],
       { pieces: [{ text: "Amber" }] },
     ]);
     const ids = [run, by.id];

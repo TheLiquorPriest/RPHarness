@@ -8,6 +8,7 @@ import type {
 } from "../../contract";
 import { commandDigest, digest, named, reference, same, sameScope } from "../../harness/authority";
 import { journal, type Operation, participant } from "./authority-fences";
+import { receiptKeys } from "./authority-receipts";
 import {
   check, databases, destination, type FolderAuthorityOptions, type FolderController, type FolderEnrollment,
   type FolderGrant, type Pin, snapshot, storeFor,
@@ -40,6 +41,7 @@ export function attachAuthority(host: FolderHost, site: Site, appender: Appender
   let closed = false;
   let writing = 0;
   let pending = 0;
+  let scanning = false;
   let barred = false;
   const shutdown = new AsyncLocalStorage<{ scope: HostUserScope; current(): boolean }>();
   const open = () => !closed && !!host.durable && !host.durable.readOnly;
@@ -49,8 +51,8 @@ export function attachAuthority(host: FolderHost, site: Site, appender: Appender
     return ctx;
   }
   const fences = participant(records, operation, open, facts => storeFor(site, host, facts.scope, facts.root));
-  async function admitted<T>(fn: () => Promise<T>) {
-    check(open() && !barred && !writing);
+  async function admitted<T>(fn: () => Promise<T>, mode?: "recover") {
+    check(open() && !barred && !writing && (!scanning || mode === "recover"));
     ++pending;
     try { return await fn(); } finally { --pending; }
   }
@@ -71,6 +73,39 @@ export function attachAuthority(host: FolderHost, site: Site, appender: Appender
       check(await ctx.refresh());
       return await context.run(ctx, call);
     } finally { active.delete(ctx); }
+  }
+
+  type Original = Awaited<ReturnType<typeof fences.resume>>;
+  function recovery(entry: Original): Request {
+    const { op, index } = entry.use.intent;
+    check(entry.facts.scope.host === host.id);
+    const ctx: Request = {
+      facts: entry.facts, materials: [], registry: entry.registry,
+      use: { kind: "recover", op, index }, original: entry.use,
+      current: () => open() && active.has(ctx),
+      async refresh() { return ctx.current(); },
+    };
+    return ctx;
+  }
+
+  async function* outstanding(user: string, scan: number, store?: string) {
+    for await (const keys of receiptKeys(site, user, scan)) {
+      const batch: { op: string; index: number }[] = [];
+      for (const key of keys) {
+        const entry = await fences.inspect(user, key, store);
+        if (!entry) continue;
+        const ctx = recovery(entry);
+        const { receipt } = options;
+        // Older attachments rely on the inventory provider to verify Pi
+        // confirmation. Without a receipt, startup must include every candidate.
+        const settled = receipt ? await execute(ctx, () => fences.settled(ctx, entry, receipt)) :
+          store === undefined && !!(entry.refusal || (entry.decision && entry.decision.state !== "unresolved"));
+        const { op, index } = entry.use.intent;
+        if (!settled) batch.push({ op, index });
+      }
+      check(open());
+      yield batch;
+    }
   }
 
   async function enroll(input: FolderEnrollment, admission: Pin): Promise<FolderGrant> {
@@ -178,9 +213,7 @@ export function attachAuthority(host: FolderHost, site: Site, appender: Appender
           authenticated = await options.hold(structuredClone(input));
           check(authenticated && authenticated.current() && await fresh());
           await host.trace.flush();
-          for (const prefix of ["authority/pins/", "authority/effects/"]) {
-            for (const key of await host.store.list({ user }, prefix)) check(await fences.settled(user, key));
-          }
+          for await (const batch of outstanding(user, facts.limits.scan)) check(!batch.length);
           const files = await databases(site, user);
           pin = await options.inventory(user, [...files]);
           check(pin && same(files, await databases(site, user)) && await fresh());
@@ -212,22 +245,24 @@ export function attachAuthority(host: FolderHost, site: Site, appender: Appender
         } finally { pin.release(); }
       });
     },
+    async *pending(user, store, scan) {
+      site.serves({ user });
+      check(open() && named(store) && !barred && !writing && !pending && !active.size);
+      scanning = true;
+      ++pending;
+      try { yield* outstanding(user, scan, store); } finally { --pending; scanning = false; }
+    },
     recover(user, store, op, index, apply) {
       return admitted(async () => {
         site.serves({ user });
         const entry = await fences.resume(user, store, op, index);
-        const ctx: Request = {
-          facts: entry.facts, materials: [], registry: entry.registry,
-          use: { kind: "recover", op, index }, original: entry.use,
-          current: () => open() && active.has(ctx),
-          async refresh() { return ctx.current(); },
-        };
+        const ctx = recovery(entry);
         return execute(ctx, async () => {
           ctx.decision = await fences.verify(ctx, entry);
           check(ctx.current());
           return apply(structuredClone(entry.facts.scope));
         });
-      });
+      }, "recover");
     },
     disconnect() {
       closed = true;

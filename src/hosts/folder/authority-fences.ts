@@ -6,8 +6,8 @@ import type {
   StorePort, TrustedScope, WorkEvent,
 } from "../../contract";
 import { fits } from "../../artifacts/declarations";
-import { digest, named, reference, same, validBasis } from "../../harness/authority";
-import { check, type Facts, type Snapshot } from "./authority-scope";
+import { digest, named, reference, same, validBasis, validLimits } from "../../harness/authority";
+import { check, type Facts, type FolderAuthorityOptions, type Snapshot } from "./authority-scope";
 
 export function journal(store: StorePort, secret: Uint8Array) {
   const seal = (user: string, key: string, body: string) =>
@@ -45,7 +45,8 @@ export interface Operation extends Snapshot {
 }
 
 type Effect = Extract<AuthorityUse, { kind: "effect" }>;
-type AbortProof = NonNullable<Parameters<ContractFences["prepare"]>[3]>;
+type Proof = Parameters<ContractFences["prepare"]>[3];
+type AbortProof = Required<Proof>;
 type Checkpoint = Snapshot & { use: Effect };
 type Entry = Checkpoint & (
   | { fence: Fence; decision: FenceDecision; refusal?: never }
@@ -55,7 +56,9 @@ type Entry = Checkpoint & (
 function validate({ facts, use }: Checkpoint) {
   const { scope, limits, actor, agent, origin, basis } = facts;
   const { intent, action, bindingRev } = use;
-  check(use.kind === "effect" && use.local && fits([scope, intent, action], limits) &&
+  check(use.kind === "effect" && use.local === true && validLimits(limits) &&
+    fits([scope, intent, action, { bindingRev }], limits) && action === intent.kind &&
+    scope.generation === scope.path.epoch && scope.turn === scope.path.turn && intent.origin.attempt === scope.path.attempt &&
     [scope.host, scope.user, scope.principal, scope.generation, scope.path.space, scope.path.branch, scope.path.epoch,
       facts.store, facts.root, facts.checkpoint, actor, intent.op, intent.kind, intent.origin.assignment, intent.origin.attempt,
       intent.argsDigest, intent.target, action, bindingRev].every(named) && (scope.chat === undefined || named(scope.chat)) &&
@@ -79,7 +82,8 @@ function checkDecision(entry: Entry, decision: FenceDecision) {
   check(fits(decision, facts.limits) && decision.fence === fence && decision.state !== "unresolved" &&
     (!entry.decision || entry.decision.state === "unresolved" || same(entry.decision, decision)));
   if (decision.state === "aborted") {
-    check(named(decision.cause) && same(decision, { state: "aborted", fence, cause: decision.cause }) &&
+    check(named(decision.cause) && Reflect.ownKeys(decision).length === 3 &&
+      same(decision, { state: "aborted", fence, cause: decision.cause }) &&
       fits([facts.scope, intent, action, { bindingRev, decision }], facts.limits) &&
       (!entry.refusal || same(entry.refusal, { bindingRev, decision })));
     return;
@@ -91,6 +95,23 @@ function checkDecision(entry: Entry, decision: FenceDecision) {
     receipt.attempt === intent.origin.attempt && typeof receipt.seq === "string" && /^(0|[1-9][0-9]*)$/.test(receipt.seq) &&
     [...receipt.changes, ...receipt.resultRefs, ...(receipt.destinationRef ? [receipt.destinationRef] : [])]
       .some(ref => reference(ref, entry.fence.scope.space) && ref.id === intent.target));
+}
+
+function validateEntry(entry: Entry) {
+  validate(entry);
+  if (entry.fence) {
+    const { sources, contracts } = entry.use.intent.basis;
+    check(entry.refusal === undefined && same(entry.fence, { ...common(entry), pinned: [...sources, ...contracts] }));
+    if (entry.decision.state === "unresolved") {
+      check(same(entry.decision, { state: "unresolved", fence: entry.fence.id }));
+    } else checkDecision(entry, entry.decision);
+  } else {
+    check(entry.fence === undefined && entry.decision === undefined);
+    if (entry.refusal !== undefined) {
+      check(entry.refusal.decision.state === "aborted");
+      checkDecision(entry, entry.refusal.decision);
+    }
+  }
 }
 
 export function participant(records: ReturnType<typeof journal>, operation: (scope: TrustedScope) => Operation,
@@ -105,6 +126,18 @@ export function participant(records: ReturnType<typeof journal>, operation: (sco
     return await records.read<Entry>(user, legacy) ? legacy : "authority/effects/" + id;
   }
 
+  async function inspect(user: string, key: string, selected?: string) {
+    const entry = await records.read<Entry>(user, key);
+    check(open() && entry && entry.facts.scope.user === user);
+    const { facts, use: { intent: { op, index } } } = entry;
+    if (selected !== undefined && facts.store !== selected) return;
+    // JSON omits the explicit chatless discriminant.
+    if (!Object.hasOwn(facts.scope, "chat")) facts.scope.chat = undefined;
+    validateEntry(entry);
+    check(key === await address(user, facts.store, op, index) && await storeFor(facts) === facts.store && open());
+    return entry;
+  }
+
   function original(ctx: Operation): Effect {
     const effect = ctx.use.kind === "effect" ? ctx.use : ctx.original;
     check(effect && effect.local && (ctx.use.kind === "effect" || (ctx.use.kind === "recover" &&
@@ -114,10 +147,7 @@ export function participant(records: ReturnType<typeof journal>, operation: (sco
 
   function match(ctx: Operation, entry?: Entry): asserts entry is Entry {
     check(ctx.current() && entry && same(entry.facts, ctx.facts) && same(entry.use, original(ctx)));
-    if (entry.fence) {
-      const { pinned, ...fields } = entry.fence;
-      check(!entry.refusal && same(fields, common(entry)) && entry.decision.fence === fields.id);
-    }
+    validateEntry(entry);
   }
 
   async function lookup(s: TrustedScope, op: string, index: number) {
@@ -133,13 +163,19 @@ export function participant(records: ReturnType<typeof journal>, operation: (sco
 
   // Only a signed original operation can ask the connected Pi coordinator.
   // This lookup must run inside the receipt scope and outside the folder writer.
-  async function verify(ctx: Operation, entry: Entry) {
+  async function readDecision(ctx: Operation, entry: Entry) {
     const owner = peer;
     match(ctx, entry);
     check(owner && open());
     const { op, index } = entry.use.intent;
     const decision = await owner.decision(structuredClone(ctx.facts.scope), op, index);
-    check(open() && ctx.current() && owner === peer && decision && (!ctx.decision || same(ctx.decision, decision)));
+    check(open() && ctx.current() && owner === peer);
+    return decision;
+  }
+
+  async function verify(ctx: Operation, entry: Entry) {
+    const decision = await readDecision(ctx, entry);
+    check(decision && (!ctx.decision || same(ctx.decision, decision)));
     checkDecision(entry, decision);
     return structuredClone(decision);
   }
@@ -154,15 +190,17 @@ export function participant(records: ReturnType<typeof journal>, operation: (sco
       check(ctx.use.kind !== "recover" && await ctx.refresh());
       return structuredClone(ctx.registry);
     },
-    async prepare(s, input, action, abort) {
+    async prepare(s, input, action, supplied) {
       const ctx = operation(s);
       const use = original(ctx);
       const { intent, bindingRev } = use;
-      check(peer && action === use.action && fits(input, ctx.facts.limits) && same(input, intent));
-      if (abort !== undefined) {
-        check(fits(abort, ctx.facts.limits));
-        const proof = structuredClone(abort);
-        check(proof?.decision?.state === "aborted" && same(proof, { bindingRev, decision: proof.decision }));
+      check(peer && action === use.action && supplied && fits([s, input, action, supplied], ctx.facts.limits) &&
+        same(input, intent) && Object.prototype.propertyIsEnumerable.call(supplied, "bindingRev") &&
+        supplied.bindingRev === bindingRev);
+      if (Object.hasOwn(supplied, "decision")) {
+        check(Reflect.ownKeys(supplied).length === 2 && Object.keys(supplied).length === 2 && supplied.decision?.state === "aborted" &&
+          Reflect.ownKeys(supplied.decision).length === 3);
+        const proof: AbortProof = { bindingRev, decision: structuredClone(supplied.decision) };
         const { user, key, entry } = await lookup(s, intent.op, intent.index);
         checkDecision(entry, proof.decision);
         check(same(await verify(ctx, entry), proof.decision));
@@ -173,14 +211,16 @@ export function participant(records: ReturnType<typeof journal>, operation: (sco
             check(old.decision.state === "unresolved");
             return old;
           }
-          return { ...old, refusal: proof };
+          return old.refusal ? old : { ...old, refusal: proof };
         });
         check(ctx.current());
         // The normal prepare won. Keep its private pins until finish.
         if (result.fence) return { prepared: true, fence: { ...common(result), pinned: [] }, checks: [] };
-        return { prepared: false, checks: [] };
+        check(result.refusal && same(result.refusal, proof));
+        return { prepared: false, denied: result.refusal.decision.fence, checks: [] };
       }
-      check(ctx.use.kind === "effect" && ctx.registry.actions.includes(action) && await ctx.refresh());
+      check(Reflect.ownKeys(supplied).length === 1 && ctx.use.kind === "effect" &&
+        ctx.registry.actions.includes(action) && await ctx.refresh());
       const { user, key } = await lookup(s, intent.op, intent.index);
       const result = await records.change<Entry>(user, key, old => {
         match(ctx, old);
@@ -194,9 +234,12 @@ export function participant(records: ReturnType<typeof journal>, operation: (sco
         return { ...old, refusal: undefined, fence, decision: { state: "unresolved", fence: fence.id } };
       });
       check(await ctx.refresh());
-      if (!result.fence) return { prepared: false, checks: [] };
+      if (!result.fence) {
+        check(result.refusal);
+        return { prepared: false, denied: result.refusal.decision.fence, checks: [] };
+      }
       ctx.pin = result.fence;
-      return { prepared: true, fence: structuredClone(result.fence), checks: [] };
+      return { prepared: true, fence: { ...common(result), pinned: [] }, checks: [] };
     },
     async decision(s, op, index) {
       return (await lookup(s, op, index)).entry.decision;
@@ -241,20 +284,24 @@ export function participant(records: ReturnType<typeof journal>, operation: (sco
     },
     async resume(user: string, store: string, op: string, index: number) {
       check(open() && peer && named(store) && named(op) && Number.isSafeInteger(index) && index >= 0);
-      const entry = await records.read<Entry>(user, await address(user, store, op, index));
-      check(entry && entry.facts.store === store && entry.facts.scope.user === user &&
-        entry.use.intent.op === op && entry.use.intent.index === index);
-      // JSON omits the explicit chatless discriminant.
-      entry.facts.scope.chat ??= undefined;
-      validate(entry);
-      check(await storeFor(entry.facts) === store && open());
+      const entry = await inspect(user, await address(user, store, op, index), store);
+      check(entry && entry.use.intent.op === op && entry.use.intent.index === index);
       return entry;
     },
-    verify,
-    async settled(user: string, key: string) {
-      const entry = await records.read<Entry>(user, key);
-      return !!entry && (entry.refusal?.decision.state === "aborted" || entry.decision?.state === "aborted" ||
-        entry.decision?.state === "committed");
+    inspect, verify,
+    async settled(ctx: Operation, entry: Entry, receipt: NonNullable<FolderAuthorityOptions["receipt"]>) {
+      const { intent, action } = entry.use;
+      const { scope } = entry.facts;
+      const decision = entry.decision ?? entry.refusal?.decision;
+      if (decision?.state === "unresolved") return false;
+      const proof = await receipt(structuredClone(scope), intent.op, intent.index);
+      check(ctx.current());
+      if (!proof) return false;
+      if (decision) return same(proof, { identity: digest(scope), confirmed: digest(decision) });
+      // Pi can refuse before asking us to prepare. Its immutable local
+      // refusal and the absence of any reservation must agree.
+      return same(proof, { identity: digest([scope, intent, action, true]), denied: common(entry).id }) &&
+        await readDecision(ctx, entry) === undefined;
     },
   };
 }

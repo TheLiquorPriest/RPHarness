@@ -15,6 +15,8 @@ import type {
 import { type SeatSettings, Seats } from "../../src/durable/seats";
 import { digest, inventory, same, sameScope, withAuthority } from "../../src/harness/authority";
 import { createFolderHost, type FolderController, type FolderEnrollment, type FolderHost } from "../../src/hosts/folder";
+import { folderReceipt } from "../../src/hosts/folder/authority-receipts";
+import { journal } from "../../src/hosts/folder/authority-fences";
 import { KIT_SEED } from "../../src/testing/kit/seed";
 import { layFolderSeed } from "./folder-kit";
 
@@ -38,6 +40,7 @@ let now: number;
 let held: boolean;
 let files: string[];
 let piPending: (() => Promise<boolean>) | undefined;
+let piReceipt: ReturnType<typeof folderReceipt> | undefined;
 let controller: FolderController;
 let host: FolderHost;
 async function open(durable: boolean | "read" = true, users: string | string[] = user) {
@@ -49,6 +52,7 @@ async function open(durable: boolean | "read" = true, users: string | string[] =
       registry: () => ({ rev: "registry1", actions: ["save"], roles: [], predicates: [] }),
       limits: () => limits,
       async hold() { return { current: () => held, release() {} }; },
+      async receipt(...args) { return piReceipt?.(...args); },
       async inventory(_, found) {
         files = [...found];
         if (await piPending?.()) return;
@@ -61,6 +65,7 @@ beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), "authority-"));
   now = 1;
   piPending = undefined;
+  piReceipt = undefined;
   held = true;
   await layFolderSeed(KIT_SEED, dir);
   await open();
@@ -330,7 +335,7 @@ test("only the owning receipt confirms a committed effect after principal change
   });
   connect();
   const fence = await grant.effect(intent, async s => {
-    const reply = await host.contracts!.prepare(s, intent, "save");
+    const reply = await host.contracts!.prepare(s, intent, "save", { bindingRev: access.bindingRev });
     if (!reply.prepared) throw new Error();
     const lease = await host.authority!.acquire();
     expect(lease?.held(reply.fence)).toBe(true);
@@ -351,7 +356,7 @@ test("only the owning receipt confirms a committed effect after principal change
       expect(binding.lease.confirmed(intent, receipt)).toBe(true);
       expect(binding.lease.confirmed(intent, { ...receipt, seq: "9" })).toBe(false);
       expect((await host.evidence!.validate(s, grant.basis)).status).toBe("forbidden");
-      await expect(host.contracts!.prepare(s, intent, "save")).rejects.toThrow();
+      await expect(host.contracts!.prepare(s, intent, "save", { bindingRev: access.bindingRev })).rejects.toThrow();
       await expect(withAuthority(host, s, use, async () => true)).rejects.toThrow();
       return (await host.contracts!.finish(s, "op", 0, decision!)).state;
     });
@@ -375,7 +380,7 @@ const effectDoc = defineDocFamily<{ writes: number; target: string }, null>({
 
 // Use the service's real coordinator and private decision callback. Only the
 // transport is interrupted. No decision or participant reply is supplied here.
-async function paired() {
+async function paired(stale = false) {
   const settings: SeatSettings = { progressMs: 100, persistWithinMs: 1000, resumeJobs: false, synchronous: "normal" };
   const origin = { assignment: "day", attempt: "t" };
   const spec = { ...request("book"), chat: undefined, turn: undefined, origin, workflows: ["kit-night-watch"] };
@@ -416,6 +421,15 @@ async function paired() {
   function connect() {
     seats = new Seats(host.durable, host.log, settings);
     port = { ...host.contracts! };
+    const hold = async (s: TrustedRunScope) => {
+      const lease = await host.authority!.acquire();
+      if (!lease) throw new Error("unscoped");
+      try {
+        if (!sameScope(s, lease.scope) || !lease.current()) throw new Error("stale");
+        return await seats.hold({ user, session: lease.root }, settings);
+      } finally { lease.release(); }
+    };
+    piReceipt = folderReceipt(hold);
     service = createArtifactService({
       port, limits: () => limits, now: () => now, cursorKey: key, releaseAction: "release",
       async withAuthority(s, mode, run) {
@@ -434,14 +448,7 @@ async function paired() {
           return await run(authority(lease));
         } finally { lease.release(); }
       },
-      async hold(s) {
-        const lease = await host.authority!.acquire();
-        if (!lease) throw new Error("unscoped");
-        try {
-          if (!sameScope(s, lease.scope) || !lease.current()) throw new Error("stale");
-          return await seats.hold({ user, session: lease.root }, settings);
-        } finally { lease.release(); }
-      },
+      hold,
     });
   }
   async function close() {
@@ -461,7 +468,7 @@ async function paired() {
         work: origin, basis: book.basis, state: "empty", proof: target, comparison: target, workflow, contractDigest: result.digest,
       });
       if (!selected.ok) throw new Error(JSON.stringify(selected));
-      return selected.bindingRev;
+      return stale ? "previous" : selected.bindingRev;
     });
     const access = { kind: "effect", action: "save", op: "save", index: 2, argsDigest: "d", bindingRev, target: target.id } as const;
     const grant = await controller.enroll({ ...spec, grant: "writer", access });
@@ -496,7 +503,7 @@ async function paired() {
         expect(recovering).toBeGreaterThan(before);
         expect(s).toEqual(grant.scope);
         await expect(host.contracts!.registry(s)).rejects.toThrow();
-        await expect(host.contracts!.prepare(s, intent, access.action)).rejects.toThrow();
+        await expect(host.contracts!.prepare(s, intent, access.action, { bindingRev })).rejects.toThrow();
         await expect(service.contracts.resolve(s, workflow)).rejects.toThrow("revoked");
         return service.commits.recover(s, op, index);
       });
@@ -546,6 +553,130 @@ async function paired() {
   } catch (error) { await close(); throw error; }
 }
 
+async function pendingFor(store: string, scan = 1) {
+  const items: { op: string; index: number }[] = [];
+  for await (const batch of controller.pending(user, store, scan)) {
+    expect(batch.length).toBeLessThanOrEqual(scan);
+    items.push(...batch);
+  }
+  return items;
+}
+
+test("an ordinary private prepare requires the original binding and keeps its local pins private", async () => {
+  const f = await paired();
+  try {
+    await f.start(async (s, commits) => {
+      const { op, index } = f.intent;
+      const prepare = f.port.prepare;
+      const valid = { bindingRev: f.bindingRev };
+      f.port.prepare = async (scope, intent, action, proof) => {
+        expect(proof).toEqual(valid);
+        for (const invalid of [undefined, null, {}, { bindingRev: " " }, { bindingRev: "other" },
+          Object.defineProperty({}, "bindingRev", { value: f.bindingRev }),
+          { ...valid, decision: undefined }, { ...valid, decision: null }, { ...valid, extra: undefined },
+          { ...valid, decision: { state: "unresolved" } }, { ...valid, decision: { state: "aborted", cause: " " } }]) {
+          await expect(prepare(scope, intent, action, invalid as typeof proof)).rejects.toThrow();
+          expect(await host.contracts!.decision(s, op, index)).toBeUndefined();
+        }
+        return prepare(scope, intent, action, { bindingRev: "other" });
+      };
+      await expect(commits.prepare(s, f.intent, "save")).rejects.toThrow();
+      expect(await f.pending()).toBe(true);
+      expect(await host.contracts!.decision(s, op, index)).toBeUndefined();
+      f.port.prepare = async (...args) => {
+        const result = await prepare(...args);
+        if (!result.prepared) throw new Error();
+        expect(result.fence.pinned).toEqual([]);
+        expect(result.fence.id).toBe(digest([s, f.intent, "save", f.bindingRev]));
+        return result;
+      };
+      const local = await commits.prepare(s, f.intent, "save");
+      if (!local.prepared) throw new Error();
+      expect(local.fence.pinned).toContainEqual(f.grant.basis.contracts[0]);
+      const lease = (await host.authority!.acquire())!;
+      expect(lease.held(local.fence)).toBe(true);
+      expect(lease.held({ ...local.fence, pinned: [] })).toBe(false);
+      await expect(prepare(s, f.intent, "save", { bindingRev: "other" })).rejects.toThrow();
+      expect(lease.held(local.fence)).toBe(true);
+      expect(await commits.abort(s, op, index, "cancel")).toMatchObject({ state: "aborted" });
+      expect(lease.held(local.fence)).toBe(false);
+      lease.release();
+    });
+    await f.restart();
+    expect(await pendingFor(f.grant.store)).toEqual([]);
+    expect(await f.inventoryState()).toBe("ready");
+  } finally { await f.close(); }
+});
+
+test("a pre-prepare Pi refusal clears inventory only with its durable matching negative", async () => {
+  const f = await paired(true);
+  try {
+    let contacted = false;
+    f.port.prepare = async () => { contacted = true; throw new Error(); };
+    await f.start(async (s, commits) => {
+      const local = await commits.prepare(s, f.intent, "save");
+      expect(local).toEqual({ prepared: false, checks: [expect.objectContaining({ status: "stale", bindingRev: f.bindingRev })] });
+      expect(await commits.recover(s, f.intent.op, f.intent.index)).toBeUndefined();
+      expect(await host.contracts!.decision(s, f.intent.op, f.intent.index)).toBeUndefined();
+    });
+    expect(contacted).toBe(false);
+    await f.restart();
+    expect(await f.pending()).toBe(false);
+    const read = piReceipt!;
+    piReceipt = undefined;
+    await expect(f.inventoryState()).rejects.toThrow();
+    expect(await pendingFor(f.grant.store)).toEqual([{ op: "save", index: 2 }]);
+    for (const field of ["identity", "denied"]) {
+      piReceipt = async (...args) => {
+        const result = await read(...args);
+        if (!result || !("denied" in result)) throw new Error();
+        expect(result.denied).toBe(digest([f.grant.scope, f.intent, "save", f.bindingRev]));
+        return { ...result, [field]: "other" };
+      };
+      await expect(f.inventoryState()).rejects.toThrow();
+    }
+    piReceipt = read;
+    expect(await pendingFor(f.grant.store)).toEqual([]);
+    expect(await f.inventoryState()).toBe("ready");
+    await expect(f.recover()).rejects.toThrow();
+    expect(await f.writes()).toBe(0);
+  } finally { await f.close(); }
+});
+
+test("startup scans bounded original pairs per store and cannot clear an unanswered checkpoint", async () => {
+  const f = await paired();
+  try {
+    await f.start(async () => {});
+    const { origin } = f.intent;
+    const more = async (root: string, op: string) => {
+      const access = { kind: "effect", action: "save", op, index: 3, target: target.id,
+        argsDigest: "x", bindingRev: "r" } as const;
+      const grant = await controller.enroll({ ...request(op), origin, root, chat: undefined, turn: undefined, access });
+      await grant.effect({ ...f.intent, op, basis: grant.basis, index: 3, argsDigest: "x" }, async () => ({ prepared: false }));
+      return grant.store;
+    };
+    expect(await more(session, "second")).toBe(f.grant.store);
+    const other = await more("elsewhere", "third");
+    await f.restart();
+    await expect(pendingFor(f.grant.store, 0)).rejects.toThrow();
+    for await (const batch of controller.pending(user, f.grant.store, 1)) {
+      if (!batch.length) continue;
+      await expect(controller.enroll(request("blocked"))).rejects.toThrow();
+      break;
+    }
+    await controller.enroll(request("after"));
+    expect((await pendingFor(f.grant.store)).sort((a, b) => a.index - b.index)).toEqual([
+      { op: "save", index: 2 }, { op: "second", index: 3 },
+    ]);
+    expect(await pendingFor(other)).toEqual([{ op: "third", index: 3 }]);
+    expect(await host.authority!.acquire()).toBeUndefined();
+    expect(await f.pending()).toBe(false);
+    await expect(f.recover()).rejects.toThrow();
+    await expect(f.inventoryState()).rejects.toThrow();
+    expect(await f.writes()).toBe(0);
+  } finally { await f.close(); }
+});
+
 test("a missing folder prepare is excluded only by the exact Pi abort after reopening", async () => {
   const f = await paired();
   try {
@@ -557,10 +688,12 @@ test("a missing folder prepare is excluded only by the exact Pi abort after reop
     });
     await f.restart();
     await expect(f.inventoryState()).rejects.toThrow();
+    expect(await pendingFor(f.grant.store)).toEqual([{ op, index }]);
     const prepare = f.port.prepare;
     f.port.prepare = async (s, intent, action, proof) => {
-      if (!proof) throw new Error("ordinary");
+      if (!proof.decision) throw new Error("ordinary");
       await expect(prepare(s, intent, action, { ...proof, bindingRev: "other" })).rejects.toThrow();
+      await expect(prepare(s, intent, action, { ...proof, decision: { ...proof.decision, fence: "other" } })).rejects.toThrow();
       await expect(prepare(s, intent, action, { ...proof, decision: { ...proof.decision, cause: "wrong" } })).rejects.toThrow();
       await expect(prepare({ ...s, generation: "other" }, intent, action, proof)).rejects.toThrow();
       await expect(prepare(s, { ...intent, target: "else" }, action, proof)).rejects.toThrow();
@@ -570,17 +703,95 @@ test("a missing folder prepare is excluded only by the exact Pi abort after reop
       await expect(prepare(s, { ...intent, argsDigest: "other" }, action, proof)).rejects.toThrow();
       await expect(prepare(s, intent, action, { ...proof, decision: { ...proof.decision, cause: " " } })).rejects.toThrow();
       await expect(prepare(s, intent, action, { ...proof, decision: { ...proof.decision, cause: "x".repeat(limits.documentBytes + 1) } })).rejects.toThrow();
-      expect(await prepare(s, intent, action, proof)).toEqual({ prepared: false, checks: [] });
+      expect(await prepare(s, intent, action, proof)).toEqual({ prepared: false, denied: proof.decision.fence, checks: [] });
       expect(await host.contracts!.decision(s, op, index)).toBeUndefined();
       throw new Error("lost refusal");
     };
     await expect(f.recover()).rejects.toThrow("lost refusal");
     await f.restart();
     expect(await f.pending()).toBe(true);
+    expect(await pendingFor(f.grant.store)).toEqual([{ op, index }]);
     await expect(f.inventoryState()).rejects.toThrow();
     expect(await f.recover()).toMatchObject({ state: "aborted", cause: "cancel" });
+    expect(await pendingFor(f.grant.store)).toEqual([]);
     expect(await f.inventoryState()).toBe("ready");
     expect(await f.writes()).toBe(0);
+  } finally { await f.close(); }
+});
+
+test("the first proof after restart cannot change the binding or substitute a denial id", async () => {
+  const f = await paired();
+  try {
+    const { op, index } = f.intent;
+    const slot = "authority/effects/" + digest([f.grant.store, op, index]);
+    await f.start(async (s, commits) => {
+      f.port.prepare = async () => { throw new Error("lost"); };
+      await expect(commits.prepare(s, f.intent, "save")).rejects.toThrow("lost");
+      await expect(commits.abort(s, op, index, "cancel")).rejects.toThrow("lost");
+    });
+    const original = await host.store.get({ user }, slot);
+    await f.restart();
+    const first = f.port.prepare;
+    f.port.prepare = async (s, intent, action, proof) => {
+      if (!proof.decision) throw new Error();
+      const bindingRev = "divergent";
+      return first(s, intent, action, { bindingRev,
+        decision: { ...proof.decision, fence: digest([s, intent, action, bindingRev]) } });
+    };
+    await expect(f.recover()).rejects.toThrow();
+    expect(await host.store.get({ user }, slot)).toEqual(original);
+    expect(await f.pending()).toBe(true);
+    await f.restart();
+    const retry = f.port.prepare;
+    f.port.prepare = async (...args) => {
+      const answer = await retry(...args);
+      if (answer.prepared) throw new Error();
+      expect(answer.denied).toBe(digest([f.grant.scope, f.intent, "save", f.bindingRev]));
+      return { ...answer, denied: "other" };
+    };
+    await expect(f.recover()).rejects.toThrow("unresolved");
+    const refusal = await host.store.get({ user }, slot);
+    expect(refusal).not.toEqual(original);
+    expect(await f.pending()).toBe(true);
+    await f.restart();
+    const corrected = f.port.prepare;
+    f.port.prepare = async (scope, intent, action, proof) => {
+      if (!proof.decision) throw new Error();
+      const { cause, fence, state } = proof.decision;
+      return corrected(scope, intent, action, { bindingRev: proof.bindingRev, decision: { cause, fence, state } });
+    };
+    for await (const batch of controller.pending(user, f.grant.store, 1)) {
+      expect(batch).toEqual([{ op, index }]);
+      expect(await f.recover()).toMatchObject({ state: "aborted", cause: "cancel" });
+    }
+    expect(await host.store.get({ user }, slot)).toEqual(refusal);
+    expect(await f.pending()).toBe(false);
+    expect(await f.inventoryState()).toBe("ready");
+    expect(await f.writes()).toBe(0);
+  } finally { await f.close(); }
+});
+
+test("inventory validates the signed operation and private pins even after settlement", async () => {
+  const f = await paired();
+  try {
+    await f.commit();
+    await f.restart();
+    await f.recover();
+    expect(await f.inventoryState()).toBe("ready");
+    const records = journal(host.store, key);
+    const [slot] = await host.store.list({ user }, "authority/effects/");
+    type Record = { fence: { pinned: Ref[] }; use: { bindingRev: string } };
+    const saved = (await records.read<Record>(user, slot))!;
+    expect(saved.fence.pinned).toEqual(f.grant.basis.contracts);
+    for (const invalid of [{ ...saved, use: { ...saved.use, bindingRev: "other" } },
+      { ...saved, fence: { ...saved.fence, pinned: [] } }]) {
+      await records.change(user, slot, () => invalid);
+      await expect(f.inventoryState()).rejects.toThrow();
+      await expect(pendingFor(f.grant.store)).rejects.toThrow();
+    }
+    await records.change(user, slot, () => saved);
+    await records.change(user, "authority/effects/" + digest(["other", "save", 2]), () => saved);
+    await expect(f.inventoryState()).rejects.toThrow();
   } finally { await f.close(); }
 });
 
@@ -598,8 +809,10 @@ test("a real committed Pi receipt reconciles after revocation and a lost finish 
     await expect(f.recover()).rejects.toThrow("lost finish");
     await f.restart();
     expect(await f.pending()).toBe(true);
+    expect(await pendingFor(f.grant.store)).toEqual([{ op: "save", index: 2 }]);
     await expect(f.inventoryState()).rejects.toThrow();
     expect(await f.recover()).toMatchObject({ state: "committed", receipt: { op: "save", index: 2 } });
+    expect(await pendingFor(f.grant.store)).toEqual([]);
     expect(await f.inventoryState()).toBe("ready");
     expect(await f.writes()).toBe(1);
   } finally { await f.close(); }
@@ -613,22 +826,27 @@ for (const first of ["abort", "admission"] as const) {
       let delayed: (() => ReturnType<ContractsPort["prepare"]>) | undefined;
       await f.start(async (s, commits) => {
         const prepare = f.port.prepare;
-        f.port.prepare = async (scope, intent, action, abort) => {
-          if (!abort) {
-            delayed = () => prepare(scope, intent, action);
+        f.port.prepare = async (scope, intent, action, proof) => {
+          if (!proof.decision) {
+            expect(proof).toEqual({ bindingRev: f.bindingRev });
+            delayed = () => prepare(scope, intent, action, proof);
             throw new Error("delay");
           }
           if (first === "admission") {
             const admitted = await delayed!();
             if (!admitted.prepared) throw new Error();
-            expect(admitted.fence.pinned).toEqual(f.grant.basis.contracts);
-            const result = await prepare(scope, intent, action, abort);
-            expect(result).toEqual({ prepared: true, checks: [], fence: { ...admitted.fence, pinned: [] } });
+            expect(admitted.fence.pinned).toEqual([]);
+            const result = await prepare(scope, intent, action, proof);
+            expect(result).toEqual(admitted);
+            const lease = (await host.authority!.acquire())!;
+            expect(lease.held(admitted.fence)).toBe(false);
+            expect(lease.held({ ...admitted.fence, pinned: f.grant.basis.contracts })).toBe(true);
+            lease.release();
             expect(await host.contracts!.decision(s, op, index)).toMatchObject({ state: "unresolved" });
             return result;
           }
-          const result = await prepare(scope, intent, action, abort);
-          expect(result).toEqual({ prepared: false, checks: [] });
+          const result = await prepare(scope, intent, action, proof);
+          expect(result).toEqual({ prepared: false, denied: proof.decision.fence, checks: [] });
           expect(await delayed!()).toEqual(result);
           expect(await host.contracts!.decision(s, op, index)).toBeUndefined();
           return result;

@@ -80,6 +80,8 @@ export interface FolderGrant {
 
 export interface FolderController {
   enroll(input: FolderEnrollment): Promise<FolderGrant>;
+  /** Scan before admitting writers. Consume every batch, including empty ones. */
+  pending(user: string, store: string, scan: number): AsyncIterable<readonly { op: string; index: number }[]>;
   recover<T>(user: string, store: string, op: string, index: number, apply: (scope: TrustedRunScope) => Promise<T>): Promise<T>;
   disconnect(): void;
 }
@@ -98,6 +100,11 @@ export interface FolderAuthorityOptions {
   /** Exclude external writers and hold the actual admission generation,
    * authenticated origin and target revision until the operation settles. */
   hold(enrollment: FolderEnrollment): Promise<Pin | undefined>;
+  /** Read only the original Pi operation's durable refusal or acknowledgement.
+   * The private assembly supplies this from its existing authenticated hold. */
+  receipt?(scope: TrustedRunScope, op: string, index: number): Promise<
+    { identity: string; denied: string } | { identity: string; confirmed: string } | undefined
+  >;
   /** Includes producer admissions, recovery and writer ownership, including
    * unopened databases. Missing proof leaves activity unknown. */
   inventory(user: string, files: readonly string[]): Promise<Pin | undefined>;

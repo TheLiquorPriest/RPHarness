@@ -2,7 +2,7 @@
 // including the original key's fork, passive inbox and a reopened SQLite seat.
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { copyFile, mkdtemp, readFile, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, readFile, rename, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHarness, observeWriter, type OwnerPort } from "../../src";
@@ -21,7 +21,7 @@ import { DEFAULT_SETTINGS } from "../../src/harness/settings";
 import { createFolderHost } from "../../src/hosts/folder";
 import { sessionsApi } from "../../src/sessions/api";
 import { SessionListing } from "../../src/sessions/listing";
-import { canInheritStanding, listedStanding, standingDeletion, type StandingForgetDeps } from "../../src/sessions/forget";
+import { canInheritStanding, lastCut, listedStanding, standingDeletion, type StandingForgetDeps } from "../../src/sessions/forget";
 
 const key = "guide:a";
 const other = "guide-a"; // Same normalized root.
@@ -513,6 +513,150 @@ async function hostKeys(f: Awaited<ReturnType<typeof mounted>>) {
   return Object.keys(await f.host.store.get(address, f.listing) as object);
 }
 
+const chatOwner = { user: address.user, chat: address.chat };
+
+async function archiveStamp(file: string) {
+  return Promise.all([file, file + "-wal"].map(async path => {
+    if (!await Bun.file(path).exists()) return;
+    const { dev, ino, size, ctimeNs, mtimeNs } = await stat(path, { bigint: true });
+    return { dev, ino, size, ctimeNs, mtimeNs };
+  }));
+}
+
+test("a guarded archive keeps the cold and warm writer, activity and SQLite cut unchanged", async () => {
+  const f = await mounted();
+  await f.h.close();
+  const file = await f.port.file(chatOwner);
+  const { dev, ino } = await stat(file, { bigint: true });
+  const signal = new AbortController().signal;
+  const observed = await observeWriter(f.port, {
+    current: () => ({ scope, chat: address.chat, session: address.session, file: { dev, ino },
+      writer: "primary", store: "book", history: [], barred: true }),
+    original: () => undefined,
+  }, signal);
+  cleanup.push(async () => observed.close());
+  let opens = 0;
+  f.env.authority!.seat = () => {
+    opens++;
+    return observed.writer.current() && observed.writer;
+  };
+  f.env.authority!.inventory = () => observed.writer.current() ? "ready" : "unavailable";
+  const h = f.start();
+  for (const mode of ["cold", "warm"]) {
+    if (mode === "warm") expect(await f.read(h)).toBe(f.incarnation);
+    const before = await archiveStamp(file);
+    const count = opens;
+    const writer = observed.writer.current();
+    expect(writer).toBeDefined();
+    expect(h.activity!(scope)).toMatchObject({ state: "idle" });
+    const copy = join(f.dir, mode + ".sqlite");
+    const get = f.host.store.get;
+    let checked = false;
+    f.host.store.get = async (...args) => {
+      if (args[1] === lastCut(address.chat)) {
+        checked = true;
+        expect(observed.writer.current()).toEqual(writer);
+        expect(observed.writer.check({ task: 1, conversation: 1, kind: "generation" })).toBe("unknown");
+        expect(observed.writer.interrupted("run")).toBe(false);
+        if (mode === "cold") await expect(observed.pending(scope.generation, undefined, 1, 65536, signal)).rejects.toThrow();
+      }
+      return get.apply(f.host.store, args);
+    };
+    try {
+      expect(await h.sessions.copyStore(chatOwner, copy)).toMatchObject({ copied: true });
+    } finally { f.host.store.get = get; }
+    expect(checked).toBe(true);
+    expect(await archiveStamp(file)).toEqual(before);
+    expect(opens).toBe(count);
+    expect(observed.writer.current()).toEqual(writer);
+    expect(h.activity!(scope)).toMatchObject({ state: "idle" });
+    expect(await observed.pending(scope.generation, undefined, 1, 65536, signal)).toEqual({ items: [], done: true });
+  }
+});
+
+test("a cold archive cannot recover a pending retirement as a side effect", async () => {
+  const f = await mounted();
+  const original = await f.port.file(address);
+  const prior = join(f.dir, "prior.sqlite");
+  await copyFile(original, prior);
+  await f.interrupt();
+  const h = f.start();
+  const copy = join(f.dir, "pending.sqlite");
+  await expect(h.sessions.copyStore(chatOwner, copy)).rejects.toThrow("unresolved");
+  expect(await Bun.file(copy).exists()).toBe(false);
+  expect(f.flag.recoveries).toBe(0);
+  expect(await hostKeys(f)).toContain(key);
+  expect(h.activity!(scope)).toMatchObject({ state: "busy", unresolved: 1 });
+  const saved = join(f.dir, "saved.sqlite");
+  await rename(original, saved);
+  try {
+    await expect(h.sessions.copyStore(chatOwner, copy)).rejects.toThrow("unresolved");
+    await copyFile(prior, original);
+    await expect(h.sessions.copyStore(chatOwner, copy)).rejects.toThrow("unresolved");
+    expect(await Bun.file(copy).exists()).toBe(false);
+  } finally { await rename(saved, original); }
+  expect((await h.sessions.standing(scope.user, scope.chat)).map(s => s.key)).toEqual([other]);
+  expect(f.flag.recoveries).toBe(1);
+  expect(h.activity!(scope)).toMatchObject({ state: "idle" });
+  expect(await h.sessions.copyStore(chatOwner, join(f.dir, "warm.sqlite"))).toMatchObject({ copied: true });
+  await h.close();
+  const cold = f.start();
+  expect(await cold.sessions.copyStore(chatOwner, copy)).toMatchObject({ copied: true });
+  const restored = f.start(copy);
+  expect((await restored.sessions.standing(scope.user, scope.chat)).map(s => s.key)).toEqual([other]);
+  expect(f.flag.recoveries).toBe(1);
+  await f.host.store.set({ user: scope.user }, lastCut(scope.chat), { id: "changed" });
+  await expect(restored.sessions.copyStore(chatOwner, join(f.dir, "bad.sqlite"))).rejects.toThrow("unresolved");
+});
+
+test("an archive retains admission across a closing writer without activating a replacement", async () => {
+  const f = await fixture();
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  f.seats.beforeClose = async () => { entered.resolve(); await resume.promise; };
+  const closing = f.detach();
+  await entered.promise;
+  const target = new Seats(f.port, f.host.log, settings);
+  cleanup.push(() => target.close(true));
+  const admissions = target.standingAdmissions = new StandingAdmissions();
+  let activated = false;
+  target.beforeStandingResume = async () => { activated = true; };
+  const copying = target.copy(chatOwner, join(f.dir, "closed.sqlite"));
+  try {
+    expect(() => admissions.enter(address.user, address.chat, [key], true)).toThrow("at-work");
+  } finally { resume.resolve(); }
+  await closing;
+  expect(await copying).toMatchObject({ copied: true });
+  expect(activated).toBe(false);
+  expect(target.size).toBe(0);
+  admissions.enter(address.user, address.chat, [key], true)();
+});
+
+test("a writer already waiting for settings cannot enter during a cold archive", async () => {
+  const f = await fixture();
+  await f.detach();
+  const seats = new Seats(f.port, f.host.log, settings);
+  cleanup.push(() => seats.close(true));
+  seats.standingAdmissions = new StandingAdmissions();
+  const waiting = Promise.withResolvers<void>();
+  const tokens = Promise.withResolvers<{ charsPerToken: number; pictureTokens: number }>();
+  seats.tokensOf = () => { waiting.resolve(); return tokens.promise; };
+  const opening = seats.hold(address, settings);
+  await waiting.promise;
+  seats.checkStandingCopy = async reader => {
+    expect(reader.readOnly).toBe(true);
+    tokens.resolve({ charsPerToken: 4, pictureTokens: 1 });
+    await Promise.resolve();
+    expect(seats.size).toBe(0);
+  };
+  const [copy, held] = await Promise.all([seats.copy(chatOwner, join(f.dir, "waiting.sqlite")), opening]);
+  try {
+    expect(copy).toMatchObject({ copied: true });
+    expect(held.seat.readOnly).toBe(false);
+    expect(seats.size).toBe(1);
+  } finally { held.release(); }
+});
+
 test("the physical writer stays pinned through interrupted retirement and retry on one harness", async () => {
   const f = await mounted();
   await f.interrupt();
@@ -765,6 +909,10 @@ test("an earlier database cannot fill in an accepted cut on the original chat", 
   expect(await f.press()).toMatchObject({ forgot: true });
   await f.h.close();
   const restored = f.start(old);
+  const copy = join(f.dir, "stale.sqlite");
+  await expect(restored.sessions.copyStore(chatOwner, copy)).rejects.toThrow("unresolved");
+  await expect(f.start(join(f.dir, "missing.sqlite")).sessions.copyStore(chatOwner, copy)).rejects.toThrow("unresolved");
+  expect(await Bun.file(copy).exists()).toBe(false);
   await expect(restored.sessions.standing(scope.user, scope.chat)).rejects.toThrow();
   expect(await hostKeys(f)).toEqual([other]);
 });

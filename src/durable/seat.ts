@@ -230,6 +230,8 @@ export interface SqliteSeatOptions extends SeatRunOptions {
   checkpointPages?: number;
   /** Opened to read alone: nothing is made, written, taken up or stopped. */
   readOnly?: boolean;
+  /** Require an existing current schema before a read-only inspection. */
+  inspect?: true;
   /** A copy of the harness's own, which nothing keeps (a carry's): moved to pi durable's schema with no copy of it kept beside it first, and read as it lies: its open ends no run and starts none. */
   ownCopy?: true;
 }
@@ -513,7 +515,7 @@ function isMessage(message: Message): message is Message {
 type Begin = ({ from: "fresh" } | { from: "view" } | { from: "on" } | { from: "carry"; entries: EntryRecord[] } | { from: "carry-view"; work: Message[] }) & { resumedTalk?: (previousRun: string) => void };
 
 /** What a root session's database is opened with: its file and the user's settings for SQLite (`SqliteSeatOptions`). */
-export type SeatStoreOptions = Pick<SqliteSeatOptions, "file" | "pageBytes" | "synchronous" | "busyTimeoutMs" | "checkpointPages" | "readOnly" | "ownCopy"> & { inspect?: true };
+export type SeatStoreOptions = Pick<SqliteSeatOptions, "file" | "pageBytes" | "synchronous" | "busyTimeoutMs" | "checkpointPages" | "readOnly" | "ownCopy" | "inspect">;
 
 /**
  * The one place a seat's database is opened: the file through Pi's SQLite adapter, prepared as the
@@ -827,6 +829,9 @@ export class Seat {
     });
     const seat = new Seat(harness, storage, registry, options.report, db, own, options.runs, options.chat, telemetry);
     seat.#readOnly = readOnly;
+    // The archive reader only snapshots retirement records and copies the
+    // database. It needs neither the offered tools nor task registrations.
+    if (readOnly && "inspect" in options && options.inspect) return seat;
     if (!readOnly) {
       seat.#activity = options.activity;
       seat.#recovery = options.recovery;

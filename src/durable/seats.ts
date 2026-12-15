@@ -186,7 +186,8 @@ export type HoldFor = "work" | "step";
 /** Every seat of the process, by its database's real path. */
 const OPEN = new Map<string, Open>();
 /** The closes under way, and the copies made of a file no seat holds, by the same path: a seat opens again only once the last is done. */
-const CLOSING = new Map<string, Promise<void>>();
+type Closing = Promise<void> & { copy?: Pick<Open, "port" | "identity" | "instance" | "fileId"> };
+const CLOSING = new Map<string, Closing>();
 
 // A writer check is synchronous. Only the guarded Pi call that supplied
 // this key can vouch for it, and only until that call returns.
@@ -205,7 +206,16 @@ function observe<T>(port: DurablePort, proof: Observation, read: () => T) {
 export function writerAt(port: DurablePort, file: string, owner: SeatOwner, stamp: { dev: bigint; ino: bigint }) {
   const identity = seatKey(owner);
   const held = OPEN.get(file);
-  if (CLOSING.has(file) || held && (!held.writes || held.port !== port || held.identity !== identity ||
+  const closing = CLOSING.get(file);
+  if (closing) {
+    // The enrolled file remains current during its cold copy. Nothing may
+    // take a task, witness an interruption or start another scan through it.
+    const copy = closing.copy;
+    if (!held && copy?.port === port && copy.identity === identity &&
+        copy.fileId?.dev === stamp.dev && copy.fileId.ino === stamp.ino) return { instance: copy.instance };
+    return;
+  }
+  if (held && (!held.writes || held.port !== port || held.identity !== identity ||
       held.storageCause || held.fileId?.dev !== stamp.dev || held.fileId.ino !== stamp.ino)) return;
   const proof = observing.get(port);
   return {
@@ -252,6 +262,7 @@ function realFile(file: string, make: boolean): string {
 
 export class Seats {
   standingAdmissions?: StandingAdmissions;
+  checkStandingCopy?: (seat: Seat, user: string, chat: string) => Promise<void>;
   missingStandingSource?: (user: string, chat: string) => Promise<void>;
   beforeStandingResume?: (seat: Seat, owner: SeatOwner, file: string) => Promise<void>;
   // Recovery authority is held only by the live operation on this exact Pi
@@ -1199,6 +1210,7 @@ export class Seats {
       while (OPEN.get(file) === undefined && CLOSING.has(file)) await CLOSING.get(file);
     }
     const tokens = owner.chat !== undefined || owner.session !== "" ? await this.tokensOf?.(owner.user) : undefined;
+    while (!OPEN.has(file) && CLOSING.has(file)) await CLOSING.get(file);
     let open = OPEN.get(file);
     if (open && (open.identity !== seatKey(owner) || open.activity !== this.activity || readOnly === open.writes)) throw new SeatHeld(file);
     this.#owners.set(file, owner);
@@ -1321,8 +1333,11 @@ export class Seats {
         if (OPEN.get(file) === opening) OPEN.delete(file);
       });
     }
-    this.#mine.set(file, open.instance);
-    const held = open;
+    return this.#retain(file, open, settings, holdFor);
+  }
+
+  async #retain(file: string, held: Open, settings: SeatSettings, holdFor: HoldFor): Promise<HeldSeat> {
+    this.#mine.set(file, held.instance);
     clearTimeout(held.timer);
     held.timer = undefined;
     held.holds += 1;
@@ -1508,14 +1523,28 @@ export class Seats {
    */
   async copy(owner: CopyOwner, to: string): Promise<StoreCopy> {
     if (this.#port === undefined) return { copied: false, reason: "none" };
+    const port = this.#port;
+    if (this.standingAdmissions && "chat" in owner && !("earlier" in owner))
+      return this.standingAdmissions.use(owner.user, owner.chat, [], () => this.#copy(port, owner, to));
+    return this.#copy(port, owner, to);
+  }
+
+  async #copy(port: DurablePort, owner: CopyOwner, to: string): Promise<StoreCopy> {
     const seated: SeatOwner | undefined = "earlier" in owner ? undefined : "chat" in owner ? { user: owner.user, chat: owner.chat, session: "" } : { user: owner.user, session: owner.session };
-    const file = realFile(seated !== undefined ? await placeOf(this.#port, seated) : await this.#port.earlier(owner as { user: string; chat?: string; session: string }), false);
+    const file = realFile(seated !== undefined ? await placeOf(port, seated) : await port.earlier(owner as { user: string; chat?: string; session: string }), false);
     for (;;) {
-      if (seated !== undefined && (OPEN.has(file) ||
-        (this.standingAdmissions && seated.chat !== undefined && isFile(file) && !CLOSING.has(file)))) {
-        const held = await this.#holding(this.#port, seated, this.latest);
+      if (seated?.chat !== undefined) this.standingAdmissions?.checkCopy(seated.user, seated.chat);
+      const open = OPEN.get(file);
+      if (seated && open) {
+        // Pin the exact opening before yielding. Re-entering #holding here
+        // could open a replacement after an idle close or a changed path.
+        if (open.identity !== seatKey(seated) || open.activity !== this.activity || !!port.readOnly === open.writes ||
+            (this.standingAdmissions && open.port !== port)) throw new SeatHeld(file);
+        const held = await this.#retain(file, open, this.latest, "step");
         try {
           await useStanding(held.seat, [], async () => {
+            if (seated.chat !== undefined) await this.checkStandingCopy?.(held.seat, seated.user, seated.chat);
+            if (OPEN.get(file) !== open || held.seat.closing || open.storageCause) throw new SeatHeld(file);
             await held.seat.copyInto(to);
             copyShared(telemetryFile(file), telemetryFile(to));
           });
@@ -1528,25 +1557,51 @@ export class Seats {
       if (closing === undefined) break;
       await closing;
     }
-    if (!existsSync(file)) return { copied: false, reason: "none" };
+    if (!existsSync(file)) {
+      if (seated?.chat !== undefined) await this.missingStandingSource?.(seated.user, seated.chat);
+      return { copied: false, reason: "none" };
+    }
     // Nothing holds it: opened for the copy alone, a seat asked for meanwhile waiting for it; an earlier build's never opened, its files copied as they stand and the copy alone folded, and it has no telemetry. SQLite's work is the process's own, so the copy is made after this turn of the event loop and everything waits for it, as for any read of the store.
-    const copying = Promise.resolve().then(() => {
+    const fileId = statSync(file, { bigint: true });
+    const copying = Promise.resolve().then(async () => {
       if (seated === undefined) {
         copyEarlier(file, to);
         return;
       }
-      copyDatabase(file, to);
+      if (this.standingAdmissions && seated.chat !== undefined) {
+        // A frozen backup cannot run activation, carry, or an accepted
+        // retirement. Inspect the original cut on the copy's reader only.
+        const reader = await Seat.open({
+          file, chat: seated.chat, user: seated.user, readOnly: true, inspect: true,
+          busyTimeoutMs: 0, progressMs: this.latest.progressMs, persistWithinMs: this.latest.persistWithinMs,
+          restartLimit: this.latest.restartLimit ?? Infinity, report: () => { throw new Error("unavailable"); },
+        });
+        try {
+          await this.checkStandingCopy?.(reader, seated.user, seated.chat);
+          await useStanding(reader, [], () => {
+            const current = statSync(file, { bigint: true });
+            if (current.dev !== fileId.dev || current.ino !== fileId.ino) throw new SeatHeld(file);
+            return reader.copyInto(to);
+          });
+        } finally { await reader.close(); }
+      } else copyDatabase(file, to);
       copyShared(telemetryFile(file), telemetryFile(to));
     });
-    const done = copying.then(
+    const done: Closing = copying.then(
       () => undefined,
       () => undefined,
     );
+    if (seated) {
+      const instance = Symbol();
+      this.#mine.set(file, instance);
+      done.copy = { port, identity: seatKey(seated), instance, fileId };
+    }
     CLOSING.set(file, done);
     try {
       await copying;
     } finally {
       if (CLOSING.get(file) === done) CLOSING.delete(file);
+      if (done.copy && this.#mine.get(file) === done.copy.instance) this.#mine.delete(file);
     }
     return { copied: true, bytes: statSync(to).size };
   }

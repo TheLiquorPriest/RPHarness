@@ -171,11 +171,13 @@ export function stockArtifacts(env: Environment, seats: Seats, hooks: ArtifactHo
           finally { await held.letGo(); }
         });
     },
-    async close() {
+    async close(drain?: () => Promise<void> | undefined) {
       closed = true;
       try {
         if (writer) await Promise.allSettled([writer.ready]);
         await Promise.allSettled([...pending]);
+        // The folder writer also owns the admitted talk's grant through parking.
+        await drain?.();
       } finally { writer?.close(); }
     },
   };

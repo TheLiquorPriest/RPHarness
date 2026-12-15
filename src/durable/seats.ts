@@ -206,7 +206,7 @@ function realFile(file: string, make: boolean): string {
 export class Seats {
   // Recovery authority is held only by the live operation on this exact Pi
   // Session. A conversation number in a different open has no such proof.
-  readonly #claims = new WeakMap<Seat, Map<number, () => boolean>>();
+  readonly #claims = new WeakMap<Seat, { claims: Map<number, () => boolean>; recovery: import("./recovery").Recovery }>();
   readonly #deferredStops = new WeakMap<Seat, Set<number>>();
   #guarded = false;
   #writerObserver = false;
@@ -224,6 +224,7 @@ export class Seats {
     this.recovery = owner => {
       const policy = observer(owner);
       return {
+        claim: policy ? "observed" : !this.#writerObserver && !authority?.seat ? "local" : undefined,
         check: key => policy?.check({ ...key }) ?? "unknown",
         until: key => policy?.until?.({ ...key }),
         report() {},
@@ -232,11 +233,17 @@ export class Seats {
   }
 
   claimRecovery(seat: Seat, conversation: number, current: () => boolean) {
-    const claims = this.#claims.get(seat);
-    if (!claims || this.#deferredStops.get(seat)?.has(conversation) || claims.has(conversation) || !current()) throw new Error("seat-authority");
-    claims.set(conversation, current);
-    return () => {
-      if (claims.get(conversation) === current) claims.delete(conversation);
+    const opened = this.#claims.get(seat);
+    if (!opened || !opened.recovery.claim || this.#deferredStops.get(seat)?.has(conversation) ||
+        opened.claims.has(conversation) || !current()) throw new Error("seat-authority");
+    const { claims, recovery } = opened;
+    let admitted = false;
+    const proof = () => admitted && current();
+    claims.set(conversation, proof);
+    return {
+      recovery,
+      admit() { admitted = true; },
+      release() { if (claims.get(conversation) === proof) claims.delete(conversation); },
     };
   }
 
@@ -399,7 +406,7 @@ export class Seats {
             const proof = claims.get(key.conversation);
             if (proof && !proof()) return "unknown";
             const state = recovery?.check(key) ?? "unknown";
-            return state === "unknown" && proof && !this.#writerObserver && key.kind !== "reporter" ? "owned" : state;
+            return state === "unknown" && proof && recovery?.claim === "local" && key.kind !== "reporter" ? "owned" : state;
           },
           until: key => recovery?.until?.(key),
           report: (key, result) => {
@@ -409,7 +416,7 @@ export class Seats {
           },
         } });
         if (deferred.size) this.#deferredStops.set(seat, deferred);
-        this.#claims.set(seat, claims);
+        if (recovery) this.#claims.set(seat, { claims, recovery });
         return seat;
       }
       finally { options.activity?.ready(); }

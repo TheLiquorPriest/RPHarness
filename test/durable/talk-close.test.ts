@@ -5,6 +5,10 @@
 // invented.
 import { afterEach, expect, test } from "bun:test";
 import type { RunScope } from "../../src/contract";
+import { LiveDoc, type ConversationId, type TaskId } from "@earendil-works/pi-durable";
+import { RunRecords } from "../../src/durable/runs";
+import { Seats } from "../../src/durable/seats";
+import { DEFAULT_SETTINGS } from "../../src/harness/settings";
 import { emitDeadTrace } from "../../src/harness/usage";
 import { createHarness } from "../../src/index";
 import { scriptedModel } from "../../src/testing/rig";
@@ -44,6 +48,66 @@ test("a talk's run mid-call when the host stops RPH is left parked, its message 
   } finally {
     await again.close();
   }
+});
+
+test("a saved Stop survives unknown and held writers and ends only the interrupted generation once", async () => {
+  const s = open = await stage({ durable: true, files: { ".agents/keeper.md": KEEPER }, answers: [{ pieces: [{ hold: gate() }] }] });
+  const talking = s.harness.talk!(THREAD, "keeper", "Light", new WatchedSink());
+  await s.trace.seen(r => r.event.kind === "call_started");
+  const run = s.trace.of("run_started")[0]!.run;
+  await s.harness.close();
+  await talking;
+  const ended: string[] = [];
+  let conversation!: ConversationId;
+  let task!: TaskId;
+  for (const state of ["save", "unknown", "held", "owned", "again"] as const) {
+    const records = new RunRecords(s.host.store, s.host.log, s.host.durable);
+    const seats = new Seats(s.host.durable, s.host.log, DEFAULT_SETTINGS.durable, undefined, { records });
+    seats.guardRecovery({
+      acquire: async () => undefined, inventory: () => "ready",
+      seat: owner => ({
+        check(key) {
+          if (owner.user !== USER || owner.chat !== CHAT || owner.session !== THREAD.session ||
+              key.kind !== "generation" || key.conversation !== conversation || key.task !== task) return "unknown";
+          if (state === "save") return "unknown";
+          return state === "again" ? "owned" : state;
+        },
+        interrupted: id => id === run,
+      }),
+    });
+    seats.talkAborted = async (_, about, _dead, status, settle) => {
+      await settle();
+      expect(about.run).toBe(run);
+      ended.push(status);
+    };
+    try {
+      const held = await seats.hold(THREAD, seats.latest);
+      const { seat } = held;
+      try {
+        const found = await seat.find(`talk:${THREAD.session}:keeper`, seat.own);
+        expect(found).toBeDefined();
+        const live = (await seat.harness.snapshot(LiveDoc, found!, seat.own))?.run;
+        if (state === "save") {
+          conversation = found!;
+          task = live!.taskId;
+          expect(await records.stopAtOpen(THREAD, conversation, run)).toBe(true);
+        } else if (state === "unknown" || state === "held") {
+          expect(live?.taskId).toBe(task);
+          expect(ended).toEqual([]);
+          expect(() => seats.claimRecovery(seat, conversation, () => true)).toThrow("seat-authority");
+        } else {
+          expect(live).toBeUndefined();
+          expect((await seat.harness.getTask(task, seat.own))?.state).toMatchObject({ status: "terminal", outcome: { status: "aborted" } });
+          expect(ended).toEqual(["stopped"]);
+        }
+        expect((await records.stopsOf(THREAD)).get(conversation)?.has(run) ?? false).toBe(state !== "owned" && state !== "again");
+      } finally { await held.letGo(); }
+    } finally {
+      await seats.close(true);
+      await records.close();
+    }
+  }
+  expect(s.model.requests).toHaveLength(1);
 });
 
 test("an interrupted request starts its host suffix beyond the published recovery cut", () => {

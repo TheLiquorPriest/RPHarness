@@ -406,7 +406,12 @@ export class Talks {
       const conversation = await seat.conversation(talkKey(scope, agent), context);
       thread.conversation = conversation;
       if (producer) {
-        await producer.claim(conversation);
+        try { await producer.claim(conversation, thread.stop.signal); }
+        catch (error) {
+          if (!thread.left) throw error;
+          sink.error({ code: "closed", agent });
+          return;
+        }
         await this.#written(scope, agent, message, producer);
       }
       const writer = thread.producer?.writer ?? this.#d.index?.writer;
@@ -733,6 +738,8 @@ export class Talks {
       else thread.stop.abort(new Error("RPH stopped."));
     }
     while (this.#running.size > 0) await Promise.allSettled([...this.#running]);
+    // Protected admissions include the final projection, flush and lease release.
+    if (this.#d.stock) await Promise.allSettled([...this.#admissions.values()]);
   }
 }
 

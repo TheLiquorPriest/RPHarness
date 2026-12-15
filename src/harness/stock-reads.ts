@@ -7,9 +7,9 @@ import type {
   TrustedRunScope, TrustedScope, Unavailable,
 } from "../contract";
 import { Activity } from "../durable/activity";
-import { capacity, charge, current, key, put, source, type ReadHost, type ReadLimits } from "../durable/read-index";
+import { capacity, charge, current, get, key, put, source, type ReadHost, type ReadLimits } from "../durable/read-index";
 import type { Seat } from "../durable/seat";
-import { Seats, type HeldSeat, type SeatSettings } from "../durable/seats";
+import { Seats, stoppedBy, type HeldSeat, type SeatSettings } from "../durable/seats";
 import { aggregate, mirrorHead, threadHead, talkReads, type TalkWriter } from "../durable/talk-index";
 import type { TraceRecorder, Projection } from "../durable/trace";
 import { traceDetail, traceReads } from "../durable/trace-index";
@@ -69,7 +69,7 @@ export interface TalkProducer {
   seat(): Seat;
   mirror(): Promise<void>;
   hold(settings: SeatSettings, signal?: AbortSignal): Promise<HeldSeat>;
-  claim(conversation: ConversationId): Promise<void>;
+  claim(conversation: ConversationId, signal: AbortSignal): Promise<void>;
   attach(agent: AgentRef, conversation: ConversationId): void;
   flush(): Promise<void>;
 }
@@ -237,6 +237,7 @@ export class StockReads {
     const limits = limitsOf(lease);
     const check = () => requireCurrent(binding.current() && scope.user === request.user && scope.chat === request.chat &&
       scope.session === request.session && scope.turn === request.turn);
+    const admission = key("talk-admission", source(scope), run);
     let held: HeldSeat | undefined;
     let catalogSeat: HeldSeat | undefined;
     let releaseClaim: (() => void) | undefined;
@@ -317,32 +318,58 @@ export class StockReads {
           check();
           requireCurrent(!held && !this.closing());
           held = await binding.hold({ hold: (owner, opts, _, abort) => this.#seats.hold(owner, opts, "work", abort) }, settings, signal);
-          const { seat } = held;
+          requireCurrent(!await get<string>(held.seat, admission) && writable(scope, held.seat));
           if (lease.catalog) {
             catalogSeat = await this.#seats.hold({ user: scope.user, chat: undefined, session: lease.catalog.root }, settings, "step", signal);
-            requireCurrent(catalogSeat.seat !== seat && !catalogSeat.seat.readOnly && !catalogSeat.seat.closing);
+            requireCurrent(catalogSeat.seat !== held.seat && !catalogSeat.seat.readOnly && !catalogSeat.seat.closing);
           }
-          const id = key("talk-admission", source(scope), run);
-          await seat.harness.commit(async tx => {
-            requireCurrent(writable(scope, seat) && !await current<string>(tx, id));
-            await put(tx, id, lease.checkpoint);
-            requireCurrent(writable(scope, seat));
-          }, seat.own);
           return held;
         },
-        claim: async conversation => {
+        claim: async (conversation, signal) => {
           requireCurrent(held && writable(scope, held.seat) && !releaseClaim);
           const { seat } = held;
-          // A live producer can own its new generation. Resuming an existing
-          // task also requires the independent writer observer.
+          const claim = this.#seats.claimRecovery(seat, conversation, () => writable(scope, seat));
+          releaseClaim = claim.release;
           const live = (await seat.harness.snapshot(LiveDoc, conversation, seat.own))?.run;
-          const policy = this.env.authority?.seat?.({ user: scope.user, chat: scope.chat, session: lease.root });
-          requireCurrent(policy || !this.env.authority?.seat);
-          if (live) {
-            const status = policy?.check({ kind: "generation", conversation, task: live.taskId });
-            requireCurrent(status === "owned" || status === "held");
+          const target = live && { kind: "generation" as const, conversation, task: live.taskId };
+          const abort = seat.own.abortSignal ? AbortSignal.any([signal, seat.own.abortSignal]) : signal;
+          const allowed = () => !abort.aborted && !this.closing() && writable(scope, seat);
+          // An existing placement belongs to the observer of this exact open.
+          // Wait outside Pi and do not consume the operation or queue input
+          // until that observer grants the same task and first submission.
+          if (target) {
+            const seen = new WeakSet<Promise<void>>();
+            let cancelled: Promise<never> | undefined;
+            for (;;) {
+              requireCurrent(allowed());
+              const state = claim.recovery.check(target);
+              if (state === "owned") break;
+              requireCurrent(state === "held");
+              const until = claim.recovery.until?.(target);
+              const after = claim.recovery.check(target);
+              if (after === "owned") break;
+              requireCurrent(after === "held" && until && !seen.has(until));
+              seen.add(until);
+              await Promise.race([until, cancelled ??= stoppedBy(abort)]);
+            }
           }
-          releaseClaim = this.#seats.claimRecovery(seat, conversation, () => writable(scope, seat));
+          await seat.harness.commit(async tx => {
+            requireCurrent(allowed() && !await current<string>(tx, admission));
+            const placed = (await tx.doc(LiveDoc, conversation)).run;
+            requireCurrent(placed?.taskId === live?.taskId && placed?.inputs[0] === live?.inputs[0]);
+            if (target) {
+              const first = placed?.inputs[0];
+              requireCurrent(first !== undefined);
+              const task = await tx.task(target.task);
+              const input = await tx.submission(first);
+              requireCurrent(task?.kind === "pi.generation" && task.conversationId === conversation && !task.abortRequested &&
+                task.state.status !== "terminal" && task.state.status !== "completing" &&
+                input?.conversationId === conversation && input.status === "placed" && claim.recovery.check(target) === "owned");
+            }
+            await put(tx, admission, lease.checkpoint);
+            requireCurrent(allowed() && (!target || claim.recovery.check(target) === "owned"));
+          }, seat.own);
+          claim.admit();
         },
       });
     } finally {

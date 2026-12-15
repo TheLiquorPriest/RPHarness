@@ -1199,12 +1199,12 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
 
     async close() {
       closing = true;
-      if (stock) await stock.close();
+      if (stock) await stock.close(() => talks?.close());
       // From now no seat is held for new work, and a step that opens a database answers once it is closed again.
       seats.begin();
       // Every job is left for the next start or stopped, as its own close says; every turn, talk and piece of a standing session at work is left where it stands, its run parked in its database for the next start to take up, as a restart leaves it, never stopped: its seat is closed under it, and its caller told so (`closed`). One the owner stopped stays stopped; one whose seat keeps nothing, or not yet at work, is stopped. No other begins.
       const standingClosing = standing.close();
-      await Promise.allSettled([standingClosing, jobs.close(), ...[...turns.values()].map((turn) => turn.leave()), talks?.close()]);
+      await Promise.allSettled([standingClosing, jobs.close(), ...[...turns.values()].map((turn) => turn.leave()), stock ? undefined : talks?.close()]);
       // The close waits for each to its end, never for an answer.
       await Promise.allSettled([...answering, ...writing]);
       // And every run of the owner's words to a standing session, its pieces left already.

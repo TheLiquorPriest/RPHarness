@@ -49,7 +49,7 @@ import { approvalsApi } from "../durable/approvals";
 import { earlierRoots, sessionRoots } from "../durable/sessions";
 import { type Owners, takenBy } from "../durable/forget";
 import { type AgentStart, answersOfCalls, attributedFiles, foldersOf, heldOutside, stayingSplit, takeOutside, windowsOf, writersOf } from "./forgotten";
-import { LiveHub } from "./live";
+import { createLiveHub, publicControls } from "./stock-controls";
 import { connectionOf, definitionRun, lines as linesPart, runMeans, type RunsOnDeps, template } from "./means";
 import { HarnessClosed } from "./closed";
 import { leadOpening, openingOf, ownFolderOf } from "./opening";
@@ -246,7 +246,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     ...(env.switches !== undefined ? { switches: env.switches } : {}),
   });
   // The owner's pause of a session, and of a job's run, is kept in the host's store past a restart.
-  const hub = new LiveHub({ log: env.log, store: env.store });
+  const hub = createLiveHub(env, paired, () => seats, options.models ?? layer, () => closing);
   const usage = new UsageBook({ store: env.store, clock: env.clock, log: env.log, files: env.files });
   // Each chat's index of its sessions, brought up to date whenever a session's file changes, so the Sessions page lists without reading them.
   const listing = new SessionListing(env.store, env.log);
@@ -1032,6 +1032,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     // A message to a standing session starts its work: none once the close has begun.
     live: (() => {
       const gated = shut(hub, "live", { starts: ["tell"] });
+      if (paired) return publicControls(gated);
       return new Proxy(gated, {
         get: (target, key) => {
           if (key === "tell") {

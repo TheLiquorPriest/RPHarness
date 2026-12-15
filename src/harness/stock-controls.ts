@@ -282,8 +282,9 @@ function mount(env: Environment, seats: () => Seats, models: ModelSource, closin
       if (!["answerJob", "cancelJob", "approval", "stopTalk", "stopSession", "stopLane", "stopTurn"].includes(c.variant.kind)) return;
       const ctx = calls.getStore();
       if (!ctx || !("binding" in ctx) || !ctx.current()) return;
-      const { actor, agent, run, store, root, checkpoint, origin, basis, use } = ctx.binding.lease;
-      return digest([actor, agent, run, store, root, checkpoint, origin, basis, use]);
+      const { actor, agent, run, store, root, checkpoint, origin, basis, use, catalog } = ctx.binding.lease;
+      const proof = [actor, agent, run, store, root, checkpoint, origin, basis, use];
+      return digest(c.variant.kind === "stopTalk" && c.scope.chat === undefined ? [...proof, catalog ?? null] : proof);
     },
     async forgetReceipt(scope, op) {
       const ctx = calls.getStore();

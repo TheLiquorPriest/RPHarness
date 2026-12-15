@@ -61,6 +61,17 @@ export async function aggregate(seat: Seat, scope: TrustedRunScope, store: strin
   return await get<string>(seat, key(catalog(scope), "aggregate")) === key(scope.session, store);
 }
 
+// A parked Stop may advance an existing projection, never seed a catalog
+// or infer the selected session from another thread on the same shelf.
+export async function matchesMirror(tx: Tx, scope: TrustedRunScope, store: string, origin: string, head: TalkHead) {
+  const proof = key(catalog(scope), "aggregate");
+  if (await current<string>(tx, proof) !== key(scope.session, store)) return false;
+  const prior = await current<{ origin: string; seq: string; rev: string }>(tx, key(proof, head.view.session));
+  if (prior?.origin !== origin || prior.seq !== head.activitySeq || prior.rev !== head.rev) return false;
+  const row = await current<TalkHead>(tx, key(catalog(scope), head.view.session, head.rev));
+  return !!row && digest(row) === digest(head);
+}
+
 export async function indexHead(tx: Tx, scope: TrustedScope, head: TalkHead): Promise<void> {
   const id = key(catalog(scope), head.view.session, head.rev);
   const old = await current<TalkHead>(tx, id);
@@ -159,11 +170,12 @@ export async function closeIndexedTalk(tx: Tx, scope: TrustedRunScope, writer: s
 
 // A comparison for the private command writer while it holds its admission
 // fence. Only the host can prove the owner intent and the live lease.
-export async function matchesTalkStop(tx: Tx, scope: TrustedRunScope, target: Extract<LiveCommand, { kind: "stopTalk" }>): Promise<boolean> {
+export async function matchesTalkStop(tx: Tx, scope: TrustedRunScope, target: Extract<LiveCommand, { kind: "stopTalk" }>, writer?: string): Promise<boolean> {
   if (!trusted(scope) || scope.session !== target.session || !target.run || !target.generation || !target.rev) return false;
   const state = await current<ThreadState>(tx, thread(scope));
   const head = state?.head;
-  return head?.rev === target.rev && head.view.session === target.session && head.view.chat === scope.chat &&
+  return (scope.chat !== undefined || (!!writer && state?.writer === writer)) &&
+    head?.rev === target.rev && head.view.session === target.session && head.view.chat === scope.chat &&
     head.stoppable?.run === target.run && head.stoppable.generation === target.generation &&
     state?.latest?.run === target.run && state.latest.generation === target.generation;
 }

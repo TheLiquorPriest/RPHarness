@@ -3,12 +3,14 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { LiveDoc, type Tx } from "@earendil-works/pi-durable";
 import type { AuthorityLease, LiveSelection, OwnerCandidate, RunScope, TracePort, TraceRecord } from "../../contract";
-import type { Seats } from "../../durable/seats";
+import type { Seat } from "../../durable/seat";
+import type { HeldSeat, Seats } from "../../durable/seats";
 import type { Projection } from "../../durable/trace";
 import { current, get, key, source } from "../../durable/read-index";
-import { matchesTalkStop, threadHead } from "../../durable/talk-index";
+import { matchesMirror, matchesTalkStop, mirrorHead, threadHead } from "../../durable/talk-index";
 import { same } from "../authority";
 import type { TalkProducer } from "../stock-reads";
+import { talkOwner } from "../talk-close";
 import type { ControlPorts } from "./ports";
 
 interface Thread {
@@ -20,6 +22,7 @@ interface Thread {
   left?: boolean;
   stop: AbortController;
   done: Promise<void>;
+  settled: Promise<void>;
 }
 
 export interface TalkLookup {
@@ -77,10 +80,10 @@ export function talkStops(seats: Seats, lookup: TalkLookup, binding: (candidate:
     const ctx = binding(candidate);
     if (!ctx || command.kind !== "stopTalk" || !ctx.current()) return;
     const { lease, members } = ctx;
-    const { scope, limits, origin } = lease;
+    const { scope, limits, origin, catalog } = lease;
     const { run, generation, session, rev } = command;
     if (scope.session !== session || scope.generation !== generation || scope.turn !== undefined ||
-        (scope.chat === undefined && lease.root !== session) || lease.run !== run) return;
+        (scope.chat === undefined && (lease.root !== session || !catalog)) || lease.run !== run) return;
     const thread = lookup.thread(scope);
     const head = await threadHead(seat, scope);
     if (!ctx.current() || head?.rev !== rev || head.stoppable?.run !== run || head.stoppable.generation !== generation ||
@@ -118,13 +121,28 @@ export function talkStops(seats: Seats, lookup: TalkLookup, binding: (candidate:
       try { producer.check(); return producer.seat() === seat; } catch { return false; }
     };
     if (!valid()) return;
-    const ended = async () => {
+    const mirrorOrigin = key(lease.store, source(scope));
+    const holdCatalog = (root: string) => seats.hold({ user: scope.user, chat: undefined, session: root }, seats.latest, "step");
+    const writable = (other: Seat) => ctx.writer() && other !== seat && other.chat === undefined &&
+      other.kept && !other.readOnly && !other.closing;
+    const ended = async (other?: Seat) => {
       if (!ctx.writer()) return false;
       const final = await threadHead(seat, scope);
-      return final?.latestRun === run && final.generation === generation && final.rev !== rev &&
-        !final.stoppable && !final.view.run && ctx.writer();
+      if (final?.latestRun !== run || final.generation !== generation || final.rev === rev ||
+          final.view.session !== session || final.view.chat !== scope.chat || final.stoppable || final.view.run || !ctx.writer()) return false;
+      if (!catalog) return true;
+      if (!other || !writable(other)) return false;
+      return await other.harness.commit(async tx => {
+        // The original producer publishes its own terminal head. A parked
+        // run has no producer, so advance only the exact observed projection.
+        if (thread) return matchesMirror(tx, catalog.scope, catalog.store, mirrorOrigin, final);
+        if (!await matchesMirror(tx, catalog.scope, catalog.store, mirrorOrigin, head) || !writable(other)) return false;
+        await mirrorHead(tx, catalog.scope, catalog.store, mirrorOrigin, final);
+        if (!await matchesMirror(tx, catalog.scope, catalog.store, mirrorOrigin, final) || !writable(other)) throw new Error("talk-catalog");
+        return true;
+      }, other.own) && writable(other);
     };
-    const matches = async (tx: Tx) => await matchesTalkStop(tx, scope, command) &&
+    const matches = async (tx: Tx) => await matchesTalkStop(tx, scope, command, talkOwner(lease)) &&
       await current<string>(tx, admission) === checkpoint;
     const reserve = async (tx: Tx) => {
       const live = (await tx.doc(LiveDoc, conversation)).run;
@@ -143,12 +161,26 @@ export function talkStops(seats: Seats, lookup: TalkLookup, binding: (candidate:
           if (!await seat.harness.commit(reserve, seat.own) || !valid()) return false;
           thread.stop.abort();
           await thread.done;
-          return thread.stopped === run && ended();
+          if (thread.stopped !== run) return false;
+          if (!catalog) return ended();
+          await thread.settled;
+          if (!ctx.writer()) return false;
+          const held = await holdCatalog(catalog.root);
+          try { return await ended(held.seat); } finally { await held.letGo(); }
         }
         const claim = seats.claimRecovery(seat, conversation, valid);
+        let held: HeldSeat | undefined;
         try {
-          const owned = () => claim.recovery.claim === "observed" && claim.recovery.check(target) === "owned" && valid();
+          const owned = () => claim.recovery.claim === "observed" && claim.recovery.check(target) === "owned" &&
+            (!held || writable(held.seat)) && valid();
           if (!owned()) return false;
+          if (catalog) {
+            held = await holdCatalog(catalog.root);
+            const other = held.seat;
+            if (!writable(other) ||
+                !await other.harness.commit(tx => matchesMirror(tx, catalog.scope, catalog.store, mirrorOrigin, head), other.own) ||
+                !owned()) return false;
+          }
           claim.admit();
           const slot: Recovery = {
             seats, open: true,
@@ -167,8 +199,11 @@ export function talkStops(seats: Seats, lookup: TalkLookup, binding: (candidate:
             const stopped = await recovery.run(slot, () => seat.stop(conversation, seat.own, { task, submission, run, current: owned, matches }));
             if (!stopped || !slot.record || slot.proof) return false;
           } finally { slot.open = false; }
-          return await ended();
-        } finally { claim.release(); }
+          return await ended(held?.seat);
+        } finally {
+          claim.release();
+          await held?.letGo();
+        }
       },
     };
   };

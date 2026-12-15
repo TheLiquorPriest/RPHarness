@@ -17,6 +17,7 @@
 // briefing, laid out by the given part.
 import type { StockWorkTools } from "./stock-work-tools";
 import { workChildren } from "../work/children";
+import { stockSpeech } from "./stock-speech";
 import { stockRunner, type StockEvidence } from "./stock-evidence";
 import { beginControls, endControls, runnerControls } from "./stock-controls";
 import type { Watches } from "./watches";
@@ -1369,6 +1370,7 @@ export class Turn {
     });
     const teamDeps: TeamDeps = {
       children: workChildren(this.#c.env),
+      speech: stockSpeech(this.#c.hub),
       evidence: stockRunner(this.#c.env, this.#c.evidence, () => this.#seat?.seat),
       cancelWork: this.#c.workTools?.cleanup(() => this.#seat?.seat),
       env: this.#env,

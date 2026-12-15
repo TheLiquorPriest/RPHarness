@@ -5,7 +5,8 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { TraceRecord } from "../../src/contract";
+import { Activity } from "../../src/durable/activity";
+import type { JobState, TraceRecord } from "../../src/contract";
 import { Seats } from "../../src/durable/seats";
 import { type StoredRunTrace, TRACE_CHUNK, TRACE_CHUNK_SIZE, TRACE_RUN, TraceRecorder } from "../../src/durable/trace";
 import { DEFAULT_SETTINGS } from "../../src/harness/settings";
@@ -51,6 +52,59 @@ async function seedChat(dir: string, chat: string): Promise<void> {
   await mkdir(folder, { recursive: true });
   await Bun.write(join(folder, "chat.json"), JSON.stringify({ character: "harbour", user: "reader" }));
 }
+
+test("separate unseated trace batches retire only the exact terminal job and leave open-seat history intact", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "rph-trace-jobs-"));
+  dirs.push(dir);
+  await seedChat(dir, "c-1");
+  const host = await createFolderHost({ dir, user: "reader", durable: true });
+  const owner = { user: "reader", chat: "c-1", session: "s-1" };
+  const activity = new Activity("fixture", () => "ready");
+  const scope = { ...owner, host: "fixture", principal: "p", generation: "g",
+    grant: { space: "room", kind: "grant", id: "reader", rev: "1", digest: "d" } };
+  const seats = new Seats(host.durable, host.log, DEFAULT_SETTINGS.durable, undefined, { activity });
+  const recorder = new TraceRecorder({ seats, store: host.store, log: host.log });
+  cleanups.push(async () => {
+    recorder.close();
+    await seats.close();
+    await host.close();
+  });
+  function job(run: string, seq: number, state: JobState, turn = "turn", id = run): TraceRecord {
+    const record = makeRecord(run, seq, turn);
+    return { ...record, event: { kind: "job", job: { id, scope: record.scope, state, startedBy: "user",
+      started: 1, usage: emptyUsage(), agent: "lead", brief: "1" } } };
+  }
+  const unrelated = job("other", 1, "held");
+  const differentTurn = job("first", 2, "queued", "other");
+  const mismatch = job("other", 2, "cancelled", "turn", "first");
+  const wrongSession = { ...job("other", 3, "done"), scope: { ...owner, session: "else", turn: "turn" } };
+  const separate = makeRecord("first", 5, "turn");
+  recorder.record(job("first", 1, "queued"));
+  recorder.record(separate);
+  recorder.record(unrelated);
+  recorder.record(differentTurn);
+  const earlier = recorder.flush(owner);
+  recorder.record(mismatch);
+  recorder.record(wrongSession);
+  recorder.record(job("first", 3, "cancelled"));
+  const terminal = recorder.flush(owner);
+  const later = job("first", 4, "queued");
+  recorder.record(later);
+  await Promise.all([earlier, terminal]);
+  expect(activity.snapshot(scope)).toMatchObject({ state: "busy", pendingWrites: 6 });
+
+  const held = await seats.hold(owner, seats.latest, "work");
+  try {
+    const kept = [job("open", 1, "queued"), job("open", 2, "cancelled")];
+    for (const record of kept) recorder.record(record);
+    await recorder.flush(owner);
+    const read = (run: string) => recorder.readRun(owner.user, { ...owner, run }, { traffic: true });
+    expect(await read("open")).toEqual(kept);
+    expect(await read("other")).toEqual([unrelated, mismatch, wrongSession]);
+    expect(await read("first")).toEqual([differentTurn, later, separate]);
+    expect(activity.snapshot(scope)).toMatchObject({ state: "idle" });
+  } finally { held.release(); }
+});
 
 test("chunked trace storage spans multiple 128-record pages, reads identically via readTurn and readRun(from), and survives restart", async () => {
   const dir = await mkdtemp(join(tmpdir(), "rph-trace-chunks-"));

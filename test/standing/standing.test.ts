@@ -11,6 +11,7 @@ import { RunTrace } from "../../src/loop/trace";
 import type { AgentOutcome } from "../../src/loop/types";
 import type { BegunStretch, CauseRun, InboxItem, LineOf, PieceBond, SessionRecord, SessionRecords, StretchInput, StretchRecord } from "../../src/standing/api";
 import { type OwnerRun, Standing } from "../../src/standing/standing";
+import { Activity } from "../../src/durable/activity";
 import { Seats } from "../../src/durable/seats";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -105,7 +106,7 @@ type Rig = ReturnType<typeof rig>;
  * `ended`: what the host does as a stretch's agent's work has ended whole, before the stretch goes on: a stop there lands after its work ended.
  * `moved`: the host's names that moved; a definition is asked for by its new name.
  */
-function rig(options: { line?: boolean; played?: (plays: string) => Promise<void>; gone?: (name: string) => boolean; giving?: (key: string) => void; beginning?: (key: string) => void; reading?: (key: string) => void; bound?: () => PieceBond | undefined; ended?: (key: string) => void; moved?: Moved } = {}) {
+function rig(options: { activity?: Activity; retire?: () => Promise<void>; line?: boolean; played?: (plays: string) => Promise<void>; gone?: (name: string) => boolean; giving?: (key: string) => void; beginning?: (key: string) => void; reading?: (key: string) => void; bound?: () => PieceBond | undefined; ended?: (key: string) => void; moved?: Moved } = {}) {
   const moves = movesOf(options.moved);
   const records = new Map<string, FakeRecord>();
   const events: TraceRecord[] = [];
@@ -212,6 +213,7 @@ function rig(options: { line?: boolean; played?: (plays: string) => Promise<void
     stopParked: async () => false,
   };
   const standing = new Standing({
+    activity: options.activity,
     chat: options.line === true ? { line: async (scope, turns) => turns.map((turn) => (turn === "t2" && scope.turn === "t2b" ? null : turn === "t1" ? 0 : turn === scope.turn ? 1 : null)) } : {},
     names: {
       played: async (_s, plays) => {
@@ -237,7 +239,7 @@ function rig(options: { line?: boolean; played?: (plays: string) => Promise<void
     ownerRun: async (scope, _key, _definition, piece) => {
       owners.add(piece.id);
       const run = causeRun(piece.id, scope.turn) as CauseRun as OwnerRun;
-      run.end = async () => void ended.push(run.ids.run);
+      run.end = async () => { ended.push(run.ids.run); if (options.retire) await options.retire(); };
       run.bound = options.bound ?? (() => undefined);
       return run;
     },
@@ -270,6 +272,34 @@ async function failedHold(file: string): Promise<unknown> {
     (error: unknown) => error,
   );
 }
+
+test("standing admission before opening and detached retirement are counted only for their owner", async () => {
+  const activity = new Activity("fixture", () => "ready");
+  const at = { host: "fixture", user: USER, generation: "1", principal: "owner", grant: { space: "fixture", id: "g", rev: "1", kind: "grant", digest: "d" } };
+  const lookup = deferred<void>();
+  const retired = deferred<void>();
+  const r = rig({ activity, played: () => lookup.promise, retire: () => retired.promise });
+  try {
+    const pending = r.standing.tell(USER, CHAT, "character:Mara", "1");
+    await settle();
+    expect(r.opened).toHaveLength(0);
+    expect(activity.snapshot(at).state).toBe("busy");
+    expect(activity.snapshot({ ...at, user: "else" }).state).toBe("idle");
+    lookup.resolve();
+    expect(await pending).toBe("woken");
+    await settle();
+    expect(r.ended).toHaveLength(1);
+    expect(activity.snapshot(at).state).toBe("busy");
+    retired.resolve();
+    await settle();
+    expect(activity.snapshot(at).state).toBe("idle");
+    expect(await r.standing.tell(USER, CHAT, "missing", "2")).toBe(false);
+    expect(activity.snapshot(at).state).toBe("idle");
+  } finally {
+    lookup.resolve(); retired.resolve();
+    await r.standing.close();
+  }
+});
 
 describe("a standing session's life", () => {
 

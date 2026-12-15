@@ -32,8 +32,8 @@
 // whoever woke it, and waits.
 import { runnerControls } from "../harness/stock-controls";
 import { createHash } from "node:crypto";
-import type { Speech, SpeechProof } from "./player";
-import { admitSayTargets, registerSayTargets, isPlayerCheckpoint, type PlayerCaller } from "./say";
+import { playerQuestionId, type Speech, type SpeechProof } from "./player";
+import { admitSayTargets, registerSayTargets, isPlayerCheckpoint, type PlayerCheckpoint, type PlayerCaller } from "./say";
 import { digest, execution } from "../harness/controls/identity";
 import type { Message, ToolResultMessage } from "@earendil-works/pi-ai";
 import { ConversationIdle, SubmissionSettled, type ConversationId, type JsonObject, type SettledSubmissionRecord, type TaskId } from "@earendil-works/pi-durable";
@@ -45,7 +45,7 @@ import type { AssignmentChild } from "../contract";
 import type { AttachWork, Placement } from "../work/team";
 import { outsideCall } from "../durable/seat";
 import type { AgentRef, AttachMoment, BodyFields, ConsentGrant, DefinitionKeySource, Effort, Environment, JsonValue, LimitHit, Log, ModelLimits, Receipt, RunAs, Sampling, Scope, SentItem, ToolCtx } from "../contract";
-import { canUseTool, filterPermittedTools, givenFor, loadGuidance, type PermissionCheck, permittedNames, purposeFields, type RightRegistry, speakPermission, startPermission } from "../files";
+import { canUseTool, filterPermittedTools, givenFor, loadGuidance, type PermissionCheck, permittedNames, purposeFields, type RightRegistry, rightState, speakPermission, startPermission } from "../files";
 import { noteGeneralRun, type RecordGeneralRun } from "../harness/general-runs";
 import type { AgentDefinition, DefinitionLimits, Fields, Guidance, LinesPart, PromptPart, RuleRun, SkillChoices, TemplatePart } from "../files/api";
 import { listOnce } from "../files/template";
@@ -887,6 +887,7 @@ export class Team implements TeamWork {
   readonly #outcomes = new Map<string, Promise<AgentOutcome>>();
   /** Yielded places of callers while their parked tool tasks sleep on `SubmissionSettled`, keyed by `taskId`. */
   readonly #awayHolds = new Map<number, { back: () => Promise<void>; drop: () => void }>();
+  readonly #questions = new Map<TaskId, PlayerCheckpoint>();
   readonly #parkedListens = new Map<number, () => void>();
 
   constructor(deps: TeamDeps) {
@@ -2851,6 +2852,15 @@ export class Team implements TeamWork {
     return { ref: made.ref, runner: made.runner, given: made.given, missing: made.missing, sent: made.sent, handed: made.handed?.text ?? "", items: made.handed?.items ?? {}, ...(made.input !== undefined ? { input: made.input } : {}), ...(made.compactAtClose !== undefined ? { compactAtClose: made.compactAtClose } : {}), ...(input.warmBetween !== undefined ? { warmAfter: true } : {}), ...(room !== undefined ? { room: { ...room, added: "start" as const } } : {}) };
   }
 
+  withSpeech(ctx: LoopToolCtx, run: () => Promise<LoopToolResult>) {
+    return this.#d.speech?.enter?.(ctx, run) ?? run();
+  }
+
+  async playerRight(ctx: LoopToolCtx) {
+    const speaker = await this.#d.guidance.definition(ctx.agent.definition, this.runOf(ctx.agent.id));
+    return speaker && rightState(speaker, "speak");
+  }
+
   /** The player's private question service runs on this exact Pi tool task. */
   async player(ctx: LoopToolCtx): Promise<PlayerCaller | undefined> {
     const { speech, guidance } = this.#d;
@@ -2870,10 +2880,14 @@ export class Team implements TeamWork {
       guidance.definition(agent.definition, this.runOf(agent.id)), guidance.definition("player"), guidance.moved(),
       this.#load(agent.definition), guidance.as(agent.definition).part("tool-notices"),
     ]);
-    const op = digest([execution(scope), checkpoint, api.taskId, run, agent.id, ctx.callId, "spoke"]);
+    const op = actor.op ?? digest([execution(scope), checkpoint, api.taskId, run, agent.id, ctx.callId, "spoke"]);
     // A crash can leave the opening commit without a park checkpoint.
-    const owner = digest([op, scope, agent]);
+    const owner = digest(actor.participant ? [op, scope, agent, actor.participant] : [op, scope, agent]);
     if (await api.memo("rph.player.actor", owner, ctx.pi.context) !== owner) return withdraw();
+    if (actor.participant && actor.op) {
+      const id = playerQuestionId(scope, api.taskId);
+      if (await api.memo("rph.player.question", id, ctx.pi.context) !== id) return withdraw();
+    }
     let attachments: SpeechProof["attachments"] = [];
     return {
       scope, op, speaker, reserved: !conflict && moves.definition("player") === "player" && !moves.formerly("player").length,
@@ -2887,10 +2901,19 @@ export class Team implements TeamWork {
       deliver: (tx, delivery) => speech.deliver(tx, actor, {
         scope, agent, run, checkpoint, call: ctx.callId, task: api.taskId, conversation: api.conversationId,
         target: "@player", binding: delivery.binding, attachments, input: digest(delivery.event),
+        content: digest(delivery.event.text), waits: delivery.event.wait, participant: actor.participant, op: actor.op,
       }, delivery),
       withdraw: async (task, cp) => { await speech.recover(task, cp, "withdrawn"); },
       projected: async task => { await speech.project(actor, task); },
-      away: task => this.#parkAway(task, ctx, "say"),
+      current: () => actor.current(),
+      spoke: event => {
+        if (actor.current()) this.#d.trace.event(agent, this.#members.get(agent.id)?.parent, event);
+      },
+      answered: text => speech.answered?.(this.#d.trace, actor, ctx.callId, text),
+      away: (task, cp) => {
+        this.#questions.set(task, cp);
+        this.#parkAway(task, ctx, "say");
+      },
       back: task => this.#unparkAway(task),
     };
   }
@@ -2993,8 +3016,10 @@ export class Team implements TeamWork {
     const saved = pi?.api.checkpoint;
     if (d.speech || (isParkedListenCheckpoint(saved) && saved.authenticated)) {
       const actor = await d.speech?.actor(ctx as LoopToolCtx);
-      const binding = actor && digest([actor.scope, actor.run, actor.agent, actor.checkpoint, ctx.callId, call]);
-      if (!pi || !actor || !binding || (isParkedListenCheckpoint(saved) && !saved.authenticated) ||
+      const binding = actor && digest([actor.scope, actor.run, actor.agent, actor.checkpoint,
+        ...(actor.participant ? [actor.participant] : []), ctx.callId, call]);
+      if (!pi || !actor || !binding || (isParkedListenCheckpoint(saved) && (!saved.authenticated ||
+          !await d.speech?.listening(ctx as LoopToolCtx, saved, actor))) ||
           await pi.api.memo("rph.listen.actor", binding, pi.context) !== binding || !actor.current()) {
         if (pi) await this.#unparkAway(pi.api.taskId, true);
         return answer(words("listen_none"), true);
@@ -3490,7 +3515,7 @@ export class Team implements TeamWork {
     const actor = await speech?.actor(call);
     if (speech && (!actor || !pi)) return { authorize: async () => false };
     if (actor && pi && (words.address || window)) {
-      const selection = digest([actor.scope, actor.agent, actor.run, actor.checkpoint, words, window,
+      const selection = digest([actor.scope, actor.agent, actor.run, actor.checkpoint, ...(actor.participant ? [actor.participant] : []), words, window,
         [...targets].map(([key, t]) => [key, t.membershipRev, digest(attachedBy?.get(key) ?? attached)])]);
       if (await pi.api.memo("rph.speech.selection", selection, pi.context) !== selection) return { authorize: async () => false };
     }
@@ -3522,7 +3547,7 @@ export class Team implements TeamWork {
         if (!writer || !actor || !pi) return !speech;
         const { api, context } = pi;
         proofs.set(key, {
-          scope: actor.scope, agent: actor.agent, run: actor.run, checkpoint: actor.checkpoint,
+          scope: actor.scope, agent: actor.agent, run: actor.run, checkpoint: actor.checkpoint, participant: actor.participant, op: actor.op,
           call: ctx.callId, task: api.taskId, conversation: api.conversationId, target: key,
           requestId: `said:${api.taskId}:${ctx.callId}:${key}`,
           ...(words.address ? { address: words.address } : {}),
@@ -4326,6 +4351,8 @@ export class Team implements TeamWork {
       release();
       this.#workReleases.delete(id);
     }
+    for (const [task, cp] of this.#questions) await this.#d.speech?.recover(task, cp, "ended");
+    this.#questions.clear();
     for (const leave of [...this.#parkedListens.values()]) leave();
     this.#parkedListens.clear();
     while (this.#going.size > 0) await Promise.allSettled([...this.#going]);
@@ -4535,6 +4562,7 @@ export class Team implements TeamWork {
   /** Reclaims (or drops on abort) the caller's yielded place for parked tool task `taskId`. */
   async #unparkAway(taskId: TaskId, aborted = false): Promise<void> {
     const id = taskId as number;
+    this.#questions.delete(taskId);
     const leaveListen = this.#parkedListens.get(id);
     if (leaveListen !== undefined) {
       this.#parkedListens.delete(id);
@@ -4909,7 +4937,10 @@ export class Team implements TeamWork {
     for (const task of tasks) {
       if (isPlayerCheckpoint(task.checkpoint)) {
         const agent = await this.#d.speech?.recover(task.taskId, task.checkpoint);
-        if (agent) this.#parkAway(task.taskId, { agent, callId: task.callId, signal: new AbortController().signal }, "say");
+        if (agent) {
+          this.#questions.set(task.taskId, task.checkpoint);
+          this.#parkAway(task.taskId, { agent, callId: task.callId, signal: new AbortController().signal }, "say");
+        }
         continue;
       }
       if (isParkedSayCheckpoint(task.checkpoint)) {

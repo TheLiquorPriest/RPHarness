@@ -62,6 +62,7 @@ export async function toolCheckpoint(tx: Tx, conversation: Operation["fact"]["co
 
 type Tools = ReturnType<EvidenceProducer["tools"]>;
 export type Destination = Pick<ReturnType<EvidenceProducer["proofs"]>, "confirms" | "decide"> & {
+  pendingSpeech?(tx: Tx): ReturnType<EvidenceProducer["proofs"]>["confirms"] | undefined;
   inspect?(tx: Tx, writer: import("../evidence/transaction").EvidenceTransaction, op: string): Promise<void>;
   local?(op: string, index: number): Promise<boolean>;
   approved?(ref: Ref): boolean;
@@ -256,9 +257,11 @@ export function stockProducer(env: Environment, closing: () => boolean,
             // A work refusal may have no destinationRef. Its intent still
             // requires the assignment writer's proof under the original scope.
             if (proof.intent.kind === "work") return !!tx && local?.confirms(requested, proof, tx) === true;
-            if (["artifact-effect", "window-effect"].includes(proof.receipt.destinationRef?.kind ?? ""))
+            if (["artifact-effect", "window-effect"].includes(proof.receipt.destinationRef?.kind ?? "")) {
               return !!tx && local?.confirms(scope, proof, tx) === true;
-            return lease.confirmed(proof.intent, proof.receipt) || !!tx && local?.confirms(scope, proof, tx) === true;
+            }
+            const speech = tx && local?.pendingSpeech?.(tx);
+            return speech ? speech(scope, proof, tx) : lease.confirmed(proof.intent, proof.receipt);
           }
           return local?.confirms(scope, proof, tx) === true;
         },

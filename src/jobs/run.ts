@@ -5,6 +5,7 @@
 // job started from a turn holds that turn's prompt (R-16): its prompt tools and `prompt:` names read
 // the prompt RPH kept for that turn, so a mapper run as a job maps it. A job of a chat that no turn
 // started (the owner's own, as his "Map again") holds the chat's newest kept prompt instead.
+import { accounted } from "../durable/activity";
 import { jobPin } from "./controls";
 import { beginControls, endControls } from "../harness/stock-controls";
 import type { SubmissionId } from "@earendil-works/pi-durable";
@@ -13,6 +14,7 @@ import type { Message } from "@earendil-works/pi-ai";
 import type { StockWorkTools } from "../harness/stock-work-tools";
 import { WORK_TOOLS } from "../tools/work";
 import { workChildren } from "../work/children";
+import { stockSpeech } from "../harness/stock-speech";
 import { stockRunner, type StockEvidence } from "../harness/stock-evidence";
 import { AGENT_TOOLS, agentDrop, agentMessage, askAuthor, delegate, listenTool, readerSettingsOf, sayTool, task, Team, type TeamDeps } from "../agents";
 import type { DelegateCall } from "../agents/tools";
@@ -550,7 +552,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     queueMicrotask(() => {
       keeping = false;
       const kept: JobSpent = { usage: { ...ownSpent }, counted: { ...bounds.used }, through: { ...through } };
-      spentWrite = spentWrite.then(() => env.store.set({ user: scope.user }, jobSpentKey(ask.id), kept as unknown as JsonObject)).catch((error: unknown) => env.log.error("A job's record of its spend could not be kept.", { job: ask.id, error: error instanceof Error ? error.message : String(error) }));
+      spentWrite = spentWrite.then(() => accounted(core.seats.activity, scope.user, "pendingWrites", () =>
+        env.store.set({ user: scope.user }, jobSpentKey(ask.id), kept as unknown as JsonObject))).catch((error: unknown) => env.log.error("A job's record of its spend could not be kept.", { job: ask.id, error: error instanceof Error ? error.message : String(error) }));
       tell(spentWrite);
     });
   };
@@ -585,7 +588,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   /** Every write of the run still under way (a kept request, a transcript line): the run's end waits for them. */
   const pending = new Set<Promise<unknown>>();
   const tell = (written: Promise<unknown>): void => {
-    const settled = written.catch(() => undefined);
+    const settled = accounted(core.seats.activity, scope.user, "pendingWrites", () => written).catch(() => undefined);
     pending.add(settled);
     void settled.finally(() => pending.delete(settled));
   };
@@ -689,6 +692,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   };
   const teamDeps: TeamDeps = {
     children,
+    speech: stockSpeech(core.hub),
     evidence: stockRunner(core.env, core.evidence, () => seated?.seat),
     cancelWork: core.workTools?.cleanup(() => seated?.seat),
     env,
@@ -1032,11 +1036,23 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     // A job's run binds the pieces its words wake while it is under way (they are its work), and a stretch of its own session waits in the chat's line with its time held.
     ...(ask.talk === undefined && piece === undefined ? { lined, bond: () => (running ? { run: ask.id, limits: bounds, stopped: () => halt.signal.aborted, timeUp: () => timeUp } : undefined) } : {}),
   };
+  const retire = async (unregister: () => void) => {
+    try {
+      core.usage.end(ask.id);
+      const retiring = endControls(trace);
+      if (retiring) await retiring;
+    } finally { unregister(); }
+  };
   if (piece !== undefined) {
     // A stretch's own run: the stretch, which the standing sessions begin, trace and end, is its work; it is over once the stretch is.
-    core.hub.started({ run: ask.id, scope, what: "stretch", agents: [], started: env.clock.now() });
-    beginControls(core.hub, trace, "stretch");
-    core.usage.begin(ask.id);
+    const unregister = core.hub.started({ run: ask.id, scope, what: "stretch", agents: [], started: env.clock.now() });
+    try {
+      beginControls(core.hub, trace, "stretch");
+      core.usage.begin(ask.id);
+    } catch (error) {
+      await retire(unregister);
+      throw error;
+    }
     trace.watch((record) => core.usage.record(record));
     // While the turn it is tagged with is open, the chat is told what its agents do as it is told what the turn's own agents do: their tools, their calls made again or refused, and their thinking.
     if (piece.turn !== undefined) {
@@ -1052,6 +1068,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       ...causeRun,
       trace,
       bound: bond,
+      retire: () => retire(unregister),
       end: async () => {
         try {
           await team.over();
@@ -1060,10 +1077,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
           await runs.close();
           while (pending.size > 0) await Promise.allSettled([...pending]);
         } finally {
-          core.usage.end(ask.id);
-          const retiring = endControls(trace);
-          if (retiring) await retiring;
-          core.hub.ended(ask.id);
+          await retire(unregister);
         }
       },
     };
@@ -1101,6 +1115,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   let control: PreparedJob["control"];
   let connection: { id: string | null; name: string | null };
   let atOnce: number | undefined;
+  let rawBound: Awaited<ReturnType<NonNullable<Environment["jobBound"]>>>;
   try {
     // Its agent's own session is the job's: its work is kept there, and a job that goes on reads it back. A talk's agent's is its thread.
     const on = ask.goOn?.resume?.options;
@@ -1120,18 +1135,18 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     const firstMeans = definition === undefined ? undefined : await means(definition.name, firstRun());
     connection = firstMeans?.connection ?? { id: null, name: null };
     atOnce = firstMeans?.jobsAtOnce;
+    rawBound =
+      ask.talk === undefined && ask.owner === undefined && core.env.jobBound !== undefined
+        ? await core.env.jobBound(scope, {
+            agent: ask.call.agent,
+            ...(ask.call.for !== undefined ? { for: ask.call.for } : {}),
+            ...(ask.call.plays !== undefined ? { plays: ask.call.plays } : {}),
+          })
+        : undefined;
   } catch (error) {
     await seated?.end();
     throw error;
   }
-  const rawBound =
-    ask.talk === undefined && ask.owner === undefined && core.env.jobBound !== undefined
-      ? await core.env.jobBound(scope, {
-          agent: ask.call.agent,
-          ...(ask.call.for !== undefined ? { for: ask.call.for } : {}),
-          ...(ask.call.plays !== undefined ? { plays: ask.call.plays } : {}),
-        })
-      : undefined;
   const purposeBound =
     rawBound !== undefined && typeof rawBound.group === "string" && rawBound.group.trim() !== "" && Number.isInteger(rawBound.atOnce) && rawBound.atOnce > 0
       ? { group: rawBound.group.trim(), atOnce: rawBound.atOnce }
@@ -1151,6 +1166,24 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   const ref = first?.ref ?? asJob;
   /** The lines its report ends with for what was not handed over with the brief said to a session. */
   let unhanded: string[] = [];
+
+  // Enrollment and preparing a resumed request can fail before runner.start.
+  // Keep the same registration through asynchronous control retirement on every exit.
+  const withRunActivity = (execute: (signal: AbortSignal, hearing: JobHearing, startedAt: number) => Promise<JobEnd>): PreparedJob["run"] =>
+    async (signal, hearing) => {
+      const startedAt = env.clock.now();
+      const what = ask.talk !== undefined ? "talk" : "job";
+      const unregister = core.hub.started({ run: ask.id, scope, what, agents: [], started: startedAt });
+      try {
+        const enrolled = beginControls(core.hub, trace, what, first?.runner);
+        if (enrolled) await enrolled;
+        core.usage.begin(ask.id);
+        return await execute(signal, hearing, startedAt);
+      } finally {
+        try { await seated?.end(); }
+        finally { await retire(unregister); }
+      }
+    };
 
   return {
     settings,
@@ -1189,19 +1222,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       if (session !== undefined) cause?.stopAtNextRequest?.();
       for (const entry of working) entry.work.stopAtNextRequest?.();
     },
-    async run(signal, hearing) {
-      const startedAt = env.clock.now();
-      core.hub.started({ run: ask.id, scope, what: ask.talk !== undefined ? "talk" : "job", agents: [], started: startedAt });
-      try {
-        const enrolled = beginControls(core.hub, trace, ask.talk !== undefined ? "talk" : "job", first?.runner);
-        if (enrolled) await enrolled;
-      } catch (error) {
-        await endControls(trace);
-        core.hub.ended(ask.id);
-        await seated?.end();
-        throw error;
-      }
-      core.usage.begin(ask.id);
+    run: withRunActivity(async (signal, hearing, startedAt) => {
       heard = hearing;
       trace.watch((record) => {
         core.usage.record(record);
@@ -1408,8 +1429,6 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
         // What was not handed over with the brief said to a session goes after its last words.
         if (unhanded.length > 0) ended = [...unhanded, ...ended];
       } finally {
-        // Its task in its database ends with it, before its seat is let go.
-        await seated?.end();
         if (entry !== undefined) working.delete(entry);
         firstPlace?.end();
         signal.removeEventListener("abort", stop);
@@ -1419,14 +1438,10 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
         running = false;
         // Its cause keeps nothing of the run for the words that still carry it.
         cause?.ended();
-        core.usage.end(ask.id);
-        const retiring = endControls(trace);
-        if (retiring) await retiring;
-        core.hub.ended(ask.id);
       }
       const reached = outcome.limit ?? timeUp;
       return { outcome, usage: { ...budget.used }, counted: { ...bounds.used }, ...(reached !== undefined ? { limit: reached } : {}), ...(ended.length > 0 ? { added: ended } : {}) };
-    },
+    }),
   };
 }
 

@@ -7,16 +7,23 @@ import type { MemberRole, ReplyWindow, SharedWindows, WindowAnswer, WindowChange
 import { hearers, laidOut, partText } from "./kept";
 import type { KeptLayout } from "./open";
 import { visible } from "./pages";
-import { access, bytes, check, heads, WindowError, type Cut, type Store, type Target, type WindowOptions } from "./storage";
+import { access, bytes, check, hash, heads, receipts, same, WindowError, type Cut, type Store, type Target, type WindowOptions } from "./storage";
 
-export interface WindowRun {
+type Committed = Awaited<ReturnType<typeof commitWindow>>;
+type Access = {
+  inspect<T>(scope: TrustedScope, name: string, read: (db: Store) => Promise<T>, by?: AgentRef): Promise<T>;
+  commit(action: Action, admission?: ToolAdmission): Promise<{ scope: TrustedScope; result: Committed; unavailable?: boolean }>;
+} | {
   writer: WindowWriter;
-  reader(by?: AgentRef): TrustedScope;
   // An agent, role or reference is never a credential. Resolve an actual durable
   // operation or owner press. An unbound bare request must return undefined.
   checkpoint(action: Action, admission?: ToolAdmission): Promise<{
     scope: TrustedScope; command: Omit<Command, "action" | "admission">;
   } | undefined>;
+};
+
+export type WindowRun = Access & {
+  reader(by?: AgentRef): TrustedScope;
   role(by: AgentRef, name: string): MemberRole | undefined;
   writes(by: AgentRef): Promise<string[]>;
   ownsMember(owner: AgentRef, key: string): Promise<boolean>;
@@ -24,7 +31,7 @@ export interface WindowRun {
   // Supplied by the turn's one protected reply producer, never a second draft.
   reply(): ReplyWindow;
   settled(): Promise<void>;
-}
+};
 
 async function membership(db: Store, t: Target, cut: Cut) {
   const list = await db.all(cut, "members");
@@ -124,24 +131,31 @@ async function since(db: Store, name: string, seen: number) {
 }
 
 export function sharedWindows(run: WindowRun, layout?: () => Promise<KeptLayout | undefined>, admission?: ToolAdmission): SharedWindows {
-  const answer = async (s: TrustedScope, name: string): Promise<WindowAnswer> => {
+  const inspect = <T>(scope: TrustedScope, name: string, read: (db: Store) => Promise<T>, by?: AgentRef) =>
+    "inspect" in run ? run.inspect(scope, name, read, by) : access(run.writer, scope, "read", read);
+  const answer = async (name: string, by?: AgentRef): Promise<WindowAnswer> => {
     try {
-      const view = await readShared(run.writer, s, name, run.legacy);
-      return view ? { ok: view } : { refused: "no_window", window: name };
+      const value = await inspect(run.reader(by), name, db => view(db, name, run.legacy), by);
+      return value ? { ok: value } : { refused: "no_window", window: name };
     } catch (e) {
       if (!(e instanceof WindowError)) throw e;
       return { refused: "not_member", window: name };
     }
   };
-  type Committed = Awaited<ReturnType<typeof commitWindow>>;
+
   const change = async <T>(action: Action, disclose: (db: Store, t: Target, result: Committed) => Promise<T>) => {
     let scope: TrustedScope;
     let result: Committed;
+    let unavailable: boolean | undefined;
     try {
-      const request = await run.checkpoint(action, admission);
-      check(request, "forbidden");
-      scope = request.scope;
-      result = await commitWindow(run.writer, scope, { ...request.command, action, admission });
+      if ("commit" in run) {
+        ({ scope, result, unavailable } = await run.commit(action, admission));
+      } else {
+        const request = await run.checkpoint(action, admission);
+        check(request, "forbidden");
+        scope = request.scope;
+        result = await commitWindow(run.writer, scope, { ...request.command, action, admission });
+      }
     } catch (e) {
       if (!(e instanceof WindowError)) throw e;
       const denied = action.kind === "say" ? "not_member" : "not_writer";
@@ -154,14 +168,14 @@ export function sharedWindows(run: WindowRun, layout?: () => Promise<KeptLayout 
     const withheld = { refused: "unavailable", window: action.name, receipt, replay } as const;
     // Speech recipients can be derived from members even with an empty hear
     // list. Only the first delivery may receive either set of recipients.
-    if (replay && action.kind === "say") return withheld;
+    if (unavailable || (replay && action.kind === "say")) return withheld;
     try {
-      const projection = await access(run.writer, scope, "read", async db => {
+      const projection = await inspect(scope, action.name, async db => {
         const t = db.target({ name: action.name });
         check(t.id === cut.ref.id && await db.head(t));
         db.require(t, "read", cut.ref);
         return disclose(db, t, result);
-      });
+      }, "owner" in action.by ? undefined : action.by);
       return { ...projection, receipt, replay };
     } catch {
       return withheld;
@@ -171,15 +185,31 @@ export function sharedWindows(run: WindowRun, layout?: () => Promise<KeptLayout 
     ({ ok: await whole(db, t, await db.cut(t, cut.ref.rev)) }));
   return {
     forCall: a => sharedWindows(run, layout, a),
+    into: (by, name, part, text, life) => apply({ kind: "into", by, name, part, text, life }),
+    async delivery(name, receipt, by) {
+      if (!admission || receipt.op !== admission.op) return false;
+      return inspect(admission.scope, name, async db => {
+        const t = db.target({ name });
+        const h = await db.head(t);
+        const record = await db.get(receipts, receipt.op, receipt.index);
+        if (!h || !record?.line || record.identity !== hash(admission.scope) ||
+          !same(record.receipt, receipt) || !same(record.intent, admission.intents[receipt.index])) return false;
+        const cut = await db.cut(t, record.ref.rev);
+        if (!same(cut.ref, record.ref) || cut.membership !== h.cut.membership) return false;
+        const row = await db.row(cut, "speech", cut.sections.speech.count);
+        await membership(db, t, cut);
+        return row.id === record.line && !!(await visible(db, t, row));
+      }, by);
+    },
     async reopen(by, name) {
       try {
-        const result = await access(run.writer, run.reader(by), "read", async db => {
+        const result = await inspect(run.reader(by), name, async db => {
           const t = db.auth.resolve({ name });
           if (t?.state !== "legacy" && t?.opening !== "inspect") return;
           const ok = await view(db, name, run.legacy);
           check(ok, "unknown");
           return { ok };
-        });
+        }, by);
         return result ?? apply({ kind: "reopen", by, name });
       } catch (e) {
         if (!(e instanceof WindowError)) throw e;
@@ -199,18 +229,18 @@ export function sharedWindows(run: WindowRun, layout?: () => Promise<KeptLayout 
         return { line, members, hear: hearers(members, "owner" in by ? undefined : by.key), weighty: cut.weighty };
       });
     },
-    read: (by, name) => answer(run.reader(by), name),
+    read: (by, name) => answer(name, by),
     async owner(name) {
-      const result = await answer(run.reader(), name);
+      const result = await answer(name);
       return "ok" in result ? result.ok.members.owner : undefined;
     },
     async text(by, name, part) {
-      const result = await answer(run.reader(by), name);
+      const result = await answer(name, by);
       if (!("ok" in result) || (part && partText(result.ok, part) === undefined)) return;
       const role = run.role(by, name);
       if (role) return laidOut(result.ok, role, await layout?.(), part).text;
     },
-    since: (name, seen) => access(run.writer, run.reader(), "read", db => since(db, name, seen)),
+    since: (name, seen) => inspect(run.reader(), name, db => since(db, name, seen)),
     role: (by, name) => run.role(by, name),
     writes: by => run.writes(by),
     ownsMember: (by, key) => run.ownsMember(by, key),

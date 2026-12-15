@@ -32,6 +32,8 @@ export interface WindowAuthority {
   references(target: Target, key: string, value: JsonValue): Ref[];
   // Revalidate the producer's attestation against the role, definition and exact artifact.
   proof(target: Target, content: Ref, proof: Attestation, parts: Ref[]): boolean;
+  matches?(target: Target, members: Index): boolean;
+  pin?(target: Target, ref: Ref, fence: string, held: boolean): boolean;
   owns(tx: Tx): boolean;
   current(): boolean;
 }
@@ -92,7 +94,8 @@ export const rows = family<WindowRow>("row");
 export const bodies = family<Body>("body");
 export const chunks = family<string>("chunk");
 export const published = family<Ref>("published");
-export const receipts = family<{ digest: string; ref: Ref; line?: string; receipt?: Receipt }>("receipt");
+export const receipts = family<{ digest: string; ref: Ref; line?: string; receipt?: Receipt;
+  identity?: string; intent?: import("../contract").EffectIntent }>("receipt");
 
 export class Store {
   private remaining: number;
@@ -150,6 +153,7 @@ export class Store {
       check(h.cut.ref.digest === cutDigest(this.namespace, h.cut), "unreadable");
       check(h.cut.ref.id === t.id && h.cut.name === t.name && h.cut.life === t.life && h.cut.artifact === t.artifact);
       check(h.cut.membership === t.membership);
+      check(!this.auth.matches || this.auth.matches(t, h.cut.sections.members), "forbidden");
       this.require(t, "read", h.cut.ref);
     }
     return h;

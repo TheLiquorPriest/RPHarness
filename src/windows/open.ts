@@ -79,6 +79,7 @@ async function append(files: Pick<FilesPort, "write">, scope: Scope, log: Log, f
  * opened with none have a line and a state of their own.
  */
 export class ProcessWindows {
+  constructor(readonly stock?: (scope: Scope) => import("./shared").WindowRun) {}
   readonly #chains = new Map<string, Promise<unknown>>();
   readonly #states = new Map<string, WeakRef<WindowsState>>();
   readonly #gone = new FinalizationRegistry<string>((key) => {
@@ -771,7 +772,9 @@ class Moving implements SharedWindows {
  * name is read as the new.
  */
 export function openWindows(deps: OpenWindowsDeps, layout?: () => Promise<KeptLayout | undefined>): SharedWindows {
-  if (deps.stock) return sharedWindows(deps.stock, layout);
+  const stock = deps.inProcess?.stock?.(deps.scope) ?? deps.stock;
+  if (stock) return sharedWindows(stock, layout);
+  if (deps.matched) throw new Error("forbidden");
   const opened = new Opened(deps, layout);
   return deps.moves === undefined || deps.moves.none ? opened : new Moving(opened, deps.moves);
 }

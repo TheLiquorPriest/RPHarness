@@ -188,6 +188,7 @@ async function pin(db: Store, window: Ref, fence: string, held: boolean) {
   const h = await db.head(t);
   check(t.artifact && h && fence);
   db.require(t, held ? "pin" : "release", window);
+  check(!db.auth.pin || db.auth.pin(t, window, fence, held), "forbidden");
   if (held) {
     writable(h, t);
     const cut = await db.cut(t, window.rev);

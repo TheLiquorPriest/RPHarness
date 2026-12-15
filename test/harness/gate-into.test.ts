@@ -3,7 +3,7 @@
 // gone between its read and its write is gone. Each is said as its cause alone, and the answer
 // follows; a window not made, its places not read, failed. The words are the cause's fields as the gate gives them. Every text is invented.
 import { expect, test } from "bun:test";
-import type { AgentRef, FilesPort, Log, RunScope } from "../../src/contract";
+import type { AgentRef, FilesPort, Log, Receipt, RunScope, ToolAdmission, ToolResult } from "../../src/contract";
 import type { RuleRun } from "../../src/files/api";
 import { TurnGate } from "../../src/harness/gate";
 import { DEFAULT_SETTINGS } from "../../src/harness/settings";
@@ -19,7 +19,7 @@ const VIEW = { name: "notes", life: "turn", lock: null, members: { owner: "chief
 const quiet: Log = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} };
 
 /** A gate over windows that answer as `answers` says, its words each line's name and fields. */
-function gate(answers: { read: WindowAnswer; make?: WindowAnswer; write?: WindowAnswer }, reachesWindow = true): TurnGate {
+function gate(answers: { read: WindowAnswer; make?: WindowAnswer; write?: WindowAnswer }, reachesWindow = true, stock?: SharedWindows): TurnGate {
   const shared = { read: async () => answers.read, make: async () => answers.make, write: async () => answers.write, role: () => "owner" } as unknown as SharedWindows;
   return new TurnGate({
     scope: SCOPE,
@@ -37,9 +37,39 @@ function gate(answers: { read: WindowAnswer; make?: WindowAnswer; write?: Window
     reaches: (tool) => reachesWindow && tool === "window",
     takes: async (_tool, argument) => argument === "into",
     reader: false,
-    shared,
+    shared: stock ?? shared,
   });
 }
+
+test("into keeps a committed receipt after losing the view without a second lookup or creation", async () => {
+  const admission = { op: "private-operation" } as ToolAdmission;
+  const receipt: Receipt = { op: admission.op, index: 0, attempt: "one", seq: "7", changes: [], prior: [], resultRefs: [], state: "committed" };
+  let calls = 0;
+  const stock = {
+    forCall(actual: ToolAdmission) {
+      expect(actual).toBe(admission);
+      return { async into(...args: unknown[]) {
+        expect(args).toEqual([CHIEF, "notes", "survey", "payload", "turn"]);
+        calls++;
+        return { refused: "unavailable", window: "notes", receipt };
+      } };
+    },
+  } as unknown as SharedWindows;
+  const g = gate({ read: { refused: "no_window", window: "notes" } }, true, stock);
+  const call = { agent: CHIEF, callId: "x", tool: "survey", args: { into: { name: "notes" } } };
+  const raw: ToolResult = { content: [{ type: "text", text: "payload" }] };
+  expect((await g.after(call, raw)).result.receipts).toBeUndefined();
+  expect(calls).toBe(0);
+  const admitted = { ...call, admission };
+  const after = await g.after(admitted, raw);
+  expect(raw.receipts).toEqual([receipt]);
+  expect(after.result.receipts).toEqual([receipt]);
+  expect(calls).toBe(1);
+  const projection = JSON.stringify([after.read, after.result.content, after.result.details, after.result.data]);
+  expect(projection).toContain("into_written");
+  expect(projection).not.toContain("payload");
+  expect(projection).not.toContain(admission.op);
+});
 
 async function laid(g: TurnGate): Promise<string[]> {
   const after = await g.after({ agent: CHIEF, callId: "x-1", tool: "survey", args: { into: { name: "notes" } } }, { content: [{ type: "text", text: "Fixture: twelve shelves." }] });

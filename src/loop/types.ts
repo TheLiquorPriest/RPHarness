@@ -479,6 +479,8 @@ export interface LoadedTools {
 export interface LoopTool {
   admission?: import("../contract/tools").HostTool["admission"];
   tier?: import("../contract/tools").ToolTier;
+  from?: "rph" | "host" | "owner";
+  right?: string;
   switchable?: import("../contract/switches").Switchable;
   name: string;
   description: string;
@@ -698,6 +700,8 @@ export interface CallPass {
  * runs (or was refused, or would have run) under.
  */
 export interface GateBefore {
+  /** A writer's live authority check, valid only for this pass and these effective arguments. */
+  recheck?(args: JsonValue, ctx: LoopToolCtx): Promise<boolean>;
   refuse?: LoopToolResult;
   refused?: CallRefusal;
   hold?: Fired;

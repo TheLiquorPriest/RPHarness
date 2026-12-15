@@ -470,6 +470,8 @@ interface Stint {
   readonly lanes: Map<string, CallPermission[]>;
   /** For a call of a tool declaring `right`: the caller's resolved state of that right, by call id: given the tool (`ToolCtx.right`). */
   readonly rights: Map<string, string>;
+  /** A host write consumes its gate pass once. A Pi execution wake has no new pass. */
+  readonly writers: Map<string, { tool: LoopTool; recheck?: GateBefore["recheck"] }>;
   /** Why each call that never ran did not, by call id, for the record of its end (C1's note). */
   readonly refusals: Map<string, CallRefusal>;
   /** Calls pi answered in its own words, reworded by the runner and waiting to be held to the bound before the next request (`#finishTurn`), by call id. */
@@ -935,6 +937,7 @@ export class AgentRunner {
       permissions: new Map(),
       lanes: new Map(),
       rights: new Map(),
+      writers: new Map(),
       refusals: new Map(),
       reworded: new Map(),
       abortedCalls: new Set(),
@@ -2813,7 +2816,13 @@ export class AgentRunner {
       return this.#blocked(stint, { agent: this.agent, callId: id, tool: name, args }, { content: line === undefined ? [] : [{ type: "text", text: line }] }, []);
     }
     if (this.#carriers.has(name)) return undefined;
-    const call: GateCall = { agent: this.agent, callId: id, tool: name, args, ...(pass !== undefined ? { pass } : {}) };
+    const nested = this.#found.get(id);
+    const tool = nested?.tool.name === name ? nested.tool : this.#own.get(name);
+    // Preview a protected write with precisely what reaches the host, including a
+    // found tool's omitted arguments and the harness's own argument stripping.
+    const effective = tool?.tier === "write" && tool.right === "records.world" && args !== null && typeof args === "object" && !Array.isArray(args)
+      ? handedOnly(tool, args).args : args;
+    const call: GateCall = { agent: this.agent, callId: id, tool: name, args: effective, ...(pass !== undefined ? { pass } : {}) };
     const gate = this.#o.gate;
     if (gate === undefined) return undefined;
     let before: GateBefore | undefined;
@@ -2849,9 +2858,9 @@ export class AgentRunner {
       return this.#blocked(stint, call, { content: [{ type: "text", text: before.hold.text.trimEnd() }] }, script !== undefined ? [] : reminded);
     }
     if (before.remind.length > 0) stint.argued.set(id, before.remind);
-    // A hook's change of the arguments holds where they still fit the tool's own schema; else the call runs as the model wrote it.
-    const nested = this.#found.get(id);
-    const tool = nested?.tool.name === name ? nested.tool : this.#own.get(name);
+    if (tool?.from === "host" && tool.tier === "write") stint.writers.set(id, { tool, recheck: before.recheck });
+    // Only a hook change that fits the schema takes effect. A protected write
+    // still has to match the approved arguments after Pi's final validation.
     const fitted = before.args === undefined || tool === undefined ? undefined : check(tool.parameters, before.args);
     if (!fitted || !("args" in fitted) || typeof fitted.args !== "object" || fitted.args === null || Array.isArray(fitted.args)) return;
     if (nested?.tool.name === name) {
@@ -3405,7 +3414,7 @@ export class AgentRunner {
     // A tool that gave its lanes is given each lane's permission, his word among them, and holds back what it must itself.
     const lanes = stint.lanes.get(callId);
     if (lanes !== undefined) ctx.permissions = Object.fromEntries(lanes.map((one) => [one.lane, one]));
-    const right = stint.rights.get(callId);
+    const right = tool.right !== undefined ? stint.rights.get(callId) : undefined;
     if (right !== undefined) ctx.right = right;
     // A question a tool is asked with is a reader's to answer; a reader's own calls hand none on.
     const reader = this.#o.operation === "reader" ? undefined : this.#o.reader;
@@ -3544,19 +3553,34 @@ export class AgentRunner {
   /** Runs the tool; one that throws is answered with the runner's text for it, the error's own words kept in the call's details, for the trace alone. */
   async #run(stint: Stint, tool: LoopTool, args: JsonValue, ctx: LoopToolCtx): Promise<LoopToolResult> {
     try {
+      // After queueing and Pi's final validation, authorize only the original effect.
+      // Do not rerun hooks or reuse a pass after a writer parks or restarts.
+      const writer = tool.tier === "write" ? stint.writers.get(ctx.callId) : undefined;
+      const refused = (): LoopToolResult => {
+        if (tool.right) stint.refusals.set(ctx.callId, { by: "right", right: tool.right });
+        const line = this.#o.texts.notFound?.({ tool: tool.name });
+        return { content: line === undefined ? [] : [{ type: "text", text: line }], error: true };
+      };
+      if (tool.tier === "write" && (tool.from === "host" || tool.right === "records.world")) {
+        stint.writers.delete(ctx.callId);
+        if (writer?.tool !== tool || (tool.right === "records.world" && (!writer.recheck || !ctx.right))) return refused();
+        if (writer.recheck && !await writer.recheck(args, ctx).catch(() => false)) return refused();
+        ctx.signal.throwIfAborted();
+      }
       if (tool.admission || this.#o.evidence) {
         const decision = await this.#o.evidence?.admit({ tool, args, ctx, permission: stint.permissions.get(ctx.callId) });
         if (!decision) throw new Error("forbidden");
         stint.admissions.set(ctx.callId, decision.admission);
-        if (decision.replay) return decision.replay;
         let answer: LoopToolResult | undefined;
         try {
+          if (writer?.recheck && !await writer.recheck(args, ctx).catch(() => false)) return refused();
+          if (decision.replay) return decision.replay;
           ctx.signal.throwIfAborted();
           answer = await tool.run(args, { ...ctx, admission: decision.admission });
           return answer;
         } finally {
           // Pi wakes the same task after its nested call settles.
-          if (answer?.parked === undefined && answer?.park === undefined) await decision.settle?.();
+          if (!decision.replay && answer?.parked === undefined && answer?.park === undefined) await decision.settle?.();
         }
       }
       return await tool.run(args, ctx);

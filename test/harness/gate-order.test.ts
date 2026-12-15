@@ -58,6 +58,27 @@ test("before a call: the player's word, then his hooks, then the rules on its ar
   expect(answered === undefined ? "" : textOf(answered)).toContain("Fixture rule: the stranger's ledger is checked twice.");
 });
 
+test("a world write cannot use the original confirmation after a hook changes the holder", async () => {
+  const ran: string[] = [];
+  const order: string[] = [];
+  const s = await stage({
+    files: { ".agents/lead.md": LEAD, ".hooks/hooks.yml": `before-tool:\n  - name: holder\n    command: echo '{"input":{"holder":"Okoro"}}'\n` },
+    switches: HOOKS_ON,
+    approvals: confirms(order),
+    tools: { ledger_write: { ...ledger(ran).ledger_write!, right: "records.world", rightStates: ["merge"] } },
+    answers: [{ pieces: [{ call: "ledger_write", args: { holder: "Mira" }, id: "w-1" }] }, REPLY],
+  });
+  try {
+    expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
+    expect(order).toEqual(["asked"]);
+    expect(s.trace.of("hook")).toHaveLength(1);
+    expect(s.trace.of("tool_ended")[0]?.event.refused).toEqual({ by: "right", right: "records.world" });
+    expect(ran).toEqual([]);
+  } finally {
+    await s.close();
+  }
+});
+
 test("a hook's change of the arguments that does not fit the tool is passed over: the call runs as the model wrote it", async () => {
   const ran: string[] = [];
   const s = await stage({

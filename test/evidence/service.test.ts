@@ -306,6 +306,52 @@ test("a real Pi tool task persists the operation before dispatch and keeps host 
   } finally { await rig.close(); }
 });
 
+test("a world grant withdrawn during Pi admission settles the reservation without dispatching the writer", async () => {
+  const rig = await memorySeat({ progressMs: 0, persistWithinMs: 0 });
+  const { service } = fixture(rig.seat);
+  try {
+    const id = await rig.seat.conversation("writer", rig.seat.own);
+    const conversation = (await rig.seat.harness.conversation(id, rig.seat.own))!;
+    const order: string[] = [];
+    let current = true;
+    const update = tool("update", async () => {
+      order.push("run");
+      return said("");
+    }, { from: "host", tier: "write", right: "records.world", admission: { actions: ["change"], recovery: "receipt" } });
+    const { runner, recorder, clock } = await rigAgent({ id: "writer", definition: "writer" }, [
+      { pieces: [{ call: "update", id: "c1", args: {} }] }, { pieces: [{ text: "Done." }] },
+    ], {
+      loop: await rig.seat.loop(id, { fresh: true }, rig.seat.own), tools: [update],
+      gate: {
+        before: async () => ({ remind: [], right: "merge", recheck: async (_, ctx) => {
+          order.push("check");
+          return current && ctx.right === "merge";
+        } }),
+        after: async (_, result) => ({ result, remind: [] }),
+      },
+      evidence: {
+        begin: requestHooks(service, actor, async ({ call }) => ({
+          projection: projectRequest(await conversation.context(rig.seat.own), options), request: String(call), conversation: id,
+          basis, work, recipient: "writer", parts: [],
+        })),
+        admit: toolAdmission(service, actor, {
+          async plan() {
+            order.push("plan");
+            current = false;
+            return { basis, work, approvals: [], units: [{ kind: "change", action: "change", target: source, resolved: {} }] };
+          },
+          async aborted() { order.push("aborted"); return true; },
+          async replay() { throw new Error("unexpected"); },
+        }),
+      },
+    });
+    expect((await clock.settle(runner.start({ messages: [user("Change.")] }).done)).status).toBe("done");
+    expect(order).toEqual(["check", "plan", "check", "aborted"]);
+    expect(recorder.of("tool_ended")[0]?.event.refused).toEqual({ by: "right", right: "records.world" });
+    expect(JSON.stringify(recorder.records)).not.toContain("receipts");
+  } finally { await rig.close(); }
+});
+
 test("a stale source is held until a replacement commits with its Pi edit, and only a completed cut carries", async () => {
   const { seat, close } = await memorySeat();
   const { service } = fixture(seat);

@@ -60,6 +60,97 @@ function tools(ran: { tool: string; permissions?: Readonly<Record<string, CallPe
 
 const OPEN_LEDGER = { pieces: [{ call: "ledger_open", args: { holder: "Mira" }, id: "w-1" }] };
 
+for (const next of ["merge", "yes", "no", "withdrawn", "restart", "repurposed"]) {
+  test(`a pending merge approval stays bound to its original grant and purpose: ${next}`, async () => {
+    const states = ["merge"];
+    const retold = Promise.withResolvers<void>();
+    const port = host({ engine: "confirm" }, () => {
+      if (port.told.length === 2) retold.resolve();
+      if (next !== "withdrawn") return;
+      states.length = 0;
+      return { go: true };
+    });
+    const previews: (string | undefined)[] = [];
+    const ran: (string | undefined)[] = [];
+    const path = ".agents/warden/permissions.yml";
+    const s = (open = await stage({
+      durable: true,
+      approvals: port,
+      files: {
+        ".agents/warden/agent.yml": 'description: "Fixture lead."\n',
+        ".agents/warden/system-prompt.md": "Fixture lead: you run the turn.\n",
+        ".agents/warden/tools.yml": 'tools:\n  ledger_open: "held"\n',
+        [path]: 'records:\n  world: "merge"\n',
+      },
+      tools: {
+        ledger_open: {
+          ...tools([]).ledger_open!,
+          right: "records.world",
+          rightStates: states,
+          lanes: async (args, ctx) => {
+            previews.push(ctx.right);
+            return [{ lane: "engine", args }];
+          },
+          run: async (_args, ctx) => {
+            ran.push(ctx.right);
+            return said("");
+          },
+        },
+      },
+      answers: [OPEN_LEDGER, REPLY],
+    }));
+    let turn = s.turn(request("t1", { lead: "warden", purpose: "review" }));
+    const restart = next === "restart" || next === "repurposed";
+    if (restart) {
+      await s.trace.seen((record) => record.event.kind === "approval_asked");
+      await s.clock.idle();
+      await s.restart(true);
+      expect((await turn).outcome).toMatchObject({ status: "failed", error: { code: "closed" } });
+      turn = s.turn(request("t1", { lead: "warden", purpose: next === "restart" ? "review" : "edit", resume: {} }));
+      await Promise.race([retold.promise, turn]);
+      if (port.told.length === 2) {
+        expect(port.told[1]!.id).toBe(port.told[0]!.id);
+        expect(await s.harness.approvals.answer(request("t1").scope.user, port.told[0]!.id, { go: true })).toEqual({ answered: true });
+      }
+    } else if (next !== "withdrawn") {
+      await s.trace.seen((record) => record.event.kind === "approval_asked");
+      await Bun.write(`${s.dir}/files/${path}`, `records:\n  world: "${next}"\n`);
+      expect(await s.harness.approvals.answer(request("t1").scope.user, port.told[0]!.id, { go: true })).toEqual({ answered: true });
+    }
+    expect((await turn).outcome.status).toBe("released");
+    const allowed = next === "merge" || next === "restart";
+    expect(ran).toEqual(allowed ? ["merge"] : []);
+    expect(previews).toEqual(["merge"]);
+    expect(port.told).toHaveLength(next === "restart" ? 2 : 1);
+    expect(port.settledWith).toHaveLength(next === "withdrawn" ? 0 : 1);
+    if (!allowed) expect(s.trace.of("tool_ended")[0]?.event.refused).toEqual({ by: "right", right: "records.world" });
+  });
+}
+
+test("Pi may resume a parked reader but a world writer consumes its authorization once", async () => {
+  const writes: (string | undefined)[] = [];
+  let reads = 0;
+  const park = { content: [], park: { kind: "sleep" as const, until: 0 } };
+  const s = (open = await stage({
+    durable: true,
+    files: { ".agents/lead.md": LEAD },
+    tools: {
+      ledger_open: {
+        ...tools([]).ledger_open!,
+        right: "records.world",
+        rightStates: ["merge"],
+        run: async (_args, ctx) => writes.push(ctx.right) === 1 ? park : said(""),
+      },
+      harbour_write: { ...tools([]).harbour_write!, tier: "read", run: async () => ++reads === 1 ? park : said("") },
+    },
+    answers: [OPEN_LEDGER, { pieces: [{ call: "harbour_write", args: {}, id: "read-1" }] }, REPLY],
+  }));
+  expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
+  expect(writes).toEqual(["yes"]);
+  expect(s.trace.of("tool_ended")[0]?.event.refused).toEqual({ by: "right", right: "records.world" });
+  expect(reads).toBe(2);
+});
+
 async function line(s: Stage, name: string, fields: Record<string, string>): Promise<string> {
   const part = await loadGuidance(s.env.files, request("t1").scope).part("tool-notices");
   return part?.format === "lines" ? (part.line(name, fields) ?? "") : "";

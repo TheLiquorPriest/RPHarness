@@ -256,6 +256,9 @@ describe("outside tools", () => {
         calls++;
         expect(scope).toEqual(SCOPE);
         expect(query).toEqual({ text: "page", limit: 1 });
+        expect(query.signal?.aborted).toBe(false);
+        expect(query.maxBytes).toBe(outside.limits.answerMax);
+        expect(JSON.stringify(query)).toBe(JSON.stringify({ text: "page", limit: 1 }));
         return [{ ref: "a", title: "b", snippet: "c", how: "words" }, { ref: "d", title: "e", snippet: "f", how: "words" }];
       },
     };
@@ -264,6 +267,7 @@ describe("outside tools", () => {
     const run = (extra: Extra, ctx: ToolCtx) => b.tools({ env, web, perCall: 1, ...extra }).find((t) => t.name === "web_search")!.run({ query: "page" }, ctx);
     const ctx = admitted();
     expect((await run({}, ctx)).error).toBe(true);
+    expect((await run({ outside }, { ...ctx, signal: AbortSignal.abort() })).error).toBe(true);
     expect((await run({ outside }, { ...ctx, admission: undefined })).error).toBe(true);
     expect((await run({ outside: { ...outside, authorize: async () => false } }, ctx)).error).toBe(true);
     revoke = true;
@@ -273,6 +277,64 @@ describe("outside tools", () => {
     allowed = true;
     expect((await run({ outside }, ctx)).data).toEqual({ hits: [{ ref: "a", title: "b", snippet: "c" }] });
     expect(calls).toBe(1);
+  });
+
+  test("admitted web_search rejects invalid causes and counts mixed Unicode without logging query data", async () => {
+    const warnings: unknown[] = [];
+    const log: Log = { ...b.host.log, warn: (...args) => { warnings.push(args); } };
+    const run = (search: WebSearchPort["search"]) => b.tools({ outside, env: { ...b.host, log }, web: { enabled: async () => true, search } })
+      .find((t) => t.name === "web_search")!.run({ query: "fixture-query", maxBytes: 1000, signal: "fixture-control" }, admitted());
+    for (const cause of [
+      ...[0, 99, 600, 404.1, Infinity, NaN].map((status) => ({ kind: "status", status })),
+      ...[-1, 0, NaN, Infinity].map((seconds) => ({ kind: "late", seconds })),
+      { kind: "other", words: "fixture-control" },
+    ]) {
+      const answer = await run(async () => { throw new Error("fixture-query", { cause }); });
+      expect(answer.error).toBe(true);
+      expect(JSON.stringify(answer)).not.toContain("fixture-");
+    }
+    expect(warnings).toEqual([]);
+    const answer = await run(async () => { throw new Error("fixture-query", { cause: { kind: "status", status: 503, details: "fixture-control" } }); });
+    expect(textOf(answer)).toContain("503");
+    expect(warnings).toHaveLength(1);
+    expect(JSON.stringify([answer, warnings])).not.toContain("fixture-");
+    const item = { ref: "a", title: "€", snippet: "🗺", how: "words" as const };
+    expect((await run(async () => [item])).error).toBeUndefined();
+    expect((await run(async () => [{ ...item, ref: "aa" }])).error).toBe(true);
+  });
+
+  test("web_search passes its own deadline and byte ceiling to the folder reader", async () => {
+    const web = b.host.web!;
+    const file = b.host.dir + "/host/config.json";
+    const sent: string[] = [];
+    let observed: AbortSignal | null | undefined;
+    const cancelled = Promise.withResolvers<void>();
+    const stub = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async (...[input, init]: Parameters<typeof fetch>) => {
+      observed = init?.signal;
+      sent.push(String(input));
+      if (sent.length === 1) return Response.json([{ url: "a" }]);
+      return new Response(new ReadableStream({
+        start(controller) { controller.enqueue(Uint8Array.of(91)); },
+        cancel() { cancelled.resolve(); },
+      }));
+    }, { preconnect: fetch.preconnect }));
+    try {
+      await Bun.write(file, JSON.stringify({ web: { address: url } }));
+      const tool = b.tools({ web, perCall: 2, outside: { ...outside, limits: { ...outside.limits, httpTimeout: 100 } } }).find((t) => t.name === "web_search")!;
+      const args = { query: "page", signal: "fixture", maxBytes: 1024 };
+      // The returned hit would fit, but the wire JSON exceeds the operation's eight bytes.
+      expect((await tool.run(args, admitted())).error).toBe(true);
+      const answer = await tool.run(args, admitted());
+      expect(answer.error).toBe(true);
+      expect(answer.data).toBeUndefined();
+      expect(JSON.stringify(answer)).not.toContain("fixture");
+      expect(observed?.aborted).toBe(true);
+      await cancelled.promise;
+      expect(sent).toEqual([url + "?q=page&limit=2", url + "?q=page&limit=2"]);
+    } finally {
+      stub.mockRestore();
+      await Bun.write(file, "{}");
+    }
   });
 
   test("no implicit capability or grant, stale calls and rejected results reveal no input or host fields", async () => {

@@ -215,8 +215,8 @@ export type FenceDecision =
 /** Trusted transaction participants only. Never part of the owner's ContractsApi. */
 export interface ContractFences {
   prepare(scope: TrustedScope, intent: EffectIntent, action: ActionId,
-    abort?: { bindingRev: Revision; decision: Extract<FenceDecision, { state: "aborted" }> }): Promise<
-    { prepared: true; fence: Fence; checks: Check[] } | { prepared: false; checks: Check[] }
+    proof: { bindingRev: Revision; decision?: Extract<FenceDecision, { state: "aborted" }> }): Promise<
+    { prepared: true; fence: Fence; checks: Check[] } | { prepared: false; denied: Id; checks: Check[] }
   >;
   finish(scope: TrustedScope, op: Id, index: number, decision: FenceDecision): Promise<FenceDecision>;
   decision(scope: TrustedScope, op: Id, index: number): Promise<FenceDecision | undefined>;

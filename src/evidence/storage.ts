@@ -23,6 +23,7 @@ export type Access =
   | { action: "inspect"; ref: Ref };
 
 export interface EvidenceHost {
+  readonly custody?: string;
   hold(scope: TrustedScope): Promise<HeldSeat>;
   store(scope: TrustedScope): string;
   port: EvidencePort;

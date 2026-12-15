@@ -39,6 +39,7 @@ interface RecoveryEvidence {
 
 export interface ToolEvidence extends RecoveryEvidence {
   producer?: string;
+  custody?: string;
   // Run for every Pi tool task. The host resolves effective actions even where the
   // registration lacks a policy. Only proved non-effects may have no units.
   plan(call: ProtectedCall, op: string, identity: { invocation: string; parent?: string }): Promise<AdmissionPlan>;
@@ -57,6 +58,7 @@ export type Admit = (call: ProtectedCall) => Promise<{
   admission: ToolAdmission;
   replay?: LoopToolResult;
   execute?: (invoke: () => Promise<LoopToolResult>) => Promise<LoopToolResult>;
+  gate?: <T>(invoke: () => Promise<T>) => Promise<T>;
   park?: (answer: LoopToolResult, active?: ReturnType<typeof createEvidence>) => Promise<void>;
   settle?: () => Promise<void>;
 }>;
@@ -111,6 +113,7 @@ export function toolAdmission(service: ReturnType<typeof createEvidence>, scope:
     const argsDigest = effective();
     const identity = key(ids, ctx.agent, ctx.run, ctx.callId, tool.name, argsDigest, api.callId, api.parent?.key,
       tool.admission, tool.switchable, call.permission,
+      ...(host.custody ? [tool.tier, tool.from, tool.right, host.custody] : []),
       ...(ctx.permissions || ctx.right || host.producer ? [ctx.permissions, ctx.right, host.producer] : []));
     check(await api.memo("rph.effect.identity", identity, context) === identity);
     const settle = () => host.recover ? host.recover(scope, op) : recoverTool(service, scope, host, op);
@@ -215,6 +218,7 @@ export function toolAdmission(service: ReturnType<typeof createEvidence>, scope:
     const admission: ToolAdmission = { ...ids, scope, work, basis, intents, approvals, fences: [], op };
     const row: Operation = { admission, targets, started: 0, phase: "reserved",
       fact: { tool: tool.name, task: api.taskId, conversation: api.conversationId, identity, call: api.callId, argsDigest,
+        ...(host.custody && { custody: host.custody }),
         ...(api.parent && { parent: { task: api.parent.taskId, call: api.parent.callId, keyDigest: key(api.parent.key) } }) } };
     try {
       await api.commit(tx => service.transaction(scope, tx).invocation(row), context);

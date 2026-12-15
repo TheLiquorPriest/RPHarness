@@ -1347,3 +1347,56 @@ test("an effectful say wakes only for the same Pi checkpoint, caller and signal"
     expect(settings.leases).toBe(0);
   } finally { await rig.close(); }
 });
+
+test("the protected into gate rechecks the original call and keeps the returned frozen receipt through settlement", async () => {
+  const rig = await memorySeat({ progressMs: 0, persistWithinMs: 0 });
+  const { seat } = rig;
+  try {
+    const { env, stock, settings, trace, clock, producer, service, calls, holds } = stockFixture(seat);
+    const loop = await rig.loop();
+    const evidence = stockRunner(env, stock, () => seat)!({ agent, session: chatless.session, trace }, loop);
+    const seen: Receipt[] = [];
+    const placed: string[] = [];
+    producer.result = async (_, __, result) => { seen.push(...result.receipts ?? []); };
+    const read = tool("read", async (_, ctx) => {
+      settings.dispatch = ctx.callId !== "denied";
+      return Object.freeze(said(settings.dispatch ? "Amber" : "Withheld"));
+    }, { tier: "read", parameters: { type: "object", properties: { into: { type: "object" } } } });
+    const { runner, scripted } = await rigAgent(agent, [
+      { pieces: [{ call: read.name, id: "placed", args: { into: { name: "shelf" } } }] },
+      { pieces: [{ call: read.name, id: "denied", args: { into: { name: "shelf" } } }] },
+      { pieces: [{ text: "Done." }] },
+    ], {
+      loop, tools: [read], evidence, trace, clock,
+      gate: {
+        before: async () => ({ remind: [] }),
+        async after(call, result) {
+          placed.push(call.callId);
+          const admission = call.admission!;
+          const intent = admission.intents[0]!;
+          const receipt = await stock.record(chatless, source, a => a.service.commit(chatless, async w => {
+            const row = await w.operation(intent.op);
+            expect(row?.phase).toBe("dispatched");
+            const prior = await w.reserve(intent);
+            return w.finish(intent, prior.receipt.seq, outcome);
+          }));
+          return Object.freeze({ result: Object.freeze({ ...result, receipts: [receipt] }), remind: [] });
+        },
+      },
+    });
+    expect((await clock.settle(runner.start({ messages: [user("Start.")] }).done)).status).toBe("done");
+    expect(placed).toEqual(["placed"]);
+    expect(JSON.stringify(scripted.requests)).toContain("Amber");
+    expect(JSON.stringify(scripted.requests)).not.toContain("Withheld");
+    expect(calls).toHaveLength(4);
+    expect(calls[1]).toEqual(calls[0]);
+    expect(calls[3]).toEqual(calls[2]);
+    expect(seen.map(r => r.op)).toEqual([calls[0]!.op]);
+    for (const index of [0, 2]) {
+      const op = calls[index]!.op;
+      expect((await service.recover(chatless, op, w => w.operation(op)))?.phase).toBe("closed");
+    }
+    expect(settings.leases).toBe(0);
+    expect(holds()).toBe(0);
+  } finally { await rig.close(); }
+});

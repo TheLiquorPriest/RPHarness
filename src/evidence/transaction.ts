@@ -296,7 +296,34 @@ export class EvidenceTransaction {
     check(!!request && !!recipient);
     await checkView(this.#docs.tx, conversation, view);
     const id = key(this.#root, "request", this.scope.path, this.scope.generation, work, recipient, request);
-    check(await this.#docs.put(delivery, id, conversation), "uncertain");
+    const custody = this.host.custody;
+    if (!custody) {
+      check(await this.#docs.put(delivery, id, conversation), "uncertain");
+      return;
+    }
+    // Pi appends the result *after* the gate returns. Link only immutable
+    // entries attributed by Pi to this producer's exact task. A synthetic,
+    // edited or inherited contribution never inherits the result's proof.
+    check(view.entries.length <= this.#scan, "overloaded");
+    const results: { entry: number; op: string; digest: string }[] = [];
+    for (const [at, entry] of view.entries.entries()) {
+      const task = entry.byTaskId;
+      if (!task || entry.kind !== "pi.tool-result" || entry.model?.length !== 1) continue;
+      const message = entry.model[0];
+      if (message?.role !== "toolResult" || view.contributions[at]?.[0] !== message) continue;
+      const item = await this.#docs.read<{ invocation: string; op: string }>(effect,
+        key(this.#store, "invocation", conversation, task));
+      if (item?.invocation !== key(this.scope, conversation, task)) continue;
+      const row = await this.operation(item.op);
+      if (!row?.answer || row.phase !== "closed" || row.fact.task !== task || row.fact.call !== message.toolCallId ||
+        row.fact.tool !== message.toolName || row.fact.conversation !== conversation || row.admission.parent) continue;
+      this.#docs.budget.consume(message.content);
+      const digest = key(message.content);
+      if (row.answer.visible === digest || row.answer.actual === key(message.content, message.isError))
+        results.push({ entry: entry.id, op: item.op, digest });
+    }
+    const entries = view.entries.map(entry => entry.id);
+    check(await this.#docs.put(delivery, id, { conversation, custody, entries, results }), "uncertain");
   }
 
   async observe(work: WorkRef, item: Observation): Promise<Delivery> {
@@ -396,6 +423,7 @@ export class EvidenceTransaction {
     this.#allow({ action: "recover", op });
     const row = await this.#docs.read<Operation>(effect, key(this.#store, "operation", op));
     if (row) {
+      check(!this.host.custody || this.host.custody === row.fact.custody, "forbidden");
       check(key(row.admission.scope) === key(this.scope) && row.admission.op === op, "forbidden");
       // JSON omits the explicit chatless discriminator. Restore only from the authenticated scope.
       Object.assign(row.admission.scope, { chat: this.scope.chat });
@@ -403,10 +431,19 @@ export class EvidenceTransaction {
     return row;
   }
 
+  async answer(row: Operation, answer: NonNullable<Operation["answer"]>) {
+    this.#record(answer);
+    const op = row.admission.op;
+    check(row.phase === "closed" && key(await this.operation(op)) === key(row));
+    check(!row.answer || key(row.answer) === key(answer), "conflict");
+    await this.#docs.put(effect, key(this.#store, "operation", op), { ...row, answer }, true);
+  }
+
   async invocation(row: Operation) {
     this.#record(row);
     const { admission, targets, fact } = row;
     const { invocation, op, intents } = admission;
+    check(!this.host.custody || this.host.custody === fact.custody, "forbidden");
     check(key(admission.scope) === key(this.scope) && invocation === key(this.scope, fact.conversation, fact.task) &&
       !!op && row.negative === undefined && admission.fences.length === 0 &&
       row.phase === "reserved" && !row.started && intents.length === targets.length, "forbidden");
@@ -495,7 +532,13 @@ export class EvidenceTransaction {
 
   async recoveryReceipt(intent: EffectIntent) {
     this.#allow({ action: "recover", op: intent.op });
-    const found = await this.#docs.read<Effect>(effect, key(this.#store, "intent", intent.op, intent.index));
+    const id = key(this.#store, "intent", intent.op, intent.index);
+    if (this.host.custody) {
+      const row = await this.operation(intent.op);
+      check(row && key(row.admission.intents[intent.index]) === key(intent) &&
+        await this.#docs.read(effect, key(id, "owner")) === key(this.scope), "forbidden");
+    }
+    const found = await this.#docs.read<Effect>(effect, id);
     check(found && key(found.intent) === key(intent) && sequence(found.receipt.seq));
     return found.receipt;
   }
@@ -566,6 +609,11 @@ export class EvidenceTransaction {
     this.#allow({ action: "receipt", intent });
     check(intent.actor === this.scope.principal && !!intent.kind && !!intent.target && !!intent.op && !!intent.argsDigest &&
       intent.origin?.attempt && intent.origin.assignment && Number.isSafeInteger(intent.index) && intent.index >= 0);
+    if (this.host.custody) {
+      const row = await this.operation(intent.op);
+      check(row && key(row.admission.intents[intent.index]) === key(intent) &&
+        (!target || key(row.targets[intent.index]?.target) === key(target)), "forbidden");
+    }
     const id = key(this.#store, "intent", intent.op, intent.index);
     const found = await this.#docs.read<Effect>(effect, id);
     if (found) {
@@ -593,6 +641,8 @@ export class EvidenceTransaction {
     check(sequence(expected) && found && key(found.intent) === key(intent) &&
       ["op", "index", "attempt", "seq"].every(field => !Object.hasOwn(outcome, field)));
     check(await this.#docs.read(effect, key(id, "owner")) === key(this.scope));
+    const operation = await this.operation(intent.op);
+    if (this.host.custody) check(operation && key(operation.admission.intents[intent.index]) === key(intent), "forbidden");
     if (found.receipt.seq !== expected) {
       check(await this.#docs.read(effect, key(id, "outcome", expected)) === key(outcome, found.receipt));
       await this.verify(intent.basis);
@@ -600,7 +650,6 @@ export class EvidenceTransaction {
       return found.receipt;
     }
     const prior = found.receipt.state;
-    const operation = await this.operation(intent.op);
     const fence = operation?.admission.fences.find(f => f.index === intent.index);
     if (operation) {
       check(operation.phase === "dispatched" && operation.targets[intent.index]?.local !== false && key(operation.admission.intents[intent.index]) === key(intent));

@@ -11,9 +11,11 @@ export type Operation = {
   admission: ToolAdmission;
   targets: Target[];
   fact: {
+    custody?: string;
     tool: string; task: number; conversation: ConversationId; identity: string; call: string; argsDigest: string;
     parent?: { task: number; call: string; keyDigest: string };
   };
+  answer?: { actual: string; visible: string };
   parked?: { task: number } | { checkpoint: string; signals: string[]; timer: boolean };
   started: number;
   negative?: number;

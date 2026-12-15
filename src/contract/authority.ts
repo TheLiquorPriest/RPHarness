@@ -68,6 +68,7 @@ export interface AuthorityLease {
 export type InventoryState = "ready" | Extract<ActivitySnapshot, { state: "unknown" }>["reason"];
 
 export interface AuthorityPort {
+  readonly producer?: import("./producer").ProducerPort;
   /** Resolve only from the authenticated request or verified producer
    * checkpoint. No caller-supplied scope, action or target selects authority.
    * Recovery is restricted to the original committed op and index. */

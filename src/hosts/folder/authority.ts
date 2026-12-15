@@ -7,6 +7,7 @@ import type {
   TrustedScope, WorkEvent, WorkLimits,
 } from "../../contract";
 import { commandDigest, digest, named, reference, same, sameScope } from "../../harness/authority";
+import { folderProducer } from "./authority-producer";
 import { journal, type Operation, participant } from "./authority-fences";
 import { receiptKeys } from "./authority-receipts";
 import {
@@ -286,6 +287,7 @@ export function attachAuthority(host: FolderHost, site: Site, appender: Appender
   };
   host.close = async () => { controller.disconnect(); await close(); };
   host.authority = {
+    producer: folderProducer(() => context.getStore(), (ctx, run) => context.run(ctx, run), ctx => open() && active.has(ctx)),
     async acquire() {
       const ctx = context.getStore();
       if (!ctx || !await ctx.refresh()) return;

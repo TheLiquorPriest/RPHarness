@@ -169,6 +169,7 @@ export interface RunnerTexts {
 export interface RunnerOptions {
   /** Private Pi hooks. No scope or operation is accepted from tool arguments. */
   evidence?: {
+    attach?(work: AgentWork): void;
     begin: import("../evidence/request").BeginRequest;
     admit: import("../evidence/tools").Admit;
     cancel?(task: TaskId): Promise<void>;
@@ -521,7 +522,7 @@ interface Stint {
   /** A carrier's calls (`tool_use`) as they began, by call id: its own arguments, traced only if it carries no tool. */
   readonly carried: Map<string, { args: JsonValue }>;
   readonly hidden: Set<string>;
-  readonly admissions: Map<string, { admission: ToolAdmission; args: JsonValue; settle?: () => Promise<void>; receipts?: ToolResult["receipts"] }>;
+  readonly admissions: Map<string, { admission: ToolAdmission; args: JsonValue; gate?: <T>(invoke: () => Promise<T>) => Promise<T>; settle?: () => Promise<void>; receipts?: ToolResult["receipts"] }>;
   /** The tool each carrier's call ran as itself (`runAs`), by the carrier's call id. */
   readonly ranAs: Map<string, string>;
   /** Questions put to the judging model about its messages, still unanswered. */
@@ -770,13 +771,25 @@ export class AgentRunner {
       execute: (callId, tool, args, signal) => this.#execute(callId, tool, args, signal),
       after: async (callId, tool, args, ending, signal) => {
         const stint = this.#stint;
-        try { return await this.#after(callId, tool, args, ending, signal); }
-        finally { if (stint) await this.#settleCall(stint, callId); }
+        const protectedCall = stint?.admissions.has(callId);
+        try {
+          try {
+            const answer = await this.#after(callId, tool, args, ending, signal);
+            if (protectedCall && (stint?.halt || signal?.aborted)) throw new Error("forbidden");
+            return answer;
+          } finally { if (stint) await this.#settleCall(stint, callId); }
+        } catch (error) {
+          if (!protectedCall) throw error;
+          // Pi must never fall back to raw output when the protected result
+          // or its destination could not be verified. Keep the original operation.
+          return { content: [], isError: true, terminate: false };
+        }
       },
       unfinished: (tool) => options.texts.unfinished?.({ tool }),
       leftOut: (tool, names) => options.texts.leftOut?.({ tool, arguments: names.join(", ") }),
     };
     this.#pi = options.loop(made, [...this.#tools.values(), ...alongside], calls, (telemetry, conversation, work) => options.trace.agentSpan(telemetry, this.agent, options.operation, conversation, work));
+    options.evidence?.attach?.(this.#pi);
     this.#pi.subscribe((event) => this.#onEvent(event));
     this.#pi.heldAt = () => this.#heldAt();
     if (options.placeAt !== undefined) this.#pi.placeAt = options.placeAt;
@@ -3120,9 +3133,19 @@ export class AgentRunner {
     return pending;
   }
 
-  #afterCall(stint: Stint, call: GateCall): GateCall {
+  #afterCall(stint: Stint, call: GateCall, ran: LoopToolResult, signal: AbortSignal | undefined, texts: string[], room?: number) {
+    const gate = this.#o.gate;
     const pending = stint.admissions.get(call.callId);
-    return pending ? Object.defineProperty({ ...call, args: structuredClone(pending.args) }, "admission", { value: structuredClone(pending.admission) }) : call;
+    if (!gate) {
+      if (pending?.gate) throw new Error("forbidden");
+      return Promise.resolve({ result: ran, remind: [] });
+    }
+    const given = pending ? Object.defineProperty({ ...call, args: structuredClone(pending.args) },
+      "admission", { value: structuredClone(pending.admission) }) : call;
+    const invoke = () => gate.after(given, ran, signal ?? new AbortController().signal, texts, room);
+    // A protected placement owns the writer until the gate itself settles.
+    // The signal still cancels the gate, including its hooks.
+    return pending?.gate ? pending.gate(invoke) : untilAborted(invoke(), signal);
   }
 
   async #recordAnswer(stint: Stint, call: GateCall, ran: LoopToolResult, kept: LoopToolResult, read: readonly ToolContent[]) {
@@ -3247,8 +3270,9 @@ export class AgentRunner {
     stint.argued.delete(id);
     let after: GateAfter | undefined;
     try {
-      after = this.#o.gate === undefined ? { result: ran, remind: [] } : await untilAborted(this.#o.gate.after(this.#afterCall(stint, call), ran, signal ?? new AbortController().signal, [], undefined), signal);
-    } catch {
+      after = await this.#afterCall(stint, call, ran, signal, []);
+    } catch (error) {
+      if (stint.admissions.get(id)?.gate) throw error;
       if (stint.halt !== undefined) return { content: ran.content, isError: ran.error === true, terminate: false };
       // Failing whole, the tool's answer goes as it gave it; the gate logs what it could not do.
       after = { result: ran, remind: [] };
@@ -3281,12 +3305,12 @@ export class AgentRunner {
    * the work stopped.
    */
   async #gateAfter(stint: Stint, call: GateCall, ran: LoopToolResult, argued: Fired[], signal: AbortSignal | undefined): Promise<{ kept: LoopToolResult; read: ToolContent[] } | undefined> {
-    const gate = this.#o.gate;
     const texts = argued.map((fired) => fired.text.trimEnd());
     let after: GateAfter | undefined;
     try {
-      after = gate === undefined ? { result: ran, remind: [] } : await untilAborted(gate.after(this.#afterCall(stint, call), ran, signal ?? new AbortController().signal, texts, this.#promptRoom(stint)), signal);
-    } catch {
+      after = await this.#afterCall(stint, call, ran, signal, texts, this.#promptRoom(stint));
+    } catch (error) {
+      if (stint.admissions.get(call.callId)?.gate) throw error;
       if (stint.halt !== undefined) return undefined;
       // The gate says what it could not do beside the answer, and logs it; failing whole, the answer goes as the tool gave it.
       if (!isClean(ran) || argued.length > 0) stint.unclean.add(call.callId);
@@ -3689,7 +3713,7 @@ export class AgentRunner {
           if (stint.halt || this.#stint !== stint || stint.admissions.has(ctx.callId)) throw new Error("conflict");
           const { receipts, ...publicAnswer } = answer;
           stint.admissions.set(ctx.callId, { admission: decision.admission, args: effective, receipts: structuredClone(receipts),
-            settle: decision.replay ? undefined : decision.settle });
+            gate: decision.gate, settle: decision.replay ? undefined : decision.settle });
           retained = true;
           return publicAnswer;
         } finally {
@@ -3729,7 +3753,15 @@ export class AgentRunner {
       const named = args === undefined ? undefined : foundOf(args);
       return !named || !this.#own.has(named.name) || this.#hidden(stint, id, named.name);
     });
-    this.#o.trace.event(this.agent, stint.parent, safe);
+    try {
+      this.#o.trace.event(this.agent, stint.parent, safe);
+    } catch (error) {
+      if (!this.#o.evidence || !(error instanceof Error) || error.message !== "forbidden") throw error;
+      // A revoked writer can no longer publish even the final event. Stop
+      // its Pi generation without stranding the runner's completion promise.
+      stint.failure = "forbidden";
+      this.#halt(stint, { status: "stopped" });
+    }
   }
 
   /** A call made for this agent beside its runs (a classifier's answer to a question about what it wrote) spent `usage`: kept with its conversation's spend, where its seat keeps one, under the model it was asked of. */

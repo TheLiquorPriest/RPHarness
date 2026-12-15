@@ -74,7 +74,8 @@ import { type RetryTerms, retryTermsOf } from "../model/failure";
 import { contentText, createAssistantMessageEventStream, toToolDeclaration } from "@earendil-works/pi-ai";
 import { calculateContextTokens, estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { createModels } from "@earendil-works/pi-ai/models";
-import { AgentDoc, createRegistry, defineDoc, defineDocFamily, defineExtension, defineSignal, defineTask, defineTool, GenerationTask, Harness, hook, hookTask, LiveDoc, ProviderDoc, ToolTask, wrapTool, type AfterToolsDecision, type AgentChange, type HookApi, type AnyTask, type Conversation, type ConversationId, type EntryId, type EntryRecord, type Extension, type JsonObject, type Registry, type Report, type SubmissionNotify, type ToolExecutionApi, type ToolExecutionResult, type ToolPark, type SetTimer, type ToolRegistration, type ToolTaskInput } from "@earendil-works/pi-durable";
+import type { RequestCut, RequestGate, RequestPin } from "./retry";
+import { AgentDoc, configure, createRegistry, defineDoc, defineDocFamily, defineExtension, defineSignal, defineTask, defineTool, GenerationTask, Harness, hook, hookTask, LiveDoc, ProviderDoc, ToolTask, wrapTool, type AfterToolsDecision, type AgentChange, type HookApi, type AnyTask, type Conversation, type ConversationId, type EntryId, type EntryRecord, type Extension, type JsonObject, type Registry, type Report, type SubmissionNotify, type ToolExecutionApi, type ToolExecutionResult, type ToolPark, type SetTimer, type ToolRegistration, type ToolTaskInput } from "@earendil-works/pi-durable";
 import { CURRENT_SQLITE_SCHEMA_VERSION, SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { obj } from "@earendil-works/pi-schema";
 import { type CallStamp, cutCall, type ReadCall, runCalls, stampOf } from "./spent";
@@ -559,6 +560,8 @@ export class Seat {
   readonly harness: Harness;
   readonly #registry: Registry;
   readonly #loops = new Map<ConversationId, SeatWork>();
+  readonly #requests = new WeakMap<SeatWork, RequestGate>();
+  readonly #cuts = new WeakMap<SeatWork, RequestCut>();
   readonly #ready = new WeakMap<SeatWork, Promise<void>>();
   /** How each loop's work begins, until its first run has written it. */
   readonly #begins = new WeakMap<SeatWork, Begin>();
@@ -3111,6 +3114,7 @@ export class Seat {
         const runSub = claimedRun !== undefined ? await this.harness.submission(claimedRun, context) : undefined;
         checkpoint?.();
         const settled = runSub !== undefined ? await runSub.wait(context) : undefined;
+        await this.#requests.get(loop)?.settled();
         if (settled?.status === "unanswered" && settled.reason === "aborted") loop.markAborted();
         if (runSub === undefined) await handle.waitForIdle(context);
         // The run answered, terminated, or failed (including a next run started immediately at its `final` boundary): done. Only an idle conversation whose work still needs a continue goes on.
@@ -3184,8 +3188,10 @@ export class Seat {
       const telemetry = this.telemetry?.context;
       if (telemetry !== undefined && loop.span !== undefined) await loop.span(telemetry, loop.conversation, (span) => go(withTelemetry(span, context)));
       else await go(context);
+      await this.#requests.get(loop)?.settled();
       await this.#keepWindow(loop);
     } finally {
+      this.#cuts.delete(loop);
       if (claimedRun !== undefined && this.#takenRun.get(conversation) === claimedRun) this.#takenRun.delete(conversation);
       if (took) {
         const left = (this.#taken.get(conversation) ?? 1) - 1;
@@ -3493,6 +3499,31 @@ export class Seat {
       ...(cut !== undefined ? { cut } : {}),
       ...(meta.started !== undefined ? { ms: Math.max(0, now - meta.started) } : {}),
     };
+  }
+
+  /** Bind the actual runner after construction and before start or resume.
+   * Reusing the conversation number never transfers a binding to a new loop. */
+  bindRequests(conversation: ConversationId, run: string, agent: AgentRef, scope: RunScope, gate: RequestGate) {
+    const loop = this.#loops.get(conversation);
+    const stamp = loop?.stamp;
+    if (!loop || !stamp || stamp.run !== run || stamp.agent !== agent || stamp.scope !== scope ||
+      this.#requests.has(loop) || this.#taken.has(conversation) || this.#closing || this.#readOnly) throw new Error("request_binding");
+    this.#requests.set(loop, gate);
+    return () => {
+      if (this.#requests.get(loop) !== gate) return;
+      if (this.#claimant.get(conversation) === loop) throw new Error("request_taken");
+      this.#requests.delete(loop);
+    };
+  }
+
+  requestGate(pin: RequestPin) {
+    const { conversationId: conversation, submissionId, taskId: task } = pin;
+    const loop = this.#loops.get(conversation);
+    const gate = loop && this.#requests.get(loop);
+    if (!gate || !loop) return;
+    const current = () => this.#requests.get(loop) === gate && this.#owns(loop, submissionId) && gate.current() &&
+      this.#authority({ task, conversation, kind: "generation" }) === "owned";
+    return { gate, current };
   }
 
   #owns(loop: SeatWork, claimed: SubmissionId): boolean {
@@ -4147,6 +4178,44 @@ export class Seat {
               // The runner can have yielded to a newly held owner during gate().
               const late = guard();
               if (late) return late;
+              const gate = loop && this.#requests.get(loop);
+              if (gate && loop && runKey !== undefined) {
+                this.#cuts.delete(loop);
+                const pin = { conversationId: conversation, taskId: task, submissionId: runKey, attempt: turn.attempt };
+                const bound = this.requestGate(pin);
+                const current = () => !hookContext.abortSignal?.aborted && bound?.current() === true && !gate.held();
+                try {
+                  await gate.settled();
+                  const before = await api.snapshot(AgentDoc, conversation, hookContext);
+                  const cut = await this.harness.commit(async tx => {
+                    const cut = await gate.prepare(tx, pin, current);
+                    if (cut.on) {
+                      const { model, thinkingLevel } = cut.on;
+                      await configure(tx, conversation, { model: { provider: model.provider, modelId: model.id },
+                        thinkingLevel, compaction: loop.compactionPolicy(model) });
+                    }
+                    if (!current() || !cut.current()) throw new Error("request_lost");
+                    return cut;
+                  }, hookContext);
+                  const parked = guard();
+                  if (parked) return parked;
+                  // Pi resolves the agent once per phase, before invoking its
+                  // hooks. Re-enter prepare on the same task to read the change.
+                  if (cut.on) {
+                    loop.configuredModel = cut.on.model;
+                    if (before?.model?.provider !== cut.on.model.provider || before.model.modelId !== cut.on.model.id ||
+                      before.thinkingLevel !== cut.on.thinkingLevel) return { sleep: { until: api.now() } };
+                  }
+                  this.#cuts.set(loop, cut);
+                } catch (error) {
+                  if (hookContext.abortSignal?.aborted) throw error;
+                  const parked = guard();
+                  if (parked) return parked;
+                  // Pi reports and skips a thrown extension hook. Fail the work
+                  // itself so that no request can fall through to defaults.
+                  loop.fail(error);
+                }
+              }
               this.#unheld(conversation);
               return undefined;
             },
@@ -4161,10 +4230,14 @@ export class Seat {
                 // A request a restart cut, made again now (`restarted`): its run is told so first, with what Pi kept of its answer.
                 const restart = await restartedBefore(api, hookContext);
                 // What waits before a request (an agent held while its job asks the owner) ends with its invocation, so a close of the seat is not held up by it: the run is left as the close leaves it.
-                const messages = await awaitWithContext(loop.beforeRequest(restart), hookContext);
+                const cut = this.#cuts.get(loop);
+                if (!cut && this.#requests.has(loop)) throw new Error("request_unprepared");
+                const messages = await awaitWithContext(loop.beforeRequest(restart, cut?.on), hookContext);
+                if (cut) await this.harness.commit(tx => cut.verify(tx), hookContext);
                 return { messages };
               } catch (error) {
                 if (hookContext.abortSignal?.aborted === true) throw error;
+                this.#cuts.delete(loop);
                 // Anything else that throws here (the run's point, the runner's request hook, this record of the work) pi durable would pass over and make the request with nothing prepared for it: it is kept, and the run fails with it, whole, as it does off a seat.
                 loop.fail(error);
                 return undefined;
@@ -4214,7 +4287,9 @@ export class Seat {
               if (work === undefined) return { retry: false };
               // What the decision waits on (rescue / follow-model) ends with its invocation, so a close of the seat is not held up by it: the try is then made again at once by the run that takes it up.
               try {
-                return await awaitWithContext(work.failed(await rowOf(api, hookContext), failure.compactable, failure.message?.errorMessage), hookContext);
+                const gate = this.#requests.get(work);
+                await gate?.settled();
+                return await awaitWithContext(work.failed(await rowOf(api, hookContext, gate?.floor()), failure.compactable, failure.message?.errorMessage), hookContext);
               } catch (error) {
                 if (hookContext.abortSignal?.aborted === true) return { retry: true, delayMs: 0 };
                 throw error;
@@ -4433,7 +4508,17 @@ export class Seat {
   /** A request pi durable makes on a conversation's model: the work of the conversation whose provider session it names gives it the connection's stream with what its run asks of the call; one no work of this process makes ends unmade. */
   #stream(model: Model<Api>, options: Pick<SimpleStreamOptions, "sessionId" | "signal" | "telemetry" | "deferred"> | undefined): AssistantMessageEventStream {
     const session = options?.sessionId;
-    for (const loop of this.#loops.values()) if (loop.provider === session) return loop.stream(options);
+    for (const loop of this.#loops.values()) if (loop.provider === session) {
+      if (this.#requests.has(loop)) {
+        const cut = this.#cuts.get(loop);
+        this.#cuts.delete(loop);
+        try {
+          if (!cut || options?.signal?.aborted) throw new Error("request_lost");
+          cut.start();
+        } catch (error) { loop.fail(error); }
+      }
+      return loop.stream(options);
+    }
     return unclaimed(model);
   }
 
@@ -4736,12 +4821,13 @@ export function seatModels(
  * go-on line, a rule's) and the seat's own records between them are passed over, and so is the
  * seat's own answer to a request no work made (`unclaimed`), which was no try.
  */
-async function rowOf(api: HookApi, context: Context): Promise<AssistantMessage[]> {
+async function rowOf(api: HookApi, context: Context, floor?: EntryId): Promise<AssistantMessage[]> {
   const row: AssistantMessage[] = [];
   let cursor: Cursor | undefined;
   for (;;) {
     const page = await api.entries({ order: "descending" }, ROW_PAGE, cursor, context);
     for (const entry of page.items) {
+      if (floor !== undefined && entry.id <= floor) return row;
       const message = entry.model?.[0];
       if (message === undefined || (UserEntry.is(entry) && entry.byTaskId === api.taskId)) continue;
       if (!AssistantEntry.is(entry) || entry.byTaskId !== api.taskId || message.role !== "assistant" || (message.stopReason !== "error" && message.stopReason !== "aborted")) return row;

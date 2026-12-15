@@ -920,7 +920,7 @@ export class SeatWork implements AgentWork {
    * context as the seat lays it in the runner's opening and words (`Seat.laid`), then what follows it
    * for this request alone (a prefilled start).
    */
-  async beforeRequest(restart?: { partial?: AssistantMessage }): Promise<Message[]> {
+  async beforeRequest(restart?: { partial?: AssistantMessage }, on?: Pick<Prepared, "model" | "thinkingLevel">): Promise<Message[]> {
     // A request a restart cut, made again now: told first, before anything of the request is laid.
     if (restart !== undefined) this.#o.restarted?.(restart.partial);
     if (this.#failed !== undefined) throw this.#failed.error;
@@ -930,6 +930,11 @@ export class SeatWork implements AgentWork {
     const update = await this.#o.prepareRequest?.({ context: { messages: this.#messages }, model: this.#model, thinkingLevel: this.#thinkingLevel });
     if (update?.model !== undefined) this.#model = update.model;
     if (update?.thinkingLevel !== undefined) this.#thinkingLevel = update.thinkingLevel;
+    // The owner's choice is above the per-call settings, after the runner's normal hook.
+    if (on) {
+      this.#model = on.model;
+      this.#thinkingLevel = on.thinkingLevel;
+    }
     const laid = [...(await this.#seat.laid(this))];
     const now = this.laidNow();
     if (!this.openingFirst && this.#laidOpening !== undefined) {

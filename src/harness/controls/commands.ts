@@ -7,11 +7,13 @@ import type {
   ApprovalDelivery, CommandReceipt, CommandResult, Control, LiveCommand, OwnerCandidate, OwnerScope, PageRequest,
   RunOnChange, TrustedScope,
 } from "../../contract";
+import { generationPin, retryNow, type GenerationPin } from "../../durable/retry";
+import { bindActor, bindingKey } from "./seated";
 import type { Seat } from "../../durable/seat";
 import { plainJson } from "../../durable/said";
 import type { Activation, HoldSelector, Holds } from "../../jobs/hold";
 import { candidateOf, digest, execution, family, named, scopeOf, spaceOf, validCommand, validScope } from "./identity";
-import type { ControlHooks, ControlPorts, Decision, Forgot, ForgetReason } from "./ports";
+import type { ControlActor, ControlHooks, ControlPorts, Decision, Forgot, ForgetReason } from "./ports";
 import { matches, selection, selector, type ControlHead } from "./targets";
 import { boundedPage, emptyPage, endedWait, openQuestion, prepareWait, putWait, questionId, readProjection, waitPage, type WaitState, type WaitProjection } from "./waits";
 
@@ -21,9 +23,9 @@ const MODEL = family("rph.live-model");
 
 type Value = CommandResult["value"] | ApprovalDelivery | Forgot;
 type Result = { receipt: CommandReceipt; value: Value };
-type Operation = { candidate: OwnerCandidate; result: Result };
+type Operation = { candidate: OwnerCandidate; result: Result; checkpoint?: string };
 
-function address(scope: OwnerScope, op: string) {
+function address(scope: TrustedScope, op: string) {
   return digest([spaceOf(scope), scope.principal, op]);
 }
 
@@ -41,7 +43,7 @@ function operation(doc: Readonly<JsonObject> | undefined): Operation | undefined
   const { scope, control, variant, argsDigest } = saved.candidate;
   const candidate = candidateOf({ ...scope, chat: scope.chat }, control, variant);
   if (candidate.argsDigest !== argsDigest || argsDigest !== saved.result.receipt.argsDigest) throw new Error("command_digest");
-  return { candidate, result: saved.result };
+  return { ...saved, candidate };
 }
 
 function refused(reason: string): Decision<never> {
@@ -112,14 +114,11 @@ function validChoice(c: OwnerCandidate, on: Required<RunOnChange>) {
     && (c.variant.on.effort === undefined || c.variant.on.effort === on.effort);
 }
 
-type Choice = { candidate: OwnerCandidate & { variant: Extract<LiveCommand, { kind: "runOn" }> }; on: Required<RunOnChange> };
+export type Choice = { pi: GenerationPin; candidate: OwnerCandidate & { variant: Extract<LiveCommand, { kind: "runOn" }> }; on: Required<RunOnChange> };
 
-/** Called by the private request gate. Return the override thereafter, once per
- * request. Only the first successful application changes the receipt. */
-export async function useRunOn(tx: Tx, scope: TrustedScope, run: string, agent: string, ports: ControlPorts,
-  apply: (choice: Choice, first: boolean, current: () => boolean) => Promise<boolean>, at: number): Promise<boolean> {
+async function checkedChoice(tx: Tx, scope: TrustedScope, run: string, agent: string, ports: ControlPorts) {
   const doc = await tx.doc(MODEL, modelKey(scope, run, agent), null);
-  if (!doc.choice) return false;
+  if (!doc.choice) return;
   const choice = JSON.parse(JSON.stringify(doc.choice)) as Choice;
   if (!Object.hasOwn(choice.candidate.scope, "chat")) Object.assign(choice.candidate.scope, { chat: undefined });
   const first = doc.used !== true;
@@ -131,36 +130,31 @@ export async function useRunOn(tx: Tx, scope: TrustedScope, run: string, agent: 
   if (saved?.candidate.argsDigest !== c.argsDigest || saved.result.receipt.event !== c.argsDigest
     || saved.result.receipt.state !== (first ? "pending" : "effective")) throw new AuthorityLost();
   const head = await freshHead(ports, tx, c);
-  if (!head || !await permitted(ports, c, head)) throw new AuthorityLost();
+  if (!head?.pi || !choice.pi || digest(head.pi) !== digest(choice.pi) || !await permitted(ports, c, head)) throw new AuthorityLost();
   const current = () => live(ports, c, head);
   const checked = await ports.resolveModel?.({ candidate: structuredClone(c), command: structuredClone(c.variant),
     head: structuredClone(head), current }, structuredClone(choice.on));
   if (!checked || digest(checked) !== digest(choice.on) || !await permitted(ports, c, head)) throw new AuthorityLost();
-  if (!current() || await apply(structuredClone(choice), first, current) !== true || !current()) throw new AuthorityLost();
-  if (first) {
-    if (!await finishEffect(tx, choice.candidate, choice.candidate.argsDigest, { state: "effective", value: true }, at))
-      throw new Error("run_on_conflict");
-    if (!current()) throw new AuthorityLost();
-    doc.used = true;
-  }
-  return true;
+  return { choice, first, current };
 }
 
-/** Only the original parked retry may consume a pending decision. A proved
+/** Only the original exhausted standing checkpoint may consume a pending decision. A proved
  * historical outcome can still be reconciled by finishEffect without dispatch. */
 export async function useRetry(tx: Tx, c: OwnerCandidate & { variant: Extract<LiveCommand, { kind: "retry" }> },
-  event: string, ports: ControlPorts, resume: (current: () => boolean) => Promise<"now" | "again">, at: number) {
+  event: string, ports: ControlPorts, resume: (current: () => boolean) => Promise<"again">, at: number) {
   c = structuredClone(c);
   if (c.variant.kind !== "retry" || !validCommand(c) || candidateOf(c.scope, c.control, c.variant).argsDigest !== c.argsDigest) return false;
   const saved = operation(await tx.doc(OP, address(c.scope, c.control.op), null));
   if (saved?.candidate.argsDigest !== c.argsDigest || saved.result.receipt.state !== "pending"
     || saved.result.receipt.event !== event) return false;
   const head = await freshHead(ports, tx, c);
-  if (!head || !await permitted(ports, c, head)) return false;
+  if (!head?.exhausted || head.pi || !named(head.exhausted.checkpoint) || saved.checkpoint !== head.exhausted.checkpoint ||
+    !c.control.sessionIncarnation || !c.control.attempt ||
+    !await permitted(ports, c, head)) return false;
   const current = () => live(ports, c, head);
   if (!current()) return false;
   const value = await resume(current);
-  if ((value !== "now" && value !== "again") || !current()
+  if (value !== "again" || !current()
     || !await finishEffect(tx, c, event, { state: "effective", value }, at) || !current()) throw new AuthorityLost();
   return true;
 }
@@ -179,11 +173,12 @@ export async function endRunOn(tx: Tx, scope: TrustedScope, run: string, agent: 
 }
 
 type Binding = { address: string; signal: AbortSignal; current(): boolean };
-type Projection = { wait?: WaitState; finish?: (committed: boolean) => boolean; release?: boolean; current?: () => boolean };
+type Projection = { interrupted?: true; wait?: WaitState; finish?: (committed: boolean) => boolean; release?: boolean; current?: () => boolean };
 
 export function liveControls(ports: ControlPorts, holds: Holds, closing: () => boolean, publishWait: (scope: TrustedScope, projection: WaitProjection, activation: Activation) => void,
   wake: () => void, track: <T>(promise: Promise<T>) => Promise<T>,
-  compatible: (scope: TrustedScope, key: HoldSelector) => boolean) {
+  compatible: (scope: TrustedScope, key: HoldSelector) => boolean, lifetime: (actor: ControlActor) => () => boolean) {
+  const owner = {};
   const authorize = async (c: OwnerCandidate, phase: "admission" | "effect") =>
     await ports.owner.authorize(structuredClone(c), phase) === true;
   const access = async (scope: TrustedScope, mode: Parameters<ControlPorts["access"]>[1]) =>
@@ -236,7 +231,7 @@ export function liveControls(ports: ControlPorts, holds: Holds, closing: () => b
     });
   }
 
-  async function enact(tx: Tx, candidate: OwnerCandidate, head: ControlHead, projection: Projection, pin?: Binding): Promise<Result> {
+  async function enact(seat: Seat, tx: Tx, candidate: OwnerCandidate, head: ControlHead, projection: Projection, pin?: Binding): Promise<Result> {
     const { scope, control } = candidate;
     const v = structuredClone(candidate.variant);
     const current = () => !closing() && (!pin || pin.current()) && live(ports, candidate, head);
@@ -279,8 +274,18 @@ export function liveControls(ports: ControlPorts, holds: Holds, closing: () => b
       return result(candidate, answer, now(), head, chosen.selected.map((m) => m.id), chosen.survivors);
     }
 
+    const pi = head.pi;
+    if (v.kind === "runOn" && !pi) return deny("stale");
+    const bound = pi && seat.requestGate(pi);
+    const claimed = () => !!bound && bound.gate.owner === owner &&
+      bound.gate.binding === bindingKey(scope, control.run!, head.target) && bound.current();
+    if ((v.kind === "retry" || v.kind === "runOn") && pi) {
+      if (head.exhausted || !control.attempt || !claimed()) return deny("stale");
+      const actual = await generationPin(tx, pi.conversationId);
+      if (!actual || digest(actual) !== digest(pi) || !claimed()) return deny("stale");
+    }
     let decision: Decision<Value> | undefined;
-    if (v.kind !== "answer" && v.kind !== "runOn" && (!await allowed() || !current())) return deny("forbidden");
+    if (v.kind !== "answer" && v.kind !== "runOn" && !(v.kind === "retry" && pi) && (!await allowed() || !current())) return deny("forbidden");
     switch (v.kind) {
       case "answer": {
         const question = await openQuestion(tx, scope, v.question);
@@ -299,17 +304,36 @@ export function liveControls(ports: ControlPorts, holds: Holds, closing: () => b
         const doc = await tx.doc(MODEL, modelKey(scope, v.run, v.agent), null);
         const prior = doc.choice ? JSON.parse(JSON.stringify(doc.choice)) as Choice : undefined;
         const on = await ports.resolveModel?.({ candidate: base.candidate, head: base.head, current, command: v }, prior?.on);
-        if (!on || !validChoice(candidate, on)) return deny("unsupported");
+        if (!on || !validChoice(candidate, on) || !bound?.gate.supports(on)) return deny("unsupported");
         if (!await allowed() || !current()) return deny("forbidden");
+        if (bound.gate.reserved()) return deny("conflict");
         if (prior && !doc.used && !await finishEffect(tx, prior.candidate, prior.candidate.argsDigest,
           { state: "refused", reason: "superseded" }, now())) return deny("conflict");
-        if (!current()) throw new AuthorityLost();
-        doc.choice = plainJson({ candidate, on });
+        if (!current() || !claimed()) throw new AuthorityLost();
+        projection.current = () => current() && claimed();
+        doc.choice = plainJson({ candidate, on, pi });
         doc.used = false;
         decision = { state: "pending", event: candidate.argsDigest };
         break;
       }
-      case "retry": decision = await ports.retry?.({ ...base, command: v }); break;
+      case "retry": {
+        if (!pi) {
+          if (head.exhausted && named(head.exhausted.checkpoint) && control.sessionIncarnation && control.attempt)
+            decision = await ports.again?.({ ...base, command: v }, head.exhausted.checkpoint);
+          break;
+        }
+        if (!bound || pi.phase !== "retry" || bound.gate.held()) return deny("unavailable");
+        const doc = await tx.doc(MODEL, modelKey(scope, v.run, v.agent), null);
+        const active = () => current() && claimed() && !bound.gate.held();
+        if (!await allowed() || !active()) return deny("forbidden");
+        const value = await retryNow(tx, seat.harness, pi, () => active() ? "owned" : "unknown");
+        if (!value) return deny("stale");
+        projection.current = active;
+        projection.interrupted = true;
+        doc.retry = plainJson({ pi, op: control.op, event: candidate.argsDigest });
+        decision = { state: "effective", value };
+        break;
+      }
       case "say": decision = await ports.say?.({ ...base, command: v }); break;
       case "tell": decision = await ports.tell?.({ ...base, command: v }); break;
       case "stopTalk": decision = await ports.stopTalk?.({ ...base, command: v }); break;
@@ -349,10 +373,13 @@ export function liveControls(ports: ControlPorts, holds: Holds, closing: () => b
           }
           const head = await freshHead(ports, tx, c);
           if (closing()) return deny("closed");
-          const saved = !head ? deny("stale") : await enact(tx, c, head, projection, pin);
-          if (!await access(scope, "command") || closing() || (projection.current && !projection.current()))
+          const saved = !head ? deny("stale") : await enact(seat, tx, c, head, projection, pin);
+          // Pi checked its clock after the last read. Do not yield again
+          // between the interruption and the operation on this writer.
+          if ((!projection.interrupted && !await access(scope, "command")) || closing() || (projection.current && !projection.current()))
             throw new AuthorityLost();
-          doc.operation = plainJson({ candidate: c, result: saved });
+          const checkpoint = c.variant.kind === "retry" ? head?.exhausted?.checkpoint : undefined;
+          doc.operation = plainJson({ candidate: c, result: saved, checkpoint });
           return JSON.parse(JSON.stringify(saved)) as Result;
         }, seat.own);
       } catch (error) {
@@ -369,6 +396,24 @@ export function liveControls(ports: ControlPorts, holds: Holds, closing: () => b
   }
 
   ports.connect?.({
+    actor: actor => bindActor(actor, owner, ports, holds, closing, lifetime(actor), track, {
+      doc: (tx, scope, run, agent) => tx.doc(MODEL, modelKey(scope, run, agent), null),
+      read: checkedChoice,
+      async retry(tx, scope, run, agent, pin) {
+        const saved = operation(await tx.doc(OP, address(scope, pin.op), null));
+        const c = saved?.candidate;
+        if (!c || c.variant.kind !== "retry" || c.argsDigest !== pin.event || saved?.result.value !== "now"
+          || saved.result.receipt.state !== "effective" || bindingKey(c.scope, c.variant.run, c.variant.agent) !== bindingKey(scope, run, agent)) throw new AuthorityLost();
+        const head = await freshHead(ports, tx, c);
+        if (!head?.pi || digest(head.pi) !== digest(pin.pi) || !await permitted(ports, c, head)) throw new AuthorityLost();
+        return () => live(ports, c, head);
+      },
+      confirm: async (tx, choice) => {
+        const c = choice.candidate;
+        if (!await finishEffect(tx, c, c.argsDigest, { state: "effective", value: true }, ports.clock.now()))
+          throw new Error("run_on_conflict");
+      },
+    }),
     projected: (scope, state) => track(projected(scope, state)),
     async restore(input, selectors) {
       const scope = scopeOf(input);

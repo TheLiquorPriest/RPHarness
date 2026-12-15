@@ -8,6 +8,7 @@ import { afterEach, expect, test } from "bun:test";
 import { cp, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { SHIPPED_GUIDANCE } from "../../src/helpers";
 import { CHAT, request, said, type Stage, stageAt, textOf, USER } from "../harness/support";
 
 const FIXTURE = join(import.meta.dir, "fixtures", "build-4-cut");
@@ -27,7 +28,14 @@ test("going on with a lead's call and a job's call the published build's killed 
   const kept = JSON.parse(await readFile(join(FIXTURE, "requests.json"), "utf8")) as { job: string; requests: [string, string][][] };
   dir = await mkdtemp(join(tmpdir(), "rph-carry-cut-"));
   await cp(FIXTURE, dir, { recursive: true, filter: (path) => !path.endsWith("requests.json") });
+  // Use the two original template inputs from 00c0c747. The recorded requests remain independent of these inputs.
+  const tools = await readFile(join(SHIPPED_GUIDANCE, ".prompts/tool-notices.md"), "utf8");
+  const notices = await readFile(join(SHIPPED_GUIDANCE, ".prompts/notices.md"), "utf8");
   const s = (open = await stageAt(dir, {
+    shipped: {
+      ".prompts/tool-notices.md": tools.replace(/^unfinished: .*$/m, "unfinished: {{tool}} was stopped before it finished. It may have done its work, or not."),
+      ".prompts/notices.md": notices.replace(/\{\{#cutOff\}\}.*?\{\{\/cutOff\}\}/, "{{#cutOff}} A call that was under way when the work was cut off is answered as cut off. Make it again if you still need what it was for.{{/cutOff}}"),
+    },
     durable: true,
     config: "durable:\n  resumeJobs: false\n",
     files: { ".agents/chief.md": CHIEF, ".agents/keeper.md": KEEPER },

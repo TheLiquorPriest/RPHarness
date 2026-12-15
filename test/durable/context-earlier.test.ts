@@ -22,6 +22,7 @@ import { CARRIED_WORK } from "../../src/durable/carried-work";
 import { Seat } from "../../src/durable/seat";
 import { STRETCH } from "../../src/durable/standing";
 import { entriesOf, INPUT, VIEW } from "../../src/durable/view";
+import { SHIPPED_GUIDANCE } from "../../src/helpers";
 import type { Answer, RecordedRequest } from "../../src/testing/rig";
 import { type HostToolFixture, request, said, type Stage, stageAt, textOf, USER, WatchedSink } from "../harness/support";
 import { LOG, REFUSED, type Scene, SCENE_CONFIG, SCENE_FILES, TALK, THREAD } from "./fixtures/context-earlier-scenes";
@@ -86,7 +87,13 @@ async function goneOn(scene: Scene, play: (s: Stage) => Promise<void>): Promise<
   dir = await mkdtemp(join(tmpdir(), `rph-context-earlier-${scene}-`));
   await cp(join(FIXTURES, scene), dir, { recursive: true });
   const before = await written(dir);
-  const s = await stageAt(dir, { durable: true, config: SCENE_CONFIG, files: SCENE_FILES, tools: { lamp_check: LAMP_CHECK }, answers: NEXT[scene] });
+  // Only the recorded talk used the unfinished line from 356e7520.
+  const shipped: Record<string, string> = {};
+  if (scene === "talk") {
+    const tools = await readFile(join(SHIPPED_GUIDANCE, ".prompts/tool-notices.md"), "utf8");
+    shipped[".prompts/tool-notices.md"] = tools.replace(/^unfinished: .*$/m, "unfinished: {{tool}} was stopped before it finished. It may have done its work, or not.");
+  }
+  const s = await stageAt(dir, { durable: true, shipped, config: SCENE_CONFIG, files: SCENE_FILES, tools: { lamp_check: LAMP_CHECK }, answers: NEXT[scene] });
   try {
     await play(s);
     await s.harness.close();
@@ -338,7 +345,7 @@ test("an earlier-build standing stretch cut in a tool call carries once under rp
     const gmStretch2 = shown(s2.model.requests[1]!);
     const gmText2 = gmStretch2.messages.map(([, content]) => content).join("\n");
     expect(gmText2).toContain("Fixture words 1: check the lamp.");
-    expect(gmText2).toContain("It may have done its work, or not.");
+    expect(times(gmStretch2, "lamp_check was stopped before it finished. Its effects may have outlasted the interruption. Check what changed and use any result already recorded. Repeat a change only if you can verify that it never took effect. If you cannot tell, leave that change pending and say what remains uncertain.")).toBe(1);
     expect(gmText2).not.toContain("Tool result unavailable");
     await s2.harness.close();
   } finally {

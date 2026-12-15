@@ -63,6 +63,7 @@
 
 import { createHash } from "node:crypto";
 
+import type { WireEvidence } from "../evidence/request";
 import type { StreamFn } from "./source";
 import type { AnthropicMessagesCompat, Api, AssistantMessage, Context, ModelsSimpleStreamOptions, AssistantMessageEvent, AssistantMessageEventStream, CacheRetention, Message, Model, ModelThinkingLevel, MutableModels, OpenAICompletionsCompat, OpenAIResponsesCompat, SimpleStreamOptions, ThinkingBudgets, ThinkingLevel, ToolChoice, TranscriptContext } from "@earendil-works/pi-ai";
 import { createAssistantMessageEventStream, getCurrentTools, isContextOverflow } from "@earendil-works/pi-ai";
@@ -217,6 +218,7 @@ export interface FailedTry {
 
 /** What a call asks of its model beyond its messages. */
 export interface CallAsk {
+  evidence?: WireEvidence;
   /** The room its answer is asked to keep within, its reasoning included; absent: the model's longest reply. */
   maxTokens?: number;
   /** The level the model is asked to think at; absent: not at all, or the provider's own default where the shape leaves it to the provider. */
@@ -725,11 +727,22 @@ function eventHook(wire: Wire, theirs: SimpleStreamOptions["onProviderStreamEven
  * With `now`, it notes the wait a failed response asked for too, where pi-ai hands its headers over to
  * no hook (Google's API).
  */
-export function callFetch(fetch: typeof globalThis.fetch, wire: Wire, alive: () => void, now?: () => number): typeof globalThis.fetch {
+export function callFetch(fetch: typeof globalThis.fetch, wire: Wire, alive: () => void, now?: () => number, evidence?: WireEvidence): typeof globalThis.fetch {
   const watched = async (input: Parameters<typeof globalThis.fetch>[0], init?: Parameters<typeof globalThis.fetch>[1]): Promise<Response> => {
     let response: Response;
     try {
-      response = await fetch(input, { ...init, redirect: "error" });
+      if (evidence) await evidence.check();
+      const pending = fetch(input, { ...init, redirect: "error" });
+      if (evidence) {
+        // Fetch has actually been invoked. A body hidden by the SDK proves no text.
+        void pending.catch(() => undefined);
+        let payload: unknown;
+        if (typeof init?.body === "string") {
+          try { payload = JSON.parse(init.body); } catch { /* opaque body */ }
+        }
+        await evidence.transport(payload);
+      }
+      response = await pending;
     } catch (error) {
       // A redirect refused or a stop is no server out of reach.
       const said = error instanceof Error ? `${error.name} ${error.message} ${"code" in error ? String(error.code) : ""}` : String(error);
@@ -984,16 +997,29 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     };
     const deferred = ask.deferred !== undefined && ask.deferred !== false && supportsDeferred(deps.pi, kind) ? ask.deferred : undefined;
     // The SDK owns transport on Bedrock. Strip any inherited fetch too, including on a warm read.
-    const transport = (given: SimpleStreamOptions, trace: Wire, alive: () => void): SimpleStreamOptions => {
+    let evidence = ask.evidence;
+    let prepared = false;
+    const transport = (given: SimpleStreamOptions, trace: Wire, alive: () => void, observe = () => evidence): SimpleStreamOptions => {
       const { fetch: _fetch, ...options } = given;
       if (Object.hasOwn(NO_FETCH, model.api)) return options;
-      return { ...options, fetch: callFetch(deps.fetch, trace, alive, model.api === "google-generative-ai" ? deps.now : undefined) };
+      const clock = model.api === "google-generative-ai" ? deps.now : undefined;
+      const fetch = callFetch(deps.fetch, trace, alive, clock);
+      if (!observe()) return { ...options, fetch };
+      const observed: typeof fetch = Object.assign(
+        (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) =>
+          callFetch(deps.fetch, trace, alive, clock, observe())(input, init),
+        { preconnect: fetch.preconnect },
+      );
+      return { ...options, fetch: observed };
     };
     const options: SimpleStreamOptions = {
       ...transport(ask.carried, wire, watching.alive),
       ...(deferred !== undefined ? { deferred } : {}),
       signal: ended,
-      onResponse: responseHook(wire, deps.now, ask.carried.onResponse),
+      onResponse: responseHook(wire, deps.now, async (response, model) => {
+        await evidence?.response();
+        await ask.carried.onResponse?.(response, model);
+      }),
       // Anthropic's API names a refusal's category in its stream, which pi-ai's answer does not carry: its events are read for it.
       onProviderStreamEvent: eventHook(wire, ask.carried.onProviderStreamEvent),
       ...budget,
@@ -1018,6 +1044,11 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       // The caller sees the request as it is sent, after the changes, and may replace it; the cache's marks are fitted last. What it asks of the provider's cache is told to the agent's run as it goes, and a warm read of it is set.
       onPayload: async (payload, sent) => {
         const going = await shaped(payload, sent, changes);
+        if (evidence) {
+          if (prepared) evidence = await evidence.repeat();
+          await evidence.payload(going);
+          prepared = true;
+        }
         const { soonest, ...asks } = cacheAsked(ask.cacheRetention, going, sentTo, options);
         ask.heard?.(asks);
         if (soonest !== undefined && deferred === undefined) warmed(soonest);
@@ -1050,7 +1081,20 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
           let used: number | undefined;
           try {
             // The one-token cap stands even where the call itself asked for no room and its cap was taken out.
-            const answer = await deps.request(sentTo, { messages }, { ...transport(reading, {}, () => undefined), onResponse: ask.carried.onResponse, onProviderStreamEvent: ask.carried.onProviderStreamEvent, onPayload: (payload, sent) => shaped(payload, sent, { ...changes, uncapped: false }) }).result();
+            const warmEvidence = await ask.evidence?.repeat();
+            const answer = await deps.request(sentTo, { messages }, {
+              ...transport(reading, {}, () => undefined, () => warmEvidence),
+              onResponse: async (response, model) => {
+                await warmEvidence?.response();
+                await ask.carried.onResponse?.(response, model);
+              },
+              onProviderStreamEvent: ask.carried.onProviderStreamEvent,
+              onPayload: async (payload, sent) => {
+                const going = await shaped(payload, sent, { ...changes, uncapped: false });
+                await warmEvidence?.payload(going);
+                return going;
+              },
+            }).result();
             const { input, cacheRead, cacheWrite, output } = answer.usage;
             if (input + cacheRead + cacheWrite + output > 0) used = input + cacheRead + cacheWrite + output;
             return answer.stopReason === "error" ? { ...answer, errorMessage: redact(failedWith(answer), await secrets(), settings) } : answer;
@@ -1341,7 +1385,7 @@ export interface Given {
 }
 
 /** What pi's loop asks of a call, from the options it hands its stream function and the agent's choice; the prompt cache is kept as the user's settings say (`cacheOf`). */
-export function askOf(options: SimpleStreamOptions & LayerOptions, choice: UserChoice, shape: CallShape, settings: ModelSettings, now: () => Promise<ModelSettings>): CallAsk {
+export function askOf(options: SimpleStreamOptions & LayerOptions & { evidence?: WireEvidence }, choice: UserChoice, shape: CallShape, settings: ModelSettings, now: () => Promise<ModelSettings>): CallAsk {
   const { identity, transport, maxRetryDelayMs, timeoutMs, metadata, onResponse, onProviderStreamEvent, onPayload } = options;
   const carried = Object.fromEntries(Object.entries({ identity, transport, maxRetryDelayMs, timeoutMs, metadata, onResponse, onProviderStreamEvent, onPayload }).filter(([, v]) => v !== undefined)) as CallAsk["carried"];
   return {
@@ -1364,6 +1408,7 @@ export function askOf(options: SimpleStreamOptions & LayerOptions, choice: UserC
         : {}),
     ...(options.ratio !== undefined ? { ratio: options.ratio() } : {}),
     carried,
+    ...(options.evidence ? { evidence: options.evidence } : {}),
   };
 }
 

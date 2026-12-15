@@ -785,3 +785,16 @@ describe("the room a reply is given, fitted to the request as the harness counts
     expect(await sent(LONG, "tokens:\n  pictureTokens: 2000\n")).toEqual(await sent(LONG, ""));
   });
 });
+
+test("the final Pi payload and the mock fetch are separate evidence stages", async () => {
+  const events: string[] = [];
+  const evidence: import("../../src/evidence/request").WireEvidence = {
+    async check() { events.push("check"); },
+    async payload(body) { events.push("payload"); expect(body).toMatchObject({ max_tokens: 3000 }); },
+    async transport(body) { events.push("transport"); expect(body).toMatchObject({ max_tokens: 3000 }); },
+    async response() { events.push("response"); },
+    async repeat() { throw new Error("unexpected"); },
+  };
+  await bodyFor(anthropicAnswer, claude("claude-sonnet-4-5"), ANTHROPIC_KEY, "off", { maxTokens: 3000, ...{ evidence } });
+  expect(events).toEqual(["payload", "check", "transport", "response"]);
+});

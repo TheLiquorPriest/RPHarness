@@ -14,7 +14,7 @@ import { createInitialSystemMessage, getSystemMessageText, type Message, type Sy
 import { type ContextView, type EntryRecord, SystemEntry } from "@earendil-works/pi-durable";
 import type { JsonValue } from "../../src/contract";
 import { joined } from "../../src/agents/attachments";
-import { baselineLaid, madeUpWorded, type OpeningKey, requestLaid, updatesWorded } from "../../src/durable/context";
+import { baselineLaid, madeUpWorded, type OpeningKey, projectRequest, requestLaid, updatesWorded } from "../../src/durable/context";
 import { Seat } from "../../src/durable/seat";
 import { entriesOf } from "../../src/durable/view";
 import { parsePart } from "../../src/files/parts";
@@ -296,4 +296,37 @@ test("sessions.openingChangedShare: switched-off parts count 0 in changed (layin
   } finally {
     await seat.close();
   }
+});
+
+test("a writer projection carries its moved baseline, synthetic answer and request-only suffix separately", () => {
+  const synthetic: Message = { ...resultOf("c1", "Missing."), details: { reason: "missing_result" } } as Message;
+  const input = user("Go.");
+  const assistant = answerOf("c1");
+  const baseline = system(PARTS);
+  const view = viewOf([
+    { id: 1, kind: "rph.input", model: [input] },
+    { id: 2, kind: "pi.assistant", model: [assistant] },
+    { id: 3, kind: "pi.system", model: [baseline] },
+  ], [input, assistant, synthetic, baseline]);
+  const projection = projectRequest(view, { first: false, words: WORDS, notices: NOTICES, keyOf }, [user("After.")], 1);
+  expect(projection.sources.map((s) => s && ("entry" in s ? s.entry : -s.of))).toEqual([1, 3, 2, -2, undefined]);
+  expect(projection.history).toBe(4);
+  expect(projection.messages.at(-1)).toEqual(user("After."));
+  expect(view.messages).toHaveLength(4);
+});
+
+test("withdrawal removes a section from this request and its notices without changing the historic view", () => {
+  const view = viewOf([
+    { id: 1, kind: "pi.system", model: [system(PARTS, TOOLS)] },
+    { id: 2, kind: "rph.input", model: [user("Go.")] },
+    { id: 3, kind: "pi.system", model: [system({ contract: "Updated." })] },
+  ]);
+  const options = { first: true, words: WORDS, notices: NOTICES, keyOf };
+  const current = { ...options, withdrawn: new Set(["contract"]) };
+  const projected = projectRequest(view, current);
+  expect(projected.messages).toHaveLength(2);
+  expect(projected.messages[0]).toMatchObject({ toolsAdded: TOOLS });
+  expect(JSON.stringify(projected.messages)).not.toContain(PARTS.contract);
+  expect(JSON.stringify(projectRequest(view, options).messages)).toContain("Updated.");
+  expect(() => projectRequest(view, { ...current, opening: PARTS.contract })).toThrow("stale");
 });

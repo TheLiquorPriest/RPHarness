@@ -477,6 +477,9 @@ export interface LoadedTools {
  * tools, which may also end their agent's work with a question.
  */
 export interface LoopTool {
+  admission?: import("../contract/tools").HostTool["admission"];
+  tier?: import("../contract/tools").ToolTier;
+  switchable?: import("../contract/switches").Switchable;
   name: string;
   description: string;
   /** Its description for an agent whose model loads the tools `tool_search` finds, where its file says something else then (`ToolText.describedWith`). */

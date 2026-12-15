@@ -7,12 +7,20 @@
 // entry, which is how the lead and the GM see every one. One call takes at most the user's
 // `tools.perCall` ids or hits. Chord observes cancellation even for older ports.
 import { awaitWithContext, BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
-import type { AgentRef, JsonValue, LoreEntry, LorePort, Scope } from "../../contract";
+import type { AgentRef, JsonValue, LoreEntry, LorePort, LoreQuery, Scope } from "../../contract";
 import { answer, argumentsOf, DATA, fieldsOf, type OwnTool, text, whole, type Words } from "../kit";
 import { firstLine, gistLine, lineCount, partLine, partWithLine, type Pull, PULL_PROPERTIES, pullOf, type PullSizes, QUESTION_PROPERTY, questionOf, readerAnswer } from "../pull";
 import { type BaseToolsDeps, heldLimit, inChat, linesAnswer, noticesOf, shown, textsOf, wordsOf } from "./deps";
 
 type Refusal = { reason: "oversized" | "stale" | "timeout" | "unavailable" | "overload"; retryable: boolean };
+
+/** Only the validated code and retry flag cross a non-tool boundary. */
+export class LoreRefused extends Error {
+  constructor(readonly fields: Refusal) {
+    super(fields.reason);
+    this.name = "ReadRefused";
+  }
+}
 
 export function checkLoreAbort(signal?: AbortSignal, error?: unknown): void {
   if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) throw new DOMException("", "AbortError");
@@ -34,7 +42,7 @@ function validEntry(entry: LoreEntry): boolean {
       || (knowing.by === "gate" && typeof knowing.open === "boolean" && typeof knowing.gate === "string"));
 }
 
-async function checkedLore<T extends Pick<LoreEntry, "id" | "title" | "source">>(
+export async function checkedLore<T extends Pick<LoreEntry, "id" | "title" | "source">>(
   signal: AbortSignal | undefined, read: () => Promise<T[]>, valid: (item: T) => boolean,
 ): Promise<T[] | Refusal> {
   try {
@@ -63,9 +71,32 @@ async function checkedLore<T extends Pick<LoreEntry, "id" | "title" | "source">>
   return { reason: "unavailable", retryable: true };
 }
 
-export function readLore(port: LorePort, scope: Scope, ids: string[], reader: AgentRef, signal?: AbortSignal) {
+export function readLore(port: LorePort, scope: Scope, ids: readonly string[], reader: AgentRef, signal?: AbortSignal, purpose: "tool" | "activation" = "tool") {
   const asked = new Set(ids);
-  return checkedLore(signal, () => port.read(scope, [...ids], reader, signal), (entry) => asked.has(entry.id) && validEntry(entry));
+  return checkedLore(signal, () => port.read(scope, [...asked], reader, signal, purpose), (entry) => asked.has(entry.id) && validEntry(entry));
+}
+
+/** One snapshot per batch, regardless of overlaps in the activation or attachment list. */
+export async function loreBatch(port: LorePort, scope: Scope, ids: readonly string[], reader: AgentRef, signal?: AbortSignal) {
+  checkLoreAbort(signal);
+  if (!ids.length) return new Map<string, LoreEntry[]>();
+  const entries = await readLore(port, scope, ids, reader, signal, "activation");
+  checkLoreAbort(signal);
+  if (!Array.isArray(entries)) throw new LoreRefused(entries);
+  return Map.groupBy(entries, (entry) => entry.id);
+}
+
+/** A shared cache slot must never stand for one of several readings or a restricted projection. */
+export function shareable(entries: readonly LoreEntry[], reader: AgentRef): boolean {
+  const [entry] = entries;
+  return reader.plays === undefined && entries.length === 1 && !!entry
+    && (!entry.knowing || entry.knowing.by === "anyone") && !entry.secrets?.length;
+}
+
+export function searchLore(port: LorePort, scope: Scope, query: LoreQuery, reader: AgentRef, signal: AbortSignal) {
+  const sources = query.sources?.length ? new Set(query.sources) : undefined;
+  return checkedLore(signal, () => port.search(scope, query, reader, signal),
+    (hit) => typeof hit.snippet === "string" && (hit.how === "words" || hit.how === "meaning") && (!sources || sources.has(hit.source)));
 }
 
 /**
@@ -143,9 +174,7 @@ export function loreRead(deps: BaseToolsDeps): OwnTool {
         const variants = byId.get(id);
         if (!variants) return [words("no_entry", { id })];
         // The shared session cache has just one slot per id and no reader or visibility field.
-        const [entry] = variants;
-        if ((pull.how === undefined || pull.how === "whole") && ctx.agent.plays === undefined && variants.length === 1 && entry
-          && (!entry.knowing || entry.knowing.by === "anyone") && !entry.secrets?.length) deps.keepLore?.(ctx, entry);
+        if ((pull.how === undefined || pull.how === "whole") && shareable(variants, ctx.agent)) deps.keepLore?.(ctx, variants[0]!);
         return variants.map((variant) => laid(words, notices, variant, pull, sizes));
       });
       return linesAnswer([...lines, left], "\n\n");
@@ -175,10 +204,7 @@ export function loreSearch(deps: BaseToolsDeps): OwnTool {
       const sources = textsOf(given["sources"]);
       const limit = heldLimit(whole(given, "limit"), deps.perCall);
       const query = { text: text(given, "query") ?? "", ...(sources.length > 0 ? { sources: [...sources] } : {}), ...(limit !== undefined ? { limit } : {}) };
-      const [words, found] = await Promise.all([wordsOf(deps.guidance), checkedLore(ctx.signal,
-        () => deps.env.lore.search(at.scope, query, ctx.agent),
-        (hit) => typeof hit.snippet === "string" && (hit.how === "words" || hit.how === "meaning") && (!sources.length || sources.includes(hit.source)),
-      )]);
+      const [words, found] = await Promise.all([wordsOf(deps.guidance), searchLore(deps.env.lore, at.scope, query, ctx.agent, ctx.signal)]);
       checkLoreAbort(ctx.signal);
       if (!Array.isArray(found)) return answer(words("lore_refused", found), true);
       const hits = found.slice(0, limit ?? deps.perCall);

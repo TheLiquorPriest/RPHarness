@@ -4,12 +4,14 @@
 // Outside calls (§16) need a switched-on transport or restricted Pi Durable Shell.
 
 import type { Shell } from "@earendil-works/pi-durable/env";
+import type { AuthorityLease, AuthorityPort } from "./authority";
+export type * from "./authority";
 import type { ContractsPort } from "./contracts";
-import type { OwnerCandidate } from "./controls";
-import type { EvidencePort, Id, TrustedRunScope } from "./evidence";
+import type { Control, HeldTarget, JobQuestionTarget, JobTarget, OwnerCandidate, RunOnChange } from "./controls";
+import type { EvidencePort, Id, TrustedRunScope, TrustedScope } from "./evidence";
 import type { WorkPort } from "./work";
 import type { Switchable } from "./switches";
-import type { ApprovalsPort } from "./approvals";
+import type { ApprovalTarget, ApprovalsPort } from "./approvals";
 import type { ChatPort } from "./chat";
 import type { AgentRef, Clock, Log, RunScope, Scope } from "./common";
 import type { TurnEvents } from "./events";
@@ -50,13 +52,46 @@ export interface BashPort {
   restricted(request: OutsideRequest): Promise<{ shell: Shell; root: string } | undefined>;
 }
 
+export type LiveSelector =
+  | { kind: "lane" | "turn"; chat: string; id: string }
+  | { kind: "session"; chat: string; id: string; incarnation: string }
+  | { kind: "run" | "job"; id: string; generation: string };
+export interface LiveSelection {
+  id: string; run: string; generation: string; scope: RunScope; agent: AgentRef;
+  kind: "lead" | "stretch" | "helper" | "job" | "talk";
+  incarnation?: string; ownedBy?: string; tag?: string; job?: string;
+}
+export interface LiveObservation extends Omit<Control, "op" | "expectedRev"> {
+  generation: string; rev: string; target: string; members: readonly LiveSelection[];
+  job?: JobTarget | JobQuestionTarget; approval?: ApprovalTarget; items?: readonly HeldTarget[];
+  exhausted?: { checkpoint: string };
+}
+export interface LiveAuthority {
+  /** Abort before address reuse. A restart of the same selector retains its lifetime. */
+  activation(scope: TrustedScope, selector?: LiveSelector): { lifetime: string; signal: AbortSignal } | undefined;
+  /** Complete bounded selection pinned by the independently acquired command lease. */
+  head(): LiveObservation | undefined;
+  /** Compare with the enrolled producer or verified recovery. Locators grant no authority. */
+  actor(run: string, agent: AgentRef): {
+    /** An independently acquired evidence record lease held until retirement. */
+    lease: AuthorityLease;
+    member: LiveSelection;
+    /** Read the opaque attempt only under this actor lease. Unregister on release. */
+    observe(read: () => Promise<string | undefined>): () => void;
+    /** Revalidate the original mandate and destination synchronously at deferred use. */
+    approved(candidate: OwnerCandidate, on?: Required<RunOnChange>): boolean;
+  } | undefined;
+}
+
 /** Verify the current human press or explicit mandate at the server boundary.
  * Legacy positional calls need the same authenticated request context. */
 export interface OwnerPort {
+  live?: LiveAuthority;
   authorize(candidate: OwnerCandidate, phase: "admission" | "effect"): Promise<boolean>;
 }
 
 export interface Environment {
+  authority?: AuthorityPort;
   owner?: OwnerPort;
   work?: WorkPort;
   evidence?: EvidencePort;

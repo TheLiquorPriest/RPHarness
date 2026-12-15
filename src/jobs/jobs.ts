@@ -131,6 +131,20 @@ function startOf(view: JobView): DelegateCall {
   return { agent: view.agent, brief: view.brief, attach: view.attach ?? [], ...(view.for !== undefined ? { for: view.for } : {}), ...(view.leave !== undefined ? { leave: view.leave } : {}), ...(view.plays !== undefined ? { plays: view.plays } : {}) };
 }
 
+/** Only a host start supplies membership. Invalid host input must not become an unknown or partial selection. */
+function selection(ids: JobStart["memberIds"]): string[] | undefined {
+  if (ids === undefined) return undefined;
+  if (!Array.isArray(ids)) throw new TypeError("JobStart.memberIds");
+  const members = [...ids];
+  if (members.some((id) => typeof id !== "string" || !id.trim() || id !== id.trim()) || new Set(members).size !== members.length) throw new TypeError("JobStart.memberIds");
+  return members;
+}
+
+/** The host reads membership through JobsApi. Neither the trace nor event subscribers receive it. */
+function snapshot({ scope, memberIds, ...view }: JobView, audience: "host" | "watch" = "host"): JobView {
+  return { ...view, scope: { ...scope }, ...(audience === "host" && memberIds !== undefined ? { memberIds: [...memberIds] } : {}) };
+}
+
 type OwedCall = Parameters<NonNullable<JobsWork["oweFor"]>>[0];
 
 export class Jobs implements JobsApi, JobsWork {
@@ -431,7 +445,7 @@ export class Jobs implements JobsApi, JobsWork {
     const page = await this.#core.env.store.jobs.list({ user }, query);
     const jobs = page.jobs.map((view) => {
       const live = this.#live.get(view.id);
-      return { ...(live !== undefined && live.view.scope.user === user ? live.view : view) };
+      return snapshot(live !== undefined && live.view.scope.user === user ? live.view : view);
     });
     return { jobs, ...(page.next !== undefined ? { next: page.next } : {}) };
   }
@@ -439,10 +453,11 @@ export class Jobs implements JobsApi, JobsWork {
   async get(user: string, id: string): Promise<JobView | undefined> {
     if (!this.#recoveredDone.has(user)) await this.#recovery(user);
     const live = this.#live.get(id);
-    if (live !== undefined && live.view.scope.user === user) return { ...live.view };
+    if (live !== undefined && live.view.scope.user === user) return snapshot(live.view);
     const pending = this.#writes.get(id);
     if (pending?.scope.user === user) await pending.write;
-    return this.#core.env.store.jobs.get({ user }, id);
+    const stored = await this.#core.env.store.jobs.get({ user }, id);
+    return stored === undefined ? undefined : snapshot(stored);
   }
 
   /** The owner's two switches over all of the user's jobs. */
@@ -466,6 +481,7 @@ export class Jobs implements JobsApi, JobsWork {
   }
 
   async #start(scope: Scope | UserScope, start: JobStart): Promise<JobView | JobRefusal> {
+    const memberIds = selection(start.memberIds);
     const bad = badLimit(start.limits);
     if (bad !== undefined) return bad;
     const call = {
@@ -476,7 +492,7 @@ export class Jobs implements JobsApi, JobsWork {
       ...(start.leave !== undefined && start.leave.length > 0 ? { leave: [...start.leave] } : {}),
       ...(start.plays !== undefined ? { plays: start.plays } : {}),
     };
-    const begun = await this.#ownStart(scope.user, "chat" in scope ? scope.chat : undefined, { call, ...(start.limits !== undefined ? { limits: start.limits } : {}), ...(start.afterRestart !== undefined ? { afterRestart: start.afterRestart } : {}), ...("session" in scope && typeof scope.session === "string" ? { startedIn: scope.session } : {}) });
+    const begun = await this.#ownStart(scope.user, "chat" in scope ? scope.chat : undefined, { call, ...(start.limits !== undefined ? { limits: start.limits } : {}), ...(start.afterRestart !== undefined ? { afterRestart: start.afterRestart } : {}), ...("session" in scope && typeof scope.session === "string" ? { startedIn: scope.session } : {}) }, memberIds);
     return this.#started(begun, start.agent);
   }
 
@@ -558,7 +574,7 @@ export class Jobs implements JobsApi, JobsWork {
 
   /** The job a start made, or why it made none. */
   #started(begun: Begun, agent: string): JobView | JobRefusal {
-    if ("view" in begun) return { ...begun.view };
+    if ("view" in begun) return snapshot(begun.view);
     if ("blocked" in begun) return { refused: "hook", hook: begun.blocked.hook, reason: begun.blocked.reason };
     if ("refusal" in begun) return begun.refusal;
     if ("hit" in begun) {
@@ -610,18 +626,18 @@ export class Jobs implements JobsApi, JobsWork {
     if ("refused" in live) return live;
     live.view = { ...live.view, state: "held" };
     this.#changed(live);
-    return { ...live.view };
+    return snapshot(live.view);
   }
 
   /** Lets a held job that waits go on waiting: it starts when a place is free. */
   async letGo(user: string, id: string): Promise<JobView | JobRefusal> {
     const live = await this.#control(user, id, ["held"]);
     if ("refused" in live) return live;
-    if (this.#closed) return { ...live.view };
+    if (this.#closed) return snapshot(live.view);
     live.view = { ...live.view, state: "queued" };
     this.#changed(live);
     this.#next();
-    return { ...live.view };
+    return snapshot(live.view);
   }
 
   /** Starts an interrupted, failed or cancelled job again, as a new job with its agent, brief, attachments and limits, that names the one it repeats. */
@@ -635,7 +651,7 @@ export class Jobs implements JobsApi, JobsWork {
     if (!AGAIN.includes(old.state)) return { refused: "state", id, state: old.state, applies: [...AGAIN] };
     // A tag check is started again as a check of the same connection, all its turns played afresh.
     if (old.check !== undefined) return this.#tagCheck(user, old.check.connection);
-    const begun = await this.#ownStart(user, old.scope.chat, { call: startOf(old), ...(old.limits !== undefined ? { limits: old.limits } : {}), repeats: id, ...(old.afterRestart !== undefined ? { afterRestart: old.afterRestart } : {}), ...(old.startedIn !== undefined ? { startedIn: old.startedIn } : {}) });
+    const begun = await this.#ownStart(user, old.scope.chat, { call: startOf(old), ...(old.limits !== undefined ? { limits: old.limits } : {}), repeats: id, ...(old.afterRestart !== undefined ? { afterRestart: old.afterRestart } : {}), ...(old.startedIn !== undefined ? { startedIn: old.startedIn } : {}) }, old.memberIds);
     return this.#started(begun, old.agent);
   }
 
@@ -749,7 +765,7 @@ export class Jobs implements JobsApi, JobsWork {
       return { refused: "day-tokens", max: hit.max, value: hit.value };
     }
     const { ended: _ended, limit: _limit, asks: _asks, stoppedBy: _stopped, unkept: _was, ...rest } = view;
-    return { ...this.#enqueue({ ...rest, state: "queued" }, prepared, jobCountsFor(prepared.settings, prepared.connection)).view };
+    return snapshot(this.#enqueue({ ...rest, state: "queued" }, prepared, jobCountsFor(prepared.settings, prepared.connection)).view);
   }
 
   /** The owner's answer to a job that asks: it goes on in the session it has, with the point it asks at next if he names one, or it ends with what it has. */
@@ -767,7 +783,7 @@ export class Jobs implements JobsApi, JobsWork {
     live.view = { ...rest, state: "running", ...(Object.keys(next).length > 0 ? { limits: next } : {}) };
     this.#core.hub.holds.drop(id, "asking");
     this.#changed(live);
-    return { ...live.view };
+    return snapshot(live.view);
   }
 
   /**
@@ -864,7 +880,7 @@ export class Jobs implements JobsApi, JobsWork {
         }
         await live.prepared.leave();
       }
-      live.settle({ ...live.view });
+      live.settle(snapshot(live.view));
       return live.done;
     }
     if (goesOn) {
@@ -879,7 +895,7 @@ export class Jobs implements JobsApi, JobsWork {
   /** A job RPH's stop left for its next start, once its run has unwound: let go as its record keeps it. */
   #leftAt(live: Live): void {
     this.#live.delete(live.view.id);
-    live.settle({ ...live.view });
+    live.settle(snapshot(live.view));
   }
 
   // ---------------------------------------------------------------- inside
@@ -895,9 +911,9 @@ export class Jobs implements JobsApi, JobsWork {
    * made now, at its entry, and carried into the job as it is built; until its run is built, an
    * agent's start in his user and chat waits (`#ownBuilt`).
    */
-  async #ownStart(user: string, chat: string | undefined, ask: Omit<BeginAsk, "scope" | "id">): Promise<Begun> {
+  async #ownStart(user: string, chat: string | undefined, ask: Omit<BeginAsk, "scope" | "id">, memberIds?: string[]): Promise<Begun> {
     const scope = this.#ownScope(user, chat);
-    const begun = this.#begin({ ...ask, scope, id: this.#core.ids() });
+    const begun = this.#begin({ ...ask, scope, id: this.#core.ids() }, memberIds);
     const key = chatKey(user, chat);
     const building = this.#building.get(key) ?? new Set<Promise<Begun>>();
     this.#building.set(key, building);
@@ -948,7 +964,7 @@ export class Jobs implements JobsApi, JobsWork {
    * day's tokens, and none such is counted among the day's jobs. The user's job records older than
    * `jobs.keepDays` are removed as a job starts.
    */
-  async #begin(ask: BeginAsk): Promise<Begun> {
+  async #begin(ask: BeginAsk, memberIds?: string[]): Promise<Begun> {
     return outsideCall(async () => {
       const { scope, call, by, parent } = ask;
       const core = this.#core;
@@ -981,6 +997,7 @@ export class Jobs implements JobsApi, JobsWork {
         state: "queued",
         scope,
         startedBy: by ?? "user",
+        ...(memberIds !== undefined ? { memberIds } : {}),
         ...(ask.startedIn !== undefined ? { startedIn: ask.startedIn } : {}),
         started: core.env.clock.now(),
         usage: emptyUsage(),
@@ -1166,7 +1183,7 @@ export class Jobs implements JobsApi, JobsWork {
     this.#changed(live);
     // What a job that never ran holds is let go (its task in its database, build 2); one that ran let go of it as it ended.
     this.#pend(live.prepared.release(), "A job's database could not let it go.", view.id);
-    live.settle({ ...live.view });
+    live.settle(snapshot(live.view));
     this.#next();
     if (view.scope.chat !== undefined && view.scope.turn !== undefined) {
       this.#core.onTurnJobEnded?.({ user: view.scope.user, chat: view.scope.chat, session: view.startedIn ?? view.scope.session, turn: view.scope.turn });
@@ -1175,9 +1192,9 @@ export class Jobs implements JobsApi, JobsWork {
 
   /** A job's state changed: it is kept, traced in its run, and told to the host. Resolves once it is kept, or once it could not be (logged). */
   #changed(live: Live): Promise<unknown> {
-    const view = { ...live.view };
+    const view = live.view;
     const kept = this.#keep(view);
-    live.prepared.trace.event(live.prepared.agent, undefined, { kind: "job", job: view });
+    live.prepared.trace.event(live.prepared.agent, undefined, { kind: "job", job: snapshot(view, "watch") });
     this.#tell(view);
     return kept;
   }
@@ -1201,7 +1218,8 @@ export class Jobs implements JobsApi, JobsWork {
 
   /** The host may itself read or list jobs in this callback. Close waits for it; recovery must not. */
   #tell(view: JobView): void {
-    const told = this.#core.env.events.job?.(view.scope, view);
+    const event = snapshot(view, "watch");
+    const told = this.#core.env.events.job?.(event.scope, event);
     if (told !== undefined) this.#pend(told, "The host could not be told of a job.", view.id);
   }
 

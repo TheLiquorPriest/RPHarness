@@ -4,7 +4,7 @@
 // in the host's store or the job's record so a restart keeps it. Everything here is invented.
 import { afterEach, describe, expect, test } from "bun:test";
 import type { JobView } from "../../src/contract";
-import { type Answer, gate, scriptedModel, type Reply } from "../../src/testing/rig";
+import { type Answer, gate, memoryJobs, scriptedModel, type Reply } from "../../src/testing/rig";
 import { request, type Stage, stage, textOf, USER } from "../harness/support";
 import { jobOf, userHarness } from "./support";
 
@@ -56,6 +56,88 @@ function answerTo(s: Stage, callId: string): string {
   }
   return "";
 }
+
+describe("selected job members", () => {
+  for (const durable of [false, true]) test(`a held selection survives restart and stays private (${durable ? "SQLite" : "memory"})`, async () => {
+    const records = memoryJobs();
+    const s = (open = await stage({
+      durable,
+      files: FILES,
+      answers: [BIG(MORE), BIG()],
+      around: (env) => durable ? env : { ...env, store: { ...env.store, jobs: records } },
+    }));
+    const { jobs } = s.harness;
+    await jobs.setSwitches(USER, { held: true });
+    const scope = request("t1").scope;
+    const memberIds = ["wren-id", "finch-id"];
+    const group = [...memberIds];
+    const pending = jobs.start(scope, { agent: "keeper", brief: BRIEF, memberIds: group, limits: { askAt: 1_000 } });
+    group.splice(0, group.length, "other-id");
+    const job = jobOf(await pending);
+    expect(job).toMatchObject({ state: "queued", memberIds });
+    job.memberIds!.pop();
+    job.scope.user = "other-user";
+    const read = await jobs.get(USER, job.id);
+    expect(read?.memberIds).toEqual(memberIds);
+    read!.memberIds!.reverse();
+    const page = await jobs.list({ user: USER, chat: scope.chat });
+    expect(page.jobs[0]?.memberIds).toEqual(memberIds);
+    page.jobs[0]!.memberIds!.length = 0;
+    expect((await jobs.list({ user: USER, chat: "other-chat" })).jobs).toEqual([]);
+    if (durable) await expect(jobs.get("other-user", job.id)).rejects.toThrow("folder host serves");
+    else expect(await jobs.get("other-user", job.id)).toBeUndefined();
+    const held = jobOf(await jobs.hold(USER, job.id));
+    expect(held.memberIds).toEqual(memberIds);
+    held.memberIds!.push("other-id");
+    expect(toldJobs(s).length).toBeGreaterThan(0);
+    expect(toldJobs(s).every((event) => !("memberIds" in event))).toBe(true);
+    toldJobs(s).at(-1)!.memberIds = group;
+
+    const reopened = (await s.restart(durable)).jobs;
+    expect(await reopened.get(USER, job.id)).toMatchObject({ state: "held", memberIds });
+    expect(await reopened.letGo(USER, job.id)).toMatchObject({ state: "queued", memberIds });
+    await reopened.setSwitches(USER, { held: false });
+    await s.trace.seen((record) => record.run === job.id && record.event.kind === "paused");
+    const current = durable ? (await s.restart(true)).jobs : reopened;
+    expect(await current.get(USER, job.id)).toMatchObject({ state: "asking", memberIds });
+    const answered = jobOf(await current.answer(USER, job.id, { go: "on" }));
+    expect(answered.memberIds).toEqual(memberIds);
+    answered.memberIds!.pop();
+    await jobIn(s, "done");
+    expect(await current.get(USER, job.id)).toMatchObject({ state: "done", memberIds });
+    expect(s.trace.of("job").every(({ event }) => !("memberIds" in event.job))).toBe(true);
+  });
+
+  test("job_start cannot supply a host selection", async () => {
+    const s = (open = await stage({
+      files: FILES,
+      answers: routed([{ pieces: [{ call: "job_start", args: { agent: "keeper", brief: BRIEF, memberIds: ["spoof-id"] }, id: "start-1" }] }, { pieces: [{ text: "<reply>No job, then.</reply>" }] }], {}),
+    }));
+    await s.harness.jobs.setSwitches(USER, { held: true });
+    expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
+    expect(answerTo(s, "start-1")).not.toBe("");
+    const { jobs } = await s.harness.jobs.list({ user: USER });
+    expect(jobs).toHaveLength(1);
+    expect(jobs.every((job) => !("memberIds" in job))).toBe(true);
+  });
+
+  test("empty and unknown stay distinct for chatless jobs and malformed selections never start", async () => {
+    const s = (open = await stage({ files: FILES, answers: [] }));
+    const { jobs } = s.harness;
+    await jobs.setSwitches(USER, { held: true });
+    const ask = { agent: "keeper", brief: BRIEF };
+    for (const memberIds of [null, "id", [42], [""], [" "], ["id", "id"], Array(1)]) {
+      await expect(jobs.start({ user: USER }, { ...ask, memberIds: memberIds as string[] })).rejects.toThrow(TypeError);
+    }
+    expect((await jobs.list({ user: USER })).jobs).toEqual([]);
+    const empty = jobOf(await jobs.start({ user: USER }, { ...ask, memberIds: [] }));
+    const unknown = jobOf(await jobs.start({ user: USER }, ask));
+    const reopened = (await s.restart(true)).jobs;
+    expect((await reopened.get(USER, empty.id))?.memberIds).toEqual([]);
+    expect(await reopened.get(USER, unknown.id)).not.toHaveProperty("memberIds");
+    expect((await reopened.list({ user: USER, chat: request("t1").scope.chat })).jobs).toEqual([]);
+  });
+});
 
 describe("jobs the owner switches off or holds", () => {
   test("jobs off: job_start answers that none may start, so does his own start, and the switch holds across a restart", async () => {
@@ -620,7 +702,7 @@ describe("a job started again", () => {
   test("a start that names whom its agent plays: the agent plays that character, the job keeps it, and a start again plays it too", async () => {
     const stuck = gate();
     const s = (open = await stage({ files: FILES, answers: [{ pieces: [{ hold: stuck }, { text: "Never written." }] }, { pieces: [{ text: "Counted seven." }] }] }));
-    const first = jobOf(await s.harness.jobs!.start(request("t1").scope, { agent: "keeper", brief: BRIEF, plays: "Wren" }));
+    const first = jobOf(await s.harness.jobs!.start(request("t1").scope, { agent: "keeper", brief: BRIEF, plays: "Wren", memberIds: ["wren-id"] }));
     expect(first.plays).toBe("Wren");
     await s.trace.seen((record) => record.run === first.id && record.event.kind === "call_started");
     expect(s.trace.records.find((record) => record.run === first.id && record.event.kind === "agent_started")?.agent?.plays).toBe("Wren");
@@ -628,6 +710,7 @@ describe("a job started again", () => {
     stuck.open();
     const again = jobOf(await s.harness.jobs!.again(USER, first.id));
     expect(again.plays).toBe("Wren");
+    expect(again.memberIds).toEqual(["wren-id"]);
     await jobIn(s, "done");
     expect(s.trace.records.find((record) => record.run === again.id && record.event.kind === "agent_started")?.agent?.plays).toBe("Wren");
   });

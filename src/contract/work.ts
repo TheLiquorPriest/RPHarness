@@ -1,7 +1,8 @@
 // §5.delegation. Assignment and delivery projections over Pi Durable tasks, submissions,
 // signals, timers and checkpoints. A join observes existing pieces and never owns them.
+import type { AuthorityUse } from "./authority";
 import type { AgentRef } from "./common";
-import type { Basis, BasisCheck, EventAck, Id, Receipt, Ref, Revision, ScopeRef, Sequence, TrustedScope } from "./evidence";
+import type { Basis, BasisCheck, EventAck, Id, Receipt, Ref, Revision, ScopeRef, Sequence, SourceMaterial, TrustedRunScope, TrustedScope } from "./evidence";
 import type { JobLimits } from "./harness";
 import type { Page, PageRequest, RangeRequest, ReadRange, Unavailable } from "./reads";
 
@@ -284,7 +285,55 @@ export type WorkAuthorization =
   | { allowed: true; grant: Ref; limits: WorkLimits }
   | { allowed: false; reason: string };
 
+/** Comparison values only. The host resolves the authenticated physical
+ * writer, enrollment and original checkpoint independently of this locator.
+ * A placed input names the original reporter and the generation taking it up. */
+export interface AssignmentLocator {
+  store: Id;
+  assignment: Id;
+  task: number;
+  checkpoint: Id;
+  reporting: boolean;
+  action: WorkAction | "record";
+  event?: WorkEvent;
+  submission?: Id;
+  conversation?: number;
+  input?: number;
+  generationTask?: number;
+}
+
+export interface AssignmentMember {
+  agent?: AgentRef;
+  run?: Id;
+  scope: TrustedRunScope;
+  custody: Ref;
+  limits: WorkLimits;
+  expires: number;
+  peer: boolean;
+  owed: boolean;
+  key: Id;
+  node: Id;
+  conversation: number;
+  supervisor: TrustedRunScope;
+  parent: number;
+}
+
+/** Host facts for assignments. No writer, executor or transaction crosses
+ * this boundary. Retain and revalidate custody through the callback, including
+ * when resolving a secondary subject or a producer after a restart. */
+export interface AssignmentAuthority {
+  writer(owner: { user: Id; chat: Id | undefined; session: Id }, file: string): Promise<{ store: Id; retryMs: number } | undefined>;
+  request(): Extract<AuthorityUse, { kind: "work" }> | undefined;
+  producer<T>(locator: AssignmentLocator, run: (scope: TrustedRunScope, use: AuthorityUse) => Promise<T>): Promise<T>;
+  edge<T>(scope: TrustedScope, action: WorkAction, run: () => Promise<T>): Promise<T>;
+  invocation(scope: TrustedScope, action: WorkAction, input: unknown, writing: boolean):
+    Promise<{ node: Id; task?: number; control?: boolean } | undefined>;
+  member(actor: Id, by?: "node"): Promise<AssignmentMember | undefined>;
+  material(recipient: Id, refs: Ref[], bytes: number): Promise<{ source: SourceMaterial; name: string; text: string }[] | undefined>;
+}
+
 export interface WorkPort {
+  assignments?: AssignmentAuthority;
   authorize(scope: TrustedScope, edge: WorkEdge, action: WorkAction, limits: WorkLimits): Promise<WorkAuthorization>;
   resolveRecipient(scope: TrustedScope, ref: Id): Promise<
     { resolved: true; recipient: Id; generation: Id; agent?: AgentRef } | { resolved: false; reason: string }

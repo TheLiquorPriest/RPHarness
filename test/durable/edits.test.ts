@@ -9,7 +9,7 @@ import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels, fauxProvider, type AssistantMessage, type Message, type Tool, type ToolResultMessage } from "@earendil-works/pi-ai";
 import { type ContextView, type Conversation, createRegistry, type EntryDraft, Harness, MemoryStorage } from "@earendil-works/pi-durable";
 import { requestLaid } from "../../src/durable/context";
-import { editsOf, type LaidRequest, type Span } from "../../src/durable/edits";
+import { editsOf, replaceAtView, type LaidRequest, type Span } from "../../src/durable/edits";
 
 const TOOL: Tool = { name: "file_read", description: "Fixture: reads a file.", parameters: { type: "object", properties: {} } };
 const OPTIONS = { first: true, opening: "Fixture keeper: you keep the log.", keyOf: () => undefined, notices: undefined, words: { unfinished: ({ tool }: { tool: string }) => `Fixture: ${tool} was stopped.`, cutShort: ({ tool }: { tool: string }) => `Fixture: ${tool} was cut short.` } };
@@ -147,4 +147,22 @@ test("a span over the opening, which is no part of the record, or over another s
   expect(() => editsOf(view, laid, [{ from: 0, to: 1, messages: [] }])).toThrow("no part of the record");
   expect(() => editsOf(view, laid, [{ from: 1, to: 3, messages: [] }, { from: 2, to: 4, messages: [] }])).toThrow("over another");
   await harness.close(context);
+});
+
+test("only the observed Pi view can replace an entry and identical edits write nothing", async () => {
+  const { harness, root } = await conversation([{ kind: "rph.input", model: [user("First.")] }]);
+  try {
+    const { view, laid } = await laidNow(root);
+    const last = laid.messages.length - 1;
+    const replace = (text: string) => root.commit((tx) =>
+      replaceAtView(tx, root.id, view, laid, [{ from: last, to: last + 1, messages: [user(text)] }]), context);
+    expect((await replace("First.")).edits).toEqual([]);
+    expect((await replace("Second.")).edits).toHaveLength(1);
+    await expect(replace("Third.")).rejects.toThrow("stale");
+    expect((await laidNow(root)).laid.messages.at(-1)).toEqual(user("Second."));
+    await root.commit((tx) => tx.appendEntry(root.id, { kind: "pi.compaction", head: "self", model: [user("Summary.")] }), context);
+    const next = await laidNow(root);
+    expect(next.laid.messages).not.toContainEqual(user("Second."));
+    await expect(replace("Third.")).rejects.toThrow("stale");
+  } finally { await harness.close(context); }
 });

@@ -14,6 +14,7 @@ import { isContextOverflow, normalizeContext } from "@earendil-works/pi-ai";
 import { openrouterProvider } from "@earendil-works/pi-ai/providers/openrouter";
 import type { ConnectionInput, UserScope } from "../../src/contract";
 import type { LayerEvent, LayerOptions, ModelEffort } from "../../src/model";
+import { callFetch } from "../../src/model/call";
 import { promptTokens } from "../../src/model/tokens";
 import type { Rig, Script } from "./support";
 import { anthropicStream, anthropicTurn, bodyOf, call, chatStream, chunk, eventStream, failed, MemoryStore, rig, textOf, USER } from "./support";
@@ -784,4 +785,90 @@ describe("the room a reply is given, fitted to the request as the harness counts
     expect(await sent(CHART, "tokens:\n  pictureTokens: 2000\n", true)).toEqual({ room: base.room - 628, rest: base.rest });
     expect(await sent(LONG, "tokens:\n  pictureTokens: 2000\n")).toEqual(await sent(LONG, ""));
   });
+});
+
+test("the final Pi payload and the mock fetch are separate evidence stages", async () => {
+  const events: string[] = [];
+  let serialized: string | undefined;
+  const evidence: import("../../src/evidence/request").WireEvidence = {
+    async check(body) { events.push("check"); expect(body === serialized).toBeTrue(); },
+    async payload(body) { serialized = JSON.stringify(body); events.push("payload"); expect(body).toMatchObject({ max_tokens: 3000 }); },
+    async transport(body) { events.push("transport"); expect(JSON.parse(String(body))).toMatchObject({ max_tokens: 3000 }); },
+    async response() { events.push("response"); },
+    async repeat() { throw new Error("unexpected"); },
+  };
+  await bodyFor(anthropicAnswer, claude("claude-sonnet-4-5"), ANTHROPIC_KEY, "off", { maxTokens: 3000, ...{ evidence } });
+  expect(events).toEqual(["payload", "check", "transport", "response"]);
+});
+
+test("a refused preflight makes no request and a lost transport checkpoint disposes a late response", async () => {
+  let count = 0;
+  const pending = Promise.withResolvers<Response>();
+  const cancelled = Promise.withResolvers<void>();
+  const fetch = Object.assign(async () => { count++; return pending.promise; }, { preconnect() {} });
+  const hooks: import("../../src/evidence/request").WireEvidence = {
+    async check() { throw new Error("stale"); },
+    async transport() { throw new Error("interrupted"); },
+    async payload() {}, async response() {}, async repeat() { throw new Error("duplicate"); },
+  };
+  const before = {};
+  await expect(callFetch(fetch, before, () => {}, undefined, hooks)("https://garden.invalid")).rejects.toThrow("stale");
+  expect(before).toEqual({ evidence: "blocked" });
+  expect(count).toBe(0);
+  hooks.check = async () => {};
+  const after = {};
+  await expect(callFetch(fetch, after, () => {}, undefined, hooks)("https://garden.invalid")).rejects.toThrow("interrupted");
+  expect(after).toEqual({ evidence: "uncertain" });
+  pending.resolve(new Response(new ReadableStream({ cancel() { cancelled.resolve(); } })));
+  await cancelled.promise;
+  expect(count).toBe(1);
+});
+
+test("Pi cannot retry or downgrade after evidence checkpoint loss", async () => {
+  r = rig({ script: anthropicAnswer });
+  const saved = await r.layer.api.save(USER, claude("claude-sonnet-4-5", { retries: 2 }), ANTHROPIC_KEY);
+  const agent = await r.layer.agentModel({ user: USER, connectionId: saved.id, model: null });
+  let retries = 0;
+  const evidence = {
+    async check() {}, async payload() {}, async response() {},
+    async transport() { throw new Error("503"); },
+    async repeat() { retries++; throw new Error("unexpected"); },
+  };
+  const answer = await call(agent, ASK, { maxTokens: 3000, ...{ evidence } });
+  expect(answer.stopReason).toBe("error");
+  expect(answer.diagnostics).toContainEqual(expect.objectContaining({ type: "rph.evidence", details: { state: "uncertain" } }));
+  expect(factsOn(answer)?.unreached).toBeUndefined();
+  expect(factsOn(answer)?.unmade).toBeUndefined();
+  expect(retries).toBe(0);
+  expect(r.sent).toHaveLength(1);
+});
+
+test("a lost SDK response after dispatch is uncertain and cannot trigger a second attempt", async () => {
+  for (const stage of ["fetch", "response"]) {
+    const cancelled = Promise.withResolvers<void>();
+    const made = rig({ script: () => {
+      if (stage === "fetch") throw new Error("503");
+      return new Response(new ReadableStream({ cancel() { cancelled.resolve(); } }), { headers: { "content-type": "text/event-stream" } });
+    } });
+    r = made;
+    const saved = await made.layer.api.save(USER, claude("claude-sonnet-4-5", { retries: 2 }), ANTHROPIC_KEY);
+    const agent = await made.layer.agentModel({ user: USER, connectionId: saved.id, model: null });
+    const events: string[] = [];
+    const evidence = {
+      async check() { events.push("checked"); },
+      async payload() { events.push("payload"); },
+      async transport() { events.push("transport"); },
+      async response() { events.push("response"); throw new Error("interrupted"); },
+      async repeat() { events.push("repeat"); throw new Error("duplicate"); },
+    };
+    const answer = await call(agent, ASK, { maxTokens: 3000, ...{ evidence } });
+    expect(answer.diagnostics).toContainEqual(expect.objectContaining({ type: "rph.evidence", details: { state: "uncertain" } }));
+    expect(factsOn(answer)?.unreached).toBeUndefined();
+    expect(factsOn(answer)?.unmade).toBeUndefined();
+    expect(events).toEqual(["payload", "checked", "transport", ...(stage === "response" ? ["response"] : [])]);
+    expect(made.sent).toHaveLength(1);
+    if (stage === "response") await cancelled.promise;
+    await made.done();
+    r = undefined;
+  }
 });

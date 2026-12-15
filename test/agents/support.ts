@@ -87,6 +87,8 @@ export interface StageOptions {
   filesPort?: (inner: FilesPort) => FilesPort;
   /** The seat the turn's agents run on (build 2): the lead on the session's conversation, what its calls start on conversations its calls own. None: a seat in memory of the stage's own. */
   seat?: Seat;
+  /** Resume the same scripted actor on an existing Pi conversation. */
+  resume?: true;
   /** What else the turn's team is given (standing sessions, shared windows, a shared count…), over the stage's. */
   team?: Partial<TeamDeps>;
   /** What else the lead's ref carries (its key, as a turn's lead has one). */
@@ -333,9 +335,15 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
     const connection = await connectionOf(leadDefinition);
     const model = await source.agentModel(connection.choice);
     const held = registry.hold(leadDefinition.tools);
-    const leadLoop = await seat.loop(await seat.conversation(scope.session, BACKGROUND_CONTEXT), { fresh: true }, BACKGROUND_CONTEXT);
+    const conversation = await seat.conversation(scope.session, BACKGROUND_CONTEXT);
+    const leadLoop = await seat.loop(conversation, options.resume ? { fresh: false } : { fresh: true }, BACKGROUND_CONTEXT,
+      options.team?.speech ? () => ({ run: turn, what: "turn", scope, agent: lead }) : undefined);
     const runner = new AgentRunner({
       loop: leadLoop,
+      ...(options.team?.speech ? {
+        resumeParked: () => team.resumeParked(conversation),
+        cancelParked: (id, tool, task, cp) => team.cancelParked(id, tool, task, cp),
+      } : {}),
       agent: lead,
       trace: run,
       terms: callTerms(settings, (await runMeans({ connections: { list: async () => ({ connections: [], default: null, providers: [] }) }, scope, log: env.log, guidance, settings }, "lead", {})).sampling),
@@ -355,7 +363,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
       reader: (ctx, question, sources) => team.reader(question, sources, ctx),
     });
     leadRunner = runner;
-    const work = runner.start({ messages: [userMessage(message, clock.now())] });
+    const work = runner.start(options.resume ? { resume: true } : { messages: [userMessage(message, clock.now())] });
     const entry = { runner, work };
     working.add(entry);
     const done = work.done.finally(() => working.delete(entry));

@@ -50,7 +50,7 @@ import type { BeginAtResult, Clock, DurablePort, HeldWindowItem, JsonValue, Log,
 import type { PromptPart } from "../files/api";
 import { carriedRecords, SeatCarryPending } from "./carry";
 import type { KeptThing, KeptWindow, PastPiece } from "../loop/window";
-import type { BegunStretch, GiveOptions, GivenSaid, HandedItems, InboxItem, LineOf, SaidStatus, SessionKey, SessionRecord, SessionRecords, StretchEnd, StretchRan, StretchRecord, StretchStatus, WindowActor } from "../standing/api";
+import type { BegunStretch, GiveOptions, GivenSaid, HandedItems, InboxItem, LineOf, DirectAnswer, ReverseMatch, SessionKey, SessionRecord, SessionRecords, StretchEnd, StretchRan, StretchRecord, StretchStatus, WindowActor } from "../standing/api";
 import type { HandNotice } from "../standing/inbox";
 import { inboxItemOf, SAID, SAID_UPDATE, type SaidData, saidDataOf } from "./said";
 import type { HelperReporterInput } from "./helpers";
@@ -373,7 +373,7 @@ export class StandingRecords implements SessionRecords {
     }
   }
 
-  async interruptParkedSay(user: string, chat: string, match: { target?: SessionKey; window?: string; askWindow?: string; from: SessionKey; onBehalfOf?: SessionKey; words: string; wait: boolean }): Promise<SessionKey[]> {
+  async interruptParkedSay(user: string, chat: string, match: ReverseMatch): Promise<SessionKey[]> {
     const owner = this.#owner(user, chat, "_");
     if (!(await this.#seats.stored(owner))) return [];
     const held = await this.#seats.hold(owner, this.#settings());
@@ -384,7 +384,7 @@ export class StandingRecords implements SessionRecords {
     }
   }
 
-  async answerDirectParkedSay(user: string, chat: string, answer: { by: SessionKey; stretch: string; status: SaidStatus; words: string; why?: string; back?: boolean } | { by: SessionKey; off: "left" | "stopped" }): Promise<SessionKey[]> {
+  async answerDirectParkedSay(user: string, chat: string, answer: DirectAnswer): Promise<SessionKey[]> {
     const owner = this.#owner(user, chat, "_");
     if (!(await this.#seats.stored(owner))) return [];
     const held = await this.#seats.hold(owner, this.#settings());

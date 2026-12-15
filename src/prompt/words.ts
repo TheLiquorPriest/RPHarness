@@ -191,7 +191,7 @@ export function listing(prompt: TurnPrompt, words: Words, notices: Words, sizes:
     );
   }
   flush();
-  const ids = prompt.facts.activated.map((entry) => entry.id);
+  const ids = [...new Set(lore.map(({ entry }) => entry.id))];
   if (ids.length > 0) rows.push(words("map_lore", { ids }));
   for (const { entry, kept } of lore) rows.push(words("map_entry", { id: entry.id, title: entry.title, source: entry.source, tokens: tokensOf(entry.text.length, sizes), ...(kept === true ? { kept: true } : {}), ...(kept === false ? { let_go: true } : {}) }));
   return lines([lines(rows), ...noticeLines(prompt, notices)]);

@@ -15,6 +15,8 @@
 // Blocks 2 to 4 are placed when the lead's definition is given them (`prompt:*`, `session:carry`,
 // `briefing`). Anything else it is given by name is found as a sub-agent's is, and placed after the
 // briefing, laid out by the given part.
+import { stockRunner, type StockEvidence } from "./stock-evidence";
+import { beginControls, endControls, runnerControls } from "./stock-controls";
 import type { Watches } from "./watches";
 import { layAgain, pinsAgain } from "./pins";
 import { type Context, withAbortSignal } from "@earendil-works/chord/context";
@@ -23,7 +25,8 @@ import { attach, fieldsOf, laneOf, readerSettingsOf, Team, type TeamDeps, type T
 import type { DelegateCall } from "../agents/tools";
 import { headed, type KindSlice, marksOff, type Wanted } from "../agents/attachments";
 import type { AttachMoment, CarryProgress, AgentRef, Effort, Environment, HaltCause, JsonObject, JsonValue, KeptMessage, LimitHit, LoreEntry, ModelsApi, Places, Release, ReleasedPart, ReleaseForm, ReplyError, ReplySink, ResumeOptions, ResumeRefusal, RuleFiring, RuleThen, RunAs, RunOutcome, Scope, SeatUnkept, SentItem, ToolCtx, TurnMore, TurnOutcome, TurnRequest, Usage, Writer } from "../contract";
-import { CACHE, type CacheDeps, cacheFiles, GUIDES_KEY, hostCached, keepCached, loreKey, type PiCacheTarget, PROMPT_MAP_KEY, readCached, standing as legacyStandingCache } from "../sessions/cache";
+import { loreBatch, LoreRefused, shareable } from "../tools/base/lore";
+import { CACHE, type CacheDeps, cacheFiles, GUIDES_KEY, hostCached, keepCached, keptLoreFile, loreKey, type PiCacheTarget, PROMPT_MAP_KEY, readCached, standing as legacyStandingCache } from "../sessions/cache";
 import { canUseTool, createFacts, filterPermittedTools, loadGuidance, type PartFields, rightState, windowRight } from "../files";
 import { noteGeneralRun, type RecordGeneralRun } from "./general-runs";
 import type { AgentDefinition, Facts, Fields, Guidance, LinesPart, OwnFactValues, PromptPart, RuleRun, TemplatePart } from "../files/api";
@@ -325,6 +328,7 @@ export class LeftStops {
 }
 
 export interface TurnCore {
+  evidence?: StockEvidence;
   env: Environment;
   ids(): string;
   /** The models agents run on: the model layer's, or scripted ones. */
@@ -760,6 +764,7 @@ export class Turn {
     const { env, hub, usage } = this.#c;
     this.#startedAt = env.clock.now();
     hub.started({ run: this.run, scope: this.scope, what: "turn", agents: [], started: this.#startedAt });
+    beginControls(hub, this.#trace, "turn");
     usage.begin(this.run);
     // The run's first record, `run_started`, waits until what the request goes on with is known (`#begin`).
     const onAbort = (): void => this.stop();
@@ -854,6 +859,8 @@ export class Turn {
     await this.#tell(env.events.ended(this.scope, outcome));
     usage.end(this.run);
     this.#unwatch();
+    const retiring = endControls(this.#trace);
+    if (retiring) await retiring;
     hub.ended(this.run);
     // Its cause keeps for the words that still carry it only what they need of it: nothing of the turn.
     this.#cause?.ended();
@@ -1108,7 +1115,8 @@ export class Turn {
         trace: this.#trace,
         track: (write) => void this.#tell(write),
         log: env.log,
-        draft: places.turn === undefined ? [] : await readDraft(env.files, scope, places.turn),
+        draft: env.authority || places.turn === undefined ? [] : await readDraft(env.files, scope, places.turn),
+        matched: !!env.authority,
         ...(this.#c.windows !== undefined ? { inProcess: this.#c.windows } : {}),
         moves,
         earlierTurns: () => this.#earlierTurns(),
@@ -1153,6 +1161,7 @@ export class Turn {
           ...(this.#conversation !== undefined ? { conversationId: this.#conversation } : {}),
         });
       },
+      runAs: (agent) => (agent.id === this.#lead.id || this.#team?.definitionOf(agent.id) === agent.definition ? this.#runOf(agent) : undefined),
       resolveRight: async (agent, tool) => {
         if (tool.right === undefined) return undefined;
         const def = await guidance.definition(agent.definition, this.#runOf(agent));
@@ -1194,6 +1203,8 @@ export class Turn {
     const standingLeadKey = leadStanding !== undefined && "key" in leadStanding ? leadStanding.key : undefined;
     if (standingLeadKey !== undefined && definition !== undefined) {
       this.#standingLead = { key: standingLeadKey, definition, channel: new SwitchedReply(new SilentReply()), laid: false };
+      const retiring = endControls(this.#trace);
+      if (retiring) await retiring;
       this.#c.hub.ended(this.run);
     }
     // The run's first record says what it goes on with: why the run it resumes had stopped, and the call it goes back to.
@@ -1353,6 +1364,7 @@ export class Turn {
       },
     });
     const teamDeps: TeamDeps = {
+      evidence: stockRunner(this.#c.env, this.#c.evidence, () => this.#seat?.seat),
       env: this.#env,
       ...(this.#c.watches !== undefined ? { watches: this.#c.watches } : {}),
       // A dropped agent's pictures do not go with the reply; their files stay.
@@ -1642,24 +1654,23 @@ export class Turn {
     // prompt it is given holds its text: as the host says the prompt carries it (`carried`), else as
     // it is read.
     const activated = this.#prompt?.facts.activated ?? [];
-    const read: LoreEntry[] =
-      activated.length === 0
-        ? []
-        : await env.lore.read(scope, activated.map((entry) => entry.id), this.#lead).catch((error: unknown) => {
-            env.log.warn("The lore that activated could not be read; the session's cache keeps none of it this turn, and the lead's window names no lore entry of its own.", { turn: scope.turn, error: errorWords(error) });
-            return [];
-          });
-    this.#keepActivated(read);
-    const readById = new Map(read.map((entry) => [entry.id, entry] as const));
-    for (const entry of read) this.#loreRead.set(entry.id, entry.text);
-    const lore: LoreText[] =
-      promptAt.size === 0
-        ? []
-        : activated.flatMap((entry): LoreText[] => {
-            const whole = readById.get(entry.id);
-            if (whole === undefined && entry.carried === undefined) return [];
-            return [{ id: entry.id, title: whole?.title ?? entry.title, ...(whole !== undefined ? { text: whole.text } : {}), ...(entry.carried !== undefined ? { carried: entry.carried } : {}), ...(whole?.gist !== undefined ? { gist: whole.gist } : {}) }];
-          });
+    const byId = await this.#activate(activated.map((entry) => entry.id));
+    const lore: LoreText[] = [];
+    if (promptAt.size > 0) {
+      const seen = new Set<string>();
+      for (const entry of activated) {
+        if (seen.has(entry.id)) continue;
+        seen.add(entry.id);
+        const variants = byId.get(entry.id);
+        if (!variants) continue;
+        // A carried passage belongs to the activation. Never assign it to an arbitrary member's reading.
+        if (variants.length > 1 && entry.carried !== undefined) {
+          lore.push({ id: entry.id, title: entry.title, carried: entry.carried });
+          continue;
+        }
+        for (const whole of variants) lore.push({ id: entry.id, title: whole.title, text: whole.text, ...(entry.carried !== undefined ? { carried: entry.carried } : {}), ...(whole.gist !== undefined ? { gist: whole.gist } : {}) });
+      }
+    }
     // The lead's window (series 1.2's plan, its section 7.2): what it holds, by name, each lore entry
     // among it; and what the host asked the turn to start with let go (`letGo`), put in place before
     // its first call. A run that goes on with one that ended unfinished opens it as that run left it,
@@ -1919,6 +1930,7 @@ export class Turn {
     const parkedListen = resuming !== undefined && (await seat.hasLiveTool(conversation, "listen", seat.own));
     const runner = new AgentRunner({
       ...leadOptions,
+      evidence: teamDeps.evidence?.(leadOptions, loop),
       point,
       compaction: compactor,
       loop,
@@ -1926,6 +1938,15 @@ export class Turn {
       cancelParked: (callId, tool, taskId, cp) => team.cancelParked(callId, tool, taskId, cp),
       ...(inboxPart !== undefined ? { inboxPart } : {}),
     });
+    const enrolled = runnerControls(this.#trace, {
+      runner, model, connection: leadOn,
+      turn: {
+        current: selected => this.#leadRunner === runner && !this.#ended() &&
+          [...this.#working].every(entry => selected.has(entry.runner)),
+        stop: () => this.stop(),
+      },
+    });
+    if (enrolled) await enrolled;
     this.#leadRunner = runner;
     // While its run works the lead is the session `<its definition>`: words said to it while no run of it worked are laid out in its first request (`.prompts/inbox.md`).
     const asLead = this.#cause === undefined ? undefined : this.#c.standing.lead(scope, this.#lead, runner, this.#cause, conversation);
@@ -2018,12 +2039,7 @@ export class Turn {
         this.#views = writeViews(env.files, scope, places.turn, views, env.log);
         this.#tell(this.#views.done);
       }
-      const activated = prompt.facts.activated;
-      if (activated.length > 0) {
-        const read = await env.lore.read(scope, activated.map((entry) => entry.id), this.#lead).catch(() => []);
-        this.#keepActivated(read);
-        for (const entry of read) this.#loreRead.set(entry.id, entry.text);
-      }
+      await this.#activate(prompt.facts.activated.map((entry) => entry.id));
     }
 
     if (definition.given.includes("briefing")) {
@@ -2192,7 +2208,7 @@ export class Turn {
     moment?: Partial<AttachMoment>,
   ): Promise<{ text: string; handed: string[]; found: HandedText[]; missing: string[] }> {
     const [layout, delegation] = await Promise.all([guidance.part(GIVEN_PART), guidance.part(DELEGATION_PART)]);
-    const given = await attach({ env: this.#env, scope: this.scope, lines: lines(delegation), most: this.#settings.perCall, moment: { task: "", ...moment }, slice, draft: (name) => this.#draftText(name), ...(atHand !== undefined ? { slices: atHand.slices, atHand: true as const } : {}), ...this.#sharedText() }, reader, wanted);
+    const given = await attach({ signal: this.#halt.signal, env: this.#env, scope: this.scope, lines: lines(delegation), most: this.#settings.perCall, moment: { task: "", ...moment }, slice, draft: (name) => this.#draftText(name), ...(atHand !== undefined ? { slices: atHand.slices, atHand: true as const } : {}), ...this.#sharedText() }, reader, wanted);
     // A slice of a kind given at hand that the reader's window holds already is that thing: nothing is laid twice.
     given.blocks = given.blocks.filter((block) => block.thing === undefined || atHand?.holds(block.thing) !== true);
     const handed = given.blocks.map((block) => block.name);
@@ -2524,7 +2540,7 @@ export class Turn {
 
   /** How a `prompt:` name is read for an agent of this turn: the lore as the lead keeps it, with its note on what it let go, each size at the reader's own ratio. */
   #reading(): Reading {
-    return { kept: (id) => this.#loreKept(id), note: (id) => this.#loreNote(id), sizes: (agent, tool) => pullSizes(this.#settings, tool, this.#trace.ratioOf(agent.id) ?? this.#settings.tokens.charsPerToken) };
+    return { signal: this.#halt.signal, kept: (id) => this.#loreKept(id), note: (id) => this.#loreNote(id), sizes: (agent, tool) => pullSizes(this.#settings, tool, this.#trace.ratioOf(agent.id) ?? this.#settings.tokens.charsPerToken) };
   }
 
   /** How much a part of a text holds, and the ratio a size is told at (`tools.partTokens`; the lead's ratio, which the briefing's sizes are told at). */
@@ -2778,16 +2794,17 @@ export class Turn {
 
   /** A lore entry read in full by an agent that plays no character, kept in the session's cache as this turn's work. */
   #keepLore(ctx: ToolCtx, entry: LoreEntry): void {
-    if (ctx.agent.plays === undefined) this.#keepEntry(entry);
+    if (!ctx.signal.aborted && shareable([entry], ctx.agent)) this.#keepEntry(entry);
   }
 
-  /**
-   * Each lore entry that activated for the turn's prompt, as the lead read it at the run's start,
-   * kept in the session's cache as this turn's work (series 1.2's plan, its section 6.2); none where
-   * the lead plays a character, whose read leaves out what that character may not know.
-   */
-  #keepActivated(entries: readonly LoreEntry[]): void {
-    if (this.#lead.plays === undefined) for (const entry of entries) this.#keepEntry(entry);
+  /** One coherent activation. The shared cache cannot represent a reader-specific variant. */
+  async #activate(ids: string[]): Promise<Map<string, LoreEntry[]>> {
+    const readings = await loreBatch(this.#env.lore, this.scope, ids, this.#lead, this.#halt.signal);
+    for (const [id, variants] of readings) {
+      this.#loreRead.set(id, variants.map((entry) => entry.text).join("\n"));
+      if (shareable(variants, this.#lead)) this.#keepEntry(variants[0]!);
+    }
+    return readings;
   }
 
   /**
@@ -2884,9 +2901,24 @@ export class Turn {
           });
     // An entry this turn's prompt holds is in front of the lead already; the list names what the session keeps beside it.
     const held = new Set((this.#prompt?.facts.activated ?? []).map((entry) => entry.id));
-    const lore = [...kept.values()].flatMap((entry) => {
+    // A past cache hit is not authorization. Recheck only files we might list, once as today's lead.
+    const candidates = [...kept.values()].flatMap((entry) => {
       const id = entry.meta?.["id"];
-      return entry.key.startsWith("lore/") && entry.meta !== undefined && !(typeof id === "string" && held.has(id)) ? [{ id: id ?? "", title: entry.meta["title"] ?? "", path: `${folder}${entry.file}`, ...size(`${folder}${entry.file}`) }] : [];
+      return this.#lead.plays === undefined && typeof id === "string" && entry.key === loreKey(id)
+        && !held.has(id) && files.has(folder + entry.file) ? [{ id, entry }] : [];
+    });
+    const current = await loreBatch(this.#env.lore, this.scope, candidates.map(({ id }) => id), this.#lead, this.#halt.signal).catch((error: unknown) => {
+      if (!(error instanceof LoreRefused)) throw error;
+      this.#env.log.warn("Cached lore could not be verified.", error.fields);
+      return new Map<string, LoreEntry[]>();
+    });
+    const lore = candidates.flatMap(({ id, entry }) => {
+      const variants = current.get(id) ?? [];
+      if (!shareable(variants, this.#lead)) return [];
+      const fresh = variants[0]!;
+      if (entry.file !== keptLoreFile(id, fresh.text) || entry.meta?.["source"] !== fresh.source
+        || entry.meta?.["title"] !== fresh.title || entry.meta?.["revision"] !== fresh.revision) return [];
+      return [{ id, title: fresh.title, path: folder + entry.file, ...size(folder + entry.file) }];
     });
     const map = kept.get(PROMPT_MAP_KEY);
     const host = hostCached(files, d, this.#ownedCacheFiles).map((path) => ({ path, ...size(path) }));
@@ -3555,6 +3587,7 @@ export class Turn {
             lay: async (again) => layAgain(again, template(await guidance.part(GIVEN_PART)), window, this.#c.env.clock.now()),
           });
     const runner = new AgentRunner({
+      evidence: stockRunner(this.#c.env, this.#c.evidence, () => this.#seat?.seat)?.({ agent: ref, trace: this.#trace, session }, loop),
       ...(handedAgain !== undefined ? { again: handedAgain } : {}),
       agent: ref,
       trace: this.#trace,
@@ -3596,6 +3629,8 @@ export class Turn {
       resumeParked: () => (loop.conversation !== undefined && this.#team !== undefined ? this.#team.resumeParked(loop.conversation) : Promise.resolve()),
       cancelParked: (callId, tool, taskId, cp) => this.#team?.cancelParked(callId, tool, taskId, cp) ?? Promise.resolve(),
     });
+    const enrolled = runnerControls(this.#trace, { runner, model, connection });
+    if (enrolled) await enrolled;
     const writer: TurnWriter = { ref, definition, runner, channel, stream, session, window, tools: tools.length, layout: start.layout, handed: start.handed, briefGiven: definition.given.includes(WRITER_BRIEF), live: false, ...(contextWindow !== undefined ? { contextWindow } : {}) };
     return { writer, messages, given, sent };
   }
@@ -3616,7 +3651,7 @@ export class Turn {
     const callers = this.#windows?.of(ctx.agent);
     const windowRead = callers !== undefined ? (name: string) => callers.text(name) : callerWindow;
     const slice = promptSlice(async () => this.#prompt, guidance, this.#reading());
-    const given = await attach({ env: this.#env, scope: this.scope, lines: said, most: this.#settings.perCall, moment: { task: call.brief, ...(replyMoment !== undefined ? { reply: replyMoment } : {}) }, slice, draft: (name) => this.#draftText(name), ...this.#sharedText(), ...(windowRead !== undefined ? { window: windowRead } : {}) }, ref, wanted);
+    const given = await attach({ signal: ctx.signal, env: this.#env, scope: this.scope, lines: said, most: this.#settings.perCall, moment: { task: call.brief, ...(replyMoment !== undefined ? { reply: replyMoment } : {}) }, slice, draft: (name) => this.#draftText(name), ...this.#sharedText(), ...(windowRead !== undefined ? { window: windowRead } : {}) }, ref, wanted);
     const fresh = given.blocks.filter((block) => handed.get(block.name) !== block.text).map((block) => ({ name: block.name, text: block.text, had: handed.has(block.name) }));
     for (const block of fresh) handed.set(block.name, block.text);
     const found = fresh.map(({ name, text }) => ({ name, text }));

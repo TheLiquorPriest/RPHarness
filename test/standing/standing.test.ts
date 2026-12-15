@@ -248,7 +248,7 @@ function rig(options: { line?: boolean; played?: (plays: string) => Promise<void
   const lead: AgentRef = { id: "author", definition: "author", key: "author" };
   const helper: AgentRef = { id: "author.1", definition: "scout" };
   const ofKind = <K extends TraceEvent["kind"]>(kind: K) => events.filter((record) => record.event.kind === kind).map((record) => ({ ...record, event: record.event as Extract<TraceEvent, { kind: K }> }));
-  return { standing, records, opened, events, host, inputs, scripts, steered, causeRun, scope, lead, helper, ofKind, holds, ended, owners, values };
+  return { standing, records, sessionRecords, opened, events, host, inputs, scripts, steered, causeRun, scope, lead, helper, ofKind, holds, ended, owners, values };
 }
 
 /** A record already kept under `key` before the rig's first words, as a session of an earlier build would have left it. */
@@ -493,12 +493,12 @@ describe("a standing session's life", () => {
   }
 
   test(
-    "a wait into a window whose every member is gone between its lookup and its words ends at once: no member was woken, and nobody is waited on",
+    "a wait reports every member lost between lookup and delivery without waiting",
     async () => {
       // `character:c-12` is asked for at its lookup twice (its name, then its target), the others once.
       const r = rig({ gone: goneAfter({ gm: 1, head: 1, character: 2 }) });
       const cause = r.standing.cause(r.causeRun("run1", "t1"));
-      expect(await words(r, { window: "campfire", hear: ["gm", "character:c-12", "head"] } as never, "round one", { cause, wait: true })).toEqual({ kind: "window", window: "campfire", answers: [] });
+      expect(await words(r, { window: "campfire", hear: ["gm", "character:c-12", "head"] } as never, "round one", { cause, wait: true })).toEqual({ kind: "off", why: "no-session", nobody: [{ who: "gm" }, { who: "character:c-12" }, { who: "head" }] });
       expect(r.inputs).toEqual([]);
     },
     1000,
@@ -509,7 +509,64 @@ describe("a standing session's life", () => {
     const cause = r.standing.cause(r.causeRun("run1", "t1"));
     const got = await words(r, { window: "campfire", hear: ["gm", "character:c-12", "head"] } as never, "round one", { cause, wait: true });
     expect(got.kind === "window" ? got.answers.map((one) => one.by) : got).toEqual(["gm", "character:c-12"]);
+    expect(got.nobody).toEqual([{ who: "head" }]);
     expect(r.inputs.map((input) => input.key)).toEqual(["gm", "character:c-12"]);
+  });
+
+  test("a passive delivery or a stored lead receives one item and is never a window producer", async () => {
+    const r = rig();
+    const cause = r.standing.cause(r.causeRun("run1", "t1"));
+    const note = { window: "campfire", hear: ["head", "head"] };
+    expect(await words(r, "head", "one", { cause, wake: false, wait: true })).toMatchObject({ kind: "given", became: "inbox" });
+    expect(await words(r, "", "two", { to: note, cause, wake: false, wait: true })).toMatchObject({ kind: "given", became: "inbox" });
+    expect(r.records.get("head")?.items.map((item) => item.text)).toEqual(["one", "two"]);
+    expect(await words(r, "", "three", { to: { ...note, hear: ["author"] }, from: { helper: r.helper }, cause, wait: true })).toEqual({ kind: "window", window: "campfire", answers: [] });
+    expect(r.inputs).toEqual([]);
+  });
+
+  test("a reverse question ends the wait without waking the same peer twice", async () => {
+    const r = rig();
+    const cause = r.standing.cause(r.causeRun("run1", "t1"));
+    const ask = (key: string, other: string) => words(r, "", key, {
+      cause, wait: true, from: { key, agent: { id: key, definition: key, key } }, to: { window: "fire", hear: [other] },
+    });
+    const seen: unknown[] = [];
+    r.scripts.set("gm", async () => { seen.push(await ask("gm", "head")); return "one"; });
+    r.scripts.set("head", async () => { seen.push(await ask("head", "gm")); return "two"; });
+    await words(r, "gm", "begin", { cause, wait: true });
+    await settle();
+    expect(seen).toContainEqual({ kind: "asked", by: "head", words: "head", window: "fire" });
+    expect(seen).toContainEqual({ kind: "window", window: "fire", answers: [] });
+    expect(r.records.get("gm")?.items.filter((item) => item.answer)).toMatchObject([{ text: "two", wake: false }]);
+    expect(r.inputs.map((input) => input.key)).toEqual(["gm", "head"]);
+  });
+
+  test("a rejected reverse delivery cannot become another admission or a later window listen", async () => {
+    const r = rig();
+    const cause = r.standing.cause(r.causeRun("run1", "t1"));
+    r.sessionRecords.interruptParkedSay = async (_user, _chat, match) => {
+      if (match.target === "head") match.rejected?.();
+      return [];
+    };
+    expect(await words(r, "head", "A", { cause, wait: true })).toMatchObject({ kind: "off" });
+    const sent = await words(r, "", "B", {
+      cause, wait: true, to: { window: "fire", hear: ["gm", "head"] },
+    });
+    expect(sent).toMatchObject({ kind: "window", answers: [{ by: "gm" }], nobody: [{ who: "head" }] });
+    expect(r.inputs.map(input => input.key)).toEqual(["gm"]);
+    const who = { key: "head", agent: { id: "h", definition: "head", key: "head" } };
+    expect(await r.standing.listen({ scope: r.scope, who, windows: ["fire"], signal: new AbortController().signal })).toEqual([]);
+  });
+
+  test("a denied delivery drops only that peer before it takes a wake", async () => {
+    const r = rig();
+    const cause = r.standing.cause(r.causeRun("run1", "t1"));
+    const sent = await words(r, "", "one", {
+      cause, wait: true, to: { window: "fire", hear: ["gm", "head", "gm"] },
+      authorize: async ({ key }) => key === "gm",
+    });
+    expect(sent).toMatchObject({ kind: "window", answers: [{ by: "gm" }], nobody: [{ who: "head" }] });
+    expect(r.inputs.map((input) => input.key)).toEqual(["gm"]);
   });
 
   test("words to be waited on that cannot be given are taken back: the speaker gets the error, nothing is left waiting, and each session is at rest and answers later words", async () => {

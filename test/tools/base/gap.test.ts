@@ -2,6 +2,7 @@
 // searchers; what was searched and what came back saved in the turn's `queries/` folder, named in
 // the answer, and told to the host; a place that could not be searched never counted as empty.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { ctxOf } from "../search/support";
 import type { GapCheck, GapQuery, Searcher, TurnEvents } from "../../../src/contract";
 import { type Bench, bench, type Extra, SCOPE, textOf } from "./support";
 
@@ -109,4 +110,29 @@ describe("gap_check", () => {
     expect(result.error).toBe(true);
     expect(told).toEqual([]);
   });
+});
+
+test("a refused lore search stays out of evidence and cancellation stops a gap check before saving", async () => {
+  const { extra, told } = host([]);
+  const env = extra.env!;
+  const stop = new AbortController();
+  const ctx = { ...ctxOf(), signal: stop.signal };
+  const warnings: unknown[] = [];
+  let attempts = 0;
+  env.log = { ...env.log, warn: (...args) => { warnings.push(args); } };
+  env.lore = { ...env.lore, async search(_, query, reader, signal) {
+    expect(signal).toBe(stop.signal);
+    expect(reader).toEqual(ctx.agent);
+    expect(query.limit).toBe(2);
+    if (++attempts === 2) stop.abort(new Error("private-detail"));
+    throw Object.assign(new Error("private-detail"), { name: "ReadRefused", reason: "stale" });
+  } };
+  const tool = b.tools(extra).find((tool) => tool.name === "gap_check")!;
+  const args = { topic: "tides", limit: 2 };
+  const result = await tool.run(args, ctx);
+  expect((await evidence(textOf(result))).searched.map((row) => row.where)).toEqual(["chat"]);
+  expect(JSON.stringify([warnings, result, told])).not.toContain("private-detail");
+  await expect(tool.run(args, ctx)).rejects.toMatchObject({ name: "AbortError", message: "" });
+  expect(attempts).toBe(2);
+  expect(told).toHaveLength(1);
 });

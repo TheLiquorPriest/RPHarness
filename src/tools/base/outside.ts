@@ -34,7 +34,7 @@ function pinned({ kind, name, target }: Switchable): Switchable {
 
 /** No detached call inherits a previous approval. Failure values never include input, transport
  * diagnostics, a switch target or a shell's paths. Chord cancels the waiter and signals the
- * ports that accept OutsideRequest. WebSearchPort has no cancellation parameter. */
+ * ports through OutsideRequest or WebQuery. */
 export async function outsideCall(
   deps: BaseToolsDeps, ctx: LoopToolCtx, name: Name, args: JsonValue, switchable: Switchable | undefined,
   run: (request: OutsideRequest, check: () => Promise<void>) => Promise<LoopToolResult>,

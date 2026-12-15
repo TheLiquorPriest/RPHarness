@@ -63,6 +63,23 @@ kit; each change and its sign-off are recorded, with the date, in the project's 
 outside this repository. Each member's own comment in `src/contract/`
 is its exact duty; this page is the map.
 
+## Build identity
+
+At packaging time, import `buildIdentity` from `rp-harness/contract`. Pass a `BuildProvenance`
+with the expected five-part `version`, `type` (alpha, beta, rc or stable), full lowercase Git
+`commit` from the locked pin, published `tag` and its independently verified peeled `tagCommit`.
+Verify the installed tree against that commit before loading the contract. Bun's short install
+marker alone cannot establish the full commit.
+
+The function checks the installed package's VERSION, manifest, names.json, newest changelog
+heading and Bun marker against that provenance. The tag is `v<version>-<type>` for prereleases
+and `v<version>` for stable builds. A mismatch throws. For a local checkout or an unverified
+installation, omit the identity.
+
+Embed the returned frozen `BuildIdentity` in the host. It contains `version`, `type`, `commit`,
+`tag`, `series`, `release` and `build`. Build names start at one in each release and wrap after
+the final name. Patches retain their build's name. The running host needs only this value.
+
 ## The ports
 
 Every member names the user it acts for (`Scope`, `RunScope` or `UserScope`) and works on his data
@@ -89,6 +106,31 @@ the user and its session.
 | `switches` (`SwitchesPort`, optional) | `state` | Whether each thing that runs a command or calls out (a hook, a rule's command, a command or HTTP tool, an MCP server, an MCP sign-in origin `mcp-sign-in`, a connection whose key was given for another place, code mode) is `on`, `off` or `waiting` for the user, asked by kind, name and exactly what it runs. Only the server's operator switches; a thing just written or changed waits. Without it, all are off. Code mode is one thing for each user, `{ kind: "code-mode", name: "codemode", target: "scripts" }` (`CODEMODE_SWITCH`), whatever agent asks for it: until it is `on`, no agent is given the tool, no sandbox is made, and a file that names it has a problem that says whether it waits or was switched off. Switched off in the middle of a turn, the next call of it is refused at the gate, and the next turn is told it was switched off. |
 | `durable` (`DurablePort`, optional) | `file`, `earlier`, `earlierSessions`, `readOnly` (optional) | `file({user, chat})`: the absolute path of a chat's one database, in a folder of the chat's own, the same every time it is asked; `file({user, session})` that of a job or a talk of no chat. With it, RPH runs its agents on pi durable, each run stored as it goes and going on after RPH starts again; a chat's database holds every conversation of the chat (its scenes' sessions, its standing sessions, every agent's run, its talks and its jobs) and each session's Pi record (`rph.session`, `rph.cache`, and conversation entries — no `.jsonl` session files are written). `earlier({user, chat?, session})`: where an earlier build kept the database of that root session (the path `file` answered for it then), and `earlierSessions({user, chat})`: the root sessions of the chat that have such a database where it lies. At the chat's first open RPH carries each earlier database into the chat's database through a copy it makes and removes; the earlier files are only read, never changed or removed, and `harness.sessions.earlier` says what became of each. A session an earlier build kept in its `.jsonl` file is read from that file and continued in Pi's record; the `.jsonl` file is never modified or deleted. `readOnly: true`, for a host that only looks: every database is opened to read alone, nothing is made or written, and one not carried yet is said so (`seat_carry_pending`). `harness.sessions` marks a session `live` while something works on its chat's database, which a prune must leave. Without the port, every agent and session runs on an in-memory seat for the life of the harness instance and keeps no session past its close. |
 | `clock`, `log`, `jobBound` (optional), `telemetry` (optional) | | Time and timers (a test gives the rig's clock), the host's log, an optional concurrency bound by job purpose (`jobBound(scope, purpose)`), and an optional Pi `TelemetryContext` (without one, RPH keeps a bounded `.telemetry` store beside each database, read via `harness.telemetry(scope)`, with zero prompt or provider-word text). Bundled hosts pass `{ codemode: { module, worker }, pictures: { module, worker } }` to `createHarness(env, options)` so worker scripts resolve beside the bundle. |
+
+### Restricted world record writes
+
+A folder definition can set `records.world` to `"merge"` in `permissions.yml`.
+Register `right: "records.world"` and `rightStates: ["merge"]` together only on
+host tools that can enforce this restriction. Other tools requiring that right
+stay closed. Tool manifests and call arguments cannot opt in.
+
+Check `ctx.right` in both `lanes` and `run`. For `"merge"`, validate the entire
+batch before preview and again before making changes. Reject the batch if any
+operation falls outside the permitted merge. Fail closed on missing or unknown
+rights. Lane approvals still apply. Existing `"yes"`, `"no"` and whole-file
+rules are unchanged.
+
+RPH checks the current definition and host registration before preview and
+again at execution. Keep `tools.all(scope)` current. A waiting call keeps its
+original preview and lane settings only for the same caller, purpose, grant
+and effective arguments. Even a change from `"merge"` to `"yes"` requires a
+new call. If a before-tool hook changes the effective arguments, submit the
+revised operation as a new call for its own preview and authorization.
+
+RPH refuses a world write if it cannot verify the original authorization,
+including a pending approval from a version without this check. A host write
+that has begun execution cannot use that approval to run again after parking.
+Check the outcome of the original operation before authorizing another.
 
 ## A host's files on Pi's environment
 

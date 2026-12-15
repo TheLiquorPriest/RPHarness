@@ -1,8 +1,8 @@
-// What a host may import from RPH (§13.1, Appendix A): the contract module, which holds types alone;
+// What a host may import from RPH (§13.1, Appendix A): the contract holds types and buildIdentity;
 // `createHarness` from the package's root, with the members of the harness it makes; and the one
 // module of pure helpers, `rp-harness/helpers`, which the contract's index names. Each later helper
 // joins that module, so a helper offered anywhere else fails here: the package offers no entry of the
-// harness's own beyond these, the contract nothing at run time, and the root nothing new.
+// harness's own beyond these, the contract only the packaging function, and the root nothing new.
 //
 // One entry is no breach of that rule: `rp-harness/pi`, what of Pi a host takes through the harness,
 // so that it stands on the Pi the harness pins and never pins a second one. It holds Pi's own code
@@ -26,10 +26,10 @@ function frozenThrough(value: unknown): boolean {
   return Object.isFrozen(value) && Object.values(value).every(frozenThrough);
 }
 
-test("a host finds RPH's helpers in rp-harness/helpers alone: the contract holds types, the root createHarness, and the package offers no other entry for them", () => {
+test("a host finds the packaging identity on the contract, createHarness at the root and helpers in rp-harness/helpers", () => {
   // The folder host, the rig and the kit are entries of their own, for a second host and for tests; `./pi` is Pi's own code.
   expect(Object.keys(manifest.exports).sort()).toEqual([".", "./contract", "./helpers", "./hosts/folder", "./package.json", "./pi", "./testing/kit", "./testing/rig"]);
-  expect(Object.keys(contract)).toEqual([]);
+  expect(Object.keys(contract)).toEqual(["buildIdentity"]);
   // The root offers `createHarness` alone besides the contract's types (CONTRACT condition 4).
   expect(Object.keys(root).sort()).toEqual(["createHarness"]);
 

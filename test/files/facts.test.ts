@@ -4,10 +4,19 @@
 import { describe, expect, test } from "bun:test";
 import type { FactsPort, FactValue } from "../../src/contract/index";
 import { createFacts, OWN_FACTS } from "../../src/files/index";
-import { holds, parseFactTest } from "../../src/files/facts";
+import { factFields, holds, parseFactTest } from "../../src/files/facts";
 import { author, scope } from "./support";
 
 const STAGE: FactValue = { count: 3, by: { principal: 1, supporting: 0, extra: 2 } };
+
+test("group picks project each assigned row once in source order and preserve global fields", () => {
+  const fact = { ...STAGE, fields: { rows: ["a", "b", "c", "d"], place: 1 }, rowGroups: { rows: [["x"], ["x", "y"], ["y"]] } };
+  const read = (groups?: string[]) => factFields({ stage: fact }, { name: "stage", text: "", groups }).stage;
+  expect(read(["y", "x"])).toMatchObject({ rows: ["a", "b", "c"], place: 1 });
+  expect(read([])).toMatchObject({ rows: [] });
+  expect(read(["z"])).toMatchObject({ rows: [] });
+  expect(read()).toMatchObject(fact.fields);
+});
 
 function check(text: string, value: FactValue): boolean {
   const test = parseFactTest(text);

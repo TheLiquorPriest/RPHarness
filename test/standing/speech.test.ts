@@ -1005,3 +1005,82 @@ test("4.08: credit (402) and key (401) failures deliver said_failed passively (w
   expect(all(asked.author![3]!)).toContain("The work your words to @keeper began did not finish");
   expect(all(asked.author![3]!)).toContain("401: Unauthorized");
 });
+
+test("a durable reverse wait on a shared window releases both callers without a second wake", async () => {
+  const s = await stage({
+    durable: true,
+    names: castNames(),
+    files: {
+      ".agents/chief.md": standingDef("chief", { tools: "say" }),
+      ".agents/gm.md": standingDef("gm", { tools: "say, window" }),
+      ".agents/character.md": standingDef("character", { tools: "say" }),
+    },
+    answers: byTag(
+      (r) => whose(r).includes("Fixture gm:") ? "gm" : whose(r).includes("Fixture character:") ? "mara" : "chief",
+      {
+        chief: [call("say", { to: "@gm", text: "start", wait: true }, "s"), reply("end")],
+        gm: [
+          call("window", { make: { name: "fire", life: "chat", members: [{ who: "@character:Mara", as: "writer" }] } }, "w"),
+          call("say", { to: "fire", text: "one", wait: true }, "ask"),
+          words("done"),
+        ],
+        mara: [call("say", { to: "fire", text: "two", hear: ["owner"], wait: true }, "back"), words("late")],
+      },
+    ),
+  });
+  const { outcome } = await s.turn(request("t1", { lead: "chief" }));
+  expect(outcome).toMatchObject({ status: "released", reply: "end" });
+  await s.trace.seen((r) => r.event.kind === "turn_settled" && r.event.turn === "t1");
+  expect(ended(s, "say").find((r) => r.key === "gm")?.text).toContain("two");
+  expect(s.trace.of("stretch_began").map((r) => r.event.stretch.key).filter((key) => key !== "chief")).toEqual(["gm", "character:kc-1"]);
+});
+
+test("a reopened window keeps the first answer, the missing name and only the unfinished producer", async () => {
+  const pause = gate();
+  const asked: Partial<Record<"chief" | "watch" | "keeper", RecordedRequest[]>> = {};
+  let recast = false;
+  const s = await stage({
+    durable: true,
+    names: {
+      agent: () => ({}),
+      async played(_scope, name) {
+        if (name !== "Mara" && name !== "kc-1") return undefined;
+        if (recast) return undefined;
+        return { id: "kc-1", name: "Mara" };
+      },
+    },
+    files: {
+      ".agents/chief.md": plainDef("chief", { tools: "window, say" }),
+      ".agents/watch.md": standingDef("watch"),
+      ".agents/keeper.md": standingDef("keeper"),
+      ".agents/character.md": standingDef("character"),
+    },
+    answers: byTag(
+      (r) => whose(r).includes("Fixture watch:") ? "watch" : whose(r).includes("Fixture keeper:") ? "keeper" : "chief",
+      {
+        chief: [
+          call("window", { make: { name: "fire", life: "chat", members: ["@watch", "@keeper", "@character:Mara"].map((who) => ({ who, as: "writer" })) } }, "w"),
+          () => {
+            recast = true;
+            return { pieces: [{ call: "say", args: { to: "fire", text: "one", wait: true }, id: "ask" }] };
+          },
+          reply("end"),
+        ],
+        watch: [words("watch-done")],
+        keeper: [{ pieces: [{ hold: pause }, { text: "cut" }] }, words("keeper-done")],
+      },
+      asked,
+    ),
+  });
+  const first = s.turn(request("t1", { lead: "chief" }));
+  await s.trace.seen((r) => r.agent?.key === "watch" && r.event.kind === "agent_ended");
+  await until(s, () => asked.keeper?.length === 1);
+  await s.restart(true);
+  await first;
+  await s.harness.live.tell(USER, CHAT, "@keeper", "resume", { session: "s1", turn: "t1" });
+  const { outcome } = await s.turn(request("t1", { lead: "chief", resume: {} }));
+  expect(outcome).toMatchObject({ status: "released", reply: "end" });
+  expect(asked.watch).toHaveLength(1);
+  const final = all(asked.chief!.at(-1)!);
+  for (const line of ["watch-done", "keeper-done", "@character:kc-1"]) expect(final).toContain(line);
+});

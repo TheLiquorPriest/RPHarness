@@ -17,6 +17,11 @@ import { hookSettings, Hooks, type HookTrace, scopeJson } from "../external/hook
 import { filterPermittedTools, listFacts, loadGuidance, PartFields, partsApi } from "../files";
 import { shareTreeWatches, treeScopeKey } from "../files/tree";
 import { GeneralRuns } from "./general-runs";
+import { participating } from "./authority";
+import { createStockEvidence } from "./stock-evidence";
+import { stockProducer } from "./stock-producer";
+import { mountStockWork } from "./stock-work-mount";
+import { stockArtifacts } from "./stock-artifacts";
 import { limitsWritten } from "../files/definitions";
 import { readMoves } from "../files/moved";
 import { workflowView } from "../files/workflows";
@@ -44,7 +49,7 @@ import { approvalsApi } from "../durable/approvals";
 import { earlierRoots, sessionRoots } from "../durable/sessions";
 import { type Owners, takenBy } from "../durable/forget";
 import { type AgentStart, answersOfCalls, attributedFiles, foldersOf, heldOutside, stayingSplit, takeOutside, windowsOf, writersOf } from "./forgotten";
-import { LiveHub } from "./live";
+import { createLiveHub, publicControls } from "./stock-controls";
 import { connectionOf, definitionRun, lines as linesPart, runMeans, type RunsOnDeps, template } from "./means";
 import { HarnessClosed } from "./closed";
 import { leadOpening, openingOf, ownFolderOf } from "./opening";
@@ -155,6 +160,7 @@ export function createTestHarness(env: Environment, options: TestHarnessOptions 
 function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   // Where the host gives each chat a place for its database, the Bun this runs on must free a database at its close (`BUN_FLOOR`): refused here, before anything of the harness is made and no database opened, so nothing is half done. A seat in memory is not held to it.
   if (given.durable !== undefined) requireBunFloor();
+  const paired = participating(given);
   // The watches on the files guidance is loaded from, where the host gives a watch: what an agent's work reads of them before each request is read again only where a file changed. Every write through the files port is told to them as it answers (`Watches.writes`).
   const turns = new Map<string, Turn>();
   const watches = new Watches(given.files, given.log);
@@ -176,8 +182,11 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     },
   });
   shareTreeWatches(watchedFiles, files);
+  // The talk core overlays this exact environment with its own trace port.
+  const installation = Symbol();
   const env: Environment = new Proxy(given, {
     get: (target, key) => {
+      if (key === installation) return env;
       if (key === "files") return files;
       // The host's own members, on the host's own object, as a host of a class needs them.
       const value: unknown = Reflect.get(target, key, target);
@@ -237,7 +246,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     ...(env.switches !== undefined ? { switches: env.switches } : {}),
   });
   // The owner's pause of a session, and of a job's run, is kept in the host's store past a restart.
-  const hub = new LiveHub({ log: env.log, store: env.store });
+  const hub = createLiveHub(env, paired, () => seats, options.models ?? layer, () => closing);
   const usage = new UsageBook({ store: env.store, clock: env.clock, log: env.log, files: env.files });
   // Each chat's index of its sessions, brought up to date whenever a session's file changes, so the Sessions page lists without reading them.
   const listing = new SessionListing(env.store, env.log);
@@ -246,23 +255,31 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   // The one sandbox agents' scripts run in, made at the first script, where the owner has switched code mode on (4.96).
   const scripts = new Scripts(options.codemode);
   let traceRecorder: TraceRecorder | undefined;
+  const storageReads = HostWatches.storage(env, () => closing);
   // Every agent runs on pi durable, on a seat for each chat at work (task 4.112): over the chat's database where the host gives each a place (its `durable` port), the sessions' lines kept there, and each earlier build's database of the chat's root sessions carried into it at its open; in memory where it gives none, which keeps nothing.
   // What is at work or waits on each database is kept in the host's store, so a read of what waits finds it with the database closed, after a restart too.
-  const seats = new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable, undefined, {
+  const assignments = mountStockWork(env, {
+    seats: () => seats,
+    settings: async user => (await cachedDurableSettings({ user })).durable as unknown as SeatSettings,
+  });
+  const seats: Seats = new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable, assignments?.open, {
+    activity: storageReads?.activity,
     models: (user) => (options.models ?? layer).models?.(user) ?? layer.models(user),
     ...(env.durable !== undefined ? { records: new RunRecords(env.store, env.log, env.durable) } : {}),
     ...(env.approvals !== undefined ? { approvals: env.approvals } : {}),
     ...(telemetry !== undefined ? { telemetry } : {}),
     pictures: (user) => images.fitting(env.clock, async () => (await cachedModelSettings({ user })).pictureFit),
-    onAgentConversation: (info) => traceRecorder?.attachConversation(info),
+    onAgentConversation: (info) => { if (!storageReads) traceRecorder?.attachConversation(info); },
     // Once the close has begun no seat is held for new work, and once it is done no database is opened: what asked is told the harness has closed.
     refused: (owner) => closedError("database", owner.user, "database", { session: owner.session }),
   });
-  traceRecorder = new TraceRecorder({ seats, store: env.store, log: env.log });
+  const traceDeps = { seats, store: env.store, log: env.log };
+  traceRecorder = new TraceRecorder(storageReads ? { ...traceDeps, project: storageReads.project, writable: (scope, seat, proof) => proof?.(scope, seat) === true } : traceDeps);
+  storageReads?.attach(seats, traceRecorder);
   seats.onSeatOpened = (owner) => traceRecorder.notifySeatOpened(owner);
   seats.beforeClose = (seat, owner) => traceRecorder.flushOnSeat(seat, owner);
   hub.recordWith((record) => traceRecorder.record(record));
-  const hostWatches = new HostWatches({ seats, trace: traceRecorder, hub, log: env.log });
+  const hostWatches = new HostWatches({ seats, trace: traceRecorder, hub, log: env.log, stock: storageReads });
   // A chat's earlier databases: those the host's port finds where they lie, and those its store names, each once.
   const durablePort = env.durable;
   seats.roots = async (user, chat) => [...new Set([...(await earlierRoots(env.store, user, chat)), ...(durablePort !== undefined ? await durablePort.earlierSessions({ user, chat }) : [])])].sort();
@@ -539,13 +556,18 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   // Tracks runs whose agent's files had no section for their way or purpose and fell back to general keys (`4.01-definitions.md`, section 4).
   const generalRuns = new GeneralRuns();
   const recordGeneralRun = (entry: GeneralRunView): void => generalRuns.record(entry);
-  const jobs = new Jobs({ env, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios, recordGeneralRun, onTurnJobStarted: markTurnTagged, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) });
-  const jobCore: JobCore = { env, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, jobs, ratios, recordGeneralRun, onTurnJobStarted: markTurnTagged, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) };
+  const producers = paired ? stockProducer(env, () => closing) : undefined;
+  const evidence = producers && storageReads ? createStockEvidence({
+    env, seats, settings: scope => seats.settingsOf!(scope.user), producer: producers.producer,
+    traceDetail: producers.trace(storageReads), talkEnv: candidate => Reflect.get(candidate, installation) === env,
+  }) : undefined;
+  const jobs = new Jobs({ env, evidence, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios, recordGeneralRun, onTurnJobStarted: markTurnTagged, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) });
+  const jobCore: JobCore = { env, evidence, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, jobs, ratios, recordGeneralRun, onTurnJobStarted: markTurnTagged, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) };
   // The owner's stops of the turns a close leaves: waited for before the seats close, and none counts after.
   const leftStops = new LeftStops();
-  const core: TurnCore = { env, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: new Sessions(), sessionStore, jobs, external, fields, seats, watches, standing, windows: inProcess, ratios, leftStops, recordGeneralRun };
+  const core: TurnCore = { env, evidence, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: new Sessions(), sessionStore, jobs, external, fields, seats, watches, standing, windows: inProcess, ratios, leftStops, recordGeneralRun };
   // A talk with an agent keeps its thread in a database of its own, so there is one only where the host gives each root session a place for one.
-  const talks = env.durable !== undefined ? new Talks({ core: { env, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, jobs, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios, recordGeneralRun }, seats, starting: (user) => layer.turnStarting(user) }) : undefined;
+  const talks = env.durable !== undefined ? new Talks({ stock: storageReads, core: { env, evidence, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, jobs, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios, recordGeneralRun }, seats, starting: (user) => layer.turnStarting(user) }) : undefined;
   /** The harness's close has begun: nothing new starts, and nothing more is written for the owner's word (`ApprovalsApi.answer`). */
   let closing = false;
   /** The error a closed harness answers with, in the words of the user's file (`.prompts/harness-closed.md`, `line` of it, filled with `fields`): its code and what it refused alone where that file says nothing or cannot be read. */
@@ -756,8 +778,13 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   const declarationOf = (tool: { name: string; description: string; parameters: JsonSchema }) => ({ name: tool.name, description: tool.description, parameters: tool.parameters });
   const serverSignIn = external.signIn.bind(external);
   const signInChanges = ["start", "finish", "cancel", "out"] as const;
+  const stock = paired ? stockArtifacts(env, seats) : undefined;
 
   return {
+    ...(evidence && { evidence: evidence.api }),
+    ...(assignments && { work: assignments.work }),
+    ...(stock && { artifacts: stock.artifacts, contracts: stock.contracts }),
+    ...(storageReads ? { activity: storageReads.activity.snapshot } : {}),
     kept() {
       const live = hub.heldNow();
       const held = core.sessions.heldNow();
@@ -784,6 +811,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
       ? {
           talk: async (scope: RunScope, agent: string, message: string, sink: ReplySink, signal?: AbortSignal, options?: Parameters<NonNullable<Harness["talk"]>>[5]) => {
             if (closing) return sink.error({ code: "closed", agent });
+            await producers?.talk();
             watches.invalidate(scope);
             return talks.talk(scope, agent, message, sink, signal, options);
           },
@@ -1004,6 +1032,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     // A message to a standing session starts its work: none once the close has begun.
     live: (() => {
       const gated = shut(hub, "live", { starts: ["tell"] });
+      if (paired) return publicControls(gated);
       return new Proxy(gated, {
         get: (target, key) => {
           if (key === "tell") {
@@ -1052,6 +1081,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     })(),
 
     definitions: {
+      ...(stock && { effectiveWorkflows: stock.effectiveWorkflows }),
       // Each with what it runs on and is held to at the scope in its general run, as the one order resolves them (`runMeans`): its files, the profile in force, its connection's effort setting; with where each comes from.
       list: async (scope, run) => {
         const guidance = loadGuidance(env.files, scope);
@@ -1188,11 +1218,13 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
 
     async close() {
       closing = true;
+      assignments?.close();
+      if (stock) await stock.close(() => talks?.close());
       // From now no seat is held for new work, and a step that opens a database answers once it is closed again.
       seats.begin();
       // Every job is left for the next start or stopped, as its own close says; every turn, talk and piece of a standing session at work is left where it stands, its run parked in its database for the next start to take up, as a restart leaves it, never stopped: its seat is closed under it, and its caller told so (`closed`). One the owner stopped stays stopped; one whose seat keeps nothing, or not yet at work, is stopped. No other begins.
       const standingClosing = standing.close();
-      await Promise.allSettled([standingClosing, jobs.close(), ...[...turns.values()].map((turn) => turn.leave()), talks?.close()]);
+      await Promise.allSettled([standingClosing, jobs.close(), ...[...turns.values()].map((turn) => turn.leave()), stock ? undefined : talks?.close()]);
       // The close waits for each to its end, never for an answer.
       await Promise.allSettled([...answering, ...writing]);
       // And every run of the owner's words to a standing session, its pieces left already.
@@ -1208,6 +1240,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
       await hostWatches.close();
       await traceRecorder.settled();
       traceRecorder.close();
+      await storageReads?.close();
       // The owner's stops of the turns it left that the store would not keep are made in their databases before those close; one after is kept alone.
       leftStops.seats = false;
       await leftStops.settled();

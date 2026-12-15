@@ -146,3 +146,22 @@ test("a refused, mismatched or cancelled lore check never files a suggestion", a
   expect(calls).toBe(3);
   expect(handed).toEqual([]);
 });
+
+test("a stale lore passage cannot file a suggestion or reveal the current passage", async () => {
+  const { extra, handed } = host();
+  const result = await b.call("suggest", { lore: "e-101", text: "Oil", was: "old-private-passage", reason: "Lamp" }, { extra });
+  expect(result.error).toBe(true);
+  expect(textOf(result)).toContain("stale");
+  expect(handed).toEqual([]);
+});
+
+test("a failed filing is sanitized and never retried as a read", async () => {
+  const { extra } = host();
+  let attempts = 0;
+  extra.env!.events.suggestion = async () => { attempts++; throw new Error("private-detail"); };
+  const result = await b.call("suggest", { lore: "e-101", text: "Oil", reason: "Lamp" }, { extra });
+  expect(attempts).toBe(1);
+  expect(result.error).toBe(true);
+  expect(textOf(result)).not.toContain("private-detail");
+  expect(textOf(result)).not.toContain("unavailable");
+});

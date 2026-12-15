@@ -215,3 +215,21 @@ test("an unrequested search source yields no structured hits or snippets", async
   expect(result.data).toBeUndefined();
   expect(textOf(result)).not.toContain("private-detail");
 });
+
+test("direct reads stay tool-bounded and search forwards its own signal", async () => {
+  const stop = new AbortController();
+  const ctx = { ...ctxOf(), signal: stop.signal };
+  const ids = Array.from({ length: 109 }, (_, i) => "entry-" + i);
+  const tools = b.tools(over(async (_, asked, reader, signal, purpose) => {
+    expect(asked).toEqual(ids.slice(0, 100));
+    expect(signal).toBe(stop.signal);
+    expect(purpose).toBe("tool");
+    return [];
+  }, async (_, query, reader, signal) => {
+    expect(signal).toBe(stop.signal);
+    stop.abort();
+    return [];
+  }));
+  expect(textOf(await tools.find((tool) => tool.name === "lore_read")!.run({ ids }, ctx))).toContain("entry-108");
+  await expect(tools.find((tool) => tool.name === "lore_search")!.run({ query: "reed" }, ctx)).rejects.toMatchObject({ name: "AbortError" });
+});

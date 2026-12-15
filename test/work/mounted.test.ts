@@ -1,0 +1,440 @@
+// §5.delegation. Disposable invented folder, saved Team member and scripted
+// Pi model. All requests use the installed authenticated Harness factory.
+import { expect, onTestFinished, test } from "bun:test";
+import { randomBytes } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Team } from "../../src/agents/team";
+import type { AssignmentLocator, AuthorityLimits, Start, WorkAction, WorkApi, WorkLimits } from "../../src/contract";
+import { Seats } from "../../src/durable/seats";
+import { createFacts, loadGuidance } from "../../src/files";
+import { createHarness } from "../../src/harness";
+import { DEFAULT_SETTINGS } from "../../src/harness/settings";
+import { createFolderHost, type FolderController, type FolderEnrollment } from "../../src/hosts/folder";
+import { folderAssignments, workTarget } from "../../src/hosts/folder/authority-work";
+import { Budget, RunTrace } from "../../src/loop";
+import { KIT_SEED } from "../../src/testing/kit/seed";
+import { scriptedModel, scriptedSource } from "../../src/testing/rig";
+import { heads, messages } from "../../src/work/records";
+import { layFolderSeed } from "../hosts/folder-kit";
+import { terms, texts, TraceRecorder } from "../loop/support";
+
+const limits: AuthorityLimits = {
+  rows: 5, bytes: 16384, scan: 32, preview: 128, chunk: 256, nodes: 1000, depth: 30, documentBytes: 128000,
+  pieces: 8, observers: 4, graph: 20, inputBytes: 8192, minCheckMs: 100, maxCheckMs: 500, retryMs: 100,
+};
+const ceiling: WorkLimits = { lifetime: "scoped", rightsLimit: [], budgetLimit: { calls: 2 } };
+const { user } = KIT_SEED.scope;
+const root = { user, chat: undefined, session: "root" };
+const origin = { root: { space: "room", kind: "request", id: "root", rev: "one", digest: "one" } };
+const agent = { id: "child", parent: "parent", definition: "narrator" };
+
+async function fixture(unkeyed = false) {
+  const dir = await mkdtemp(join(tmpdir(), "work-mount-"));
+  const close: Array<() => Promise<void>> = [() => rm(dir, { recursive: true, force: true })];
+  onTestFinished(async () => { for (const fn of close.reverse()) await fn(); });
+  await layFolderSeed(KIT_SEED, dir);
+  const key = randomBytes(32);
+  const run = "run-1";
+  const base: FolderEnrollment = {
+    ...root, root: root.session, principal: agent.parent, space: "room", grant: "seed", generation: "g1",
+    revision: "r1", expires: Date.now() + 90000, checkpoint: "check", origin,
+    files: ["@global/TURN.md", "@global/ALL-AGENTS.md"], workflows: [], access: { kind: "summary", target: origin.root },
+  };
+  const executor = { ...base, session: "child-session", principal: agent.id, run };
+  const log: unknown[] = [];
+  const flags = { paused: false, hold: false, lost: false, wrong: false, deny: false };
+  const acks = new Map<string, string[]>();
+  const earlier = await createFolderHost({ dir, user });
+  const settings = { progressMs: 100, persistWithinMs: 1000, resumeJobs: false, synchronous: "normal" as const };
+  const staging = new Seats(earlier.durable, earlier.log, settings);
+  const saved = await staging.hold(root, settings);
+  const parent = await saved.seat.conversation(root.session, saved.seat.own);
+  const child = unkeyed
+    ? (await saved.seat.harness.createConversation({ ownership: { kind: "ownerless" } }, saved.seat.own)).id
+    : await saved.seat.conversation(agent.id, saved.seat.own);
+  const roster = {
+    supervisor: { key: root.session, node: agent.parent, conversation: parent, speaker: { owner: true as const } },
+    executor: { key: agent.id, node: agent.id, conversation: child, peer: false, owed: false },
+  };
+  await saved.seat.saveMember(parent, agent.id, { ref: agent, parent: { agent: agent.parent, run, call: "launch" },
+    session: executor.session, conversation: child, level: 1, kept: true, over: false, messages: 0, operation: "sub", task: "" });
+  saved.release();
+  await staging.close();
+  await earlier.close();
+  let serial = 0;
+  const script = scriptedModel([{ pieces: [{ text: "green" }] }, { pieces: [{ text: "blue" }] }], { id: "script" });
+
+  async function open(restart = false) {
+    let controller!: FolderController;
+    const host = await createFolderHost({
+      dir, user, log: { debug() {}, info() {}, warn(...args) { log.push(args); }, error(...args) { log.push(args); } },
+      authority: {
+        key, connect(c) { controller = c; }, limits: () => limits,
+        registry: () => ({ rev: "r", actions: [], roles: [], predicates: [] }),
+        async hold(i) {
+          if (i.user !== user || !Object.hasOwn(i, "chat") || i.chat !== undefined || i.root !== root.session ||
+            !(i.principal === agent.parent && i.session === base.session ||
+              i.principal === agent.id && i.session === executor.session && i.run === run)) return;
+          let live = true;
+          return { current: () => live && !flags.deny && host.clock.now() < i.expires, release() { live = false; } };
+        },
+        async inventory() { return; },
+      },
+    });
+    const released = Promise.withResolvers<void>();
+    const observing = Promise.withResolvers<void>();
+    host.authority!.seat = owner => owner.user !== user || owner.chat !== undefined || owner.session !== root.session ? undefined : {
+      check(target) {
+        if (target.kind !== "generation" || target.conversation !== child) return "unknown";
+        if (flags.hold) { observing.resolve(); return "held"; }
+        return "owned";
+      },
+      until: () => released.promise, interrupted: () => false,
+    };
+    const dispatch = Promise.withResolvers<void>();
+    const completion = Promise.withResolvers<void>();
+    const delivery = Promise.withResolvers<void>();
+    const reported = Promise.withResolvers<void>();
+    const duplicate = Promise.withResolvers<void>();
+    const observed: AssignmentLocator[] = [];
+    const authority = host.work!.assignments!;
+    const prepared = Promise.withResolvers<void>();
+    const get = authority.member.bind(authority);
+    authority.member = async (actor, by) => {
+      const item = await get(actor, by);
+      return flags.wrong && item?.agent ? { ...item, run: "changed" } : item;
+    };
+    const produce = authority.producer.bind(authority);
+    authority.producer = async (locator, callback) => {
+      observed.push(locator);
+      const result = await produce(locator, callback);
+      if (locator.input) prepared.resolve();
+      if (locator.action === "admit" && !locator.input) dispatch.resolve();
+      if (locator.action === "settle") completion.resolve();
+      if (locator.action === "deliver") (locator.reporting ? reported : delivery).resolve();
+      return result;
+    };
+    const record = host.work!.record;
+    host.work!.record = async (s, event) => {
+      const ack = await record(s, event);
+      acks.set(event.id, [...acks.get(event.id) ?? [], ack.status]);
+      if (ack.status === "duplicate") duplicate.resolve();
+      if (flags.lost && event.kind === "queued") {
+        flags.lost = false;
+        return { ...ack, id: "lost" };
+      }
+      return ack;
+    };
+    const harness = createHarness(host);
+    let closed = false;
+    let detach: (() => void) | undefined;
+    const end = async () => {
+      if (closed) return;
+      closed = true;
+      detach?.();
+      await harness.close();
+      await host.close();
+    };
+    close.push(end);
+    const work: WorkApi = harness.work!;
+    const app = folderAssignments(controller);
+    const seed = await controller.enroll(base);
+    const [briefRef, delta] = seed.basis.sources;
+    const start: Start = { op: "launch", origin, basis: seed.basis, pieces: [
+      { ...ceiling, slot: 1, target: agent.id, reportTo: agent.parent, briefRef, material: [delta] }
+    ] };
+    const request = { command: start, args: null };
+    const grant = await controller.enroll({ ...base, grant: "launch", delegation: {
+      recipient: agent, generation: base.generation, limits: ceiling,
+    }, access: { kind: "work", action: "start", target: workTarget(base.space, agent.id, base.revision, "start", request) } });
+    const original = grant.scope.grant;
+    const access = (action: WorkAction, input: unknown) => ({ kind: "work" as const, action,
+      target: workTarget(base.space, agent.id, base.revision, action, input, original) });
+    const custody = await controller.enroll({ ...executor, grant: "custody", access: access("admit", roster) });
+    const life = await controller.enroll({ ...base, files: [], grant: "life", expires: base.expires + 50000,
+      access: access("effect", custody.scope.grant) });
+    if (!restart) await app.register(grant, custody, life, roster, start);
+    const ticket = (action: WorkAction, input: unknown) =>
+      controller.enroll({ ...base, grant: "ticket-" + ++serial, checkpoint: "request-" + serial, access: access(action, input) });
+    const setup = { duringMeans: () => {} };
+    const budget = new Budget("turn", { calls: 2 });
+    const trace = new RunTrace(new TraceRecorder(), root, run, host.clock, {
+      get held() { return flags.paused; }, until: () => released.promise, said: () => [],
+    });
+    const guidance = loadGuidance(host.files, root);
+    const rules = await guidance.ruleRun({ facts: createFacts(host.facts, () => ({})), patternTime: DEFAULT_SETTINGS.patternTime });
+    const models = scriptedSource({ script }, user);
+    const { team, seat, release } = await app.run(grant, original, request, s => app.withService(s, "start", async ({ seat }) => {
+      const team = new Team({
+        env: host, trace, guidance, ids: () => "unused", models, loops: seat.teamLoops(root.session),
+        means: async () => { setup.duringMeans(); return { connection: { choice: { user, connectionId: "script", model: null },
+          id: "script", name: "script", label: "script" }, limits: undefined, sampling: undefined, skills: undefined, jobsAtOnce: undefined }; },
+        hold: names => ({ tools: [], missing: [...names] }), unregistered() {},
+        gate: () => ({ async before() { throw Error(); }, async after() { throw Error(); } }),
+        texts: () => texts, rules: () => rules, budget: () => budget, settings: () => DEFAULT_SETTINGS.subAgents,
+        perCall: () => DEFAULT_SETTINGS.perCall, terms: () => terms, track: () => () => {},
+      });
+      return { team, seat, release: await team.attachWork(parent, agent.id) };
+    }));
+    detach = release;
+    const begin = async () => {
+      const response = await app.run(grant, original, request, s => work.start(s, start));
+      if (!response.ok) throw new Error(response.cause);
+      return response;
+    };
+    const view = async (id: string) => {
+      const query = ["read", id];
+      const response = await app.run(await ticket("read", query), original, query, s => work.read(s, id));
+      if (!("assignment" in response)) throw new Error(response.unavailable);
+      return response;
+    };
+    return { app, work, host, start, request, grant, custody, life, original, delta, ticket, begin, view,
+      flags, acks, open, end, team, seat, child, script, budget, dispatch, completion, delivery, reported, duplicate,
+      observed, observing, released, log, setup, prepared };
+  }
+  return open();
+}
+
+test("the installed factory takes up one existing member and reports the original submission", async () => {
+  const f = await fixture();
+  await expect(f.work.start(f.grant.scope, f.start)).rejects.toThrow("forbidden");
+  await expect(f.begin().then(() => { throw Error("lost"); })).rejects.toThrow("lost");
+  expect(await f.app.recover(f.life, f.original)).toMatchObject({ state: "committed", op: f.start.op });
+  const created = await f.begin();
+  expect(created.pieces.items[0].state).toBe("queued");
+  await f.completion.promise;
+  expect((await f.view(created.assignment)).items[0].state).toBe("completed");
+  expect(f.script.requests.length).toBe(1);
+  expect(f.budget.used.calls).toBe(1);
+  const text = JSON.stringify(f.script.requests[0].messages);
+  for (const ref of f.start.basis.sources) {
+    const content = KIT_SEED.files.find(file => file.level === "global" && ref.id === "@global/" + file.path);
+    expect(text).toContain(content!.text.trim());
+  }
+  expect(await f.begin()).toEqual(created);
+  expect(await f.seat.activeHelpers()).toHaveLength(0);
+  expect(f.log).toEqual([]);
+});
+
+test("a held placed generation is taken up once after SQLite reopen, preserving its reporter and original receipt", async () => {
+  const f = await fixture(true);
+  f.flags.hold = true;
+  const created = await f.begin();
+  await Promise.all([f.dispatch.promise, f.observing.promise]);
+  const first = await f.seat.liveGeneration(f.child, f.seat.own);
+  const request = created.pieces.items[0].current!.submission;
+  const original = await f.seat.harness.commit(tx => tx.submissionByRequest(f.child, request), f.seat.own);
+  expect(original?.status).toBe("placed");
+  expect(first?.inputs).toEqual([original!.id]);
+  expect(await f.seat.find(agent.id, f.seat.own)).toBeUndefined();
+  await expect(f.seat.loop(f.child, { fresh: false }, f.seat.own)).rejects.toThrow("work_claim");
+  expect(f.script.requests).toHaveLength(0);
+  await f.end();
+  f.flags.hold = false;
+  const g = await f.open(true);
+  await g.completion.promise;
+  const final = await g.view(created.assignment);
+  expect(final.items[0].state).toBe("completed");
+  const taken = g.observed.filter(p => p.input !== undefined);
+  expect(taken).toHaveLength(1);
+  expect(taken[0]).toMatchObject({ submission: request, input: original!.id, task: original!.notify!.taskId,
+    checkpoint: original!.notify!.key, generationTask: first!.taskId });
+  expect(g.observed.filter(p => p.action === "settle")).toHaveLength(1);
+  expect(g.script.requests).toHaveLength(1);
+  const target = final.items[0].result!;
+  const chunk = await g.app.run(await g.ticket("result", target), g.original, target,
+    s => g.work.result(s, target, { from: 0, to: 5 }));
+  expect(chunk.text).toBe("green");
+  expect(await g.app.recover(g.life, g.original)).toMatchObject({ op: g.start.op, state: "committed" });
+  expect(await g.begin()).toEqual(created);
+  expect(await g.seat.activeHelpers()).toHaveLength(0);
+  expect(g.log).toEqual([]);
+});
+
+test("the Team pause holds admission until a signed wake and a lost event acknowledgement repeats only publication", async () => {
+  const f = await fixture();
+  f.flags.paused = f.flags.lost = true;
+  const { assignment } = await f.begin();
+  await Promise.all([f.dispatch.promise, f.duplicate.promise]);
+  const queued = (await f.view(assignment)).items[0];
+  expect(queued.state).toBe("queued");
+  expect(await f.seat.liveGeneration(f.child, f.seat.own)).toBeUndefined();
+  expect(f.script.requests).toHaveLength(0);
+  f.flags.paused = false;
+  const c = { assignment, op: "wake", piece: queued.id, expectedRev: queued.rev };
+  const key = queued.current!.submission;
+  const input = { c, key };
+  await f.app.run(await f.ticket("admit", input), f.original, input,
+    s => f.app.withService(s, "admit", ({ seat, service }) =>
+      seat.harness.commit(tx => service.wake(tx, s, c, key), seat.own)));
+  await f.completion.promise;
+  expect(f.script.requests).toHaveLength(1);
+  expect([...f.acks.values()]).toContainEqual(["recorded", "duplicate"]);
+  expect(f.log).toEqual([]);
+});
+
+test("the signed sender steers the existing held input and its Team hears both on one take-up", async () => {
+  const f = await fixture();
+  f.flags.hold = true;
+  const { assignment } = await f.begin();
+  await f.observing.promise;
+  const piece = (await f.view(assignment)).items[0];
+  const command = { assignment, piece: piece.id, op: "change", expectedRev: piece.rev };
+  const request = { command, args: [agent.id, f.delta, "urgent"] };
+  const ticket = await f.ticket("steer", request);
+  const send = () => f.app.run(ticket, f.original, request, s => f.work.steer(s, command, agent.id, f.delta, "urgent"));
+  const response = await send();
+  if (!response.ok) throw Error(response.cause);
+  await f.delivery.promise;
+  expect(await send()).toEqual(response);
+  expect(f.script.requests).toHaveLength(0);
+  f.flags.hold = false;
+  f.released.resolve();
+  await Promise.all([f.completion.promise, f.reported.promise]);
+  expect((await f.seat.harness.commit(tx => messages.get(tx, response.message.id), f.seat.own))?.state).toBe("sent");
+  expect(f.observed.filter(p => p.action === "settle")).toHaveLength(1);
+  expect(f.log).toEqual([]);
+});
+
+test("revoked custody interrupts a parked dispatch without a runner or lost acknowledgement", async () => {
+  const f = await fixture();
+  f.flags.paused = true;
+  const { assignment } = await f.begin();
+  await f.dispatch.promise;
+  await f.custody.revoke();
+  f.flags.paused = false;
+  const interrupted = Promise.withResolvers<void>();
+  const record = f.host.work!.record;
+  f.host.work!.record = async (s, event) => {
+    const ack = await record(s, event);
+    if (event.kind === "interrupted") interrupted.resolve();
+    return ack;
+  };
+  await f.app.recheck(f.life, f.original, assignment);
+  await interrupted.promise;
+  const state = await f.seat.harness.commit(tx => heads.get(tx, assignment), f.seat.own);
+  expect(state?.slots[0].view.state).toBe("interrupted");
+  expect(f.script.requests).toHaveLength(0);
+  expect(await f.seat.liveGeneration(f.child, f.seat.own)).toBeUndefined();
+  await expect(f.view(assignment)).rejects.toThrow("forbidden");
+  expect(await f.app.recover(f.life, f.original)).toMatchObject({ op: f.start.op, state: "committed" });
+});
+
+test("ordinary folder hosts keep their opener and closed work rejects the original grant", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "work-ordinary-"));
+  try {
+    const host = await createFolderHost({ dir, user });
+    const harness = createHarness(host);
+    expect(harness.work).toBeUndefined();
+    await harness.close();
+    await host.close();
+  } finally { await rm(dir, { recursive: true, force: true }); }
+  const f = await fixture();
+  await f.end();
+  await expect(f.work.start(f.grant.scope, f.start)).rejects.toThrow("forbidden");
+});
+
+test("a denied operation cannot reserve a member, and a changed role during setup cannot make a request", async () => {
+  const f = await fixture();
+  f.flags.deny = true;
+  await expect(f.begin()).rejects.toThrow("forbidden");
+  expect(f.observed).toEqual([]);
+  f.flags.deny = false;
+  f.setup.duringMeans = () => { f.flags.wrong = true; };
+  const created = await f.begin();
+  await f.prepared.promise;
+  const run = await f.seat.liveGeneration(f.child, f.seat.own);
+  expect(run?.inputs).toHaveLength(1);
+  expect(f.seat.isTaken(f.child)).toBe(false);
+  expect(f.script.requests).toHaveLength(0);
+  expect(f.budget.used.calls).toBe(0);
+  expect(await f.begin()).toEqual(created);
+});
+
+test("aborting the placed generation reports one interruption without taking a second input", async () => {
+  const f = await fixture();
+  f.flags.hold = true;
+  const created = await f.begin();
+  await f.observing.promise;
+  const run = await f.seat.liveGeneration(f.child, f.seat.own);
+  await f.seat.harness.abortTask(run!.taskId, f.seat.own);
+  await f.completion.promise;
+  expect((await f.view(created.assignment)).items[0].state).toBe("interrupted");
+  f.flags.hold = false;
+  f.released.resolve();
+  expect(await f.begin()).toEqual(created);
+  expect(f.observed.filter(p => p.action === "settle")).toHaveLength(1);
+  expect(f.script.requests).toHaveLength(0);
+  expect(await f.seat.activeHelpers()).toEqual([]);
+});
+
+test("an independent assignment port can bind a real lease and writer without folder callbacks", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "work-port-"));
+  onTestFinished(() => rm(dir, { recursive: true, force: true }));
+  await layFolderSeed(KIT_SEED, dir);
+  let controller!: FolderController;
+  const host = await createFolderHost({
+    dir, user, authority: {
+      key: randomBytes(32), connect(c) { controller = c; }, limits: () => limits,
+      registry: () => ({ rev: "r", actions: [], roles: [], predicates: [] }),
+      async hold() { return { current: () => true, release() {} }; }, async inventory() { return; },
+    }
+  });
+  const use = { kind: "work", action: "list", target: origin.root } as const;
+  const ticket = await controller.enroll({ ...root, root: root.session, principal: agent.parent,
+    space: "room", grant: "list", generation: "g1", revision: "r1", expires: Date.now() + 90000,
+    checkpoint: "read", origin, files: [], workflows: [], access: use });
+  let reads = 0;
+  let writers = 0;
+  host.work!.assignments = { ...host.work!.assignments! };
+  expect(() => createHarness(host)).toThrow("forbidden");
+  host.work!.assignments = {
+    request: () => use,
+    async writer(owner, file) {
+      expect(owner).toEqual(root);
+      expect(Object.hasOwn(owner, "chat")).toBe(true);
+      expect(file).toBe(await host.durable!.file({ user, session: root.session }));
+      const lease = await host.authority!.acquire();
+      if (!lease) return;
+      try {
+        writers++;
+        return { store: lease.store, retryMs: lease.limits.retryMs };
+      } finally { lease.release(); }
+    },
+    async invocation(scope, action, input, writing) {
+      if (writing || action !== "list" || scope.principal !== agent.parent ||
+          !Array.isArray(input) || input[0] !== action || "executor" in scope) return;
+      reads++;
+      return { node: agent.parent };
+    },
+    async producer() { throw Error(); }, async edge() { throw Error(); },
+    async member() { throw Error(); }, async material() { throw Error(); },
+  };
+  const harness = createHarness(host);
+  try {
+    await expect(harness.work!.list(ticket.scope, {})).rejects.toThrow("forbidden");
+    expect(writers).toBe(0);
+    const page = await ticket.run(s => harness.work!.list(s, {}));
+    expect(page.unavailable).toBe("unknown");
+    expect(reads).toBeGreaterThan(0);
+    expect(writers).toBe(1);
+    host.work!.assignments = undefined;
+    await expect(ticket.run(s => harness.work!.list(s, {}))).rejects.toThrow("forbidden");
+  } finally { await harness.close(); await host.close(); }
+});
+
+test("incomplete material cannot be charged, admitted or silently replaced", async () => {
+  const f = await fixture();
+  const port = f.host.work!.assignments!;
+  const material = port.material.bind(port);
+  port.material = async (...args) => (await material(...args))?.slice(0, 1);
+  const response = await f.begin();
+  expect(response.pieces.items[0].state).toBe("refused");
+  expect((await f.view(response.assignment)).items[0].state).toBe("refused");
+  expect(await f.begin()).toEqual(response);
+  expect(f.budget.used.calls).toBe(0);
+  expect(f.observed.some(p => p.action === "admit")).toBe(false);
+  expect(await f.seat.liveGeneration(f.child, f.seat.own)).toBeUndefined();
+});

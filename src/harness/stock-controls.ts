@@ -1,0 +1,343 @@
+// §5.1. Bind one public operation to its authenticated store. A producer
+// instead holds its independently enrolled seat through the runner lifetime.
+import { AsyncLocalStorage } from "node:async_hooks";
+import type {
+  CommandReceipt, Environment, LiveSelection, OwnerCandidate, OwnerScope, RunView, TrustedScope,
+} from "../contract";
+import type { HeldSeat, Seats } from "../durable/seats";
+import type { ModelSource } from "../model/source";
+import type { RunTrace } from "../loop/trace";
+import { type Binding, same, sameScope, withAuthority } from "./authority";
+import { digest, named, validCommand, validScope } from "./controls/identity";
+import { type ControlHooks, type ControlPorts } from "./controls/ports";
+import { LiveHub } from "./live";
+import { selection } from "./controls/targets";
+import { enroll, type Actor, type Enrollment, type Producer, type Setup } from "./controls/actor";
+
+type LiveAdapters = Pick<ControlPorts, "answer" | "approval" | "answerJob" | "cancelJob" | "again" | "say" | "tell" |
+  "stopTalk" | "letGoItems" | "handoff"> & {
+  forgetReceipt?(scope: OwnerScope, op: string): Promise<CommandReceipt | undefined>;
+};
+
+function target({ variant: v }: OwnerCandidate) {
+  switch (v.kind) {
+    case "pauseTurn": case "letGoTurn": case "stopTurn": return ["turn", v.turn];
+    case "pause": case "letGo": case "say": return ["run", v.run];
+    case "pauseLane": case "letGoLane": case "stopLane": return ["lane", v.lane];
+    case "pauseSession": case "letGoSession": case "stopSession": case "forgetStanding": return ["session", v.key];
+    case "letGoItems": case "handoff": return ["session", v.target.key];
+    case "tell": return [v.to.startsWith("@") ? "session" : "window", v.to];
+    case "stopTalk": return ["talk", v.session];
+    case "answer": return ["player", v.question];
+    case "retry": case "runOn": return ["agent", v.agent];
+    case "approval": return ["approval", v.target.id];
+    case "pauseJob": case "letGoJob": case "cancelJob": case "answerJob": return ["job", v.target.job];
+  }
+}
+
+function addressed(binding: Binding, c: OwnerCandidate) {
+  const { use, scope, run, agent } = binding.lease;
+  const [kind, id] = target(c);
+  return binding.current() && sameScope(scope, c.scope) && use.kind === "command" && use.action === c.variant.kind
+    && use.op === c.control.op && use.target.kind === kind && use.target.id === id && use.target.rev === c.control.expectedRev
+    && run === c.control.run && (!("agent" in c.variant) || agent?.id === c.variant.agent);
+}
+
+type StopPin = { actor: Actor; target: NonNullable<ReturnType<Actor["runner"]["stopTarget"]>> };
+type Operation = {
+  binding: Binding;
+  current(): boolean;
+  held?: HeldSeat;
+  stop?: Map<string, StopPin>;
+  route?: () => boolean;
+};
+const installed = new WeakMap<LiveHub, ReturnType<typeof mount>>();
+export const stockControls = (hub: LiveHub) => installed.get(hub);
+
+export function createLiveHub(env: Environment, paired: boolean, seats: () => Seats, models: ModelSource, closing: () => boolean) {
+  if (!paired) return new LiveHub({ log: env.log, store: env.store });
+  const service = mount(env, seats, models, closing);
+  installed.set(service.hub, service);
+  return service.hub;
+}
+
+function mount(env: Environment, seats: () => Seats, models: ModelSource, closing: () => boolean) {
+  const { owner, authority, durable } = env;
+  const live = owner?.live;
+  const active = () => !!live && env.owner === owner && owner?.live === live && env.authority === authority &&
+    !!authority?.acquire && !!owner.authorize && !!durable && env.durable === durable && !durable.readOnly && !closing() &&
+    typeof live.activation === "function" && typeof live.head === "function" && typeof live.actor === "function";
+  const calls = new AsyncLocalStorage<Operation | Producer>();
+  const actors = new Map<string, Actor>();
+  const key = (run: string, agent: string) => JSON.stringify([run, agent]);
+  const exact = (m: LiveSelection) => {
+    const actor = actors.get(key(m.run, m.agent.id));
+    return actor?.current() && same(actor.member, m) ? actor : undefined;
+  };
+  const receive = (c: OwnerCandidate) => {
+    const ctx = calls.getStore();
+    if (!live || !active() || !ctx?.current() || !("binding" in ctx) || !addressed(ctx.binding, c)) return;
+    const head = live.head();
+    const { limits, use } = ctx.binding.lease;
+    if (!head || use.kind !== "command" || head.target !== use.target.id || head.rev !== use.target.rev ||
+      !Array.isArray(head.members) || head.members.length > limits.scan || (head.items?.length ?? 0) > limits.scan ||
+      "pi" in head || !ctx.current()) return;
+    if (head.exhausted && c.scope.path.attempt && c.scope.path.attempt !== c.control.attempt) return;
+    return head;
+  };
+  const find = (c: OwnerCandidate, members: readonly LiveSelection[]) => {
+    const { variant: v } = c;
+    if (v.kind !== "retry" && v.kind !== "runOn") return;
+    const selected = members.filter(m => m.run === v.run && m.agent.id === v.agent);
+    const actor = selected.length === 1 && exact(selected[0]!);
+    const ctx = calls.getStore();
+    if (!actor || !ctx || !("binding" in ctx) || ctx.held?.seat !== actor.seat ||
+        !actor.matches(ctx.binding.lease, c)) return;
+    return actor;
+  };
+  let hooks!: ControlHooks;
+  const ports: ControlPorts = {
+    clock: env.clock, closing, connect(value) { hooks = value; },
+    async enter(scope, request, call, denied) {
+      if (!live || !active() || !validScope(scope) || ("variant" in request && !validCommand(request))) return denied();
+      let entered = false;
+      try {
+        return await withAuthority(env, scope, use => {
+          if ("waits" in request) return use.kind === (request.fields ? "detail" : "summary") && use.field === request.fields &&
+            same(use.target, { space: scope.path.space, kind: "waits", id: scope.path.branch, rev: scope.generation,
+              digest: digest(["waits", scope.path.branch, scope.generation, request.fields ?? null, null]) });
+          return use.kind === "command" && use.op === ("op" in request ? request.op : request.control.op)
+            && (!("answer" in request) || use.action === "answer");
+        }, async binding => {
+          if (!active() || !binding.current() || ("variant" in request && !addressed(binding, request))) return denied();
+          // Historical reads can outlive the actor. Their newly acquired
+          // lease still has to prove this scope, destination and operation.
+          if ("waits" in request || ("op" in request && !request.answer)) {
+            entered = true;
+            return calls.run({ binding, current: () => active() && binding.current() }, call);
+          }
+          const activation = live.activation(scope);
+          if (!activation || activation.signal.aborted || !named(activation.lifetime)) return denied();
+          const { signal, lifetime } = activation;
+          const current = () => {
+            const now = live.activation(scope);
+            return active() && !signal.aborted && now?.signal === signal && now.lifetime === lifetime && binding.current();
+          };
+          const ctx: Operation = { binding, current };
+          return calls.run(ctx, () => {
+            // Pin the physical stretches before the first asynchronous owner
+            // check. Even an identical member on a kept runner may be newer.
+            if ("variant" in request && ["stopSession", "stopLane", "stopTurn"].includes(request.variant.kind)) {
+              const head = receive(request);
+              ctx.stop = new Map();
+              const chosen = head && selection(request, head);
+              for (const m of chosen?.selected ?? []) {
+                const actor = exact(m);
+                const target = actor?.runner.stopTarget();
+                if (actor && target) ctx.stop.set(m.id, { actor, target });
+              }
+            }
+            entered = true;
+            return call();
+          });
+        });
+      } catch (error) {
+        if (entered) throw error;
+        return denied();
+      }
+    },
+    owner: {
+      async authorize(c, phase) {
+        const ctx = calls.getStore();
+        return !!ctx && "binding" in ctx && ctx.current() && addressed(ctx.binding, c) &&
+          await ctx.binding.authorize(c, phase) && ctx.current();
+      },
+    },
+    async access(scope, mode) {
+      const ctx = calls.getStore();
+      if (!ctx?.current()) return false;
+      if (!("binding" in ctx)) return mode === "restore" && sameScope(ctx.lease.scope, scope);
+      const { use, scope: pinned } = ctx.binding.lease;
+      return sameScope(pinned, scope) && (mode === "waits" ? use.kind === "summary" || use.kind === "detail" : use.kind === "command");
+    },
+    async seat(scope, signal) {
+      const ctx = calls.getStore();
+      if (!ctx?.current()) throw new Error("forbidden");
+      if (!("binding" in ctx)) {
+        if (!sameScope(ctx.lease.scope, scope)) throw new Error("forbidden");
+        return ctx.borrow();
+      }
+      const pool = seats();
+      const settings = await pool.settingsOf?.(scope.user);
+      if (!settings || !ctx.current() || !sameScope(ctx.binding.lease.scope, scope)) throw new Error("forbidden");
+      ctx.held = await ctx.binding.hold(pool, settings, signal);
+      if (!ctx.current()) throw new Error("forbidden");
+      return ctx.held;
+    },
+    activation: (scope, selector) => active() ? live?.activation(scope, selector) : undefined,
+    limits(scope) {
+      const ctx = calls.getStore();
+      const lease = ctx && ("binding" in ctx ? ctx.binding.lease : ctx.lease);
+      if (!lease || !sameScope(lease.scope, scope)) throw new Error("forbidden");
+      return { limit: lease.limits.rows, scan: lease.limits.scan, bytes: lease.limits.bytes, cursorKey: lease.cursorKey };
+    },
+    async head(tx, c) {
+      const head = receive(c);
+      if (!head) return;
+      if (head.exhausted || (c.variant.kind !== "retry" && c.variant.kind !== "runOn")) return head;
+      const actor = find(c, head.members);
+      const pi = await actor?.pin(tx);
+      if (pi && actor && actor.attempt(pi) === c.control.attempt && actor.current()) return { ...head, pi };
+    },
+    current(c, { pi, ...head }) {
+      const observed = receive(c);
+      if (!observed || !same(head, observed)) return false;
+      if (!pi) return true;
+      const actor = find(c, head.members);
+      if (!actor || actor.attempt(pi) !== c.control.attempt) return false;
+      const ctx = calls.getStore();
+      return c.variant.kind === "retry" ? actor.approved(c) : !!ctx && "binding" in ctx && ctx.route?.() !== false;
+    },
+    async resolveModel({ candidate, head, current }, prior) {
+      const ctx = calls.getStore();
+      const actor = find(candidate, head.members);
+      if (!ctx || !("binding" in ctx) || !actor) return;
+      const on = await actor.routes.prepare(candidate, current, prior);
+      if (!on || !current()) return;
+      ctx.route = actor.routes.resolve(on)?.current;
+      if (ctx.route?.()) return on;
+    },
+    captureStop(c, head, selected) {
+      const ctx = calls.getStore();
+      if (!ctx || !("binding" in ctx) || !selected.length || ctx.stop?.size !== selected.length) return;
+      const captures = selected.map(member => {
+        const actor = exact(member);
+        const pin = ctx.stop?.get(member.id);
+        if (!actor || pin?.actor !== actor || !pin.target.current() || actor.seat !== ctx.held?.seat ||
+          !actor.destination(ctx.binding.lease) || !actor.approved(c)) return;
+        return pin;
+      });
+      const pinned = captures.filter(x => x !== undefined);
+      if (pinned.length !== captures.length) return;
+      const runners = new Set(pinned.map(x => x.actor.runner));
+      if (runners.size !== pinned.length) return;
+      const turns = pinned.flatMap(x => x.actor.turn ? [x.actor.turn] : []);
+      if (turns.some(turn => !turn.current(runners))) return;
+      return () => {
+        if (!ports.current(c, head) || !pinned.every(x => x.actor.approved(c) && x.target.current()) ||
+          turns.some(turn => !turn.current(runners))) return false;
+        for (const x of pinned) if (!ctx.current() || !x.actor.approved(c) || !x.target.stop()) return false;
+        for (const turn of turns) {
+          if (!ctx.current() || !turn.current(runners)) return false;
+          turn.stop();
+        }
+        return true;
+      };
+    },
+    async forgetReceipt(scope, op) {
+      const ctx = calls.getStore();
+      if (ctx && "binding" in ctx && ctx.binding.lease.use.kind === "command" &&
+        ctx.binding.lease.use.action === "forgetStanding" && ctx.current()) {
+        const receipt = await adapters.forgetReceipt?.(scope, op);
+        if (ctx.current() && receipt?.op === op && receipt.requested === "forgetStanding") return receipt;
+      }
+    },
+  };
+  const hub = new LiveHub({ controls: ports, log: env.log });
+  const adapters: LiveAdapters = {};
+  const connected: ControlHooks = {
+    ...hooks,
+    async projected(scope, state) {
+      const { agent, run } = state.record;
+      const actor = agent && actors.get(key(run, agent.id));
+      if (actor?.current() && sameScope(scope, actor.lease.scope))
+        await calls.run(actor, () => hooks.projected(scope, state));
+    },
+  };
+  return {
+    hub, hooks: connected,
+    attach(input: LiveAdapters) {
+      for (const k of Object.keys(input)) if (Object.hasOwn(adapters, k)) throw new Error("control_duplicate");
+      const { forgetReceipt, ...actions } = input;
+      if (forgetReceipt) adapters.forgetReceipt = forgetReceipt;
+      Object.assign(adapters, actions);
+      Object.assign(ports, actions);
+    },
+    begin(trace: RunTrace, what: RunView["what"]) {
+      if (!live) return;
+      const enrolled = new Set<Actor>();
+      let ending = false;
+      const run: Enrollment = {
+        async add(setup) {
+          const id = key(trace.run, setup.runner.agent.id);
+          const current = () => active() && executions.get(trace) === run;
+          if (ending || !current() || actors.has(id)) throw new Error("control_actor");
+          const actor = await enroll({ env, live, trace, setup, what, hooks, models, seats: seats(), current,
+            run: (ctx, call) => calls.run(ctx, call), admit: (scope, rev) => hub.admit(trace.run, trace.scope, scope.generation, rev) });
+          if (ending || !current() || actors.has(id)) {
+            await actor.close(false);
+            throw new Error("control_actor");
+          }
+          actors.set(id, actor);
+          enrolled.add(actor);
+        },
+        async end() {
+          ending = true;
+          try {
+            await Promise.all([...enrolled].map(async actor => {
+              try { await actor.close(!closing()); }
+              catch { seats().activity?.uncertain(actor.member.scope.user); }
+              finally { actors.delete(key(trace.run, actor.member.agent.id)); }
+            }));
+          } finally { executions.delete(trace); }
+        },
+      };
+      executions.set(trace, run);
+    },
+  };
+}
+
+const executions = new WeakMap<RunTrace, Enrollment>();
+const prepared = new WeakMap<Setup["runner"], Setup>();
+export function runnerControls(trace: RunTrace, setup: Setup) {
+  const controls = executions.get(trace);
+  if (controls) return controls.add(setup);
+  // Job and talk leads are built before their run starts.
+  prepared.set(setup.runner, setup);
+}
+
+export function beginControls(hub: LiveHub, trace: RunTrace, what: RunView["what"], first?: Setup["runner"]) {
+  const service = stockControls(hub);
+  if (!service) return;
+  service.begin(trace, what);
+  const run = executions.get(trace);
+  if (run && first) {
+    const setup = prepared.get(first);
+    if (!setup) throw new Error("control_setup");
+    prepared.delete(first);
+    return run.add(setup);
+  }
+}
+
+export function endControls(trace: RunTrace) {
+  return executions.get(trace)?.end();
+}
+
+// A proxy over the hub itself would also expose the hold registry and
+// internal standing mutations to any caller with a retained reference.
+export function publicControls(hub: LiveHub): import("../contract").LiveApi {
+  return {
+    command: hub.command, receipt: hub.receipt, waitRecords: hub.waitRecords,
+    pauseLane: hub.pauseLane, letGoLane: hub.letGoLane, stopLane: hub.stopLane,
+    answer: hub.answer, retry: hub.retry, runOn: hub.runOn,
+    // These legacy reads carry only a user or filter. The authenticated
+    // host uses the enrolled live observation, waitRecords and stock trace.
+    running() { throw new Error("forbidden"); },
+    async waiting() { throw new Error("forbidden"); },
+    subscribe() { throw new Error("forbidden"); },
+    pause: hub.pause, letGo: hub.letGo, say: hub.say, tell: hub.tell,
+    pauseSession: hub.pauseSession, letGoSession: hub.letGoSession, stopSession: hub.stopSession,
+    pauseTurn: hub.pauseTurn, letGoTurn: hub.letGoTurn, stopTurn: hub.stopTurn,
+    pauseJob: hub.pauseJob, letGoJob: hub.letGoJob,
+  };
+}

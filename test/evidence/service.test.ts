@@ -15,8 +15,14 @@ import { digest, key, type EvidenceHost } from "../../src/evidence/storage";
 import type { Basis, EffectIntent, Ref, TrustedChatScope } from "../../src/contract/evidence";
 import type { WorkEvent } from "../../src/contract/work";
 import type { LoopTool } from "../../src/loop/types";
-import type { ToolAdmission } from "../../src/contract/tools";
-import { scope, user, rigAgent, tool, said } from "../loop/support";
+import type { HostTool, ToolAdmission } from "../../src/contract/tools";
+import { createFacts, rightState } from "../../src/files";
+import { TurnGate } from "../../src/harness/gate";
+import { DEFAULT_SETTINGS } from "../../src/harness/settings";
+import { RunTrace } from "../../src/loop/trace";
+import { Registry } from "../../src/tools/registry";
+import { FakeClock, scope, user, rigAgent, tool, said, TraceRecorder } from "../loop/support";
+import { bench, ctxOf, SCOPE } from "../tools/search/support";
 
 const options = { first: true, keyOf: () => undefined, notices: undefined, words: {} };
 const text = "a🌿b水";
@@ -306,6 +312,146 @@ test("a real Pi tool task persists the operation before dispatch and keeps host 
   } finally { await rig.close(); }
 });
 
+test("only an unambiguous host registration supplies a frozen action policy", async () => {
+  const policy: NonNullable<HostTool["admission"]> = { actions: ["private-action"], recovery: "reconcile" };
+  const plain: HostTool = { ...tool("update", async () => said("")), family: "fixture", tier: "write" };
+  const registered = { ...plain, admission: policy };
+  const registry = new Registry([], [registered], [{ ...registered, name: "other" }]);
+  const [held, owner] = registry.hold(["update", "other"]).tools;
+  expect(owner?.admission).toBeUndefined();
+  expect(held?.admission).toEqual(policy);
+  expect(held?.admission).not.toBe(policy);
+  expect(held?.admission?.actions).not.toBe(policy.actions);
+  expect(Object.isFrozen(held?.admission)).toBe(true);
+  expect(Object.isFrozen(held?.admission?.actions)).toBe(true);
+  await expect(held!.run({}, ctxOf())).rejects.toThrow("forbidden");
+  policy.recovery = "receipt";
+  expect(held?.admission?.recovery).toBe("reconcile");
+  const repeated = { ...registered, admission: { ...policy, actions: ["a", "a"] } };
+  const blank = { ...registered, admission: { ...policy, actions: [" "] } };
+  for (const tools of [[plain, registered], [registered, plain], [registered, registered], [repeated], [blank]]) {
+    const ambiguous = new Registry([], tools, [plain, { ...plain, name: "alias", formerly: ["update"] }]);
+    expect(ambiguous.has("update")).toBe(false);
+    expect(ambiguous.all().map(t => t.name)).toEqual(["alias"]);
+  }
+});
+
+test("the live world gate and Pi admission use the registered policy and exact preview once", async () => {
+  const b = await bench({
+    ".agents/warden/agent.yml": 'description: "Fixture lead."\n',
+    ".agents/warden/permissions.yml": 'records:\n  world: "merge"\n',
+    ".agents/warden/tools.yml": 'tools:\n  update: "held"\n',
+  });
+  const rig = await memorySeat({ progressMs: 0, persistWithinMs: 0 });
+  try {
+    const bound = { ...actor, ...SCOPE };
+    const { service } = fixture(rig.seat);
+    const agent = { id: "warden", definition: "warden" };
+    const scenario = { purpose: "review" };
+    const definition = (await b.guidance.definition(agent.definition, scenario))!;
+    const clock = new FakeClock(), recorder = new TraceRecorder();
+    const trace = new RunTrace(recorder, SCOPE, "run-1", clock);
+    const id = await rig.seat.conversation(agent.id, rig.seat.own);
+    const conversation = (await rig.seat.harness.conversation(id, rig.seat.own))!;
+    const actions = ["private-action"];
+    const previews: unknown[] = [], asks: unknown[] = [], dispatched: unknown[] = [], planned: unknown[] = [];
+    const calls: ToolAdmission[] = [];
+    let replays = 0;
+    const update: HostTool = {
+      name: "update", family: "fixture", tier: "write", description: "",
+      parameters: { type: "object", properties: { note: { type: "string" }, omitted: { type: "string" } } },
+      right: "records.world", rightStates: ["merge"], admission: { actions, recovery: "receipt" },
+      async lanes(args, ctx) {
+        previews.push([ctx.callId, args, ctx.right, ctx.admission]);
+        return [{ lane: "engine", args }];
+      },
+      async run(args, ctx) {
+        const admission = ctx.admission!;
+        calls.push(admission);
+        dispatched.push([ctx.callId, args, ctx.right, ctx.permissions?.engine?.answer?.go]);
+        const one = admission.intents[0]!;
+        await service.commit(bound, async w => {
+          const prior = await w.reserve(one);
+          await w.finish(one, prior.receipt.seq, outcome);
+        });
+        return ctx.callId === "park" ? { content: [], park: { kind: "sleep" as const, until: 0 } } : said("");
+      },
+    };
+    const hostTools = { all: async () => [update] };
+    const registry = new Registry([], await hostTools.all());
+    const { tools } = registry.opened(["update"], {
+      update: { description: "", parameters: { type: "object", properties: { note: { type: "string" } } }, leftOut: ["omitted"] },
+    }, async () => { throw new Error("unexpected"); });
+    const gate = new TurnGate({
+      scope: SCOPE, agent, clock, trace, files: b.host.files, log: b.host.log, hostTools,
+      tools: new Map(registry.all().map(t => [t.name, t])),
+      runAs: () => scenario, resolveRight: async tool => rightState(definition, tool.right!, { tool }),
+      places: await b.host.files.places(SCOPE), words: b.notices, reader: false,
+      rules: await b.guidance.ruleRun({ facts: createFacts(b.host.facts, () => ({})), patternTime: DEFAULT_SETTINGS.patternTime }),
+      pictureTokens: DEFAULT_SETTINGS.tokens.pictureTokens, ratio: () => DEFAULT_SETTINGS.tokens.charsPerToken,
+      reaches: name => registry.has(name), takes: async (_, arg) => arg === "note",
+      approvals: {
+        permission: async () => "confirm",
+        asked: async (_, ask) => {
+          asks.push([ask.callId, ask.args]);
+          if (ask.callId === "changed") actions[0] = "private-replacement";
+          return { go: true };
+        },
+        settled: async () => undefined,
+      },
+    });
+    const ids = ["direct", "park", "changed"];
+    const { runner, scripted } = await rigAgent(agent, [
+      ...ids.map(id => ({ pieces: [{ call: "update", id, args: { note: id, omitted: "x" } }] })),
+      { pieces: [{ text: "Done." }] },
+    ], {
+      clock, recorder, trace, gate, tools, loop: await rig.seat.loop(id, { fresh: true }, rig.seat.own),
+      evidence: {
+        begin: requestHooks(service, bound, async ({ call }) => ({
+          projection: projectRequest(await conversation.context(rig.seat.own), options), request: String(call), conversation: id,
+          basis, work, recipient: agent.id, parts: [],
+        })),
+        admit: toolAdmission(service, bound, {
+          async plan({ tool, args, ctx }) {
+            planned.push([ctx.callId, args, tool.admission]);
+            return { basis, work, approvals: [], units: [{ action: "private-action", kind: "change", target: source, resolved: args }] };
+          },
+          async replay() { replays++; return said(""); },
+        }),
+      },
+    });
+    expect((await runner.start({ messages: [user("Change.")] }).done).status).toBe("done");
+    expect(previews).toEqual(ids.map(id => [id, { note: id }, "merge", undefined]));
+    expect(asks).toEqual(ids.map(id => [id, { note: id }]));
+    expect(planned).toEqual(ids.slice(0, 2).map(id => [id, { note: id }, { actions: ["private-action"], recovery: "receipt" }]));
+    expect(dispatched).toEqual(ids.slice(0, 2).map(id => [id, { note: id }, "merge", true]));
+    expect(calls.map(call => call.intents[0]?.actor)).toEqual([actor.principal, actor.principal]);
+    expect(new Set(calls.map(call => call.invocation)).size).toBe(2);
+    expect(replays).toBe(0);
+    expect(recorder.of("tool_ended").filter(r => r.event.refused?.by === "right").map(r => r.event.callId)).toEqual(["park", "changed"]);
+    const visible = JSON.stringify([recorder.records, recorder.deltas, scripted.requests]);
+    expect(visible).not.toContain("private-");
+    expect(visible).not.toContain('"admission"');
+    for (const call of calls) {
+      expect(visible).not.toContain(call.op);
+      expect(visible).not.toContain(call.invocation);
+    }
+    // Neither a stale registration nor a different handler may reuse the old context.
+    const prior = { ...ctxOf("direct", agent), admission: calls[0] };
+    await expect(tools[0]!.run({}, prior)).rejects.toThrow("forbidden");
+    actions[0] = "private-action";
+    update.run = async () => said("");
+    await expect(tools[0]!.run({}, prior)).rejects.toThrow("forbidden");
+    const seen: unknown[] = [];
+    const [owner] = new Registry([], [], [{ ...update, run: async (_, ctx) => (seen.push(ctx.admission), said("")) }]).all();
+    await owner!.run({}, prior);
+    expect(seen).toEqual([undefined]);
+  } finally {
+    await rig.close();
+    await b.close();
+  }
+});
+
 test("a world grant withdrawn during Pi admission settles the reservation without dispatching the writer", async () => {
   const rig = await memorySeat({ progressMs: 0, persistWithinMs: 0 });
   const { service } = fixture(rig.seat);
@@ -429,7 +575,7 @@ test("Pi gives direct, carried and program tool tasks separate parent, invocatio
     const conversation = (await seat.harness.conversation(id, seat.own))!;
     const seen = new Map<string, ToolAdmission>();
     const parents = new Map<string, ToolAdmission>();
-    const outside = tool("web_fetch", async (args, ctx) => {
+    const external = tool("web_fetch", async (args, ctx) => {
       const note = (args as { note: string }).note;
       seen.set(note, ctx.admission!);
       const intent = ctx.admission!.intents[0]!;
@@ -441,7 +587,11 @@ test("Pi gives direct, carried and program tool tasks separate parent, invocatio
       const result = { ...said("private-output"), receipts: [receipt], details: { item: "private-detail" } };
       ctx.onUpdate(result);
       return result;
-    }, { tier: "external" });
+    });
+    const policy = { actions: ["fetch"], recovery: "receipt" as const };
+    const registry = new Registry([], [{ ...external, family: "fixture", tier: "external", admission: policy }]);
+    const outside = registry.hold([external.name]).tools[0]!;
+    const policies: HostTool["admission"][] = [];
     let carry: LoopTool["run"];
     const carrier: LoopTool = {
       ...tool("tool_use", async () => said("")), carrier: true,
@@ -475,6 +625,7 @@ test("Pi gives direct, carried and program tool tasks separate parent, invocatio
         })),
         admit: toolAdmission(service, actor, {
           async plan({ tool, args }) {
+            if (tool.name === outside.name) policies.push(tool.admission);
             return { work, basis, approvals: [ref("approval")], units: tool.name === outside.name
               ? [{ kind: "fetch", action: "fetch", target: source, resolved: { args, target: "private-target" } }] : [] };
           },
@@ -486,6 +637,7 @@ test("Pi gives direct, carried and program tool tasks separate parent, invocatio
     carry = (args, ctx) => runner.runAs(outside, (args as { args: { note: string } }).args, ctx);
     expect((await clock.settle(runner.start({ messages: [user("Start.")] }).done)).status).toBe("done");
     expect([...seen.keys()]).toEqual(["private-direct", "private-carried", "private-script"]);
+    expect(policies).toEqual([policy, policy, policy]);
     expect(parents.size).toBe(2);
     const all = [...seen.values(), ...parents.values()];
     expect(new Set(all.map((a) => a.op)).size).toBe(5);

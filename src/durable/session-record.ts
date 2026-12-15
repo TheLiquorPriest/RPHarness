@@ -1012,6 +1012,12 @@ export class PiSessionStore {
     return { user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: root ?? scope.session };
   }
 
+  /** A new turn may establish a root. It cannot take over a child session. */
+  async leadRoot(scope: Scope): Promise<boolean> {
+    const root = await this.#d.store.get(scope, rootKey(scope.chat, scope.session));
+    return root === undefined || root === scope.session;
+  }
+
   async #resolveRoot(scope: RunScope): Promise<string> {
     const stored = await this.#d.store.get(scope, rootKey(scope.chat, scope.session));
     return typeof stored === "string" ? stored : scope.session;
@@ -1447,6 +1453,7 @@ export class PiSessionStore {
       resuming: boolean;
       legacyCache?: ReadonlyMap<string, CachedEntry>;
       legacyLog?: SessionLog;
+      current?: () => boolean;
     },
   ): Promise<{
     conversationId: ConversationId;
@@ -1461,6 +1468,7 @@ export class PiSessionStore {
     const res = await this.mutate(
       scope,
       async ({ tx, doc, nextSeq, freshId, legacy }) => {
+        if (input.current && !input.current()) throw new Error("forbidden");
         const legacyLog = input.legacyLog ?? new SessionLog(legacy.entries);
         // Check pending sub-turn `beginAt` fork for this turn (RPE 4.75).
         const pending = doc.pendingBeginAt?.forTurn === scope.turn ? doc.pendingBeginAt : undefined;
@@ -1490,6 +1498,7 @@ export class PiSessionStore {
             const keyDoc = await tx.doc(KEYS, scope.session, targetConv as number);
             keyDoc.id = targetConv as number;
           }
+          if (input.current && !input.current()) throw new Error("forbidden");
           return {
             conversationId: targetConv,
             turnId: existing.id,
@@ -1541,6 +1550,7 @@ export class PiSessionStore {
             keyDoc.id = targetConv as number;
           }
           seededLegacyCache = true;
+          if (input.current && !input.current()) throw new Error("forbidden");
           return {
             conversationId: targetConv,
             turnId: legacyTurn.id,
@@ -1659,6 +1669,7 @@ export class PiSessionStore {
           keyDoc.id = conversationId as number;
         }
 
+        if (input.current && !input.current()) throw new Error("forbidden");
         return {
           conversationId,
           turnId: turnEntryId,
@@ -2391,6 +2402,7 @@ export class PiSessionStore {
     scope: Scope & { turn: string },
     point: { turn: string; at: "release" | number },
     givenSeat?: Seat,
+    current?: () => boolean,
   ): Promise<{ target: "lead"; applied: boolean; entry?: number; cutWords: number }> {
     const owner = this.#owner(scope);
     if (givenSeat === undefined && !(await this.#d.seats.stored(owner))) return { target: "lead", applied: false, cutWords: 0 };
@@ -2436,6 +2448,7 @@ export class PiSessionStore {
             ? !keepQueuedIds.has(one.data.id) && (one.data.turn === point.turn || one.data.at >= cutAt)
             : one.data.at > cutAt;
         if (afterCut) {
+          if (current && !current()) throw new Error("forbidden");
           await seat.withdraw(one.submissionId);
           cutWords += 1;
         } else {
@@ -2447,7 +2460,9 @@ export class PiSessionStore {
       await this.mutate(
         scope,
         async ({ tx, doc }) => {
+          if (current && !current()) throw new Error("forbidden");
           const forked = await tx.forkConversation(sourceConv, cutEntryId as EntryId, { ownership: { kind: "ownerless" } });
+          if (current && !current()) throw new Error("forbidden");
           forkedConvId = forked.id;
           if (!doc.conversations.includes(forked.id as number)) doc.conversations.push(forked.id as number);
           doc.pendingBeginAt = { forTurn: scope.turn, conversationId: forked.id as number, entryId: cutEntryId, fromTurn: point.turn, at: cutAt };
@@ -2457,6 +2472,7 @@ export class PiSessionStore {
 
       if (forkedConvId !== undefined && carriedWords.length > 0) {
         for (const one of carriedWords) {
+          if (current && !current()) throw new Error("forbidden");
           await seat.admitSaid(forkedConvId, one.data, { passive: true, requestId: `carry:${one.data.id}:${scope.turn}`, standalone: true });
         }
       }

@@ -15,6 +15,7 @@ import { isCarryableTurnWindow, memberOf } from "../windows/kept";
 import { bytes, check, hash, same, Store, type Seat } from "../windows/storage";
 import { named, type Binding } from "./authority";
 import type { stockArtifacts } from "./stock-artifacts";
+import { verifyLead } from "./stock-producer";
 import type { StockEvidence } from "./stock-evidence";
 import type { stockWindows } from "./stock-windows";
 
@@ -34,6 +35,7 @@ type Caller = Pick<ReplyRequest, "by" | "run" | "call" | "admission">;
 type Send = Caller & {
   text: string; names: string[]; final: boolean; form: ReleaseForm; joiner: string;
   file?: { path: string; hash: string };
+  opened?: import("../contract").ProducerLeadSession;
   lead: number; writer?: number; seat: Seat; sink: ReplySink; current(): boolean;
 };
 type Release = NonNullable<ReplyPermit["release"]>;
@@ -45,6 +47,8 @@ async function sessions(tx: Tx, roster: Release, input: Send, max: number) {
   const positions: ReleaseCut["sessions"] = [];
   check(roster.sessions.length > 0 && roster.sessions.length <= max &&
     roster.sessions.find(p => p.key === roster.lead)?.conversation === input.lead &&
+    (!input.opened || roster.lead === input.opened.key && input.lead === input.opened.conversation &&
+      roster.sessions.find(p => p.key === roster.lead)?.incarnation === input.opened.incarnation) &&
     (input.form !== "narrator-live" || !!roster.writer) &&
     (input.writer === undefined || !!roster.writer && roster.sessions.find(p => p.key === roster.writer)?.conversation === input.writer) &&
     new Set(roster.sessions.map(p => p.conversation)).size === roster.sessions.length);
@@ -286,7 +290,12 @@ export function stockReply(env: Environment) {
           const receipt: Receipt = { state: "committed", op, index: 0, attempt: intent.origin.attempt,
             seq: String(order + 1) as Receipt["seq"], prior: [], changes: [part], resultRefs: [part] };
           async function checkpoint(mode: "prepare" | "before" | "complete") {
+            if (input.opened) check(await seat.leadIncarnation(input.opened.key) === input.opened.incarnation, "forbidden");
             return seat.harness.commit(async tx => {
+              if (input.opened) {
+                check(s.turn, "forbidden");
+                await verifyLead(tx, s.turn, input.opened);
+              }
               const store = db(tx);
               const w = a.service.transaction(s, tx);
               if (input.admission) await links.checkTool(a, tx, input.admission, "reply_release", call!);

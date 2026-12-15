@@ -25,7 +25,7 @@ import type { Api, AssistantMessage, Model, ThinkingContent, Message } from "@ea
 import { attach, fieldsOf, laneOf, readerSettingsOf, Team, type TeamDeps, type TeamWork } from "../agents";
 import type { DelegateCall } from "../agents/tools";
 import { headed, type KindSlice, marksOff, type Wanted } from "../agents/attachments";
-import type { AttachMoment, CarryProgress, AgentRef, Effort, Environment, HaltCause, JsonObject, JsonValue, KeptMessage, LimitHit, LoreEntry, ModelsApi, Places, Release, ReleasedPart, ReleaseForm, ReplyError, ReplySink, ResumeOptions, ResumeRefusal, RuleFiring, RuleThen, RunAs, RunOutcome, Scope, SeatUnkept, SentItem, ToolCtx, TurnMore, TurnOutcome, TurnRequest, Usage, Writer } from "../contract";
+import type { ProducerLeadSession, AttachMoment, CarryProgress, AgentRef, Effort, Environment, HaltCause, JsonObject, JsonValue, KeptMessage, LimitHit, LoreEntry, ModelsApi, Places, Release, ReleasedPart, ReleaseForm, ReplyError, ReplySink, ResumeOptions, ResumeRefusal, RuleFiring, RuleThen, RunAs, RunOutcome, Scope, SeatUnkept, SentItem, ToolCtx, TurnMore, TurnOutcome, TurnRequest, Usage, Writer } from "../contract";
 import { loreBatch, LoreRefused, shareable } from "../tools/base/lore";
 import { CACHE, type CacheDeps, cacheFiles, GUIDES_KEY, hostCached, keepCached, keptLoreFile, loreKey, type PiCacheTarget, PROMPT_MAP_KEY, readCached, standing as legacyStandingCache } from "../sessions/cache";
 import { canUseTool, createFacts, filterPermittedTools, loadGuidance, type PartFields, rightState, windowRight } from "../files";
@@ -329,7 +329,9 @@ export class LeftStops {
   }
 }
 
+type TurnHandoff = ReturnType<typeof import("./stock-producer").stockProducer>["turn"];
 export interface TurnCore {
+  turn?: TurnHandoff;
   evidence?: StockEvidence;
   contractTools?: import("./stock-contract-tools").ContractMount;
   replies?: import("./stock-reply").ReplyOwner;
@@ -472,6 +474,8 @@ export class Turn {
   readonly #c: TurnCore;
   /** The request; its lead, where it names one by a name that moved, the new one once the turn plays. */
   #req: TurnRequest;
+  #admission?: Awaited<ReturnType<TurnHandoff>>;
+  #opened?: ProducerLeadSession;
   readonly #sink: ReplySink;
   readonly #trace: RunTrace;
   readonly #lead: AgentRef;
@@ -776,9 +780,29 @@ export class Turn {
     const onAbort = (): void => this.stop();
     if (signal.aborted) this.stop();
     else signal.addEventListener("abort", onAbort, { once: true });
+    let started: Promise<TurnOutcome> | undefined;
+    const finish = (play: () => Promise<RunOutcome>) => started = this.#finish(play, signal, onAbort);
+    try {
+      const opened = await this.prepareLead();
+      const refusal = opened.refused;
+      if (refusal) return await finish(async () => refusal);
+      const proceed = (lead?: ProducerLeadSession) => {
+        this.#opened = lead;
+        return finish(() => this.#play(opened));
+      };
+      return await (this.#admission ? this.#admission.enter(opened.begun, proceed) : proceed());
+    } catch (error) {
+      // A lost host return cannot replace a turn that actually ran.
+      if (started) return await started;
+      return await finish(async () => { throw error; });
+    } finally { this.#admission?.release(); }
+  }
+
+  async #finish(play: () => Promise<RunOutcome>, signal: AbortSignal, onAbort: () => void): Promise<TurnOutcome> {
+    const { env, hub, usage } = this.#c;
     let outcome: RunOutcome;
     try {
-      outcome = await this.#play();
+      outcome = await play();
     } catch (error) {
       // A wait of the turn on its seat that its stop cut short ends it stopped, as a stop does: the work it waited for goes on to its end under the seat's own context.
       // So does one the owner stopped while RPH's close left it, whatever the closing seat answered.
@@ -1039,8 +1063,9 @@ export class Turn {
     this.#trace.event(this.#lead, undefined, { kind: "session", session: this.scope.session, change: "unkept", ...(this.scope.turn !== undefined ? { turn: this.scope.turn } : {}), ...unkept });
   }
 
-  async #play(): Promise<RunOutcome> {
+  private async prepareLead() {
     const { env } = this.#c;
+    const original = this.#req;
     const scope = this.scope;
     // While the open of the chat's database carries its earlier databases (the turn's first read of its session's lines opens it), the turn says how far it is, on its trace (before its first record, which waits for the database) and in the live view; and while it waits on another process that reads the database alone, it says so in the live view; until it holds its seat.
     if (scope.chat !== undefined) {
@@ -1066,7 +1091,7 @@ export class Turn {
       this.#req = { ...this.#req, lead: named };
       Object.assign(this.#lead, { definition: named, key: named });
     }
-    const req = this.#req;
+    let req = this.#req;
     const [settings, places, initialDef, progress, notices, toolNotices, frame, contract, briefing, carried, roleNote] = await Promise.race([stoppedBy(this.#halt.signal), Promise.all([
       readSettings(guidance, env, scope),
       env.files.places(scope),
@@ -1111,6 +1136,14 @@ export class Turn {
       // Its agents run on a seat in memory, which keeps nothing of their work past the harness's close (`seat.kept`).
       return seats.memory(owner, settings.durable);
     });
+    if (this.#c.turn) {
+      this.#admission = await this.#c.turn({ request: original, run: this.run, agent: this.#lead },
+        this.#seat.seat, seats, settings.durable, this.#halt.signal, this.#c.sessionStore);
+      if (this.#admission.fresh) {
+        if (!definition || definition.standing) throw new Error("forbidden");
+        this.#req = req = structuredClone(req);
+      }
+    }
     const loaded = await this.#c.sessionStore.read(scope, { seat: this.#seat.seat });
     this.#loaded = loaded;
     this.#ownedCacheFiles = new Set(loaded.ownedCacheFiles);
@@ -1145,7 +1178,7 @@ export class Turn {
       },
     );
     this.#shared = sharedWindows;
-    this.#draft = sharedWindows.reply();
+    if (!this.#admission) this.#draft = sharedWindows.reply();
     const hooks = new Hooks({ hooks: () => guidance.hooks(), switches: env.switches, shell: this.#c.external.shell, user: scope.user, settings: hookSettings(settings), trace: this.#trace, log: env.log });
     const windows = new Windows({ files: env.files, scope, places: async () => places, guidance, trace: this.#trace, weights: () => ({ cached: this.#settings.cachedWeight, write: this.#settings.cacheWriteWeight }), pictureTokens: () => this.#settings.tokens.pictureTokens, track: (write) => void this.#tell(write), log: env.log, shared: sharedWindows });
     this.#windows = windows;
@@ -1223,7 +1256,10 @@ export class Turn {
     }
     // The run's first record says what it goes on with: why the run it resumes had stopped, and the call it goes back to.
     const going = this.#resuming;
-    if (this.#standingLead === undefined) this.#begin(going === undefined ? undefined : { after: going.cause, ...(req.resume?.from !== undefined ? { from: req.resume.from } : {}) });
+    const begin = () => {
+      if (this.#standingLead === undefined) this.#begin(going === undefined ? undefined : { after: going.cause, ...(req.resume?.from !== undefined ? { from: req.resume.from } : {}) });
+    };
+    if (!this.#admission?.fresh) begin();
     // A legacy file that could not be read is told, not hidden (§17.2): the trace and the live view have it, and the briefing says so; the turn goes on from what was read.
     if (loaded.unreadable !== undefined) {
       this.#unreadable = loaded.unreadable;
@@ -1235,17 +1271,19 @@ export class Turn {
     for (const one of this.#seat?.untold?.() ?? []) this.#trace.event(this.#lead, undefined, { kind: "session", session: one.session, change: "unkept", ...(scope.turn !== undefined ? { turn: scope.turn } : {}), ...one.unkept });
     if (refusal !== undefined) {
       this.#refusedResume = true;
-      return this.#outcome({ status: "failed", error: { code: "resume", resume: refusal } });
+      return { refused: this.#outcome({ status: "failed", error: { code: "resume", resume: refusal } }) };
     }
     // Optional sub-turn begin point for the lead (RPE 4.75): fork lead conversation at that exact entry before beginning the turn.
+    if (this.#admission && !this.#admission.current()) throw new Error("forbidden");
     if (req.beginAt !== undefined) {
-      await this.#c.sessionStore.beginLeadAt(scope, req.beginAt, this.#seat.seat);
+      await this.#c.sessionStore.beginLeadAt(scope, req.beginAt, this.#seat.seat, this.#admission?.current);
     }
     const resuming = this.#resuming;
     // A continue, and a run that goes on with one that ended unfinished, is the same turn, extended (§10.10).
     const continued = (req.kind === "continue" || resuming !== undefined) && loaded.log.turn(scope.turn) !== undefined;
     const legacyFrom = req.parent === undefined ? loaded.log.leaf : req.parent === null ? null : (loaded.log.tip(req.parent) ?? null);
     const legacyCache = loaded.doc === undefined && loaded.log.entries.length > 0 ? legacyStandingCache(loaded.log, legacyFrom) : undefined;
+    if (this.#admission && !this.#admission.current()) throw new Error("forbidden");
     const begun = await this.#c.sessionStore.beginTurn(this.#seat.seat, scope, {
       kind: req.kind,
       lead: req.lead,
@@ -1254,9 +1292,22 @@ export class Turn {
       resuming: resuming !== undefined,
       ...(legacyCache !== undefined ? { legacyCache } : {}),
       legacyLog: loaded.log,
+      current: this.#admission?.current,
     });
     this.#conversation = begun.conversationId;
     this.#turnEntryId = begun.turnId;
+    return { env, scope, guidance, req, settings, places, progress, notices, toolNotices, frame, contract, briefing, carried,
+      definition, loaded, sharedWindows, hooks, windows, earlier, weighed, resuming, continued, begun, begin };
+  }
+
+  async #play(opened: Awaited<ReturnType<Turn["prepareLead"]>>): Promise<RunOutcome> {
+    if (opened.refused) return opened.refused;
+    const { env, scope, guidance, req, settings, places, progress, notices, toolNotices, frame, contract, briefing, carried,
+      definition, loaded, sharedWindows, hooks, windows, earlier, weighed, resuming, continued, begun, begin } = opened;
+    if (!this.#seat) throw new Error("forbidden");
+    if (this.#admission?.fresh) begin();
+    if (this.#admission) this.#draft = sharedWindows.reply();
+    if (!this.#draft) throw new Error("forbidden");
     const afterBegin = await this.#c.sessionStore.read(scope, { seat: this.#seat.seat, conversationId: begun.conversationId });
     this.#loaded = afterBegin;
     this.#leftTurns = new Set(afterBegin.log.leftTurns());
@@ -3911,8 +3962,8 @@ export class Turn {
     const seat = this.#seat?.seat;
     if (!lead || !seat || ctx && !ctx.admission || !this.#desk.claim(form)) throw new Error("forbidden");
     this.#placement = await owner.release(this.scope, { text, file, form, names, final, by, run: ctx?.run ?? this.run, call: ctx?.callId, admission: ctx?.admission,
-      seat, lead, writer: this.#writer?.conversation(), sink: this.#sink, joiner: "\n".repeat(this.#settings.partsJoin + 1),
-      current: () => !this.#stopped && !this.#left && !this.#halt.signal.aborted && !this.#desk.released && current() });
+      seat, lead, opened: this.#opened, writer: this.#writer?.conversation(), sink: this.#sink, joiner: "\n".repeat(this.#settings.partsJoin + 1),
+      current: () => (!this.#admission || this.#admission.current()) && !this.#stopped && !this.#left && !this.#halt.signal.aborted && !this.#desk.released && current() });
     this.#accepted.push(this.#placement.accepted);
   }
 

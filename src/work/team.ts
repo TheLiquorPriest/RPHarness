@@ -2,11 +2,12 @@
 // lives only for this opening. Custody and the submission survive in Pi.
 import type { ConversationId, JsonObject, SubmissionId, TaskId, Tx } from "@earendil-works/pi-durable";
 import type { AssignmentMember, WorkLimits } from "../contract";
-import type { Seat } from "../durable/seat";
+import { KEYS, type Seat } from "../durable/seat";
 import { ownedInput, type rejoin } from "./pi";
 
 export type Placement = NonNullable<Awaited<ReturnType<typeof rejoin>>>;
 export interface WorkTeam {
+  standing?: string;
   status(member: AssignmentMember, data: JsonObject, limits: WorkLimits): "ready" | "held" | undefined;
   resume(member: AssignmentMember, data: JsonObject, placed: Placement, current: () => boolean, validate: () => Promise<boolean>): Promise<void>;
 }
@@ -74,6 +75,8 @@ export class WorkTeams {
     const data = await this.seat.workMember(tx, owner.parent, owner.actor);
     const active = () => !this.seat.closing && this.#teams.get(id) === owner;
     if (!active() || !data) return;
+    if (limits.lifetime === "standing" && (!owner.team.standing || member.scope.chat === undefined ||
+        (await tx.doc(KEYS, "standing:" + owner.team.standing, 0)).id !== owner.parent)) return;
     const status = owner.team.status(member, data, limits);
     if (status) return { status, active, data, team: owner.team };
   }

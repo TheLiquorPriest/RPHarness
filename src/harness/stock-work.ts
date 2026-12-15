@@ -63,7 +63,7 @@ interface WorkOperation {
   service: Omit<Service, "runtime" | "install">;
   seat: Seat;
   bind(call: WorkCall, policy: Omit<WorkBinding, "service">): WorkBinding | undefined;
-  rejoin(tx: Tx, conversation: ConversationId, id: SubmissionId): ReturnType<typeof rejoin>;
+  rejoin(tx: Tx, conversation: ConversationId, id: SubmissionId, verifyOnly?: boolean): ReturnType<typeof rejoin>;
 }
 
 function toolBinding(binding: Binding, seat: Seat, service: Service, call: WorkCall,
@@ -283,10 +283,10 @@ export function createStockWork(env: Environment, deps: StockWorkDeps) {
       const { runtime: _, install: _install, ...privateService } = service;
       const value = await run({ binding, service: privateService, seat,
         bind: (call, policy) => toolBinding(binding, seat, service, call, policy),
-        rejoin: (tx, conversation, id) => {
+        rejoin: (tx, conversation, id, verifyOnly) => {
           check();
           requireWork(action === "admit");
-          return rejoin(tx, binding, service, deps, adapter.placed, conversation, id);
+          return rejoin(tx, binding, service, deps, adapter.placed, conversation, id, verifyOnly);
         }
       });
       check();

@@ -4923,6 +4923,7 @@ export class Team implements TeamWork {
     if (!attach) throw new Error("work_unavailable");
     const { trace } = this.#d;
     const release = await attach(parent, id, {
+      standing: this.#d.key,
       status: (route, data, limits) => {
         const member = data as unknown as StoredMember;
         const { supervisor, agent, run, scope } = route;
@@ -4936,7 +4937,9 @@ export class Team implements TeamWork {
           trace.scope.session !== supervisor.session || trace.scope.turn !== supervisor.turn || agent.job !== this.#d.job ||
           member.level > Math.min(this.#d.settings().depth, budget.depth ?? Infinity) || this.#d.budget().reached(agent).length ||
           budget.cost !== undefined || budget.askAt !== undefined || budget.calls === 0 || budget.atOnce === 0 ||
-          limits.lifetime !== "scoped") return;
+          limits.lifetime !== route.limits.lifetime ||
+          !(limits.lifetime === "scoped" || limits.lifetime === "standing" && this.#d.key && trace.scope.chat !== undefined ||
+            limits.lifetime === "job" && agent.job && agent.job === run && this.#d.budget().per === "job")) return;
         return trace.hold?.held || trace.hold?.agent?.(agent, trace.scope)?.held ? "held" : "ready";
       },
       resume: async (route, data, placed, current, validate) => {
@@ -4952,6 +4955,7 @@ export class Team implements TeamWork {
         const member = await this.#reconstructHelper(entry, cp, { placement: placed, limits: placed.limits, current, validate });
         if (!member || !current() || this.#d.loops.isTaken?.(conversation) || this.#outcomes.has(placed.request)) return;
         member.messages = saved.messages;
+        member.owed = route.owed;
         const begun = this.#beginAsync(member, { resume: true }, { parent, resumed: true }, placed.request,
           undefined, { agent: ref, callId: parent.call, signal: new AbortController().signal }, "agent_message",
           false, trace.scope.turn ?? "", parent.agent);

@@ -139,8 +139,26 @@ export async function register(host: WorkHost, tx: Tx, state: State, scope: Trus
   return item.join;
 }
 
+// A placement or delivery keeps the same pending pieces, but writes a Pi
+// table. Resolve their graph before admission. The resulting cut is used
+// only for the ensuing event in this transaction.
+export async function beforeAdmission(host: WorkHost, tx: Tx, state: State, piece: string) {
+  const failures = new Map<string, Refusal>();
+  for (const { join, caller, ids } of state.joins) {
+    if (!ids.includes(piece)) continue;
+    const pending = ids.map(id => locate(state, id)!).filter(s => !terminal(s.view.state));
+    try {
+      await edges(host, tx, caller.node, join.id, pending.map(s => s.placement!.node), join.selector === "any", join.assignment);
+    } catch (error) {
+      if (!(error instanceof Refusal)) throw error;
+      failures.set(join.id, error);
+    }
+  }
+  return failures;
+}
+
 export async function progress(host: WorkHost, tx: Tx, state: State, event: WorkEvent,
-  signal?: Interruption | "detach", only?: string) {
+  signal?: Interruption | "detach", only?: string, checked?: Map<string, Refusal>) {
   const finished: Waiting[] = [];
   for (const item of [...state.joins]) {
     const join = item.join;
@@ -150,7 +168,8 @@ export async function progress(host: WorkHost, tx: Tx, state: State, event: Work
     if (signal === "detach") join.state = "detached";
     if (join.state === "waiting") {
       try {
-        await edges(host, tx, item.caller.node, join.id, pending.map(s => s.placement!.node), join.selector === "any", join.assignment);
+        if (checked?.has(join.id)) throw checked.get(join.id);
+        if (!checked) await edges(host, tx, item.caller.node, join.id, pending.map(s => s.placement!.node), join.selector === "any", join.assignment);
       } catch (error) {
         if (!(error instanceof Refusal)) throw error;
         join.state = "interrupted";

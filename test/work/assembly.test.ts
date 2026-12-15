@@ -146,7 +146,10 @@ async function fixture(disk = false) {
       },
       async speaker() { return { owner: true }; },
       async notice() { return "update"; },
-      async queue(binding, tx, node) { return members.get(node); },
+      async queue(binding, tx, node) {
+        const id = members.get(node);
+        if (id && await tx.conversation(id)) return id;
+      },
       async pending(binding, tx, node, ids) { flags.pending.push(...ids); return []; },
       evidence(binding) {
         const evidence = createEvidence({

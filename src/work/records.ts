@@ -336,7 +336,7 @@ export const bases = family<Basis>("basis");
 export const pieces = family<Omit<AccessSlot, "basis"> & { basisKey: string }>("piece");
 export const evidence = family<{ reason?: string; receipt: Receipt; grant?: Ref; owner: string; reportTo: string;
   lifetime: WorkLimits["lifetime"]; started?: number }>("detail");
-export const memos = family<{ hash: string; proof?: string; assignment: string; reply: unknown; selected?: string[] }>("receipt");
+export const memos = family<{ hash: string; proof?: string; transferCheckpoint?: string; assignment: string; reply: unknown; selected?: string[] }>("receipt");
 export const history = family<WorkRow[Section]>("history");
 export const resultVersions = family<string>("result-rev");
 export const outcomes = family<WorkRow["partials"]>("result");

@@ -156,13 +156,14 @@ export function createWork(host: WorkHost) {
             }
           }
         }
-        const value = await apply(tx, state, caller, slot);
+        const value = await runtime.command(tx, () => apply(tx, state, caller, slot));
         if (action === "subscribe") selected = state.follows.at(-1)?.ids;
         await runtime.save(tx, state);
         const record = receipt(op, slot?.view.current?.attempt ?? state.summary.assignment, state.high);
         if (slot?.view.result) record.resultRefs = [slot.view.result.result];
         const reply = { ok: true as const, receipt: record, ...value } as WorkReply<T>;
-        await memos.put(tx, { hash, proof, assignment: state.summary.assignment, reply, selected }, ...key);
+        await memos.put(tx, { hash, proof, assignment: state.summary.assignment, reply, selected,
+          transferCheckpoint: action === "transfer" ? caller.checkpoint : undefined }, ...key);
         return reply;
       });
     }
@@ -416,7 +417,7 @@ export function createWork(host: WorkHost) {
           child.owner = next;
           child.limits = narrowed;
           const auth = await rights(host, next, state, child, "admit");
-          check(auth);
+          check(auth && same(auth.limits, narrowed) && (await host.port.checkBasis(next, child.basis)).status === "current");
           child.grant = auth.grant;
           child.limits = auth.limits;
           for (const follow of state.follows) {

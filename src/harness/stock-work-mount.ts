@@ -21,8 +21,9 @@ function check(test: unknown): asserts test {
   if (!test) throw new Refusal("forbidden");
 }
 
-function role(item: AssignmentMember) {
-  return digest([item.agent, item.run, item.parent, item.supervisor]);
+function role(item: AssignmentMember, saved?: { [key: string]: unknown }) {
+  return digest([item.agent, item.run, item.parent, item.supervisor, item.custody, item.expires, item.key, item.node,
+    saved?.operation, saved?.parent, saved?.level, saved?.session, saved?.cacheSession, saved?.fork]);
 }
 
 export function mountStockWork(env: Environment, services: Mount) {
@@ -169,20 +170,53 @@ export function mountStockWork(env: Environment, services: Mount) {
       if (request && (await tx.doc(LiveDoc, conversation)).run) status = "held";
       const observed = await listeners(binding, tx, conversation);
       seatOf(binding);
-      return { ...item, actor, role: role(item), conversation, status, listeners: observed };
+      const saved = item.agent && !item.peer && item.parent !== conversation
+        ? await seatOf(binding).workMember(tx, item.parent as ConversationId, actor) : undefined;
+      return { ...item, actor, role: role(item, saved), job: item.agent?.job, conversation, status, listeners: observed };
+    },
+    async reporter(binding, tx, executor, expected) {
+      const item = await route(binding, executor.executor);
+      if (!item || !sameScope(item.scope, base(executor)) || !same(item.agent, binding.lease.agent) ||
+          item.run !== binding.lease.run || item.run !== executor.work.run || item.agent?.job !== executor.work.job ||
+          item.peer || String(item.conversation) !== executor.work.conversation) return false;
+      const saved = await seatOf(binding).workMember(tx, item.parent as ConversationId, executor.executor);
+      return !!saved && same(saved.ref, item.agent) && saved.conversation === item.conversation &&
+        saved.kept === true && saved.over === false && expected === role(item, saved) && binding.current();
     },
     async charge(binding, tx, member, request) {
       const item = await route(binding, member.actor);
       if (!item || !sameScope(item.supervisor, binding.lease.scope) || !sameScope(item.scope, member.scope) ||
-        role(item) !== member.role || !same(item.custody, member.custody) || item.conversation !== member.conversation ||
+        !same(item.custody, member.custody) || item.conversation !== member.conversation ||
         !same(narrow(request.limits, item.limits), request.limits) || request.prior || request.existing ||
         await attempts.get(tx, request.submission)) return false;
       // Existing members already count against the Team. Its shared Budget
       // charges the actual call. The Pi reservation pins the remaining limits.
       const owner = await seatOf(binding).workTeams!.resolve(tx, item, request.limits);
-      return !!owner && owner.active() && binding.current();
+      return !!owner && owner.active() && role(item, owner.data) === member.role && binding.current();
     },
-    async acceptance() { return undefined; },
+    async acceptance(binding, tx, call, to, ref, limits) {
+      const { scope, use } = binding.lease;
+      if (use.kind !== "work" || use.action !== "transfer" || to === scope.principal ||
+          to === call.executor.executor || call.supervisor !== scope.principal) return;
+      const seat = seatOf(binding);
+      const current = await route(binding, call.executor.executor);
+      if (!current || current.peer || !current.agent || current.conversation.toString() !== call.executor.work.conversation ||
+          !sameScope(current.supervisor, scope) || !sameScope(current.scope, base(call.executor)) ||
+          !await seat.workTeams!.resolve(tx, current, limits) ||
+          seat.isTaken(current.conversation as ConversationId) && !same(limits, call.limits)) return;
+      const owner = await route(binding, to);
+      if (!owner || owner.agent || owner.peer || owner.scope.principal !== to ||
+          !sameScope(owner.supervisor, scope) || !same(owner.custody, ref) ||
+          !same(limits, owner.limits) || !same(narrow(limits, call.limits), limits) ||
+          owner.parent !== owner.conversation || await verify(binding, tx, owner) !== "ready") return;
+      const active = await heads.get(tx, call.executor.work.assignment);
+      const slot = active && locate(active, call.executor.work.piece);
+      if (!slot || active?.stopped || !sameScope(slot.owner, scope) || !same(slot.grant, call.grant) ||
+          !same(slot.placement?.executor, call.executor) || !same(slot.basis, call.basis) ||
+          slot.view.rev !== ref.rev || owner.expires < (slot.placement?.expires ?? Infinity) ||
+          !same(owner, await route(binding, to))) return;
+      return owner.scope;
+    },
     async material(binding, tx, recipient, refs, bytes) {
       const value = await local({ binding, tx }, () => port.material(recipient, structuredClone(refs), bytes));
       seatOf(binding);
@@ -193,7 +227,8 @@ export function mountStockWork(env: Environment, services: Mount) {
       if (!item || !await verify(binding, tx, item) || !sameScope(item.scope, binding.lease.scope)) return;
       if (item.agent && same(item.agent, binding.lease.agent) && item.run === binding.lease.run)
         return item.agent.key ? { agent: item.agent, key: item.key } : { helper: item.agent };
-      if (!item.agent && sender === item.supervisor.principal && !binding.lease.agent) return { owner: true };
+      if (!item.agent && !item.peer && item.parent === item.conversation &&
+        sender === item.scope.principal && !binding.lease.agent) return { owner: true };
     },
     async queue(binding, tx, node) {
       const item = await route(binding, node, "node");
@@ -240,8 +275,11 @@ export function mountStockWork(env: Environment, services: Mount) {
           check(item && sameScope(item.scope, lease.scope) && same(lease.origin, executor.work) &&
             lease.use.kind === "work" && lease.use.action === "settle" && ref.id === executor.submission);
           const state = await heads.get(tx, executor.work.assignment);
-          check(state && sameScope(state.scope, item.supervisor));
-          await evidence(item.supervisor).transaction(item.supervisor, tx).field(ref, "result", text);
+          const slot = state && locate(state, executor.work.piece);
+          check(state && slot && sameScope(state.scope, item.supervisor) && same(slot.placement?.executor, executor));
+          const owner = slot.owner;
+          check("session" in owner && named(owner.session));
+          await evidence(owner as TrustedRunScope).transaction(owner, tx).field(ref, "result", text);
           seatOf(binding);
         },
         range: (s, ref, req) => evidence(lease.scope).api.range(s, ref, "result", req),
@@ -324,13 +362,11 @@ export function mountStockWork(env: Environment, services: Mount) {
             if (!latest || !same(item, latest) || !active()) return false;
             const owner = await seat.workTeams!.resolve(tx, latest, placed.limits);
             const run = (await tx.doc(LiveDoc, conversation)).run;
-            const state = await heads.get(tx, placed.executor.work.assignment);
-            const slot = state && locate(state, placed.executor.work.piece);
+            const verified = await op.rejoin(tx, conversation, input, true);
             const generation = await tx.task(target.task);
             return !!(active() && owner?.status === "ready" && same(member.data, owner.data) &&
               run?.taskId === target.task && run.inputs[0] === input && generation && !generation.abortRequested &&
-              !state?.stopped && slot && ["running", "waiting"].includes(slot.view.state) &&
-              same(placed.executor, slot.placement?.executor));
+              same(placed, verified));
           }, seat.own);
           const validate = async () => {
             if (!await revalidate() || !active()) return false;

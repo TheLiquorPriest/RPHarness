@@ -52,7 +52,7 @@ import { emptyUsage } from "../loop/budget";
 import { HeldPlace, PlaceLine } from "../loop/line";
 import type { AgentRunner, Work } from "../loop/runner";
 import type { LoopToolResult } from "../loop/types";
-import type { GiveOptions, BegunStretch, CauseHandle, CauseIds, CauseRun, Heard, InboxItem, LineOf, MadeStretch, OwnerWords, ParkedSayPlan, ParkedSayTarget, PieceBond, Resolved, Say, SayAnswer, SessionKey, SessionRecord, SessionRecords, Speaker, StandingApi, StretchInput, StretchRecord, StretchStatus, StretchTeam, TurnEnd, WindowActor } from "./api";
+import type { GiveOptions, BegunStretch, CauseHandle, CauseIds, CauseRun, Heard, InboxItem, LineOf, MadeStretch, OwnerWords, ParkedSayPlan, ParkedSayTarget, PieceBond, Resolved, ReverseMatch, Say, SayAnswer, SessionKey, SessionRecord, SessionRecords, Speaker, StandingApi, StretchInput, StretchRecord, StretchStatus, StretchTeam, TurnEnd, WindowActor } from "./api";
 import { lines, template } from "../harness/means";
 import { DEFAULT_SETTINGS } from "../harness/settings";
 import { joined } from "../agents/attachments";
@@ -681,11 +681,23 @@ export class Standing implements StandingApi {
     return await this.#target(chat, key, scope) === peer.kind && !this.#closed && !words.cause?.stopped && !words.signal?.aborted;
   }
 
+  /** A matched but denied wait must not fall through to a fresh admission. */
+  async #interrupt(chat: ChatState, writer: Say["writer"], match: ReverseMatch) {
+    let denied = false;
+    const keys = await this.#d.records?.interruptParkedSay?.(chat.user, chat.chat, {
+      ...match, ...(writer ? { current: writer.current, pinned: writer.pinned, producer: writer.task } : {}),
+      rejected: () => { denied = true; },
+    }) ?? [];
+    return denied && !keys.length ? undefined : keys;
+  }
+
   /** Interrupt only an actual reverse edge. A line on the same window does not
    * grant the speaker access to an unrelated waiter. The reply is already delivered. */
-  async #reverse(chat: ChatState, peer: Recipient, words: Words): Promise<boolean> {
+  async #reverse(chat: ChatState, peer: Recipient, words: Words): Promise<boolean | undefined> {
     const from = speakerId(words.from);
     const window = words.window!;
+    const interrupted = await this.#interrupt(chat, words.writer, { target: peer.key, askWindow: window, from, ...(words.onBehalfOf ? { onBehalfOf: words.onBehalfOf } : {}), words: words.text, wait: true });
+    if (!interrupted) return;
     let heard = false;
     for (const other of chat.waiters) {
       if (other.done || other.from !== peer.key) continue;
@@ -693,8 +705,7 @@ export class Standing implements StandingApi {
       this.#finish(other, { kind: "asked", by: from, words: words.text, window });
       heard = true;
     }
-    const interrupted = await this.#d.records?.interruptParkedSay?.(chat.user, chat.chat, { ...(words.writer ? { current: words.writer.current } : {}), target: peer.key, askWindow: window, from, words: words.text, wait: true });
-    if (interrupted?.includes(peer.key)) {
+    if (interrupted.includes(peer.key)) {
       await this.#resumeInterrupted(chat, peer.key, words.scope, words.turn);
       heard = true;
     }
@@ -805,6 +816,8 @@ export class Standing implements StandingApi {
       const eligible = () => say.signal.aborted ? Promise.resolve(false) : this.#eligible(chat, peer, delivery);
       if (key === fromId || !await eligible()) return { kind: "immediate", answer: { kind: "off", why: "no-session" } };
       // Check early `asked` / mid-piece `answered` against both in-memory waiters and durable parked `say`/`ask_author` tasks.
+      const interrupted = await this.#interrupt(chat, say.writer, { target: key, from: fromId, ...(say.askWindow !== undefined ? { askWindow: say.askWindow } : {}), ...(say.onBehalfOf !== undefined ? { onBehalfOf: say.onBehalfOf } : {}), words: say.text, wait: true });
+      if (!interrupted) return { kind: "immediate", answer: { kind: "off", why: "no-session" } };
       let heard = false;
       const speakers = say.onBehalfOf !== undefined ? [fromId, say.onBehalfOf] : [fromId];
       for (const waiter of chat.waiters) {
@@ -819,7 +832,6 @@ export class Standing implements StandingApi {
         heard = true;
         this.#finish(waiter, { kind: "asked", by: fromId, words: say.text, ...(say.askWindow !== undefined ? { window: say.askWindow } : {}) });
       }
-      const interrupted = (await records.interruptParkedSay?.(chat.user, chat.chat, { ...(say.writer ? { current: say.writer.current } : {}), target: key, from: fromId, ...(say.askWindow !== undefined ? { askWindow: say.askWindow } : {}), ...(say.onBehalfOf !== undefined ? { onBehalfOf: say.onBehalfOf } : {}), words: say.text, wait: true })) ?? [];
       if (interrupted.includes(key)) {
         heard = true;
         await this.#resumeInterrupted(chat, key, scope, turn);
@@ -838,7 +850,7 @@ export class Standing implements StandingApi {
           working.run?.trace?.event(working.ref, undefined, heardEvent(heardOf(item), item.wake, "listen"));
           this.#pulse();
         }
-        return { kind: "park", callerKey: fromId, turn, session: say.scope.session, targets: [], directTargets: [key], waitingOn: [key] };
+        return { kind: "park", callerKey: fromId, turn, session: say.scope.session, ...(say.writer ? { writer: say.writer } : {}), targets: [], directTargets: [key], waitingOn: [key] };
       }
       if (kind === "lead") {
         const lead = chat.leads.get(key);
@@ -937,8 +949,10 @@ export class Standing implements StandingApi {
     const line: WindowLine = { id: this.#d.ids(), from: say.from, text: say.text, turn, urgent: say.urgent, at, delivered: new Set(), heardBy: new Set([fromId]) };
     let lines = chat.windows.get(winName);
     if (lines === undefined) chat.windows.set(winName, (lines = []));
-    lines.push(line);
     const { members, nobody } = await this.#recipients(chat, scope, fromId, hear);
+    // A selected recipient must pass delivery checks, even if a listen races admission.
+    if (say.authorize || say.writer) for (const key of members.keys()) line.heardBy.add(key);
+    lines.push(line);
     if (members.size === 0) {
       this.#pulse();
       if (nobody.length > 0) return { kind: "immediate", answer: { kind: "off", why: "no-session", nobody } };
@@ -947,7 +961,7 @@ export class Standing implements StandingApi {
     const targets: ParkedSayTarget[] = [];
     const directTargets: SessionKey[] = [];
     const resumes = new Map<string, () => void>();
-    const baseWords: Words = { scope, signal: say.signal, from: say.from, text: say.text, attached: say.attached, ...(say.authorize ? { authorize: say.authorize } : {}), ...(say.writer ? { writer: say.writer } : {}), wake: say.wake, urgent: say.urgent, turn, window: winName, ...(say.weighty === true ? { weighty: true as const } : {}), ...(say.purpose !== undefined ? { purpose: say.purpose } : {}), ...(say.leave !== undefined ? { leave: say.leave } : {}), ...(cause !== undefined ? { cause } : {}) };
+    const baseWords: Words = { scope, signal: say.signal, from: say.from, text: say.text, attached: say.attached, ...(say.authorize ? { authorize: say.authorize } : {}), ...(say.writer ? { writer: say.writer } : {}), wake: say.wake, urgent: say.urgent, turn, window: winName, ...(say.onBehalfOf ? { onBehalfOf: say.onBehalfOf } : {}), ...(say.weighty === true ? { weighty: true as const } : {}), ...(say.purpose !== undefined ? { purpose: say.purpose } : {}), ...(say.leave !== undefined ? { leave: say.leave } : {}), ...(cause !== undefined ? { cause } : {}) };
     try {
       for (const [key, peer] of members) {
         const memberAttached = this.#attachments(peer, say);
@@ -957,7 +971,13 @@ export class Standing implements StandingApi {
           nobody.push({ who: peer.who });
           continue;
         }
-        if (await this.#reverse(chat, peer, words)) {
+        const reversed = await this.#reverse(chat, peer, words);
+        if (reversed === undefined) {
+          line.heardBy.add(key);
+          nobody.push({ who: peer.who });
+          continue;
+        }
+        if (reversed) {
           line.delivered.add(key);
           continue;
         }
@@ -1085,8 +1105,10 @@ export class Standing implements StandingApi {
     const line: WindowLine = { id: this.#d.ids(), from: words.from, text: words.text, turn: words.turn, urgent: words.urgent, at: this.#d.now(), delivered: new Set(), heardBy: new Set([fromId]) };
     let lines = chat.windows.get(window);
     if (lines === undefined) chat.windows.set(window, (lines = []));
-    lines.push(line);
     const { members, nobody } = await this.#recipients(chat, words.scope, fromId, hear);
+    // A selected recipient must pass delivery checks, even if a listen races admission.
+    if (words.authorize || words.writer) for (const key of members.keys()) line.heardBy.add(key);
+    lines.push(line);
     const waiter = words.waiter;
     if (waiter) for (const [key, peer] of members) if (peer.kind === "session") waiter.members.set(key, undefined);
     let became: "at-work" | "inbox" | "woken" = "inbox";
@@ -1098,7 +1120,14 @@ export class Standing implements StandingApi {
         waiter?.members.delete(key);
         continue;
       }
-      if (wait && words.wake && await this.#reverse(chat, peer, delivery)) {
+      const reversed = wait && words.wake && await this.#reverse(chat, peer, delivery);
+      if (reversed === undefined) {
+        line.heardBy.add(key);
+        nobody.push({ who: peer.who });
+        waiter?.members.delete(key);
+        continue;
+      }
+      if (reversed) {
         line.delivered.add(key);
         waiter?.members.delete(key);
         continue;
@@ -1114,7 +1143,7 @@ export class Standing implements StandingApi {
     }
     if (waiter !== undefined && !waiter.done && [...waiter.members.values()].every((one) => one !== undefined)) this.#finish(waiter, { kind: "window", window, answers: [...waiter.members.values()].map((one) => one!) });
     this.#pulse();
-    this.#notifyHeard(chat);
+    if (!members.size || line.delivered.size) this.#notifyHeard(chat);
     return { id: line.id, became, reached: line.delivered.size, nobody };
   }
 
@@ -1534,9 +1563,15 @@ export class Standing implements StandingApi {
     return chat.lastLead ?? [...chat.leads.keys()].at(-1);
   }
 
-  async answerParked(scope: Scope, match: { target: SessionKey; from: SessionKey; onBehalfOf?: SessionKey; words: string }): Promise<boolean> {
+  async answerParked(scope: Scope, match: Parameters<NonNullable<StandingApi["answerParked"]>>[1]): Promise<boolean> {
     const chat = this.#chats.get(chatKey(scope.user, scope.chat));
     if (chat === undefined) return false;
+    const { writer, rejected, ...edge } = match;
+    const interrupted = await this.#interrupt(chat, writer, { ...edge, wait: false });
+    if (!interrupted) {
+      rejected?.();
+      return false;
+    }
     const speakers = match.onBehalfOf !== undefined ? [match.from, match.onBehalfOf] : [match.from];
     let hit = false;
     for (const waiter of chat.waiters) {
@@ -1544,7 +1579,6 @@ export class Standing implements StandingApi {
       hit = true;
       this.#finish(waiter, { kind: "answered", by: match.from, stretch: "", status: "done", words: match.words });
     }
-    const interrupted = (await this.#d.records?.interruptParkedSay?.(chat.user, chat.chat, { target: match.target, from: match.from, ...(match.onBehalfOf !== undefined ? { onBehalfOf: match.onBehalfOf } : {}), words: match.words, wait: false })) ?? [];
     if (interrupted.includes(match.target)) {
       hit = true;
       await this.#resumeInterrupted(chat, match.target, scope, scope.turn ?? BEFORE_ANY);
@@ -1585,6 +1619,8 @@ export class Standing implements StandingApi {
     const speakers = words.onBehalfOf !== undefined ? [fromId, words.onBehalfOf] : [fromId];
     const speakerStretch = "key" in words.from ? chat.sessions.get(words.from.key)?.stretch : undefined;
     if (words.answer !== true && words.window === undefined) {
+      const interrupted = await this.#interrupt(chat, words.writer, { target: key, from: fromId, ...(words.askWindow !== undefined ? { askWindow: words.askWindow } : {}), ...(words.onBehalfOf !== undefined ? { onBehalfOf: words.onBehalfOf } : {}), words: words.text, wait: words.waiter !== undefined });
+      if (!interrupted) return;
       for (const waiter of chat.waiters) {
         if (waiter.done || waiter.from !== key) continue;
         if (words.askWindow !== undefined) {
@@ -1602,7 +1638,6 @@ export class Standing implements StandingApi {
           this.#finish(waiter, { kind: "asked", by: fromId, words: words.text, ...(words.askWindow !== undefined ? { window: words.askWindow } : {}) });
         }
       }
-      const interrupted = (await this.#d.records?.interruptParkedSay?.(chat.user, chat.chat, { ...(words.writer ? { current: words.writer.current } : {}), target: key, from: fromId, ...(words.askWindow !== undefined ? { askWindow: words.askWindow } : {}), ...(words.onBehalfOf !== undefined ? { onBehalfOf: words.onBehalfOf } : {}), words: words.text, wait: words.waiter !== undefined })) ?? [];
       if (interrupted.includes(key)) {
         heard = true;
         if (words.waiter === undefined && words.askWindow === undefined) speakerStretch?.answeredMidPiece.add(key);
@@ -2394,7 +2429,7 @@ export class Standing implements StandingApi {
         loops: begun.loops,
         ...(purposed?.purpose !== undefined ? { purpose: purposed.purpose } : {}),
         ...(purposed?.leave !== undefined ? { leave: purposed.leave } : {}),
-        stretch: { first: begun.first, ...(begun.since !== undefined ? { since: begun.since } : {}), ...(begun.sinceAt !== undefined ? { sinceAt: begun.sinceAt } : {}) },
+        stretch: { id: stretch.id, first: begun.first, ...(begun.since !== undefined ? { since: begun.since } : {}), ...(begun.sinceAt !== undefined ? { sinceAt: begun.sinceAt } : {}) },
         held: begun.held,
         rules: { fired: begun.fired, ...(begun.older === true ? { older: true } : {}), fire: (key) => void record.fired(stretch.id, [key]).catch((error: unknown) => this.#d.log.warn("A rule given to a standing session could not be kept with its record; a later stretch may be given it again.", { key: session.key, stretch: stretch.id, error: errorText(error) })) },
         window: { ...(begun.window !== undefined ? { kept: begun.window } : {}), ...(begun.pieces !== undefined ? { pieces: begun.pieces } : {}) },
@@ -2786,9 +2821,11 @@ export class Standing implements StandingApi {
       for (const waiter of waiting) this.#finish(waiter, { kind: "answered", ...answer, ...(limit !== undefined ? { limit } : {}) });
     }
     if (this.#d.records?.answerDirectParkedSay !== undefined) {
+      const run = stretch.about ?? stretch.run?.ids.run;
+      const producer = stretch.ref && run ? { agent: stretch.ref, run } : undefined;
       this.#hold(
         this.#d.records
-          .answerDirectParkedSay(chat.user, chat.chat, answer)
+          .answerDirectParkedSay(chat.user, chat.chat, { ...answer, ...(producer ? { producer } : {}) })
           .then(async (signaled) => {
             for (const callerKey of signaled) await this.#resumeInterrupted(chat, callerKey, scope, stretch.turn);
           })

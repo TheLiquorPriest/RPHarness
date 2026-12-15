@@ -5,7 +5,7 @@ import { ConversationIdle, type ConversationId, type TaskId, type Tx } from "@ea
 import type { AgentRef, Receipt, RunView, TrustedRunScope, TrustedScope } from "../contract";
 import type { ControlEvent } from "../contract/trace";
 import type { DeliveryWriter } from "../standing/api";
-import { inboxItemOf, plainJson, saidDraft, type SaidReporterInput, type SaidReporterTarget } from "../durable/said";
+import { inboxItemOf, plainJson, saidDraft, type ParkedSpeech, type ParkedSayCheckpoint, type ReverseGuard, type SaidReporterInput, type SaidReporterTarget } from "../durable/said";
 import type { Seat } from "../durable/seat";
 import { digest, execution, family, named, validScope } from "../harness/controls/identity";
 import type { ControlHooks, ControlPorts } from "../harness/controls/ports";
@@ -46,6 +46,11 @@ export interface SpeechProof {
   membershipRev?: string;
   attachments: readonly { name: string; digest: string }[];
   input: string;
+  content?: string;
+  waits?: boolean;
+  onBehalfOf?: string;
+  listening?: true;
+  stretch?: string;
 }
 
 export interface SpeechPorts {
@@ -262,11 +267,16 @@ export function createSpeech(ports: SpeechPorts) {
 
   /** A parked answer must still belong to the caller that sent the words.
    * Keep the original grant and material digests out of tool checkpoints. */
-  async function resume(ctx: LoopToolCtx, targets: string[]) {
+  async function resume(ctx: LoopToolCtx, cp: ParkedSayCheckpoint) {
+    const targets = cp.waitingOn;
     const caller = await actor(ctx);
     if (!caller || !ctx.pi || !targets.length) return false;
     const { api, context } = ctx.pi;
     return api.commit(async tx => {
+      const saved = (await tx.doc(SPOKEN, digest([api.taskId]), null)).wait as unknown as SpeechProof | undefined;
+      if (saved?.input !== digest(cp) || saved.task !== api.taskId || saved.conversation !== api.conversationId ||
+          saved.call !== ctx.callId || saved.run !== caller.run || saved.checkpoint !== caller.checkpoint ||
+          digest(saved.agent) !== digest(caller.agent) || digest(saved.scope) !== digest(caller.scope)) return false;
       const checks: (() => boolean)[] = [];
       for (const target of targets) {
         const doc = await tx.doc(SPOKEN, digest([api.taskId, target]), null);
@@ -279,9 +289,72 @@ export function createSpeech(ports: SpeechPorts) {
         if (!check) return false;
         checks.push(check);
       }
-      return valid(caller) && checks.every(check => check());
+      return !ctx.signal.aborted && valid(caller) && checks.every(check => check());
     }, context);
   }
+
+  /** Bind the concrete selection before Pi sleeps. A checkpoint alone cannot
+   * establish a grant, even when the same session key has since been reused. */
+  async function park(ctx: LoopToolCtx, cp: ParkedSpeech, stretch?: string) {
+    const caller = await actor(ctx);
+    if (!ctx.pi || !caller || (caller.agent.key ?? caller.agent.id) !== cp.callerKey) return false;
+    const { api, context } = ctx.pi;
+    const proof: SpeechProof = {
+      scope: caller.scope, run: caller.run, agent: caller.agent, checkpoint: caller.checkpoint,
+      conversation: api.conversationId, task: api.taskId, call: ctx.callId, target: cp.callerKey,
+      attachments: [], input: digest(cp), ...(stretch ? { stretch } : {}), ...("rphListen" in cp ? { listening: true } : {}),
+    };
+    return api.commit(async tx => {
+      const doc = await tx.doc(SPOKEN, digest([api.taskId]), null);
+      if (!valid(caller) || ctx.signal.aborted) return false;
+      doc.wait = plainJson(proof);
+      return true;
+    }, context);
+  }
+
+  const reverse: ReverseGuard = async (tx, { task, conversation, checkpoint: cp, selected }, source) => {
+    const waiting = (await tx.doc(SPOKEN, digest([task]), null)).wait as unknown as SpeechProof | undefined;
+    if (!waiting || waiting.task !== task || waiting.call !== cp.callId || waiting.conversation !== conversation ||
+        waiting.input !== digest(cp) || waiting.target !== cp.callerKey || digest(waiting.agent) !== digest(cp.caller)) return;
+    const listening = "rphListen" in cp;
+    const original = listening ? undefined : await tx.doc(SPOKEN, digest([task, selected]), null);
+    const proof = (listening ? waiting : original?.proof) as unknown as SpeechProof | undefined;
+    if (!proof || proof.task !== task || proof.call !== cp.callId || proof.conversation !== conversation ||
+        proof.checkpoint !== waiting.checkpoint || proof.run !== waiting.run || digest(proof.scope) !== digest(waiting.scope) ||
+        digest(proof.agent) !== digest(waiting.agent) || (listening ? !proof.listening :
+          proof.target !== selected || (cp.window !== undefined && proof.window !== cp.window))) return;
+    const receiving = await ports.check(tx, proof);
+    if (!receiving?.()) return;
+    if ("by" in source) {
+      if ("off" in source || !source.producer || !source.stretch || !original || !("direct" in cp && cp.direct)) return;
+      const peer = original.peer as unknown as SpeechProof | undefined;
+      if (!peer || peer.stretch !== source.stretch || (peer.agent.key ?? peer.agent.id) !== selected || peer.run !== source.producer.run ||
+          digest(peer.agent) !== digest(source.producer.agent)) return;
+      const producing = await ports.check(tx, peer);
+      return () => receiving() && producing?.() === true;
+    }
+    if (!source.producer || source.producer === task || source.target !== cp.callerKey) return;
+    const live = await tx.task(source.producer);
+    if (live?.kind !== "pi.tool" || live.state.status !== "running" || live.abortRequested ||
+        (live.state.checkpoint as { phase?: string } | undefined)?.phase !== "execute") return;
+    const input = live.input as { kind?: string; callId?: string; call?: { id: string } };
+    const sender = await tx.doc(SPOKEN, digest([source.producer, cp.callerKey]), null);
+    const sending = sender.proof as unknown as SpeechProof | undefined;
+    if (!sending || sending.task !== live.id || sending.conversation !== live.conversationId ||
+        sending.call !== (input.kind === "nested" ? input.call?.id : input.callId) ||
+        sending.target !== cp.callerKey || (sending.agent.key ?? sending.agent.id) !== source.from ||
+        sending.waits !== source.wait || sending.content !== digest(source.words) || sending.window !== (source.askWindow ?? source.window) ||
+        sending.onBehalfOf !== source.onBehalfOf || sending.scope.host !== proof.scope.host ||
+        sending.scope.user !== proof.scope.user || sending.scope.chat !== proof.scope.chat ||
+        sending.scope.generation !== proof.scope.generation || sending.scope.path.space !== proof.scope.path.space ||
+        sending.scope.path.branch !== proof.scope.path.branch || sending.scope.path.epoch !== proof.scope.path.epoch ||
+        (proof.destination !== undefined && selected === source.from && proof.destination !== live.conversationId)) return;
+    const grant = await ports.check(tx, sending);
+    const pin = () => receiving() && grant?.() === true;
+    if (!pin()) return;
+    if (source.wait && waiting.stretch) sender.peer = plainJson({ ...proof, stretch: waiting.stretch });
+    return pin;
+  };
 
   function writer(ctx: LoopToolCtx, caller: SpeechActor, targets: ReadonlyMap<string, SpeechProof>): DeliveryWriter {
     const { api, context } = ctx.pi!;
@@ -301,6 +374,7 @@ export function createSpeech(ports: SpeechPorts) {
       return current;
     }
     return {
+      task: api.taskId,
       id: key => digest([api.taskId, ctx.callId, key]),
       pinned: key => pins.get(key)?.() === true,
       async current(tx, key, destination) {
@@ -342,7 +416,7 @@ export function createSpeech(ports: SpeechPorts) {
     };
   }
 
-  return { actor, answer, end, writer, resume, late, deliver, project, recover };
+  return { actor, answer, end, writer, resume, late, park, reverse, deliver, project, recover };
 }
 
 export type Speech = ReturnType<typeof createSpeech>;

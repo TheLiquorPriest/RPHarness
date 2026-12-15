@@ -248,7 +248,7 @@ function rig(options: { line?: boolean; played?: (plays: string) => Promise<void
   const lead: AgentRef = { id: "author", definition: "author", key: "author" };
   const helper: AgentRef = { id: "author.1", definition: "scout" };
   const ofKind = <K extends TraceEvent["kind"]>(kind: K) => events.filter((record) => record.event.kind === kind).map((record) => ({ ...record, event: record.event as Extract<TraceEvent, { kind: K }> }));
-  return { standing, records, opened, events, host, inputs, scripts, steered, causeRun, scope, lead, helper, ofKind, holds, ended, owners, values };
+  return { standing, records, sessionRecords, opened, events, host, inputs, scripts, steered, causeRun, scope, lead, helper, ofKind, holds, ended, owners, values };
 }
 
 /** A record already kept under `key` before the rig's first words, as a session of an earlier build would have left it. */
@@ -539,6 +539,23 @@ describe("a standing session's life", () => {
     expect(seen).toContainEqual({ kind: "window", window: "fire", answers: [] });
     expect(r.records.get("gm")?.items.filter((item) => item.answer)).toMatchObject([{ text: "two", wake: false }]);
     expect(r.inputs.map((input) => input.key)).toEqual(["gm", "head"]);
+  });
+
+  test("a rejected reverse delivery cannot become another admission or a later window listen", async () => {
+    const r = rig();
+    const cause = r.standing.cause(r.causeRun("run1", "t1"));
+    r.sessionRecords.interruptParkedSay = async (_user, _chat, match) => {
+      if (match.target === "head") match.rejected?.();
+      return [];
+    };
+    expect(await words(r, "head", "A", { cause, wait: true })).toMatchObject({ kind: "off" });
+    const sent = await words(r, "", "B", {
+      cause, wait: true, to: { window: "fire", hear: ["gm", "head"] },
+    });
+    expect(sent).toMatchObject({ kind: "window", answers: [{ by: "gm" }], nobody: [{ who: "head" }] });
+    expect(r.inputs.map(input => input.key)).toEqual(["gm"]);
+    const who = { key: "head", agent: { id: "h", definition: "head", key: "head" } };
+    expect(await r.standing.listen({ scope: r.scope, who, windows: ["fire"], signal: new AbortController().signal })).toEqual([]);
   });
 
   test("a denied delivery drops only that peer before it takes a wake", async () => {

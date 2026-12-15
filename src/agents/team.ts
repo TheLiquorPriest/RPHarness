@@ -303,7 +303,7 @@ export interface TeamDeps {
    * `plays` carries (`names`), which `stretch` adds to: what the stretch starts that plays the same is
    * told the same name, and the host is asked by the id. None: the team counts and lines up its own.
    */
-  shared?: { started: { n: number }; places: PlaceLine; handles?: Map<SessionKey, string[]>; names?: Map<string, string>; playsUsers?: Map<string, boolean>; stretches?: Map<string, { key: SessionKey; woke?: StretchInput["woke"]; loops?: TeamLoops }> };
+  shared?: { started: { n: number }; places: PlaceLine; handles?: Map<SessionKey, string[]>; names?: Map<string, string>; playsUsers?: Map<string, boolean>; stretches?: Map<string, { key: SessionKey; stretch?: string; woke?: StretchInput["woke"]; loops?: TeamLoops }> };
   /** The standing session whose stretch the team's run works for (a stretch's team): its helpers' calls are that session's, so its own pieces of its own definition stay instances. None for a run's own team. */
   key?: SessionKey;
   /** The run's cause (`StandingApi.cause`): the words its agents say carry it, and a lead's or a job's first agent's `listen` waits on what it woke. None: they carry none. */
@@ -848,7 +848,7 @@ export class Team implements TeamWork {
   /** How many agents the run has started: the count the team shares (`TeamDeps.shared`), or its own. */
   readonly #count: { n: number };
   /** The stretches' agents the team made (`stretch`), by handle: the session each is, who woke it, and its seat's loops. */
-  readonly #stretches: Map<string, { key: SessionKey; woke?: StretchInput["woke"]; loops?: TeamLoops }>;
+  readonly #stretches: Map<string, { key: SessionKey; stretch?: string; woke?: StretchInput["woke"]; loops?: TeamLoops }>;
   /** Cached `NamesPort.played(...).user === true` answers by character id or written name, seeded from standing stretches. */
   readonly #playsUsers: Map<string, boolean>;
   /** The sessions each agent said words to this run, by its handle: whose writes its `agent_drop` may drop. */
@@ -2815,7 +2815,7 @@ export class Team implements TeamWork {
     };
     const made = await this.#make(call, { session: input.session, id: input.handle, operation: "stretch", loop: input.loop, ...(input.parent !== undefined ? { parent: input.parent } : {}), ...(input.purpose !== undefined ? { purpose: input.purpose } : {}), standing }, await this.#load());
     if (!("runner" in made)) return made;
-    this.#stretches.set(made.ref.id, { key: input.key, ...(input.woke !== undefined ? { woke: input.woke } : {}), loops: input.loops });
+    this.#stretches.set(made.ref.id, { key: input.key, ...(input.stretch.id ? { stretch: input.stretch.id } : {}), ...(input.woke !== undefined ? { woke: input.woke } : {}), loops: input.loops });
     const handles = d.shared?.handles;
     if (handles !== undefined) {
       const taken = handles.get(input.key) ?? [];
@@ -3061,7 +3061,7 @@ export class Team implements TeamWork {
       const active = (await this.#loopsOf(ctx.agent.id).activeHelpers?.(pi.api.conversationId)) ?? [];
       const helpersPending = untilHelpers.some((u) => active.some((h) => h.input.agent.id === u || h.input.name === u));
       const hasExplicitHelperUntil = untilHelpers.length > 0 && until.length === 0;
-      const parkListen = (): LoopToolResult => {
+      const parkListen = async (): Promise<LoopToolResult> => {
         this.#parkAway(pi.api.taskId, ctx, "listen");
         if (standing.enterParkedListen !== undefined) {
           const tid = pi.api.taskId as number;
@@ -3084,6 +3084,10 @@ export class Team implements TeamWork {
           unfound,
           seq,
         };
+        if (d.speech && !await d.speech.park(ctx as LoopToolCtx, checkpoint, this.#stretches.get(ctx.agent.id)?.stretch)) {
+          await this.#unparkAway(pi.api.taskId, true);
+          return answer(words("listen_none"), true);
+        }
         return {
           content: [],
           park: {
@@ -3502,6 +3506,7 @@ export class Team implements TeamWork {
           ...(words.address ? { address: words.address } : {}),
           ...(window || words.askWindow ? { window: window ?? words.askWindow } : {}),
           ...(membershipRev ? { membershipRev } : {}),
+          content: digest(words.text), waits: words.wait, ...(words.onBehalfOf ? { onBehalfOf: words.onBehalfOf } : {}),
           attachments: items.map(({ name, text }) => ({ name, digest: digest(text) })), input: digest(words),
         });
         return api.commit(tx => writer.current(tx, key), context);
@@ -3593,7 +3598,6 @@ export class Team implements TeamWork {
       plan = await admitSayTargets(selected, reporter, pi, async () => bound && !ctx.signal.aborted);
       if (plan.kind === "immediate") return this.#sayAnswer(plan.answer, to, reports, loaded, meta);
     }
-    this.#parkAway(pi.api.taskId, ctx, tool);
     const checkpoint: ParkedSayCheckpoint = {
       rphSay: 1,
       ...(this.#d.speech ? { authenticated: true } : {}),
@@ -3612,6 +3616,10 @@ export class Team implements TeamWork {
       ...(meta?.notices !== undefined && meta.notices.length > 0 ? { notices: [...meta.notices] } : {}),
       ...(plan.nobody !== undefined ? { nobody: plan.nobody } : {}),
     };
+    if (this.#d.speech && !await this.#d.speech.park(ctx as LoopToolCtx, checkpoint, this.#stretches.get(ctx.agent.id)?.stretch)) {
+      return this.#sayAnswer({ kind: "off", why: "stopped" }, to, [], loaded, meta?.receipt ? { receipt: meta.receipt } : undefined);
+    }
+    this.#parkAway(pi.api.taskId, ctx, tool);
     return {
       content: [],
       park: {
@@ -3626,13 +3634,18 @@ export class Team implements TeamWork {
   async #wakeParkedSay(cp: ParkedSayCheckpoint, ctx: ToolCtx, pi: NonNullable<LoopToolCtx["pi"]>): Promise<LoopToolResult> {
     await this.#unparkAway(pi.api.taskId);
     const loaded = await this.#load(ctx.agent.definition);
-    const sameCall = cp.callId === ctx.callId && cp.caller.id === ctx.agent.id;
-    if ((cp.authenticated || this.#d.speech) && (!cp.authenticated || !sameCall ||
-        !await this.#d.speech?.resume(ctx as LoopToolCtx, cp.waitingOn))) {
-      return this.#sayAnswer({ kind: "off", why: "stopped" }, cp.to, [], loaded,
-        sameCall && cp.receipt ? { receipt: cp.receipt } : undefined);
+    const sameCall = cp.callId === ctx.callId && cp.caller?.id === ctx.agent.id;
+    const stopped = () => this.#sayAnswer({ kind: "off", why: "stopped" }, cp.to, [], loaded,
+      sameCall && cp.receipt ? { receipt: cp.receipt } : undefined);
+    let sig;
+    try {
+      sig = await pi.api.readSignal(SAID_SIGNAL, "said", pi.context);
+      if ((cp.authenticated || this.#d.speech) && (!cp.authenticated || !sameCall ||
+          !await this.#d.speech?.resume(ctx as LoopToolCtx, cp))) return stopped();
+    } catch (error) {
+      if (!sameCall || cp.receipt?.state !== "committed") throw error;
+      return stopped();
     }
-    const sig = await pi.api.readSignal(SAID_SIGNAL, "said", pi.context);
     const unfound = cp.nobody !== undefined ? { nobody: cp.nobody } : {};
     const meta = cp.receipt || cp.line !== undefined || (cp.notices !== undefined && cp.notices.length > 0) ? { ...(cp.receipt ? { receipt: cp.receipt } : {}), ...(cp.line !== undefined ? { line: cp.line } : {}), ...(cp.notices !== undefined ? { notices: cp.notices } : {}) } : undefined;
     if (sig?.kind !== "value") return this.#sayAnswer({ kind: "off", why: "stopped", ...unfound }, cp.to, cp.reports, loaded, meta);
@@ -4073,10 +4086,20 @@ export class Team implements TeamWork {
     // If an async (`wait: false`) helper is currently parked on `ask_author` waiting for this caller, deliver the message as its answer.
     if (d.standing?.answerParked !== undefined) {
       const chatScope = this.#chat();
-      const callerKey = ctx.agent.key ?? ctx.agent.definition;
-      if (chatScope !== undefined && (await d.standing.answerParked(chatScope, { target: member.ref.id, from: callerKey, words: call.message }))) {
-        if (call.consent !== undefined) await this.#consent(member.ref, call.consent, ctx);
-        return answer(loaded.words("said_given", { to: member.ref.id, at_work: true }));
+      if (chatScope !== undefined) {
+        const target = member.ref.id;
+        const from = ctx.agent.key ?? (d.speech ? ctx.agent.id : ctx.agent.definition);
+        const delivery = await this.#delivery(ctx, chatScope, d.standing,
+          { text: call.message, attach: [], wait: false, wake: false, urgent: false }, new Map([[target, { key: target }]]), []);
+        const stopped = () => answer(loaded.words("said_off", { to: target, stopped: true }), true);
+        if (d.speech && (!delivery.writer || !await delivery.authorize?.({ key: target, attached: [] }))) return stopped();
+        let denied = false;
+        if (await d.standing.answerParked(chatScope, { target, from, words: call.message,
+          ...(delivery.writer ? { writer: delivery.writer } : {}), rejected: () => { denied = true; } })) {
+          if (call.consent !== undefined) await this.#consent(member.ref, call.consent, ctx);
+          return answer(loaded.words("said_given", { to: target, at_work: true }));
+        }
+        if (denied) return stopped();
       }
     }
     // Nothing is awaited between this and its place in line, so two messages to one agent cannot both begin.

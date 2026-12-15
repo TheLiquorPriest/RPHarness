@@ -22,7 +22,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { arr, bool, lit, num, obj, opt, str, union } from "@earendil-works/pi-schema";
 import type { AgentRef, Receipt } from "../contract";
-import type { CauseIds, Heard, InboxItem, SaidStatus, SayAnswer, SessionKey, Speaker } from "../standing/api";
+import type { CauseIds, DirectAnswer, Heard, InboxItem, ReverseMatch, SaidStatus, SayAnswer, SessionKey, Speaker } from "../standing/api";
 import type { InboxEntry } from "../standing/inbox";
 
 /** Entry kind for words said to a session, lead, helper, or kept member (`rph.said`). */
@@ -301,6 +301,14 @@ export function isParkedListenCheckpoint(value: unknown): value is ParkedListenC
     strings(value["from"]) && strings(value["until"]) && strings(value["windows"]) && strings(value["unfound"]) &&
     (value["untilHelpers"] === undefined || strings(value["untilHelpers"]));
 }
+
+export type ParkedSpeech = ParkedSayCheckpoint | ParkedListenCheckpoint;
+export type ReverseGuard = (tx: Tx, wait: {
+  task: TaskId;
+  conversation: ConversationId;
+  checkpoint: ParkedSpeech;
+  selected: SessionKey;
+}, source: ReverseMatch | DirectAnswer) => Promise<(() => boolean) | undefined>;
 
 /** Pi keeps a signal sent before sleep. Arm the next key before polling so a change between poll and park is not lost. */
 export function heardSequence(task: { state: { status: string; checkpoint?: unknown }; memos?: Readonly<Record<string, unknown>> }, onlyOpenBusy = false): number | undefined {

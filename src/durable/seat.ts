@@ -101,9 +101,10 @@ import { CUT_RESULTS, entriesOf, INPUT, type Item, messageOf, PASSED, rebuilt, u
 import { type OpeningKey, requestLaid } from "./context";
 import { editsOf, type LaidRequest, sentOf, type Source, spansBetween, WINDOW } from "./edits";
 import { carriedDrafts, carriedViewDrafts, earlier } from "./carried-work";
-import { HEARD_SIGNAL, heardSequence, isParkedListenCheckpoint, isParkedSayCheckpoint, LEFT_SAID, leftSaidItemsOf, plainJson, SAID, SAID_REPORTER, saidReporter, SAID_SIGNAL, SAID_UPDATE, type SaidData, saidDataOf, saidDraft } from "./said";
+import { HEARD_SIGNAL, heardSequence, isParkedListenCheckpoint, isParkedSayCheckpoint, LEFT_SAID, leftSaidItemsOf, plainJson, SAID, SAID_REPORTER, saidReporter, SAID_SIGNAL, SAID_UPDATE, type ParkedSpeech, type ReverseGuard, type SaidReporterInput, type SaidData, saidDataOf, saidDraft } from "./said";
 import { HELPER, HELPER_OUTCOME, HELPER_REPORTER, type HelperReporterInput } from "./helpers";
-import type { SaidStatus, SessionKey } from "../standing/api";
+import { isDeepStrictEqual } from "node:util";
+import type { DirectAnswer, ReverseMatch, SessionKey } from "../standing/api";
 import type { PromptPart } from "../files/api";
 import type { Joins, KeptAt, KeptDocs, LoopClock } from "../loop/types";
 import { activeTasks, helperOf, Rearm, reconcileGeneration, reconcileListen, reconcileReporter, reporterInput, type Recovery, type RecoveryKey, type RecoveryResult } from "./recovery";
@@ -121,6 +122,7 @@ export interface SeatTelemetry {
 interface SeatRunOptions {
   /** Check a late reply against the original enrolled caller on this writer. */
   late?: Parameters<typeof saidReporter>[0];
+  reverse?: ReverseGuard;
   /** Bound by the authenticated writer opener only. Install before recovery can resume Pi. */
   work?: { task: (seat: Seat) => AnyTask; store: string; owner: object; user: string; root: string };
   activity?: SeatActivity;
@@ -600,6 +602,7 @@ export class Seat {
   /** Tasks of RPH's own the seat runs beside its agents' work (a job, a kept agent's anchor), by their names. */
   readonly #tasks = new Map<string, AnyTask>();
   #said = SAID_REPORTER;
+  #reverse?: ReverseGuard;
   /** Each conversation's messages given while its agent worked, as their storing goes: one after another, in the order given. */
   readonly #queued = new Map<ConversationId, Promise<void | { error: unknown }>>();
   readonly #report: (report: Report) => void;
@@ -820,7 +823,10 @@ export class Seat {
     // The tools the seat's conversations offered before, those their calls still live call, are offered from the start, as they were.
     const offered = await liveOffered(harness, await seat.keysOf(TOOLS.definition.kind), readOnly, own.context);
     for (const [name, kept] of Object.entries(offered)) seat.#tools.set(name, seat.#tool(heldFrom(name, kept)));
-    if (options.late && !readOnly && !("ownCopy" in options && options.ownCopy)) seat.#said = saidReporter(options.late);
+    if (!readOnly && !("ownCopy" in options && options.ownCopy)) {
+      if (options.late) seat.#said = saidReporter(options.late);
+      seat.#reverse = options.reverse;
+    }
     seat.#install();
     // A copy a carry reads is read as it lies: nothing in it is ended, taken up or run.
     if (!readOnly && !("ownCopy" in options && options.ownCopy === true)) {
@@ -1619,22 +1625,82 @@ export class Seat {
     return stopped;
   }
 
+  async *#sleepingTools() {
+    if (this.#readOnly || this.#closing) return;
+    let cursor: Cursor | undefined;
+    do {
+      const page = await this.harness.commit(tx => tx.scanTasks({ kind: "pi.tool", status: "sleeping", order: "descending" }, 64, cursor), this.own);
+      yield* page.items;
+      cursor = page.next;
+    } while (cursor !== undefined);
+  }
+
+  /** A scan selects candidates only. Both ends and the exact sleep must still
+   * be current on the same writer which publishes the signal. */
+  async #signalParked(id: TaskId, conversation: ConversationId, cp: ParkedSpeech, selected: SessionKey,
+    source: ReverseMatch | DirectAnswer, send: (tx: Tx) => Promise<string>) {
+    const match = "from" in source ? source : undefined;
+    const refused = new Error("speech_revoked");
+    try {
+      return await this.harness.commit(async tx => {
+        const task = await tx.task(id);
+        if (task?.kind !== "pi.tool" || task.state.status !== "sleeping" || task.abortRequested ||
+            task.conversationId !== conversation) throw refused;
+        const intent = task.state.checkpoint as { phase?: string; checkpoint?: unknown } | undefined;
+        const input = task.input as unknown as ToolTaskInput;
+        const key = "rphSay" in cp ? SAID_SIGNAL.key("said") : HEARD_SIGNAL.key(`heard:${cp.seq}`);
+        if (intent?.phase !== "parked" || !isDeepStrictEqual(intent.checkpoint, cp) ||
+            !task.state.signals?.some(s => s.key === key.key && s.signal === key.signal) ||
+            (input.kind === "nested" ? input.call.id : input.callId) !== cp.callId) throw refused;
+        if ("rphSay" in cp && cp.reporterTaskId !== undefined) {
+          const reporter = await tx.task(cp.reporterTaskId as TaskId);
+          const saved = reporter?.input as unknown as SaidReporterInput | undefined;
+          if (reporter?.kind !== SAID || reporter.conversationId !== conversation || saved?.callerTaskId !== id ||
+              saved.callerConversation !== conversation || saved.callerKey !== cp.callerKey ||
+              saved.authenticated !== cp.authenticated || !saved.targets.some(t => t.key === selected)) throw refused;
+        }
+        let pin: (() => boolean) | undefined;
+        if (cp.authenticated || this.#reverse || this.#said !== SAID_REPORTER || match?.current) {
+          if (!cp.authenticated || !this.#reverse || !cp.caller || (cp.caller.key ?? cp.caller.id) !== cp.callerKey ||
+              ("rphSay" in cp && !cp.waitingOn.includes(selected)) ||
+              (match && (!match.pinned || !await match.current?.(tx, cp.callerKey, conversation)))) throw refused;
+          pin = await this.#reverse(tx, { task: id, conversation, checkpoint: cp, selected }, source);
+          if (!pin) throw refused;
+        }
+        const allowed = () => !this.#closing && !this.#readOnly && !this.own.abortSignal?.aborted &&
+          (!pin || (pin() && (!match || match.pinned?.(cp.callerKey) === true)));
+        if (!allowed()) throw refused;
+        const result = await send(tx);
+        if (!allowed() || result !== "delivered") throw refused;
+        return result;
+      }, this.own);
+    } catch (error) {
+      if (error !== refused) throw error;
+      match?.rejected?.();
+      return;
+    }
+  }
+
   /** Signals any live sleeping parked `say`/`ask_author` tool task on this seat interrupted early (`asked`) or answered mid-piece (`answered`) by `match`; returns signaled caller keys. */
-  async interruptParkedSay(match: { target?: SessionKey; window?: string; askWindow?: string; from: SessionKey; onBehalfOf?: SessionKey; words: string; wait: boolean }): Promise<SessionKey[]> {
-    const inspection = await this.harness.inspect(this.own);
+  async interruptParkedSay(match: ReverseMatch): Promise<SessionKey[]> {
     const interrupted: SessionKey[] = [];
+    let denied = false;
+    const rejected = match.rejected;
+    match = { ...match, rejected: () => { denied = true; rejected?.(); } };
     const speakers = match.onBehalfOf !== undefined ? [match.from, match.onBehalfOf] : [match.from];
-    for (const task of inspection.tasks) {
-      if (task.record.kind !== "pi.tool" || task.record.state.status !== "sleeping") continue;
-      const toolState = task.record.state.checkpoint as { phase?: unknown; checkpoint?: unknown } | undefined;
+    for await (const record of this.#sleepingTools()) {
+      if (record.kind !== "pi.tool" || record.state.status !== "sleeping") continue;
+      const toolState = record.state.checkpoint as { phase?: unknown; checkpoint?: unknown } | undefined;
       if (toolState?.phase !== "parked" || !isParkedSayCheckpoint(toolState.checkpoint)) continue;
       const cp = toolState.checkpoint;
+      if (cp.authenticated && (interrupted.includes(cp.callerKey) || denied)) continue;
       let answerPayload:
         | { kind: "asked"; by: SessionKey; words: string; window?: string }
         | { kind: "answered"; by: SessionKey; stretch: string; status: string; words: string };
       let abortReporter = false;
       if (match.window !== undefined) {
         if (cp.window !== match.window || cp.callerKey === match.from) continue;
+        if (cp.authenticated && (cp.callerKey !== match.target || !speakers.some(key => cp.waitingOn.includes(key)))) continue;
         if (!match.wait && cp.waitingOn.length > 0) continue;
         answerPayload = { kind: "asked", by: match.from, words: match.words, window: match.window };
       } else {
@@ -1652,7 +1718,9 @@ export class Seat {
           answerPayload = { kind: "asked", by: match.from, words: match.words, ...(match.askWindow !== undefined ? { window: match.askWindow } : {}) };
         }
       }
-      const res = await this.harness.signal(task.record.id, SAID_SIGNAL, "said", answerPayload, this.own);
+      const selected = speakers.find(key => cp.waitingOn.includes(key)) ?? match.from;
+      const res = await this.#signalParked(record.id, record.conversationId, cp, selected, match,
+        tx => tx.signal(record.id, SAID_SIGNAL, "said", answerPayload));
       if (res === "delivered") {
         interrupted.push(cp.callerKey);
         if (abortReporter && cp.reporterTaskId !== undefined) {
@@ -1661,20 +1729,22 @@ export class Seat {
       }
     }
     // Also interrupt a sleeping `listen` on `match.target` when someone asks it (`wait: true`), so `listen` never deadlocks waiting for a session or helper that is parked asking the listener.
-    if (match.window === undefined && match.wait && match.target !== undefined && !interrupted.includes(match.target)) {
-      for (const task of inspection.tasks) {
-        if (task.record.kind !== "pi.tool" || task.record.state.status !== "sleeping") continue;
-        const toolState = task.record.state.checkpoint as { phase?: unknown; checkpoint?: unknown } | undefined;
+    if (!denied && match.window === undefined && match.wait && match.target !== undefined && !interrupted.includes(match.target)) {
+      for await (const record of this.#sleepingTools()) {
+        if (record.kind !== "pi.tool" || record.state.status !== "sleeping") continue;
+        const toolState = record.state.checkpoint as { phase?: unknown; checkpoint?: unknown } | undefined;
         if (toolState?.phase !== "parked" || !isParkedListenCheckpoint(toolState.checkpoint)) continue;
         const cp = toolState.checkpoint;
         if (cp.callerKey !== match.target) continue;
-        const res = await this.harness.signal(
-          task.record.id,
+        if (cp.authenticated && (denied || interrupted.length)) break;
+        if (cp.authenticated && (cp.from.length || cp.windows.length) &&
+            !speakers.some(key => cp.from.includes(key)) && !(match.askWindow && cp.windows.includes(match.askWindow))) continue;
+        const res = await this.#signalParked(record.id, record.conversationId, cp, match.from, match, tx => tx.signal(
+          record.id,
           HEARD_SIGNAL,
           `heard:${cp.seq}`,
           { asked: { by: match.from, words: match.words, ...(match.askWindow !== undefined ? { window: match.askWindow } : {}) } },
-          this.own,
-        );
+        ));
         if (res === "delivered") interrupted.push(cp.callerKey);
       }
     }
@@ -1682,12 +1752,11 @@ export class Seat {
   }
 
   /** Signals any live sleeping parked `say`/`ask_author` tool task waiting directly on `answer.by` (after early `asked`, with no new submission); returns signaled caller keys. */
-  async answerDirectParkedSay(answer: { by: SessionKey; stretch: string; status: SaidStatus; words: string; why?: string; back?: boolean } | { by: SessionKey; off: "left" | "stopped" }): Promise<SessionKey[]> {
-    const inspection = await this.harness.inspect(this.own);
+  async answerDirectParkedSay(answer: DirectAnswer): Promise<SessionKey[]> {
     const signaled: SessionKey[] = [];
-    for (const task of inspection.tasks) {
-      if (task.record.kind !== "pi.tool" || task.record.state.status !== "sleeping") continue;
-      const toolState = task.record.state.checkpoint as { phase?: unknown; checkpoint?: unknown } | undefined;
+    for await (const record of this.#sleepingTools()) {
+      if (record.kind !== "pi.tool" || record.state.status !== "sleeping") continue;
+      const toolState = record.state.checkpoint as { phase?: unknown; checkpoint?: unknown } | undefined;
       if (toolState?.phase !== "parked" || !isParkedSayCheckpoint(toolState.checkpoint)) continue;
       const cp = toolState.checkpoint;
       if (cp.direct !== true || !cp.waitingOn.includes(answer.by)) continue;
@@ -1704,7 +1773,8 @@ export class Seat {
               ...(answer.why !== undefined && answer.why !== "" ? { why: answer.why } : {}),
               ...(answer.back === true ? { back: true } : {}),
             };
-      const res = await this.harness.signal(task.record.id, SAID_SIGNAL, "said", payload, this.own);
+      const res = await this.#signalParked(record.id, record.conversationId, cp, answer.by, answer,
+        tx => tx.signal(record.id, SAID_SIGNAL, "said", payload));
       if (res === "delivered") signaled.push(cp.callerKey);
     }
     return signaled;
@@ -1712,12 +1782,12 @@ export class Seat {
 
   /** Returns standing session keys with a parked `say` / `ask_author` task waiting on `by`. */
   async parkedWaitersOf(by: SessionKey): Promise<SessionKey[]> {
-    const inspection = await this.harness.inspect(this.own);
     const waiters: SessionKey[] = [];
-    for (const task of inspection.tasks) {
-      if (task.record.kind !== "pi.tool" || task.record.state.status !== "sleeping") continue;
-      const toolState = task.record.state.checkpoint as { phase?: unknown; checkpoint?: unknown } | undefined;
+    for await (const record of this.#sleepingTools()) {
+      if (record.state.status !== "sleeping") continue;
+      const toolState = record.state.checkpoint as { phase?: unknown; checkpoint?: unknown } | undefined;
       if (toolState?.phase !== "parked" || !isParkedSayCheckpoint(toolState.checkpoint)) continue;
+      if (toolState.checkpoint.authenticated && toolState.checkpoint.direct) continue;
       if (toolState.checkpoint.waitingOn.includes(by)) waiters.push(toolState.checkpoint.callerKey);
     }
     return waiters;

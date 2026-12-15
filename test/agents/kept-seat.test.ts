@@ -8,13 +8,16 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { defineDocFamily, type TaskId, type ConversationRecord } from "@earendil-works/pi-durable";
+import { defineDocFamily, type TaskGraph, type TaskId, type ConversationRecord } from "@earendil-works/pi-durable";
 import { admitSayTargets, registerSayTargets, PLAYER_SIGNAL, type PlayerCaller, type PlayerDelivery } from "../../src/agents/say";
 import { loadGuidance } from "../../src/files";
+import { PlaceLine } from "../../src/loop/line";
 import type { LoopToolCtx } from "../../src/loop/types";
 import { createSpeech, type SpeechProof } from "../../src/agents/player";
 import { SAID_REPORTER, SAID_UPDATE } from "../../src/durable/said";
-import type { ParkedSayPlan, ParkedSayTarget } from "../../src/standing/api";
+import type { Receipt } from "../../src/contract";
+import type { SharedWindows } from "../../src/windows/api";
+import type { ParkedSayPlan, ParkedSayTarget, ReverseMatch, StandingApi } from "../../src/standing/api";
 import { keptLoop } from "../../src/durable/kept";
 import { Seat } from "../../src/durable/seat";
 import type { Answer, RecordedRequest } from "../../src/testing/rig";
@@ -333,4 +336,135 @@ for (const authority of ["current", "revoked", "missing"] as const) test(`the se
   const queued = await reopened.queuedSaid(caller, reopened.own);
   expect(queued).toHaveLength(authority === "current" ? 1 : 0);
   if (authority === "current") expect(queued[0]).toMatchObject({ startsRun: false, data: { text: "C", waitedBefore: true, wake: false } });
+});
+
+for (const mode of ["reopened", "listen", "revoked"] as const) test(`a reverse wait requires both enrolled peers on the writer (${mode})`, async () => {
+  dir = await mkdtemp(join(tmpdir(), "rph-reverse-"));
+  const grant = { sender: true, receiver: true, revision: "m1" };
+  const speech = createSpeech({
+    actor: async ctx => ({
+      seat: seat!, run: ctx.run, agent: ctx.agent, what: "turn", current: () => true, checkpoint: ctx.agent.id,
+      scope: { ...ctx.scope, chat: "lighthouse", host: "fixture", principal: "speaker", generation: "g",
+        path: { space: "s", branch: "b", epoch: "e", turn: ctx.scope.turn },
+        grant: { space: "s", kind: "speak", id: "a", rev: "1", digest: "d" } },
+    }),
+    check: async (_tx, proof) => () => (proof.agent.key === "gm" ? grant.receiver : grant.sender) &&
+      (proof.listening || proof.membershipRev === grant.revision),
+    recover: async () => undefined, projected: async () => {}, now: () => 52,
+    record: async () => { throw Error("unexpected_player"); },
+  });
+  const options = { ...(mode === "reopened" ? { file: join(dir, "park.sqlite") } : { memory: true as const }),
+    restartLimit: 3, progressMs: 0, persistWithinMs: 0, report: () => undefined, late: speech.late, reverse: speech.reverse };
+  seat = await Seat.open(options);
+  const receipt: Receipt = { op: "window", index: 0, seq: "2", attempt: "first", state: "committed", changes: [], resultRefs: [], prior: [] };
+  const sharedWindows = {
+    role: () => "writer", writes: async () => ["fire"], delivery: async () => true,
+    say: async () => ({ receipt, line: "l1", hear: ["gm", "watch"], members: { owner: "@gm", writers: ["@watch"], readers: [] } }),
+  } as unknown as SharedWindows;
+  const answered: string[][] = [];
+  const standing: Partial<StandingApi> = {
+    resolve: async (_scope, definition) => ({ key: definition, membershipRev: "m1" }),
+    pollListen: async () => ({ ready: false }),
+    async prepareParkedSay({ from, writer, authorize, text }) {
+      if (!("key" in from) || !writer || !authorize) throw Error("writer");
+      const target = from.key === "gm" ? "watch" : "gm";
+      if (!await authorize({ key: target, membershipRev: "m1", window: "fire", attached: [] })) throw Error("selection");
+      if (target === "gm") {
+        const match: ReverseMatch = { target, from: from.key, askWindow: "fire", wait: true, words: text,
+          producer: writer.task, current: writer.current, pinned: writer.pinned };
+        const send = (m: ReverseMatch) => seat!.interruptParkedSay(m);
+        grant.sender = false;
+        answered.push(await send(match));
+        grant.sender = true;
+        grant.receiver = false;
+        answered.push(await send(match));
+        grant.receiver = true;
+        grant.revision = "m2";
+        answered.push(await send(match));
+        grant.revision = "m1";
+        answered.push(await send({ ...match, words: "substitute" }));
+        answered.push(await send({ ...match, producer: undefined }));
+        let pins = 0;
+        answered.push(await send({ ...match, pinned: key => ++pins === 1 && writer.pinned(key) }));
+        answered.push(await send(match));
+        answered.push(await send(match));
+      }
+      return { kind: "park", writer, callerKey: from.key, session: "s1", turn: "t1", window: "fire",
+        waitingOn: [target], directTargets: [target], targets: [] };
+    },
+  };
+  const start = (key: string, resume = false) => stage({
+    seat, team: { standing: standing as StandingApi, sharedWindows, speech,
+      shared: { started: { n: 0 }, places: new PlaceLine(2),
+        stretches: new Map([[key + "-id", { key, stretch: key === "gm" ? "stretch" : "second" }]]) } }, lead: { key, id: key + "-id" }, ...(resume ? { resume: true } : {}),
+    files: { ".agents/lead.md": LEAD.replace("[delegate, agent_message]", "[say, listen]").replace("model:", "speaks: [fire]\nmodel:") },
+    models: { "lead-model": [
+      ...(resume ? [] : [{ pieces: [key === "gm" && mode === "listen"
+        ? { call: "listen", args: { from: ["fire"] }, id: key }
+        : { call: "say", args: { to: "fire", text: key, wait: true }, id: key }] }]),
+      { pieces: [{ text: "end" }] },
+    ] },
+  });
+  async function sleeping(key: string, turn: Awaited<ReturnType<Stage["play"]>>, s: Stage) {
+    const parked = Promise.withResolvers<TaskId>();
+    const conversation = await seat!.conversation(key === "gm" ? "s1" : "second", seat!.own);
+    const observe = (graph: TaskGraph) => {
+      for (const task of Object.values(graph.tasks)) {
+        if (task.kind !== "pi.tool" || task.state.status !== "sleeping") continue;
+        if (task.conversationId === conversation) parked.resolve(task.id);
+      }
+    };
+    const sub = await seat!.harness.observeTaskGraph({ advance(call) { if (call.kind === "value") observe(call.value); }, end() {} }, seat!.own);
+    observe(sub.value);
+    return Promise.race([parked.promise, turn.done.then(() => { throw Error(JSON.stringify(s.trace.of("tool_ended"))); })]).finally(() => sub.detach());
+  }
+  let first = opened = await start("gm");
+  let turn = await first.play("A");
+  const waiting = await sleeping("gm", turn, first);
+  if (mode === "reopened") {
+    await seat.close();
+    await first.close();
+    seat = await Seat.open(options);
+    first = opened = await start("gm", true);
+    turn = await first.play("A");
+    expect(await sleeping("gm", turn, first)).toBe(waiting);
+  }
+  const base = { target: "gm", from: "watch", words: "missing", wait: true, askWindow: "fire" };
+  expect(await seat.interruptParkedSay(base)).toEqual([]);
+  expect(await seat.answerDirectParkedSay({ by: "watch", stretch: "other", status: "done", words: "missing" })).toEqual([]);
+  const other = await start("watch");
+  try {
+    const conversation = seat.conversation.bind(seat);
+    seat.conversation = (key, ctx) => conversation(key === "s1" ? "second" : key, ctx);
+    const second = await other.play("B");
+    seat.conversation = conversation;
+    await sleeping("watch", second, other);
+    expect(answered).toEqual([[], [], [], [], [], [], ["gm"], []]);
+    expect((await turn.done).status).toBe("done");
+    expect(sent(first.models["lead-model"]!.requests.at(-1)!)).toContain("watch");
+    const say = second.team.say.bind(second.team);
+    const receipts: (readonly Receipt[] | undefined)[] = [];
+    second.team.say = async (call, ctx) => {
+      if (mode === "revoked") grant.sender = false;
+      const result = await say(call, ctx);
+      receipts.push(result.receipts);
+      return result;
+    };
+    const answer = { by: "gm", stretch: "stretch", status: "done" as const, words: "result", producer: { agent: turn.lead, run: turn.run } };
+    expect(await seat.answerDirectParkedSay({ ...answer, stretch: "other" })).toEqual([]);
+    expect(await seat.answerDirectParkedSay({ ...answer, producer: { ...answer.producer, run: "other" } })).toEqual([]);
+    expect(await seat.answerDirectParkedSay({ ...answer, producer: { ...answer.producer, agent: { ...turn.lead, id: "other" } } })).toEqual([]);
+    grant.receiver = false;
+    expect(await seat.answerDirectParkedSay(answer)).toEqual([]);
+    grant.receiver = true;
+    expect(await seat.answerDirectParkedSay(answer)).toEqual(["watch"]);
+    expect(await seat.answerDirectParkedSay(answer)).toEqual([]);
+    expect((await second.done).status).toBe("done");
+    expect(receipts).toEqual([[receipt]]);
+    const returned = sent(other.models["lead-model"]!.requests.at(-1)!);
+    if (mode === "revoked") {
+      expect(returned).not.toContain("result");
+      expect(other.trace.of("tool_ended").at(-1)?.event.result.details).toEqual({ said: "fire", answer: "off" });
+    } else expect(returned).toContain("result");
+  } finally { await other.close(); }
 });

@@ -44,6 +44,7 @@ import { BASE_TOOLS, baseTools } from "../tools/base";
 import type { PullSizes } from "../tools/pull";
 import { pullSizes } from "../harness/door";
 import { SEARCH_TOOLS, searchTools } from "../tools/search";
+import { CONTRACT_TOOLS } from "../tools/artifact";
 import { WINDOW, windowTool } from "../tools/window";
 import { WINDOW_WRITE, windowWriteTool } from "../tools/window-write";
 import { type PictureMeans, pictureDraw, picturesNamed, type PictureToolDeps } from "../tools/picture";
@@ -74,6 +75,7 @@ const REPLY_TOOLS = ["write_reply", "reply_edit", "reply_release"] as const;
 /** What every job's run shares: the harness's. */
 export interface JobCore {
   evidence?: StockEvidence;
+  contractTools?: import("../harness/stock-contract-tools").ContractMount;
   env: Environment;
   ids(): string;
   models: ModelSource;
@@ -845,7 +847,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   // A stretch's own run made while the turn it is tagged with is open holds the reply's tools, as the pieces the turn ran as its guests did: the turn's draft is theirs while its run is open, and after, a call of one is answered as one after the reply went out is.
   const replying = turn() !== undefined;
   const own = new Map<string, ToolText>();
-  for (const [name, part] of await Promise.all([...JOB_TOOLS, ...(replying ? REPLY_TOOLS : [])].map(async (name) => [name, await guidance.tool(name)] as const))) {
+  for (const [name, part] of await Promise.all([...JOB_TOOLS, ...(core.contractTools ? CONTRACT_TOOLS : []), ...(replying ? REPLY_TOOLS : [])].map(async (name) => [name, await guidance.tool(name)] as const))) {
     const text = toolTextOf(part);
     if (text !== undefined) own.set(name, text);
   }
@@ -882,6 +884,15 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
         now: () => env.clock.now(),
       }
     : undefined;
+  const reach: import("../tools/search").ToolReach = {
+    of: async (agent) => {
+      const definition = await guidance.definition(agent.definition, runOf(agent));
+      const canUse = definition === undefined ? undefined : (tool: { name: string; family: string; right?: string }) => canUseTool(definition, tool, { ...(registry !== undefined ? { registry } : {}), played: agent.plays !== undefined });
+      return { tools: registry?.all() ?? [], fixed: definition?.tools ?? [], outOfReach: definition?.outOfReach ?? [], ...(definition?.toolStates !== undefined ? { states: definition.toolStates } : {}), ...(canUse !== undefined ? { canUse } : {}) };
+    },
+    run: runAs,
+  };
+  const registered = (tool: OwnTool) => core.contractTools?.window(tool) ?? tool;
   const tools: OwnTool[] = [
     fileRead({ files: env.files, words, texts: own, most: settings.perCall, sizes, pictures: core.pictures.images }),
     fileFind({ files: env.files, words, texts: own, most: settings.perCall, sizes }),
@@ -962,14 +973,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       ...(piece !== undefined ? { keptSessions: (at: Scope) => core.sessions.searchableSessions(at), keepLore: (ctx: ToolCtx, entry: LoreEntry) => turn()?.keepLore(ctx, entry) } : {}),
     }),
     ...searchTools({
-      reach: {
-        of: async (agent) => {
-          const definition = await guidance.definition(agent.definition, runOf(agent));
-          const canUse = definition === undefined ? undefined : (tool: { name: string; family: string; right?: string }) => canUseTool(definition, tool, { ...(registry !== undefined ? { registry } : {}), played: agent.plays !== undefined });
-          return { tools: registry?.all() ?? [], fixed: definition?.tools ?? [], outOfReach: definition?.outOfReach ?? [], ...(definition?.toolStates !== undefined ? { states: definition.toolStates } : {}), ...(canUse !== undefined ? { canUse } : {}) };
-        },
-        run: runAs,
-      },
+      reach,
       ...(env.switches !== undefined ? { switches: env.switches } : {}),
       guidance,
       notices: words,
@@ -978,8 +982,9 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       perCall: settings.perCall,
       schemaShown: settings.schemaShown,
     }),
-    windowTool({ of: (agent) => windows.of(agent), words: async () => (await windows.words()).lines, text: own.get(WINDOW), weights: () => ({ cached: settings.cachedWeight, write: settings.cacheWriteWeight }), ...(shared !== undefined ? { shared } : {}), ...(standing !== undefined && chat !== undefined ? { member: (who: string) => standing.member({ ...scope, chat }, who) } : {}) }),
-    windowWriteTool({ ...(shared !== undefined ? { shared } : {}), words: async () => (await windows.words()).lines, notices: words, text: own.get(WINDOW_WRITE) }),
+    ...(core.contractTools?.tools({ texts: own, guidance, reach }) ?? []),
+    registered(windowTool({ of: (agent) => windows.of(agent), words: async () => (await windows.words()).lines, text: own.get(WINDOW), weights: () => ({ cached: settings.cachedWeight, write: settings.cacheWriteWeight }), ...(shared !== undefined ? { shared } : {}), ...(standing !== undefined && chat !== undefined ? { member: (who: string) => standing.member({ ...scope, chat }, who) } : {}) })),
+    registered(windowWriteTool({ ...(shared !== undefined ? { shared } : {}), words: async () => (await windows.words()).lines, notices: words, text: own.get(WINDOW_WRITE) })),
     // Held only where a connection and a model are named for pictures. A picture goes with a reply only from a stretch's own run, while the turn it is tagged with is open.
     ...(drawing !== undefined ? [pictureDraw(drawing)] : []),
     ...(scripts !== undefined ? [codemodeTool({ scripts, guidance, text: own.get(CODEMODE), terms: settings.codemode, searchHits: settings.searchHits, ratioOf: (agent) => trace.ratioOf(agent.id) ?? settings.tokens.charsPerToken, models: scriptModels(settings, drawing, core.models.classifyWhole) })] : []),

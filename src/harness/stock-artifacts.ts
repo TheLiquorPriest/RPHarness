@@ -23,7 +23,9 @@ function original(op: string, index: number): Match {
   };
 }
 
-export function stockArtifacts(env: Environment, seats: Seats, hooks: ArtifactHooks = {}) {
+export function stockArtifacts(env: Environment, seats: Seats, hooks: ArtifactHooks & {
+  seated?(binding: Binding, seat: HeldSeat["seat"]): void;
+} = {}) {
   const port = env.contracts!;
   const authority = env.authority!;
   const pending = new Set<Promise<unknown>>();
@@ -33,7 +35,9 @@ export function stockArtifacts(env: Environment, seats: Seats, hooks: ArtifactHo
     requireThat(sameScope(s, binding.lease.scope) && binding.current(), "forbidden");
     const settings = await seats.settingsOf?.(s.user);
     requireThat(settings, "unresolved");
-    return binding.hold(seats, settings);
+    const held = await binding.hold(seats, settings);
+    hooks.seated?.(binding, held.seat);
+    return held;
   }
   async function dispatch<T>(s: TrustedScope, match: Match, run: (view: View) => Promise<T>, checkRev?: string) {
     requireThat(live(), "forbidden");
@@ -154,6 +158,22 @@ export function stockArtifacts(env: Environment, seats: Seats, hooks: ArtifactHo
   };
   return {
     artifacts, contracts,
+    // Enter only an independently granted, argument-bound action. Keep this
+    // view alive while the owning destination stages its existing Pi writer.
+    action<T>(s: TrustedScope, action: keyof ArtifactsApi | keyof ContractsApi, args: unknown[],
+      run: (view: View, seat: HeldSeat["seat"]) => Promise<T>) {
+      return call<unknown[], T>(s, action, args, async view => {
+        const held = await hold(view.binding, s);
+        try { return await run(view, held.seat); }
+        finally { await held.letGo(); }
+      });
+    },
+    recover(s: TrustedScope, op: string, index: number, cancel: () => Promise<boolean>) {
+      return dispatch(s, use => use.kind === "recover" && original(op, index)(use), async v => {
+        const d = await v.service.commits.recover(s, op, index);
+        return d?.state === "unresolved" && await cancel() && v.binding.current() ? v.service.commits.abort(s, op, index, "cancel") : d;
+      });
+    },
     effectiveWorkflows(s: TrustedChatScope) {
       return call(s, "resolve", [], async view => {
         requireThat(s.chat && view.overlay, "forbidden");

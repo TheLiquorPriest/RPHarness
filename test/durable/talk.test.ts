@@ -14,7 +14,13 @@ import { evidenceTarget } from "../../src/harness/stock-producer";
 import { artifactTarget } from "../../src/harness/authority-artifacts";
 import { readUse, talkUse } from "../../src/harness/stock-reads";
 import { createHarness } from "../../src/harness";
-import type { AuthorityPort, RunScope } from "../../src/contract";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { artifactUnit, type ContractFacet } from "../../src/harness/stock-contract-tools";
+import { definitionRef, hash } from "../../src/artifacts/declarations";
+import { same } from "../../src/harness/authority";
+import { windowUnit, type WindowPlan } from "../../src/windows/checkpoint";
+import type { Entry } from "../../src/windows/authority";
+import type { AuthorityLease, AuthorityPort, AuthorityUse, FenceDecision, Receipt, RunScope, ToolAdmission, WorkRef } from "../../src/contract";
 import { fauxAssistantMessage, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai";
 import { stamp } from "../../src/durable/spent";
 import { Seats } from "../../src/durable/seats";
@@ -214,11 +220,12 @@ test("a host with no place for databases has no talk", async () => {
   expect(s.harness.talk).toBeUndefined();
 });
 
-async function protectedTalk(answers: StageOptions["answers"], fetch?: StageOptions["fetch"]) {
+async function protectedTalk(answers: StageOptions["answers"], fetch?: StageOptions["fetch"],
+  paired?: { install(host: FolderHost): void; files: Record<string, string> }) {
   let controller!: FolderController;
   let host: FolderHost | undefined;
   let production: ReturnType<typeof createHarness> | undefined;
-  const s = open = await stage({ durable: true, fetch, files: { "Ledger.md": "Amber", ".agents/keeper.md": fetch ? KEEPER.replace("[todo]", "[tool_search, tool_use]") : KEEPER }, around: env => host ?? env,
+  const s = open = await stage({ durable: true, fetch, files: { "Ledger.md": "Amber", ".agents/keeper.md": fetch ? KEEPER.replace("[todo]", "[tool_search, tool_use]") : KEEPER, ...paired?.files }, around: env => host ?? env,
     answers });
   const space = "shelf";
   const generation = "g1";
@@ -230,13 +237,15 @@ async function protectedTalk(answers: StageOptions["answers"], fetch?: StageOpti
     const previous = host;
     const active = host = await createFolderHost({ dir: s.dir, clock: s.clock, user, durable: true, authority: {
       key, connect(value) { controller = value; },
-      registry: () => ({ rev: "one", actions: [], roles: [], predicates: [] }),
-      limits: () => ({ rows: 30, bytes: 65536, scan: 64, preview: 128, chunk: 256, nodes: 1000, depth: 30, documentBytes: 65536,
+      registry: () => paired ? { rev: "one", actions: ["record"], roles: ["editor"], predicates: ["beatCount"] } :
+        { rev: "one", actions: [], roles: [], predicates: [] },
+      limits: () => ({ rows: 30, bytes: 65536, scan: paired ? 192 : 64, preview: 128, chunk: 256, nodes: 1000, depth: 30, documentBytes: 65536,
         pieces: 8, observers: 4, graph: 20, inputBytes: 2048, minCheckMs: 100, maxCheckMs: 500, retryMs: 500 }),
       async hold() { return { current: () => pin.current, release() {} }; },
       async inventory(_, files) { seen.push([...files]); return { current: () => pin.current, release() {} }; },
     } });
     if (observer) active.authority!.seat = observer;
+    paired?.install(active);
     try {
       await (production ?? s.harness).close();
       return production = createHarness(active, fetch ? { fetch } : { models: {
@@ -687,5 +696,288 @@ test("revoking the signed producer after planning bars dispatch and leaves only 
       await hold.letGo();
       await seats.close(true);
     }
+  } finally { await f.close(); }
+});
+
+test("the authenticated job registry commits exact window and artifact destinations once and reopens their original receipts", async () => {
+  const session = THREAD.session;
+  const run = "morning";
+  const agent = { id: "keeper-1", definition: "keeper" };
+  const schema = { version: 1, storage: "window" as const, parts: [{ key: "row", type: "text" as const }] };
+  const name = "ledger";
+  const condition = { version: 1, storage: "window" as const,
+    parts: [{ key: "beat", repeat: "bNN", type: "text" as const, min: 1 }] };
+  const header = { version: 1, definitions: { group: schema, sequence: condition }, uses: [{
+    id: "chosen", definition: "sequence@1", window: "selection", scope: "work", role: "editor", require: "locked",
+    fresh: "pinned", when: { field: "beatCount", op: "gt", value: 1 }, before: ["record"],
+  }] };
+  const approval = { space: "shelf", id: "edit", kind: "approval", rev: "first", digest: hash("edit") };
+  let bindingRev = "";
+  let decision: FenceDecision | undefined;
+  let finishes = 0;
+  let lost = false;
+  let withheld = false;
+  let drift = "";
+  const pins: boolean[] = [];
+  const rights = { window: "start", window_write: "start", artifact_list: "start", artifact_read: "start",
+    artifact_history: "start", artifact_diff: "start", contract_check: "start", artifact_create: "start",
+    artifact_revise: "start", artifact_lock: "start", artifact_amend: "start", artifact_sign: "start",
+    artifact_share: "start", artifact_bind: "start", contract_rebind: "start" };
+  const lane = (action: string) => ({ actions: [action], lane: "books" });
+  const registration = { rights, policy: { window_write: lane("record"), artifact_create: lane("create"),
+    artifact_revise: lane("revise"), artifact_lock: lane("lock"), artifact_amend: lane("amend"),
+    artifact_sign: lane("sign"), artifact_share: lane("share"), artifact_bind: lane("bind"), contract_rebind: lane("rebind") } };
+  const nested = new AsyncLocalStorage<AuthorityUse>();
+  const operations = new Map<string, ToolAdmission>();
+  const plans = new Map<string, WindowPlan>();
+  const sent: string[] = [];
+  const make = { name, life: "scene" as const, parts: [{ name: "row", text: "one" }] };
+  const write = { window: name, part: "row", text: "two" };
+  const steps: { name: string; input: Record<string, unknown> }[] = [
+    { name: "contract_check", input: { mode: "resolve", name: "roster" } },
+    { name: "window", input: { make } },
+    { name: "window_write", input: write },
+  ];
+  let expected: string | null = null;
+  let readHead!: () => Promise<string>;
+  const fetch = Object.assign(async (_: unknown, init?: RequestInit) => {
+    sent.push(String(init?.body));
+    if (sent.length === 3) expected = await readHead();
+    const step = steps.shift();
+    const turn = step ? { tool: { ...step, id: "action" + sent.length } } : { text: "Green" };
+    return new Response(anthropicStream(anthropicTurn(turn)), { headers: { "content-type": "text/event-stream" } });
+  }, { preconnect() {} });
+  let held: AuthorityLease | undefined;
+  let readable = true;
+  let entries: Entry[] = [
+    { target: { id: "book", name, membership: "one", access: "one", life: "scene", state: "active" },
+      aliases: [], children: [], rights: ["create", "read", "revise"], members: [{ who: "keeper", as: "owner" }] },
+  ];
+  const install = (host: FolderHost) => {
+    const authority = host.authority!;
+    const acquire = authority.acquire.bind(authority);
+    authority.acquire = async () => {
+      const lease = await acquire();
+      const use = nested.getStore();
+      return lease && use ? { ...lease, use, held: fence => fence.id === decision?.fence &&
+        fence.bindingRev === bindingRev && decision.state === "unresolved" } : lease;
+    };
+    const producer = authority.producer!;
+    const recover = producer.recover;
+    producer.recover = (op, index, fn) => nested.run({ kind: "recover", op, index }, () => recover(op, index, fn));
+    producer.effect = (use, fn) => nested.run(use, fn);
+    producer.aborted = async intent => drift === intent.op && intent.target === "other";
+    const peer = host.contracts!;
+    peer.prepare = async (scope, intent, action, proof) => {
+      if (action !== "record" || proof.bindingRev !== bindingRev || decision) throw new Error("conflict");
+      const { op, index, basis } = intent;
+      const id = key(scope, intent, action, proof.bindingRev);
+      decision = { state: "unresolved", fence: id };
+      return { prepared: true, fence: { id, op, index, scope: scope.path, action, bindingRev, basis, grant: scope.grant,
+        pinned: [] }, checks: [] };
+    };
+    peer.decision = async () => decision;
+    peer.finish = async (_, op, index, d) => {
+      if (d.state !== "committed" || decision?.fence !== d.fence ||
+        d.receipt.op !== op || d.receipt.index !== index) throw new Error("conflict");
+      finishes++;
+      return decision = structuredClone(d);
+    };
+    const facet: ContractFacet = {
+      registration,
+      current() {
+        const g = held;
+        if (!g?.current()) return;
+        return { ...g, entries, use: nested.getStore() ?? g.use, field: () => readable,
+          writable: () => true, visible: () => readable,
+          pin(t, _, fence, acquire) {
+            if (t.id !== "line" || !fence || !acquire && decision?.fence !== fence) return false;
+            pins.push(acquire);
+            return true;
+          },
+          permits(admission, phase) {
+            if (phase === "effect" && !drift && plans.get(admission.op)?.id === "other") {
+              drift = admission.op;
+              entries = structuredClone(entries);
+              entries.find(e => e.target.id === "other")!.members[0]!.who = "visitor";
+            }
+            return same(admission, operations.get(admission.op));
+          },
+          window(op, index) {
+            const plan = plans.get(op);
+            if (plan && plan.index === index) return { plan };
+          } };
+      },
+      async enter(use, fn) {
+        if (use.kind === "detail" && use.field === "read" && decision?.state === "unresolved") {
+          withheld = true;
+          throw new Error("forbidden");
+        }
+        const value = await nested.run(use, fn);
+        if (!lost && use.kind === "artifact" && use.action === "create") {
+          lost = true;
+          throw new Error("unresolved");
+        }
+        return value;
+      },
+    };
+    Object.assign(producer, { contractTools: facet });
+    producer.authorize = async (call, admission) => {
+      if (!held?.current() || call.requiredRight !== "start" || call.from !== "rph") return;
+      const { scope } = held;
+      const { op } = call;
+      if (admission) operations.set(op, admission);
+      if (call.name === "contract_check" || call.name === "artifact_list") return { approvals: [], units: [] };
+      if (call.name === "artifact_create" && call.actions?.includes("create"))
+        return { approvals: [], units: [artifactUnit(scope, op, call.name, call.args, "create")] };
+      if (call.name === "window" && same(call.args, { make: { name: "other", life: "scene" } })) {
+        const plan: WindowPlan = { actionId: "record", expected: null, index: 0, id: "other", sources: [],
+          action: { kind: "make", by: agent, name: "other", made: { life: "scene", parts: [], members: [] } } };
+        plans.set(op, plan);
+        return { approvals: [], units: [windowUnit(scope, op, plan)] };
+      }
+      const action: WindowPlan["action"] | undefined = call.name === "window" && same(call.args, { make }) ?
+        { kind: "make", by: agent, name, made: { life: make.life, parts: make.parts, members: [] } } :
+        call.name === "window_write" && same(call.args, write) ?
+          { kind: "write", by: agent, name, part: write.part, change: { text: write.text } } : undefined;
+      if (!action) return;
+      const plan: WindowPlan = { actionId: "record", action, expected, index: 0, id: "book", sources: [] };
+      plans.set(op, plan);
+      const unit = windowUnit(scope, op, plan);
+      return { approvals: action.kind === "write" ? [approval] : [], units: [action.kind === "write" ? { ...unit, local: true, bindingRev } : unit] };
+    };
+  };
+  const f = await protectedTalk([], fetch, { install, files: {
+    ".agents/keeper.md": KEEPER.replace("[todo]", "[contract_check, window, window_write, artifact_create, artifact_list]"),
+    ".workflows/roster.md": "---\ncontracts: " + JSON.stringify(header) + "\n---\n",
+  } });
+  try {
+    const absent = await f.s.harness.definitions.tools(THREAD);
+    expect(absent.some(t => t.name === "artifact_create")).toBe(false);
+    expect(absent.some(t => t.name === "window_write")).toBe(true);
+    const h = await f.reopen();
+    const listed = await h.definitions.tools(THREAD);
+    for (const name of Object.keys(rights)) expect(listed.filter(t => t.name === name && t.from === "rph")).toHaveLength(1);
+    const saved = await h.models.save(USER, { provider: "anthropic", name: "Fixture", auth: "key", model: "claude-sonnet-4-5" }, "fixture-only");
+    await h.models.setDefault(USER, saved.id);
+    const input: import("../../src/hosts/folder/authority-producer").FolderProducerEnrollment = {
+      ...f.input("writer", talkUse(f.space, session, run, "keeper", "Beacon")), run, files: ["@global/Ledger.md"],
+      workflows: ["roster"], agent, rights: [{ right: "start", state: "yes" }],
+      origin: { assignment: "thread", attempt: "first", session, talk: session, run },
+      producer: { session, role: "lead", parts: [], withdrawn: [], reads: [], proofs: [approval] },
+    };
+    const initial = await f.enroll({ ...input, grant: "initial" });
+    const work = input.origin as WorkRef;
+    const { path } = initial.scope;
+    const preparation = await f.enroll({ ...input, grant: "select", checkpoint: hash(["absent", path, work]) });
+    const { scope, basis } = preparation;
+    const workflow = basis.contracts[0]!;
+    const sheet = definitionRef(workflow, "sequence", condition);
+    entries.push({ ...entries[0]!, target: { ...entries[0]!.target, id: "line", name: "selection", artifact: "beats" },
+      rights: ["read", "create", "pin", "release"], definition: { ref: sheet, schema: condition } });
+    const checkpoint = await preparation.run(() => under(async () => {
+      function request<T>(action: "create" | "resolve" | "rebind", args: unknown[], fn: () => Promise<T>) {
+        const target = artifactTarget(f.space, scope.generation, action, args);
+        return nested.run({ kind: "artifact", action, target }, fn);
+      }
+      const resolution = await request("resolve", [workflow], () => h.contracts!.resolve(scope, workflow));
+      if (resolution.status !== "resolved") throw new Error(resolution.status);
+      const create = { artifact: "beats", definition: sheet, expectedRev: null, basis, op: "seed",
+        parts: [{ key: "b01", value: "day", sources: basis.sources }] };
+      const made = await request("create", [create], () => h.artifacts!.create(scope, create));
+      if (!made.ok) throw new Error(made.status);
+      const ref = made.receipt.changes[0]!;
+      const selection: import("../../src/contract").Selection = { work, workflow, basis, comparison: basis.sources[0]!, contractDigest: resolution.digest,
+        state: "declared" as const, requirements: [{ state: "bound" as const, use: "chosen", artifact: ref }] };
+      const selected = await request("rebind", ["choose", null, selection],
+        () => h.contracts!.rebind(scope, "choose", null, selection));
+      if (!selected.ok) throw new Error(selected.status);
+      bindingRev = selected.bindingRev;
+      return hash([path, work, bindingRev, "beatCount", "chosen", ref, ["b01"]]);
+    }));
+    input.checkpoint = checkpoint;
+    const ticket = await f.enroll(input);
+    const definition = definitionRef(ticket.basis.contracts[0]!, "group", schema);
+    entries.push({ ...entries[0]!, target: { ...entries[0]!.target, id: "sheet", name: "outline", artifact: "group" },
+      definition: { ref: definition, schema } });
+    entries.push({ ...entries[0]!, target: { ...entries[0]!.target, id: "other", name: "other" }, members: [{ who: "keeper", as: "owner" }] });
+    steps.push({ name: "artifact_create", input: { artifact: "group", definition,
+      parts: [{ key: "row", value: "amber", sources: ticket.basis.sources }] } }, { name: "artifact_list", input: {} },
+      { name: "window", input: { make: { name: "other", life: "scene" } } });
+    const sink = new WatchedSink();
+    async function under<T>(fn: () => Promise<T>) {
+      held = await f.active.authority!.acquire();
+      try { return await fn(); } finally { held?.release(); held = undefined; }
+    }
+    const head = async (api: typeof h) => {
+      if (!ticket.scope.chat) throw new Error("chat");
+      const value = await api.windows.head!(ticket.scope, name);
+      if (!("revision" in value)) throw new Error(value.unavailable);
+      return value.revision;
+    };
+    readHead = () => head(h);
+    await ticket.run(() => under(() => h.talk!(THREAD, "keeper", "Beacon", sink)));
+    expect(sink.text).toBe("Green");
+    expect(sent).toHaveLength(7);
+    expect(sent[0]).toContain("artifact_create");
+    expect(sent[1]).toContain("resolved");
+    expect(withheld).toBe(true);
+    expect(lost).toBe(true);
+    expect(sent[4]).toContain("uncertain");
+    expect(sent[5]).toContain("group");
+    expect(pins).toEqual([true, true, false, false]);
+    expect(finishes).toBe(1);
+    const writes = [...operations.values()].filter(a => a.intents.length);
+    expect(writes).toHaveLength(4);
+    expect(drift).toBe(writes[3]!.op);
+    for (const a of writes) expect(sent.join("")).not.toContain(a.op);
+    const next = await f.reopen();
+    const resumed = await f.enroll(input);
+    await resumed.run(() => under(async () => {
+      const current = await head(next);
+      expect(current).not.toBe(expected);
+      if (!ticket.scope.chat || !expected) throw new Error("unresolved");
+      const previous = await next.windows.page!(ticket.scope, name, expected, "parts", {});
+      const page = await next.windows.page!(ticket.scope, name, current, "parts", {});
+      const first = previous.items[0];
+      const second = page.items[0];
+      if (first?.section !== "parts" || second?.section !== "parts") throw new Error("unresolved");
+      const range = (row: typeof first) => next.evidence!.range(ticket.scope, row.detail, "text", { from: 0, to: 3 });
+      expect((await range(first)).text).toBe("one");
+      expect((await range(second)).text).toBe("two");
+      expect(await next.windows.read(THREAD, "other")).toBeUndefined();
+      expect((await next.windows.read(THREAD, name))?.parts[0]?.versions.map(v => v.text)).toEqual(["one", "two"]);
+      const target = artifactTarget(f.space, ticket.scope.generation, "list", [{}]);
+      const list = await nested.run({ kind: "artifact", action: "list", target }, () => next.artifacts!.list(ticket.scope, {}));
+      expect(list.items.map(a => a.artifact).sort()).toEqual(["beats", "group"]);
+      readable = false;
+      expect((await range(first)).text).toBeUndefined();
+      expect(await next.windows.read(THREAD, name)).toBeUndefined();
+      readable = true;
+      const prior = registration.rights.window;
+      registration.rights.window = "other";
+      expect(await next.windows.read(THREAD, name)).toBeUndefined();
+      registration.rights.window = prior;
+      await resumed.revoke();
+      expect(await next.windows.read(THREAD, name)).toBeUndefined();
+    }));
+    await next.close();
+    const seats = new Seats(f.active.durable, f.active.log, DEFAULT_SETTINGS.durable);
+    const hold = await seats.hold(THREAD, seats.latest);
+    try {
+      const read = snapshot(hold.seat, new Budget({ scan: 32, bytes: 65536 }));
+      for (const a of writes) {
+        const row = await read<Operation>(effect, key(ticket.store, "operation", a.op));
+        expect(row?.phase).toBe("closed");
+        const stored = await read<{ receipt: Receipt }>(effect, key(ticket.store, "intent", a.op, 0));
+        if (a.op === drift) {
+          expect(stored?.receipt.state).toBe("refused");
+          continue;
+        }
+        if (a.fences.length) expect(same(decision, { state: "committed", fence: a.fences[0]!.id, receipt: stored!.receipt })).toBe(true);
+        expect(stored?.receipt).toMatchObject({ state: "committed", op: a.op, index: 0, attempt: "first",
+          destinationRef: row!.targets[0]!.target });
+      }
+    } finally { hold.release(); await seats.close(); }
   } finally { await f.close(); }
 });

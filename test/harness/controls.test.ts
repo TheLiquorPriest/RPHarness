@@ -1269,8 +1269,8 @@ test("the next request after a tool round stays on the same placed submission", 
   } finally { writing.open(); await x.finish(); }
 });
 
-for (const outcome of ["memory", "sqlite", "parked", "revoked", "stopped", "withdrawn", "expired", "unbacked"] as const) test(`authenticated Team player question finishes once on ${outcome}`, async () => {
-  const dir = ["sqlite", "parked", "revoked"].includes(outcome) ? await folder() : undefined;
+for (const outcome of ["memory", "sqlite", "parked", "revoked", "revoked-open", "stopped", "withdrawn", "expired", "unbacked"] as const) test(`authenticated Team player question finishes once on ${outcome}`, async () => {
+  const dir = ["sqlite", "parked", "revoked", "revoked-open"].includes(outcome) ? await folder() : undefined;
   const location = { user: root.user, chat: CHAT, session: "s1", turn: run };
   const owner = { ...scope, chat: CHAT, path: { ...scope.path, turn: run } };
   const caller = { id: "caller", definition: "lead" };
@@ -1339,7 +1339,7 @@ for (const outcome of ["memory", "sqlite", "parked", "revoked", "stopped", "with
       f.ports.answer = speech.answer;
     }
     if (dir) {
-      if (outcome === "parked") await sleeping();
+      if (outcome === "parked" || outcome === "revoked-open") await sleeping();
       await reopen();
       const restored = await readWait(held.seat, owner, ask.id);
       expect(restored?.ask).toEqual(ask);
@@ -1353,6 +1353,17 @@ for (const outcome of ["memory", "sqlite", "parked", "revoked", "stopped", "with
       const c = f.permit(variant, { ...control, op, run, turn: run, expectedRev }, owner);
       return f.hub.answer(root.user, run, caller.id, ask.call, text, c, owner);
     };
+    if (outcome === "revoked-open") {
+      state.allowed = false;
+      s = await openStage(true);
+      const resumed = await s.play("start", run);
+      expect((await resumed.done).status).toBe("done");
+      expect(await readWait(held.seat, owner, ask.id)).toMatchObject({ outcome: "withdrawn" });
+      expect(await press("late")).toBe(false);
+      expect(f.hub.running(root.user)[0]?.asking).toEqual([]);
+      expect(await held.seat.harness.snapshot(EFFECT, "trace", held.seat.own)).toEqual({ spoke: 1 });
+      return;
+    }
     if (outcome === "stopped" || outcome === "withdrawn" || outcome === "unbacked" || outcome === "expired") {
       const task = await sleeping();
       if (outcome === "stopped") played.stop();

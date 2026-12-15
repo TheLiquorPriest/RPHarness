@@ -43,6 +43,7 @@ export function isPlayerCheckpoint(value: unknown): value is PlayerCheckpoint {
 
 export interface PlayerDelivery {
   op: string;
+  binding: string;
   task: TaskId;
   run: string;
   agent: PlayerAsk["agent"];
@@ -138,7 +139,7 @@ async function toPlayer(work: Speech, call: SayCall, ctx: LoopToolCtx): Promise<
   const wait = call.wait === true;
   const event = { kind: "spoke" as const, to: PLAYER, callId: ctx.callId, text: call.text, ...(attach.length ? { attach } : {}), wait, wake: false, urgent: false };
   const result = await api.commit((tx) => ctx.signal.aborted ? { state: "stopped" as const }
-    : caller.deliver(tx, { op: caller.op, task: api.taskId, run: ctx.run, agent: ctx.agent, event, ...(question ? { question } : {}) }), context);
+    : caller.deliver(tx, { op: caller.op, binding, task: api.taskId, run: ctx.run, agent: ctx.agent, event, ...(question ? { question } : {}) }), context);
   if (wait) await caller.projected?.(api.taskId);
   if (!("receipt" in result)) return failed(result.state);
   const { receipt } = result;

@@ -2861,7 +2861,7 @@ export class Team implements TeamWork {
       },
       deliver: (tx, delivery) => speech.deliver(tx, actor, {
         scope, agent, run, checkpoint, call: ctx.callId, task: api.taskId, conversation: api.conversationId,
-        target: "@player", attachments, input: digest(delivery.event),
+        target: "@player", binding: delivery.binding, attachments, input: digest(delivery.event),
       }, delivery),
       withdraw: async (task, cp) => { await speech.recover(task, cp, "withdrawn"); },
       projected: async task => { await speech.project(actor, task); },

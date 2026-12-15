@@ -38,6 +38,7 @@ export interface SpeechProof {
   task: TaskId;
   conversation: ConversationId;
   target: string;
+  binding?: string;
   address?: string;
   requestId?: string;
   destination?: ConversationId;
@@ -92,7 +93,13 @@ function key(scope: TrustedScope, task: TaskId) {
   return digest([execution(scope), "player", task]);
 }
 
-async function live(tx: Tx, proof: SpeechProof, id: string, rev: string) {
+function matches(cp: PlayerCheckpoint, proof: SpeechProof, id: string, rev: string, op: string) {
+  return cp.id === id && cp.rev === rev && cp.call === proof.call && cp.op === op &&
+    cp.agent === proof.agent.id && cp.generation === proof.scope.generation && cp.run === proof.run &&
+    cp.binding === proof.binding && cp.attached === digest(proof.attachments.map(a => a.name));
+}
+
+async function live(tx: Tx, proof: SpeechProof, id: string, rev: string, op: string) {
   const task = await tx.task(proof.task);
   if (!task || task.kind !== "pi.tool" || task.conversationId !== proof.conversation || task.abortRequested ||
       task.state.status === "terminal" || task.state.status === "completing") return false;
@@ -102,8 +109,7 @@ async function live(tx: Tx, proof: SpeechProof, id: string, rev: string) {
   if (!intent || (intent.phase !== "execute" && intent.phase !== "parked")) return false;
   const cp = intent.checkpoint;
   if (cp === undefined) return intent.phase === "execute";
-  return isPlayerCheckpoint(cp) && cp.id === id && cp.rev === rev && cp.call === proof.call &&
-    cp.agent === proof.agent.id && cp.generation === proof.scope.generation && cp.run === proof.run;
+  return isPlayerCheckpoint(cp) && matches(cp, proof, id, rev, op);
 }
 
 export function createSpeech(ports: SpeechPorts) {
@@ -139,7 +145,7 @@ export function createSpeech(ports: SpeechPorts) {
     const { proof } = saved;
     if (ask.id !== key(scope, proof.task) || execution(scope) !== execution(proof.scope) ||
         proof.call !== ask.call || proof.run !== ask.run || digest(proof.agent) !== digest(ask.agent) ||
-        !await live(tx, proof, ask.id, ask.rev)) return refused;
+        !await live(tx, proof, ask.id, ask.rev, saved.receipt.op)) return refused;
     const granted = await ports.check(tx, proof);
     const allowed = () => current() && granted?.() === true && (saved.expires === undefined || ports.now() < saved.expires);
     if (!allowed()) return refused;
@@ -160,8 +166,15 @@ export function createSpeech(ports: SpeechPorts) {
     const { event, op, question } = delivery;
     const doc = await tx.doc(DELIVERY, id, null);
     const saved = read(doc.delivery);
-    if ((question && (!saved || question.id !== id || question.rev !== rev)) ||
-        (saved && (saved.rev !== rev || saved.receipt.op !== op)) || !await live(tx, proof, id, rev)) return { state: "interrupted" };
+    if ((question && (!saved || question.id !== id || question.rev !== saved.rev)) ||
+        (saved && saved.receipt.op !== op) || !await live(tx, saved?.proof ?? proof, id, saved?.rev ?? rev, op)) return { state: "interrupted" };
+    if (saved && saved.rev !== rev) {
+      // An attachment can keep its name but change material while parked.
+      if (saved.wait && !saved.decision && valid(actor) && digest(saved.proof.scope) === digest(scope)) {
+        await end(tx, scope, id, saved.rev, "withdrawn");
+      }
+      return { state: "revoked" };
+    }
     const granted = await ports.check(tx, proof);
     const allowed = () => valid(actor) && granted?.() === true;
     if (!allowed()) {
@@ -215,11 +228,22 @@ export function createSpeech(ports: SpeechPorts) {
     if (!actor || !valid(actor) || cp.id !== key(actor.scope, task) || cp.run !== actor.run ||
         cp.agent !== actor.agent.id || cp.generation !== actor.scope.generation) return;
     const { seat, scope } = actor;
-    const saved = read((await seat.harness.snapshot(DELIVERY, cp.id, seat.own))?.delivery);
-    if (!saved || saved.rev !== cp.rev || saved.receipt.op !== cp.op || saved.proof.call !== cp.call ||
-        saved.proof.checkpoint !== actor.checkpoint || digest(saved.proof.scope) !== digest(scope) ||
-        digest(saved.proof.agent) !== digest(actor.agent) || !actor.current()) return;
-    if (outcome) await seat.harness.commit(tx => end(tx, scope, cp.id, cp.rev, outcome), seat.own);
+    const validBinding = await seat.harness.commit(async tx => {
+      const saved = read((await tx.doc(DELIVERY, cp.id, null)).delivery);
+      if (!saved?.wait || saved.proof.task !== task || !matches(cp, saved.proof, cp.id, saved.rev, saved.receipt.op) ||
+          saved.proof.checkpoint !== actor.checkpoint || digest(saved.proof.scope) !== digest(scope) ||
+          digest(saved.proof.agent) !== digest(actor.agent) || !actor.current()) return false;
+      if (outcome) await end(tx, scope, cp.id, cp.rev, outcome);
+      else if (!saved.decision) {
+        if (!await live(tx, saved.proof, cp.id, cp.rev, cp.op)) return false;
+        const grant = await ports.check(tx, saved.proof);
+        if (!actor.current()) return false;
+        if (!grant?.()) await end(tx, scope, cp.id, cp.rev, "withdrawn");
+        else if (saved.expires !== undefined && ports.now() >= saved.expires) await end(tx, scope, cp.id, cp.rev, "expired");
+      }
+      return true;
+    }, seat.own);
+    if (!validBinding) return;
     const state = await project(actor, task);
     if (state?.ask && !outcome) return actor.agent;
   }

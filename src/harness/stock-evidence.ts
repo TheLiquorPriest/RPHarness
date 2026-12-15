@@ -38,8 +38,9 @@ type Stage =
 
 export type RunnerEvidence = (options: Pick<RunnerOptions, "agent" | "trace" | "session" | "operation">, loop: WorkMaker, child?: ChildPin) => Hooks;
 
-type Active = { binding: Binding; seat: Seat; service: Service; prepareChild?: DeliveryHost["prepareChild"] };
-type Proofs = Pick<DeliveryHost, "prepareChild" | "placement" | "child" | "allows" | "current" | "lineage" | "confirms" | "decide">;
+type AssignmentParts = (projection: Projection, inbox: SeatWork["inboxPart"]) => Promise<RequestPart[]>;
+type Active = { binding: Binding; seat: Seat; service: Service; prepareChild?: DeliveryHost["prepareChild"]; assignmentParts?: AssignmentParts };
+type Proofs = Pick<DeliveryHost, "prepareChild" | "placement" | "child" | "allows" | "current" | "lineage" | "confirms" | "decide"> & { assignmentParts?: AssignmentParts };
 type Tools = Omit<ToolEvidence, "recover" | "unit"> & {
   // The owning coordinator must attest an exact durable negative. An empty
   // checks list or a failed peer call is never proof of refusal.
@@ -138,7 +139,7 @@ export function createStockEvidence(deps: {
           check(current(s), "forbidden");
         },
       });
-      const result = await run({ binding, seat, service, prepareChild: proofs.prepareChild });
+      const result = await run({ binding, seat, service, prepareChild: proofs.prepareChild, assignmentParts: proofs.assignmentParts });
       check(current(scope), "forbidden");
       return result;
     });
@@ -296,19 +297,13 @@ export function createStockEvidence(deps: {
           check(!producer.authenticate || input.loop === attached, "forbidden");
           const request = { call: input.call, fallback: input.fallback };
           const stage = { kind: "request" as const, request };
-          return enter(stage, async ({ seat, service, binding }, stamp) => {
+          return enter(stage, async ({ seat, service, binding, assignmentParts }, stamp) => {
             const { loop } = input;
             const { scope, origin, actor, basis, limits } = binding.lease;
             check(loop instanceof SeatWork && loop.conversation === conversation && origin.assignment && origin.attempt, "forbidden");
             const withdrawn = producer.withdrawn(binding, caller);
             bounded(withdrawn, limits.bytes);
             check(basis.sources.length <= limits.scan && withdrawn.length <= limits.scan, "overloaded");
-            const evidence = await env.evidence!.resolve(scope, basis.sources, actor);
-            check(evidence.status === "resolved" && evidence.sources.length === basis.sources.length, "unknown");
-            bounded(evidence, limits.bytes);
-            const required = new Map(evidence.sources.map(m => [key(m.source), key(m)]));
-            check(required.size === basis.sources.length, "unknown");
-            check(basis.sources.every(ref => required.has(key(ref))), "unknown");
             const pi = await seat.harness.conversation(conversation, seat.own);
             check(pi && binding.current(), "forbidden");
             const view = await pi.context(seat.own);
@@ -319,11 +314,34 @@ export function createStockEvidence(deps: {
               words: loop.words(), withdrawn: new Set(withdrawn),
             }, now.after, now.fixed.length);
             const plan = await producer.request(binding, caller, request, projection);
-            bounded(plan, limits.bytes);
-            check(plan.request && plan.parts.length <= limits.scan, "overloaded");
-            check(plan.parts.every(part => required.get(key(part.material.source)) === key(part.material)), "unknown");
-            const covered = new Set(plan.parts.map(p => key(p.material.source)));
-            const parts = [...plan.parts];
+            const placed = await assignmentParts?.(projection, loop.inboxPart) ?? [];
+            bounded([plan, placed], limits.bytes);
+            check(plan.request && plan.parts.length + placed.length <= limits.scan, "overloaded");
+            const sources = new Map(basis.sources.map(ref => [key(ref), ref]));
+            check(sources.size === basis.sources.length && plan.parts.every(p => sources.has(key(p.material.source))), "unknown");
+            for (const { material } of placed) sources.set(key(material.source), material.source);
+            const refs = [...sources.values()];
+            check(refs.length <= limits.scan, "overloaded");
+            const evidence = await env.evidence!.resolve(scope, structuredClone(refs), actor);
+            check(evidence.status === "resolved" && evidence.sources.length === refs.length && binding.current(), "unknown");
+            bounded(evidence, limits.bytes);
+            const required = new Map(evidence.sources.map(m => [key(m.source), key(m)]));
+            check(required.size === refs.length && refs.every(ref => required.has(key(ref))), "unknown");
+            // A host may already know a wire position. If it names the
+            // same field, it must agree with the actual assignment input.
+            const inputs = new Map(placed.map(p => [key(p.material.source, p.position?.entry), p]));
+            check(inputs.size === placed.length, "unknown");
+            const declared = new Set<string>();
+            for (const part of plan.parts) {
+              const id = key(part.material.source, part.position?.entry);
+              const actual = inputs.get(id);
+              if (!actual) continue;
+              check(!declared.has(id) && actual.position && same(actual.position, part.position), "stale");
+              declared.add(id);
+            }
+            const parts = [...plan.parts, ...placed.filter(p => !declared.has(key(p.material.source, p.position?.entry)))];
+            check(parts.every(part => required.get(key(part.material.source)) === key(part.material)), "unknown");
+            const covered = new Set(parts.map(p => key(p.material.source)));
             for (const material of evidence.sources) {
               if (covered.has(key(material.source))) continue;
               check(material.mode === "reference", "unknown");
@@ -332,12 +350,14 @@ export function createStockEvidence(deps: {
             const excluded = key(withdrawn);
             const resolved = key(evidence.sources);
             return requestHooks(service, scope, async () => ({
-              conversation, projection, request: plan.request, recipient: actor, basis, work: origin, parts,
+              conversation, projection, request: plan.request, recipient: actor, basis: { ...basis, sources: refs }, work: origin, parts,
             }), run => enter(stage, async a => {
               const latest = producer.withdrawn(a.binding, caller);
               bounded(latest, a.binding.lease.limits.bytes);
               check(key(latest) === excluded, "stale");
-              const current = await env.evidence!.resolve(scope, basis.sources, actor);
+              const checked = await a.assignmentParts?.(projection, loop.inboxPart) ?? [];
+              check(same(checked, placed), "stale");
+              const current = await env.evidence!.resolve(scope, structuredClone(refs), actor);
               bounded(current, a.binding.lease.limits.bytes);
               check(current.status === "resolved" && key(current.sources) === resolved && a.binding.current(), "stale");
               return run(a.service);

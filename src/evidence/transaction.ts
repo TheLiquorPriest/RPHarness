@@ -69,9 +69,9 @@ export async function requestGeneration(tx: Tx, conversation: ConversationId) {
 export interface DeliveryHost extends EvidenceHost {
   // Resolve the independent member outside Pi. The writer uses the
   // resulting registration only under this operation's held authority.
-  prepareChild?(generation?: { conversation: number; task: number }): Promise<string>;
+  prepareChild?(generation?: { conversation: ConversationId } & Awaited<ReturnType<typeof requestGeneration>>): Promise<string>;
   placement?(tx: Tx, budget: Budget, conversation: ConversationId,
-    generation: Awaited<ReturnType<typeof requestGeneration>>): Promise<string | undefined>;
+    generation: Awaited<ReturnType<typeof requestGeneration>>, writer: EvidenceTransaction): Promise<string | undefined>;
   child?(work: WorkRef, row: Delivery, claim: RequestClaim, read: Read, tx?: Tx): Promise<() => boolean>;
 }
 
@@ -391,7 +391,7 @@ export class EvidenceTransaction {
     const entries = view.entries.map(entry => entry.id);
     const generation = await requestGeneration(this.#docs.tx, conversation);
     const placement = recipient === this.scope.principal
-      ? await this.host.placement?.(this.#docs.tx, this.#docs.budget, conversation, generation) : undefined;
+      ? await this.host.placement?.(this.#docs.tx, this.#docs.budget, conversation, generation, this) : undefined;
     check(await this.#docs.put(delivery, id, { conversation, custody, entries, results, placement, ...generation }), "uncertain");
     this.#claim = { id, conversation, placement, ...generation };
   }

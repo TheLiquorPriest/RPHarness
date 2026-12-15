@@ -11,7 +11,11 @@ export function runScope({ user, chat, session, turn }: RunScope): RunScope {
   return chat === undefined ? { user, chat, session } : { user, chat, session, ...(turn !== undefined && { turn }) };
 }
 
-export type ChildPin = AssignmentChild & { readonly custody: string };
+export type ChildPin = AssignmentChild & {
+  readonly custody: string;
+  /** Private comparison on the existing saved member. Never part of the host locator. */
+  readonly brief?: Readonly<{ from: number; task: string; frame: string }>;
+};
 
 function immutable(child: AssignmentChild): AssignmentChild {
   const { run, parent, call, task, slot, session, role, conversation, kept, fork } = child;

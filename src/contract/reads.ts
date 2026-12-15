@@ -3,26 +3,36 @@
 import type { AgentRef, Usage } from "./common";
 import type { Id, Ref, Revision, ScopeRef, Sequence, Span, TrustedRunScope } from "./evidence";
 import type { SharedWindowView, TalkView } from "./harness";
-import type { StockTraceEvent } from "./trace";
+import type { AgentStatus, StockTraceKind } from "./trace";
+import type { HaltCause, RunStatus } from "./turn";
 
 export type Unavailable = "absent" | "unknown" | "unavailable" | "indexing" | "stale" | "expired" | "forbidden"
   | "removed" | "redacted" | "unreadable" | "overloaded" | "cancelled";
 
-export interface PageRequest<Position = string> {
-  after?: Position;
-  before?: Position;
-  at?: Position;
+/** The server always caps serialized bytes and work visited, including filtered rows.
+ * Caller limits can only lower those caps. Cursors bind the original query and cut. */
+export interface ReadBudget {
   cursor?: string;
-  limit?: number;
   bytes?: number;
-  fields?: "all" | "line" | "none" | "summary";
-  agent?: Id;
-  seqs?: number[];
+  scan?: number;
   signal?: AbortSignal;
 }
 
+export interface RangeRequest extends Span, ReadBudget {}
+
+export interface PageRequest<Position = string> extends ReadBudget {
+  after?: Position;
+  before?: Position;
+  at?: Position;
+  limit?: number;
+  fields?: "all" | "line" | "none" | "summary";
+  agent?: Id;
+  seqs?: number[];
+}
+
 /** through is the scanned position, even when a filter omitted rows. */
-export interface Page<T, Position = string> {
+export type Page<T, Position = string> = {
+  generation: Id;
   scope: ScopeRef;
   epoch: Id;
   asOf: Revision;
@@ -30,26 +40,30 @@ export interface Page<T, Position = string> {
   high: Position | null;
   through: Position | null;
   items: T[];
-  next?: string;
-  more: boolean;
   gaps: { from: Position; to: Position; reason: Unavailable }[];
   unavailable?: Unavailable;
-}
+} & ({ more: true; next: string } | { more: false; next?: never });
 
-export interface ReadRange extends Span {
+/** Resume at next on the same immutable field with the returned cursor. */
+export type ReadRange = Span & {
+  generation: Id;
   scope: ScopeRef;
   epoch: Id;
   revision: Revision;
   field: string;
   total?: number;
   text?: string;
-  next?: number;
   missing: Span[];
   unavailable?: Unavailable;
-}
+} & ({ next: number; cursor: string } | { next?: never; cursor?: never });
 
 export interface TalkHead {
-  view: TalkView;
+  /** The first line is a bounded preview. Fetch the full field by immutable ref. */
+  view: Omit<TalkView, "first">;
+  first: { preview: string; size: number; detail: Ref } | null;
+  rev: Revision;
+  /** Exact live or parked execution eligible for Stop, when proven. */
+  stoppable?: { run: Id; generation: Id };
   latestRun?: Id;
   previousRun?: Id;
   generation: Id;
@@ -68,12 +82,12 @@ export type TalkEntrySummary = {
   state: "pending" | "completed" | "failed" | "interrupted" | "unknown";
   excerpt?: string;
   detail: Ref;
-  changes: Ref[];
+  changes?: Ref;
   truncated?: Partial<Record<TalkField, number>>;
 } & (
   | { role: "user" }
   | { role: "agent"; agent: AgentRef }
-  | { role: "tool"; agent: AgentRef; tool: string; call: Id; invocation?: Id }
+  | { role: "tool"; agent: AgentRef; tool: string; call: Id; invocation: Id | null; result: Ref | null }
 );
 
 export interface Target {
@@ -82,21 +96,48 @@ export interface Target {
   generation: Id;
 }
 
+export interface RunHead {
+  run: Id;
+  generation: Id;
+  rev: Revision;
+  high: number | null;
+  state: "preparing" | "active" | "parked" | "ended" | "unknown";
+}
+
+export interface WindowHead {
+  name: string;
+  scope: ScopeRef;
+  generation: Id;
+  revision: Revision;
+  life: SharedWindowView["life"];
+}
+
+/** A run resumption and a call resumption have distinct effects on the live view. */
+export type TraceLifecycle =
+  | { kind: "run_started"; run: "turn" | "job" | "talk" | "stretch" }
+  | { kind: "resumed"; run: "turn" | "job" | "talk"; after: "restart" | HaltCause | "cancelled"; previousRun?: Id }
+  | { kind: "paused" | "resumed"; call: number }
+  | { kind: "agent_ended"; status: AgentStatus }
+  | { kind: "run_ended"; status: RunStatus; released: boolean };
+
 export type StreamField = "text" | "thinking";
-export interface TraceSummary {
+export type TraceSummary = {
   run: Id;
   seq: number;
-  kind: StockTraceEvent["kind"];
   agent?: AgentRef;
   at: number;
   call?: number;
   attempt?: number;
   usage?: Usage;
-  lifecycle?: Extract<StockTraceEvent, { kind: "run_started" | "resumed" | "paused" | "agent_ended" | "run_ended" }>;
+  lifecycle?: TraceLifecycle;
   gist?: string;
   detail?: Ref;
   truncated?: { field: string; size: number; ref: Ref }[];
-}
+} & (
+  | { kind: "tool_started" | "tool_update"; invocation: Id | null; callId: Id }
+  | { kind: "tool_ended"; invocation: Id | null; callId: Id; result: Ref | null }
+  | { kind: Exclude<StockTraceKind, "tool_started" | "tool_update" | "tool_ended"> }
+);
 
 export type TracePage = Page<TraceSummary, number> & { run: Id; generation: Id };
 export type StreamRange = ReadRange & Omit<Target, "scope"> & { agent: Id; call: number; attempt: number; field: StreamField };

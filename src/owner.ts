@@ -15,7 +15,7 @@
 // `<harness member>.<name> <field>:<value>`: a call of that member whose last argument gives that
 // field that value (`sessions.close by:user`, his own close, S-3; the host's own close and a turn's
 // stay the host's turn lane's to call).
-import type { ApprovalsApi, DefinitionsApi, ExternalApi, JobsApi, LiveApi, ModelsApi, RulesApi, SessionsApi } from "./contract";
+import type { ApprovalsApi, DefinitionsApi, ExternalApi, JobsApi, LiveApi, ModelsApi, RulesApi, SessionsApi, TalksApi } from "./contract";
 
 // New live operations need explicit classification. Only these observations and existing
 // host lifecycle methods can be omitted from the list of owner presses.
@@ -32,11 +32,12 @@ const MEMBERS = {
   approvals: ["answer", "decide"],
   definitions: ["apply"],
   jobs: ["start", "cancel", "setSwitches", "hold", "letGo", "again", "carryOn", "resume", "answer", "tagCheck"],
-  sessions: ["compact", "reopen", "uncompact", "forgetStanding"],
+  sessions: ["compact", "reopen", "uncompact", "forgetStanding", "letGo", "handoff"],
+  talks: ["stop"],
   models: ["save", "setToolSecret"],
   rules: ["switch"],
   external: ["signIn"],
-} as const satisfies { approvals: readonly (keyof ApprovalsApi)[]; live: readonly (keyof LiveApi)[]; definitions: readonly (keyof DefinitionsApi)[]; jobs: readonly (keyof JobsApi)[]; sessions: readonly (keyof SessionsApi)[]; models: readonly (keyof ModelsApi)[]; rules: readonly (keyof RulesApi)[]; external: readonly (keyof ExternalApi)[] };
+} as const satisfies { talks: readonly (keyof TalksApi)[]; approvals: readonly (keyof ApprovalsApi)[]; live: readonly (keyof LiveApi)[]; definitions: readonly (keyof DefinitionsApi)[]; jobs: readonly (keyof JobsApi)[]; sessions: readonly (keyof SessionsApi)[]; models: readonly (keyof ModelsApi)[]; rules: readonly (keyof RulesApi)[]; external: readonly (keyof ExternalApi)[] };
 
 /** The calls that are the owner's in one form only: the member, and the field and value of its last argument that make a call of it his. */
 const FORMS = [{ api: "sessions", name: "close", field: "by", value: "user" }] as const satisfies readonly { api: "sessions"; name: keyof SessionsApi; field: keyof NonNullable<Parameters<SessionsApi["close"]>[1]>; value: NonNullable<Parameters<SessionsApi["close"]>[1]>["by"] }[];

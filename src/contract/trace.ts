@@ -4,7 +4,7 @@
 // cannot be watched).
 
 import type { AgentRef, Effort, RunScope, Usage } from "./common";
-import type { Id, Ref, Revision } from "./evidence";
+import type { Id, Ref, Revision, ScopeRef } from "./evidence";
 import type { WorkRef } from "./work";
 import type { RuleFiring } from "./events";
 import type { JobView } from "./harness";
@@ -663,10 +663,18 @@ export type ControlEvent =
   | { kind: "tried_again"; call: number; how: "now" | "again" }
   | { kind: "runs_on"; call: number; connection?: string; model?: string; effort?: Effort };
 
-export type StockTraceEvent = TraceEvent | ControlEvent;
+/** Null is reserved for old rows without a proven invocation or result. Only
+ * publish allowlisted fields. Never spread a host ToolResult into a trace. */
+type PublicResult = Omit<ToolResult, "sources" | "receipts"> & { sources?: never; receipts?: never };
+type ToolEvent = Extract<TraceEvent, { kind: "tool_started" | "tool_update" | "tool_ended" }>;
+export type StockTraceEvent = Exclude<TraceEvent, ToolEvent> | ControlEvent
+  | (Extract<ToolEvent, { kind: "tool_started" }> & { invocation: Id | null })
+  | (Extract<ToolEvent, { kind: "tool_update" }> & { invocation: Id | null; partial: PublicResult })
+  | (Extract<ToolEvent, { kind: "tool_ended" }> & { invocation: Id | null; result: PublicResult; resultRef: Ref | null });
 export type StockTraceKind = StockTraceEvent["kind"];
 export type StockTraceRecord = Omit<TraceRecord, "event"> & {
   event: StockTraceEvent;
+  path: ScopeRef;
   generation: Id;
   attempt?: number;
   work?: WorkRef;
@@ -676,11 +684,17 @@ export type StockTraceRecord = Omit<TraceRecord, "event"> & {
 
 /** Offsets are independent UTF-16 positions. Absent fields consume no offset. */
 export type StreamPiece = Pick<TraceDelta, "run" | "agent" | "call" | "at" | "key"> & {
+  scope: RunScope;
+  path: ScopeRef;
+  generation: Id;
   attempt: number;
   fromSeq: number;
   toSeq: number;
-} & ({ text: string; textAt: number } | { text?: never; textAt?: never })
-  & ({ thinking: string; thinkingAt: number } | { thinking?: never; thinkingAt?: never });
+} & (
+  | { text: string; textAt: number; thinking?: never; thinkingAt?: never }
+  | { thinking: string; thinkingAt: number; text?: never; textAt?: never }
+  | { text: string; textAt: number; thinking: string; thinkingAt: number }
+);
 
 /**
  * How far the carry of a chat's earlier databases is: `root`, the root session it carries now (at its

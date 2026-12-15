@@ -1,9 +1,9 @@
 // §5.delegation. Assignment and delivery projections over Pi Durable tasks, submissions,
 // signals, timers and checkpoints. A join observes existing pieces and never owns them.
 import type { AgentRef } from "./common";
-import type { Basis, BasisCheck, EventAck, Id, Receipt, Ref, Revision, ScopeRef, Sequence, Span, TrustedScope } from "./evidence";
+import type { Basis, BasisCheck, EventAck, Id, Receipt, Ref, Revision, ScopeRef, Sequence, TrustedScope } from "./evidence";
 import type { JobLimits } from "./harness";
-import type { ReadRange, Unavailable } from "./reads";
+import type { Page, PageRequest, RangeRequest, ReadRange, Unavailable } from "./reads";
 
 export interface WorkRef {
   assignment: Id;
@@ -17,6 +17,15 @@ export interface WorkRef {
   talk?: Id;
 }
 
+/** A first assignment cites an authenticated root request, never a made-up parent. */
+export type WorkOrigin = WorkRef | { root: Ref; assignment?: never; attempt?: never };
+export interface SubmissionTarget {
+  piece: Id;
+  attempt: Id;
+  submission: Id;
+  generation: Id;
+}
+
 export type Lifetime = "scoped" | "standing" | "job";
 export type PieceState = "queued" | "running" | "waiting" | "paused" | "interrupted" | "completed" | "failed" | "cancelled" | "refused";
 export type WorkChange = PieceState | "started" | "partial" | "question" | "answer" | "steer" | "correction"
@@ -25,6 +34,7 @@ export type WorkChange = PieceState | "started" | "partial" | "question" | "answ
 export interface WorkEvent {
   id: Id;
   sourceStore: Id;
+  generation: Id;
   seq: Sequence;
   scope: ScopeRef;
   work: WorkRef;
@@ -40,6 +50,13 @@ export type Selector = { after?: Sequence; until?: number } & (
   | { kind: "one"; pieces: [Id] }
   | { kind: "named"; pieces: [Id, ...Id[]] }
   | { kind: "any" | "all"; pieces?: [Id, ...Id[]] }
+);
+
+/** Resolve these slots to pinned piece ids atomically with creation. */
+export type InitialSelector = { until?: number } & (
+  | { kind: "one"; slots: [number] }
+  | { kind: "named"; slots: [number, ...number[]] }
+  | { kind: "any" | "all"; slots?: [number, ...number[]] }
 );
 
 export interface WatchSpec {
@@ -74,10 +91,10 @@ export interface StartPiece extends WorkLimits {
 
 export interface Start {
   op: Id;
-  origin: WorkRef;
+  origin: WorkOrigin;
   basis: Basis;
   pieces: [StartPiece, ...StartPiece[]];
-  join?: Selector;
+  join?: InitialSelector;
   notice?: WatchSpec;
 }
 
@@ -87,6 +104,7 @@ export interface WaitRef {
   since: number;
 }
 
+/** Internal durable shape. Interactive reads use compact summaries and pinned pages. */
 export interface Piece {
   id: Id;
   assignment: Id;
@@ -120,21 +138,23 @@ export interface Piece {
 export type Interruption = "question" | "failure" | "urgent" | "input" | "stale" | "pause" | "stop"
   | "cancel" | "deadline" | "cycle" | "revoked" | "unavailable";
 
+/** Only a reference to the full selection and cycle is carried in the summary. */
 export interface Join {
   id: Id;
   caller: WorkRef;
   assignment: Id;
-  selector: Selector;
-  pinnedPieces: Id[];
+  rev: Revision;
+  selector: Selector["kind"];
+  detail: Ref;
   checkpoint: Id;
   generation: Id;
   watermark: Sequence;
   state: "waiting" | "ready" | "detached" | "interrupted";
   winningEvent?: Id;
-  ready: Piece[];
-  pending: Piece[];
+  ready: number;
+  pending: number;
   interrupt?: Interruption;
-  cycle?: WaitRef[];
+  cycle?: Ref;
   deadline?: number;
 }
 
@@ -147,31 +167,67 @@ export interface Command {
   reasonRef?: Ref;
 }
 
-export interface WorkPage<T = Piece> {
-  asOf: Revision;
-  watermark: Sequence;
-  items: T[];
-  next?: string;
-  unavailable?: Unavailable;
+export type CancelCommand = Command & (
+  | { target: "assignment"; piece?: never; submission?: never }
+  | { target: "piece"; piece: Id; submission?: never }
+  | ({ target: "submission" } & SubmissionTarget)
+);
+
+export interface ResultTarget {
+  work: WorkRef & { piece: Id };
+  result: Ref;
+  provisional: boolean;
 }
 
-export interface WorkSnapshot extends WorkPage {
+export interface PieceSummary extends Pick<Piece, "id" | "assignment" | "slot" | "rev" | "state" | "changed" | "freshness" | "lastSeq"> {
+  detail: Ref;
+  current: SubmissionTarget | null;
+  result?: ResultTarget;
+  latestPartial?: ResultTarget;
+}
+
+/** Watermark is the source event cut. Through is the last scanned index position.
+ * The opaque next cursor also retains ties and membership for non-event indexes. */
+export type WorkPage<T = PieceSummary> = Page<T, Sequence> & { sourceStore: Id; watermark: Sequence };
+/** Event audiences may be large or private. Only the scoped detail may expose them. */
+export type WorkEventSummary = Omit<WorkEvent, "audience"> & { detail: Ref };
+export type WorkRequest = Pick<PageRequest, "cursor" | "limit" | "bytes" | "scan" | "signal">;
+
+export interface AssignmentSummary {
   assignment: Id;
-  origin: WorkRef;
+  origin: WorkOrigin;
   rev: Revision;
   status: "active" | "owed" | "blocked" | "unknown" | "stale" | "empty" | "settled";
-  joins: Join[];
-  subscriptions: Subscription[];
 }
 
-export interface WorkFilter {
+export type WorkSnapshot = AssignmentSummary & WorkPage;
+
+export interface WorkFilter extends WorkRequest {
   owner?: Id;
   session?: Id;
-  origin?: WorkRef;
+  origin?: WorkOrigin;
   state?: PieceState[];
   at?: Revision;
-  limit?: number;
 }
+
+export type WorkSection = { assignment: Id; rev: Revision } & (
+  | { section: "joins" | "subscriptions" }
+  | { section: "ready" | "pending"; join: Id; joinRev: Revision }
+  | { section: "attempts" | "waits" | "partials" | "questions" | "effects" | "deliveries"; piece: Id; pieceRev: Revision }
+);
+
+export type WorkRow = {
+  joins: Join;
+  subscriptions: Subscription;
+  ready: PieceSummary;
+  pending: PieceSummary;
+  attempts: WorkRef & { submission?: SubmissionTarget };
+  waits: WaitRef;
+  partials: ResultTarget;
+  questions: Ref;
+  effects: Ref;
+  deliveries: Ref;
+};
 
 export type WorkPriority = "urgent" | "normal";
 export interface WorkMessage {
@@ -195,12 +251,14 @@ export type WorkReply<T = object> =
   | { ok: false; receipt: Receipt; cause: string; cycle?: WaitRef[] };
 
 export interface WorkApi {
-  start(scope: TrustedScope, start: Start): Promise<WorkReply<{ assignment: Id; rev: Revision; pieces: Piece[]; join?: Join }>>;
-  read(scope: TrustedScope, id: Id, at?: Revision): Promise<WorkSnapshot | { unavailable: Unavailable }>;
-  list(scope: TrustedScope, filter: WorkFilter, cursor?: string): Promise<WorkPage<WorkSnapshot>>;
-  events(scope: TrustedScope, id: Id, after: Sequence, limit: number): Promise<WorkPage<WorkEvent>>;
-  result(scope: TrustedScope, piece: Id, rev: Revision, range: Span): Promise<ReadRange & { provisional: boolean }>;
-  check(scope: TrustedScope, id: Id, since: Sequence): Promise<WorkPage<WorkEvent>>;
+  /** Continue the first piece page via read at the returned assignment revision. */
+  start(scope: TrustedScope, start: Start): Promise<WorkReply<{ assignment: Id; rev: Revision; pieces: WorkPage; join?: Join }>>;
+  read(scope: TrustedScope, id: Id, at?: Revision, request?: WorkRequest): Promise<WorkSnapshot | { unavailable: Unavailable }>;
+  list(scope: TrustedScope, filter: WorkFilter): Promise<WorkPage<AssignmentSummary>>;
+  details<S extends WorkSection>(scope: TrustedScope, section: S, request: WorkRequest): Promise<WorkPage<WorkRow[S["section"]]>>;
+  events(scope: TrustedScope, id: Id, after: Sequence, request: WorkRequest): Promise<WorkPage<WorkEventSummary>>;
+  result(scope: TrustedScope, target: Pick<ResultTarget, "work" | "result">, range: RangeRequest): Promise<ReadRange & ResultTarget>;
+  check(scope: TrustedScope, id: Id, since: Sequence, request?: WorkRequest): Promise<WorkPage<WorkEventSummary>>;
   subscribe(scope: TrustedScope, command: Command, spec: WatchSpec): Promise<WorkReply<{ subscription: Subscription }>>;
   unsubscribe(scope: TrustedScope, command: Command, subscription: Id): Promise<WorkReply>;
   join(scope: TrustedScope, command: Command, selector: Selector): Promise<WorkReply<{ join: Join }>>;
@@ -208,13 +266,14 @@ export interface WorkApi {
   transfer(scope: TrustedScope, command: Command, to: Id, limits: WorkLimits & { acceptance: Ref }): Promise<WorkReply>;
   steer(scope: TrustedScope, command: Command, recipient: Id, bodyRef: Ref, priority: WorkPriority): Promise<WorkReply<{ message: WorkMessage }>>;
   answer(scope: TrustedScope, command: Command, question: Ref, choice: Ref): Promise<WorkReply<{ message: WorkMessage }>>;
-  cancel(scope: TrustedScope, command: Command, target: "assignment" | "piece" | "submission"): Promise<WorkReply<{ survivors: WorkRef[] }>>;
+  cancel(scope: TrustedScope, command: CancelCommand): Promise<WorkReply<{ survivors: WorkRef[] }>>;
   resume(scope: TrustedScope, command: Command, cut: Ref): Promise<WorkReply>;
   retry(scope: TrustedScope, command: Command & { piece: Id }, newBasis: Basis): Promise<WorkReply<{ work: WorkRef }>>;
 }
 
 export interface WorkEdge {
-  origin: WorkRef;
+  origin: WorkOrigin;
+  submission?: SubmissionTarget;
   target: Id;
   basis: Basis;
   recipient?: Id;

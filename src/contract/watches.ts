@@ -3,10 +3,11 @@
 // live document, paginated fork-aware entries, task graph, and RPH's durable trace records without
 // importing `@earendil-works/pi-durable` or reading transcript files by filename.
 
+import type { TrustedRunScope } from "./evidence";
 import type { LiveItem } from "./harness";
 import type { JsonObject, JsonValue } from "./json";
 import type { TraceRecord } from "./trace";
-import type { PageRequest, StreamField, StreamRange, Target, TracePage } from "./reads";
+import type { Page, PageRequest, ReadBudget, RunHead, StreamField, StreamRange, Target, TracePage } from "./reads";
 
 /** Identifies a seat by its chat (or a root session of no chat). */
 export interface WatchSeatTarget {
@@ -305,8 +306,10 @@ export interface WatchSubscription {
  * (`Harness.watches`, task 4.95).
  */
 export interface WatchesApi {
+  /** Discover generations for one exact run, including earlier resumed executions. */
+  runHeads?(scope: TrustedRunScope, run: string, request: PageRequest): Promise<Page<RunHead>>;
   tracePage?(target: Target, request: PageRequest<number>): Promise<TracePage>;
-  streamRange?(target: Target, agent: string, call: number, attempt: number, field: StreamField, from: number, to: number, signal?: AbortSignal): Promise<StreamRange>;
+  streamRange?(target: Target, agent: string, call: number, attempt: number, field: StreamField, from: number, to: number, budget?: ReadBudget): Promise<StreamRange>;
   /**
    * Attaches to Pi Durable's structural view (`ConversationView`) for a conversation, delivering the
    * initial snapshot and every subsequent revision in order. Re-opening with `window: { from: lastEntryId + 1 }`

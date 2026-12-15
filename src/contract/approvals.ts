@@ -14,6 +14,7 @@ export interface ApprovalTarget {
   generation: Id;
   agent: Id;
   callId: Id;
+  argsDigest: string;
   tool: string;
   lane: string;
   rev: Revision;

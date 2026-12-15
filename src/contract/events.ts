@@ -221,6 +221,7 @@ export interface PictureKept {
 
 /** A part of the reply released to the player (`reply_release` with `through` or final release, 4.48 (c)). */
 export interface ReleasedPart {
+  accepted?: Ref;
   receipt?: Receipt;
   sources?: Ref[];
   part: string;

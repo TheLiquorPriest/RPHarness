@@ -2,7 +2,7 @@
 // receipts into Pi Durable documents. Pi ContextView supplies the entries of each request.
 // Neither a reference nor a stored event authorizes another read or effect.
 import type { RunScope, Scope, UserScope } from "./common";
-import type { Page } from "./reads";
+import type { Page, PageRequest, RangeRequest, ReadRange } from "./reads";
 import type { WorkEvent, WorkRef } from "./work";
 
 export type Id = string;
@@ -137,6 +137,7 @@ export type BasisCheck =
   | { status: "unknown" | "forbidden"; cause: string };
 
 export interface EventAck {
+  generation: Id;
   sourceStore: Id;
   id: Id;
   seq: Sequence;
@@ -149,12 +150,14 @@ export interface EvidencePort {
   >;
   validate(scope: TrustedScope, basis: Basis): Promise<BasisCheck>;
   /** Bound to the authenticated producer at construction. Acknowledge only after durable intake. */
-  publish(event: WorkEvent): Promise<EventAck>;
+  publish(scope: TrustedScope, event: WorkEvent): Promise<EventAck>;
 }
 
 export interface EvidenceApi {
-  coverage(scope: TrustedScope, query: { work: WorkRef; recipient: Id; request?: Id; cursor?: string }): Promise<Page<Delivery>>;
-  refresh(scope: TrustedScope, changedRefs: readonly Ref[]): Promise<{ replaced: Ref[]; held: Ref[]; cursor: string }>;
+  /** Immutable field reader for trace, talk, window and work detail refs. */
+  range(scope: TrustedScope, ref: Ref, field: string, request: RangeRequest): Promise<ReadRange>;
+  coverage(scope: TrustedScope, query: PageRequest & { work: WorkRef; recipient: Id; request?: Id }): Promise<Page<Delivery>>;
+  refresh(scope: TrustedScope, changedRefs: readonly Ref[], request?: PageRequest): Promise<Page<{ source: Ref; status: "replaced" | "held" }>>;
 }
 
 /** Release positions are Pi numeric ids within this seat. A prepared cut alone cannot be carried. */

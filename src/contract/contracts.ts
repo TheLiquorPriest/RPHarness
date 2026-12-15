@@ -1,9 +1,9 @@
 // §5.contracts. Effective workflow data describes checks on actions. Pi Durable
 // versioned documents retain definitions, part references and decisions across runs.
-import type { Basis, EffectIntent, Id, Receipt, Ref, Revision, ScopeRef, Span, TrustedScope } from "./evidence";
+import type { Basis, EffectIntent, Id, Receipt, Ref, Revision, ScopeRef, TrustedScope } from "./evidence";
 import type { WorkflowView } from "./harness";
 import type { JsonValue } from "./json";
-import type { Page, PageRequest, ReadRange } from "./reads";
+import type { Page, PageRequest, RangeRequest, ReadRange } from "./reads";
 import type { WorkRef } from "./work";
 
 export type Primitive = "text" | "number" | "boolean" | "time" | "ref" | "part";
@@ -86,27 +86,33 @@ export interface ArtifactRevision {
   state: "draft" | "locked" | "amended" | "approved" | "unverified";
 }
 
-export interface Binding {
+/** An empty policy is an affirmative, audited selection. Missing evidence is pending. */
+export type Requirement<U> =
+  | { state: "bound"; use: U; artifact: Ref }
+  | { state: "pending"; use: U; artifact?: never }
+  | { state: "empty"; proof: Ref; use?: never; artifact?: never };
+
+export type Binding = Requirement<Use> & {
   id: Id;
   work: WorkRef;
   workflow: Ref;
   contractDigest: string;
-  use: Use;
-  artifact: Ref;
   scope: ScopeRef;
   basis: Basis;
   rev: Revision;
-}
+};
 
 export interface Attestation {
+  ref: Ref;
   artifact: Ref;
   definition: Ref;
   scope: ScopeRef;
   by: Id;
   role: string;
-  kind: "lock" | "approval";
+  kind: "lock" | "approval" | "decline";
   at: number;
   op: Id;
+  index: number;
   digest: string;
 }
 
@@ -143,39 +149,48 @@ export interface PartChange {
   sources: Ref[];
 }
 
-export interface Selection {
+interface SelectionBasis {
   work: WorkRef;
   workflow: Ref;
   contractDigest: string;
-  use: Id;
-  artifact: Ref;
   basis: Basis;
 }
+
+/** Replace the entire use set atomically after reviewing the pinned previous revision. */
+export type Selection = SelectionBasis & { comparison: Ref } & (
+  | { state: "empty"; proof: Ref; requirements?: never }
+  | { state: "declared"; requirements: [DeclaredRequirement, ...DeclaredRequirement[]] }
+);
+type DeclaredRequirement = Exclude<Requirement<Id>, { state: "empty" }>;
 
 export type ContractWrite<T> =
   | ({ ok: true; receipt: Receipt } & T)
   | { ok: false; receipt: Receipt; status: Exclude<CheckStatus, "satisfied"> | "conflict"; checks: Check[] };
 
-export type ArtifactReply = ContractWrite<{ revision: ArtifactRevision; affected: Binding[]; attestation?: Attestation }>;
+export type ArtifactReply<T = { attestation?: Attestation }> = ContractWrite<{ revision: ArtifactRevision; affected: Binding[] } & T>;
 
 export interface ArtifactsApi {
   list(scope: TrustedScope, request: PageRequest & { definition?: Ref }): Promise<Page<ArtifactRevision>>;
-  read(scope: TrustedScope, id: Id, rev: Revision, part: Id, range: Span): Promise<ReadRange>;
+  read(scope: TrustedScope, id: Id, rev: Revision, part: Id, range: RangeRequest): Promise<ReadRange>;
+  attestations(scope: TrustedScope, artifact: Ref, request: PageRequest): Promise<Page<Attestation>>;
   history(scope: TrustedScope, id: Id, request: PageRequest): Promise<Page<ArtifactRevision>>;
   diff(scope: TrustedScope, id: Id, rev: Revision, compare: Revision, request: PageRequest): Promise<Page<{ key: Id; from?: Ref; to?: Ref }>>;
   create(scope: TrustedScope, input: Omit<ArtifactWrite, "expectedRev"> & { expectedRev: null; parts: PartChange[] }): Promise<ArtifactReply>;
   revise(scope: TrustedScope, input: ArtifactWrite & { parts: PartChange[] }): Promise<ArtifactReply>;
-  lock(scope: TrustedScope, input: ArtifactWrite & { parts: Ref[]; role: string }): Promise<ArtifactReply>;
+  lock(scope: TrustedScope, input: ArtifactWrite & { parts: Ref[]; role: string }): Promise<ArtifactReply<{ attestation: Attestation & { kind: "lock" } }>>;
   amend(scope: TrustedScope, input: ArtifactWrite & { lock: Ref; parts: [PartChange, ...PartChange[]]; reasonRef: Ref; relock?: boolean }): Promise<ArtifactReply>;
-  sign(scope: TrustedScope, input: ArtifactWrite & { role: string; decision: "approve" | "decline" }): Promise<ArtifactReply>;
+  sign<D extends "approve" | "decline">(scope: TrustedScope, input: ArtifactWrite & { role: string; decision: D }):
+    Promise<ArtifactReply<{ attestation: Attestation & { kind: D extends "approve" ? "approval" : "decline" } }>>;
   share(scope: TrustedScope, input: ArtifactWrite & { aclRev: Revision; recipient: Id; rights: ArtifactRight[] }): Promise<ArtifactReply>;
-  bind(scope: TrustedScope, input: ArtifactWrite & { selection: Selection }): Promise<ArtifactReply>;
+  bind(scope: TrustedScope, input: ArtifactWrite & { bindingRev: Revision; selection: SelectionBasis & Extract<Requirement<Id>, { state: "bound" }> }): Promise<ArtifactReply>;
 }
 
 export interface ContractsApi {
   resolve(scope: TrustedScope, source: Ref): Promise<Resolution>;
+  /** Omit at to discover the current revision. Null means verified absence only. */
+  bindings(scope: TrustedScope, work: WorkRef, request: PageRequest): Promise<Page<Binding> & { bindingRev: Revision | null }>;
   check(scope: TrustedScope, work: WorkRef, action: ActionId, bindingRev: Revision): Promise<Check>;
-  rebind(scope: TrustedScope, op: Id, expected: Revision, selection: Selection): Promise<ContractWrite<{ binding: Binding }>>;
+  rebind(scope: TrustedScope, op: Id, expected: Revision | null, selection: Selection): Promise<ContractWrite<{ bindingRev: Revision }>>;
 }
 
 export interface Fence {
@@ -191,7 +206,7 @@ export interface Fence {
 }
 
 export type FenceDecision =
-  | { state: "committed"; fence: Id; receipt: Receipt }
+  | { state: "committed"; fence: Id; receipt: Receipt & { state: "committed" } }
   | { state: "aborted"; fence: Id; cause: string }
   | { state: "unresolved"; fence: Id };
 
@@ -200,13 +215,13 @@ export interface ContractFences {
   prepare(scope: TrustedScope, intent: EffectIntent, action: ActionId): Promise<
     { prepared: true; fence: Fence; checks: Check[] } | { prepared: false; checks: Check[] }
   >;
-  finish(scope: TrustedScope, op: Id, decision: FenceDecision): Promise<FenceDecision>;
+  finish(scope: TrustedScope, op: Id, index: number, decision: FenceDecision): Promise<FenceDecision>;
   decision(scope: TrustedScope, op: Id, index: number): Promise<FenceDecision | undefined>;
 }
 
-/** The internal service held by the authenticated commit bridge. */
-export interface ProtectedContractsApi extends ContractsApi, ContractFences {}
-
+/** Host implements one participant. At construction the harness supplies its peer
+ * directly to the trusted host, which must revoke this handle when the harness closes. */
 export interface ContractsPort extends ContractFences {
+  connect(harness: ContractFences): void;
   registry(scope: TrustedScope): Promise<{ rev: Revision; actions: ActionId[]; roles: string[]; predicates: string[] }>;
 }

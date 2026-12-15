@@ -5,8 +5,8 @@
 
 import type { Shell } from "@earendil-works/pi-durable/env";
 import type { ContractsPort } from "./contracts";
-import type { Control, LiveCommand } from "./controls";
-import type { EvidencePort, Id, OwnerScope, TrustedRunScope } from "./evidence";
+import type { OwnerCandidate } from "./controls";
+import type { EvidencePort, Id, TrustedRunScope } from "./evidence";
 import type { WorkPort } from "./work";
 import type { Switchable } from "./switches";
 import type { ApprovalsPort } from "./approvals";
@@ -53,7 +53,7 @@ export interface BashPort {
 /** Verify the current human press or explicit mandate at the server boundary.
  * Legacy positional calls need the same authenticated request context. */
 export interface OwnerPort {
-  authorize(user: Id, action: LiveCommand["kind"] | "approval" | "forgetStanding", target: Id, control?: Control): Promise<OwnerScope | undefined>;
+  authorize(candidate: OwnerCandidate, phase: "admission" | "effect"): Promise<boolean>;
 }
 
 export interface Environment {

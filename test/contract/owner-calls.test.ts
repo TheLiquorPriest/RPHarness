@@ -74,11 +74,14 @@ test("the scan sees a call of a member on the list, and passes over a comment, a
 });
 
 test("no RPH source but the folder host's command line and the kit's play parts calls a member of the owner-only list, and every name on the list is a member of the harness's API", async () => {
-  const s = (open = await stage({ answers: [] }));
+  const s = (open = await stage({ answers: [], durable: true }));
   const harness = s.harness as unknown as Record<string, Record<string, unknown>>;
   expect(OWNER_ONLY.length).toBeGreaterThan(0);
   // "Apply now" is the owner's press too: no source of RPH calls it (the harness's `index.ts` only defines it).
-  expect(OWNER_ONLY).toContain("definitions.apply");
+  for (const key of ["definitions.apply", "sessions.letGo", "sessions.handoff", "talks.stop", "jobs.answer", "jobs.cancel"]) {
+    expect(OWNER_ONLY).toContain(key);
+    expect(calls(`harness.${key}?.(scope)`)).toEqual([key]);
+  }
   for (const entry of OWNER_ONLY) {
     const [api = "", name = ""] = (entry.split(" ")[0] ?? "").split(".");
     if (STAGED.some((key) => key === entry) && !(name in harness[api])) continue;

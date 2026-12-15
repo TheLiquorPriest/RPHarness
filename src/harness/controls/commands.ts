@@ -116,7 +116,7 @@ function validChoice(c: OwnerCandidate, on: Required<RunOnChange>) {
 
 export type Choice = { pi: GenerationPin; candidate: OwnerCandidate & { variant: Extract<LiveCommand, { kind: "runOn" }> }; on: Required<RunOnChange> };
 
-async function checkedChoice(tx: Tx, scope: TrustedScope, run: string, agent: string, ports: ControlPorts) {
+async function checkedChoice(tx: Tx, scope: TrustedScope, run: string, agent: string, ports: ControlPorts, actor: ControlActor) {
   const doc = await tx.doc(MODEL, modelKey(scope, run, agent), null);
   if (!doc.choice) return;
   const choice = JSON.parse(JSON.stringify(doc.choice)) as Choice;
@@ -129,6 +129,11 @@ async function checkedChoice(tx: Tx, scope: TrustedScope, run: string, agent: st
   const saved = operation(await tx.doc(OP, address(c.scope, c.control.op), null));
   if (saved?.candidate.argsDigest !== c.argsDigest || saved.result.receipt.event !== c.argsDigest
     || saved.result.receipt.state !== (first ? "pending" : "effective")) throw new AuthorityLost();
+  if (actor.deferred) {
+    const current = await actor.deferred(c, choice.pi, choice.on);
+    if (!current?.()) throw new AuthorityLost();
+    return { choice, first, current };
+  }
   const head = await freshHead(ports, tx, c);
   if (!head?.pi || !choice.pi || digest(head.pi) !== digest(choice.pi) || !await permitted(ports, c, head)) throw new AuthorityLost();
   const current = () => live(ports, c, head);
@@ -173,7 +178,7 @@ export async function endRunOn(tx: Tx, scope: TrustedScope, run: string, agent: 
 }
 
 type Binding = { address: string; signal: AbortSignal; current(): boolean };
-type Projection = { interrupted?: true; wait?: WaitState; finish?: (committed: boolean) => boolean; release?: boolean; current?: () => boolean };
+type Projection = { stop?: () => Promise<boolean>; interrupted?: true; wait?: WaitState; finish?: (committed: boolean) => boolean; release?: boolean; current?: () => boolean };
 
 export function liveControls(ports: ControlPorts, holds: Holds, closing: () => boolean, publishWait: (scope: TrustedScope, projection: WaitProjection, activation: Activation) => void,
   wake: () => void, track: <T>(promise: Promise<T>) => Promise<T>,
@@ -269,7 +274,12 @@ export function liveControls(ports: ControlPorts, holds: Holds, closing: () => b
         answer = { state: "effective", value: true };
       } else if (v.kind === "stopLane" || v.kind === "stopSession" || v.kind === "stopTurn") {
         if (!await allowed() || !current()) return deny("forbidden");
-        answer = await ports.stop?.({ ...base, command: v }, chosen.selected) ?? refused("unavailable");
+        if (ports.captureStop) {
+          const deliver = ports.captureStop(candidate, head, chosen.selected);
+          if (!deliver) return deny("stale");
+          projection.stop = async () => await permitted(ports, candidate, head) && current() && deliver();
+          answer = { state: "pending", event: candidate.argsDigest };
+        } else answer = await ports.stop?.({ ...base, command: v }, chosen.selected) ?? refused("unavailable");
       } else return deny("unavailable");
       return result(candidate, answer, now(), head, chosen.selected.map((m) => m.id), chosen.survivors);
     }
@@ -292,7 +302,14 @@ export function liveControls(ports: ControlPorts, holds: Holds, closing: () => b
         if (!question || question.ask.agent.id !== v.agent || question.ask.run !== v.run || question.ask.call !== v.call
           || question.ask.rev !== control.expectedRev || closing()) return deny("stale");
         if (!await allowed() || !current()) return deny("forbidden");
-        decision = await ports.answer?.({ ...base, command: v }, question.ask);
+        const delivery = await ports.answer?.({ ...base, command: v }, question.ask);
+        if (!delivery) return deny("unavailable");
+        const { pin: answerPin, ...outcome } = delivery;
+        decision = outcome;
+        if (answerPin) {
+          projection.current = () => current() && answerPin() === true;
+          if (!projection.current()) throw new AuthorityLost();
+        }
         if (decision?.state === "effective") {
           const state = endedWait(question.record, "answered", now());
           if (!await putWait(tx, scope, state, question.record.rev)) throw new Error("answer_conflict");
@@ -347,7 +364,12 @@ export function liveControls(ports: ControlPorts, holds: Holds, closing: () => b
     return result(candidate, decision ?? refused("unavailable"), now(), head, [head.target]);
   }
 
-  async function submit(c: OwnerCandidate): Promise<Result> {
+  function submit(c: OwnerCandidate): Promise<Result> {
+    return ports.enter ? ports.enter(c.scope, c, () => admitted(c), () =>
+      result(c, refused(closing() ? "closed" : "forbidden"), ports.clock.now())) : admitted(c);
+  }
+
+  async function admitted(c: OwnerCandidate): Promise<Result> {
     const { scope, control } = c;
     const deny = (why: string) => result(c, refused(why), ports.clock.now());
     if (closing()) return deny("closed");
@@ -388,6 +410,17 @@ export function liveControls(ports: ControlPorts, holds: Holds, closing: () => b
         throw error;
       }
       if (projection.finish?.(true) && projection.release && !closing()) wake();
+      // Only the process which inserted this pending operation can deliver it.
+      // A crash or a partial delivery leaves no proof of an effective Stop.
+      if (projection.stop && outcome.receipt.state === "pending" && await projection.stop()) {
+        const { variant } = c;
+        if (variant.kind === "stopTurn" || variant.kind === "stopSession" || variant.kind === "stopLane") {
+          const at = ports.clock.now();
+          const confirmed = await seat.harness.commit(tx => finishEffect(tx, { ...c, variant }, c.argsDigest,
+            { state: "effective", value: true }, at), seat.own);
+          if (confirmed) outcome = { receipt: { ...outcome.receipt, state: "effective", effectiveAt: at }, value: true };
+        }
+      }
       if (projection.wait) await projected(scope, projection.wait, seat);
       if (!await access(scope, "receipt") || !await authorize(c, "admission") || !await access(scope, "receipt"))
         return { receipt: { ...deny("forbidden").receipt, state: "uncertain" as const }, value: null };
@@ -395,15 +428,24 @@ export function liveControls(ports: ControlPorts, holds: Holds, closing: () => b
     });
   }
 
+  function receipt(scope: OwnerScope, op: string) {
+    return ports.enter ? ports.enter(scope, { op }, () => lookup(scope, op), () => undefined) : lookup(scope, op);
+  }
+
   ports.connect?.({
     actor: actor => bindActor(actor, owner, ports, holds, closing, lifetime(actor), track, {
       doc: (tx, scope, run, agent) => tx.doc(MODEL, modelKey(scope, run, agent), null),
-      read: checkedChoice,
+      read: (...args) => checkedChoice(...args, actor),
       async retry(tx, scope, run, agent, pin) {
         const saved = operation(await tx.doc(OP, address(scope, pin.op), null));
         const c = saved?.candidate;
         if (!c || c.variant.kind !== "retry" || c.argsDigest !== pin.event || saved?.result.value !== "now"
           || saved.result.receipt.state !== "effective" || bindingKey(c.scope, c.variant.run, c.variant.agent) !== bindingKey(scope, run, agent)) throw new AuthorityLost();
+        if (actor.deferred) {
+          const current = await actor.deferred(c, { ...pin.pi, phase: "retry" });
+          if (!current?.()) throw new AuthorityLost();
+          return current;
+        }
         const head = await freshHead(ports, tx, c);
         if (!head?.pi || digest(head.pi) !== digest(pin.pi) || !await permitted(ports, c, head)) throw new AuthorityLost();
         return () => live(ports, c, head);
@@ -439,7 +481,7 @@ export function liveControls(ports: ControlPorts, holds: Holds, closing: () => b
       });
     },
     async pending(scope, op) {
-      const saved = await lookup(scope, op);
+      const saved = await receipt(scope, op);
       if (saved && ["pending", "uncertain"].includes(saved.result.receipt.state)) return saved.candidate;
     },
     async forgetStanding(user, chat, key, incarnation, control, owner) {
@@ -458,14 +500,15 @@ export function liveControls(ports: ControlPorts, holds: Holds, closing: () => b
     },
   });
 
-  return {
+  const api = {
     async execute<C extends LiveCommand>(scope: OwnerScope, control: Control, variant: C): Promise<CommandResult<C>> {
       const c = candidateOf(scope, control, variant);
       if (c.variant.kind === "approval" || c.variant.kind === "forgetStanding") throw new TypeError("live_variant");
       return await submit(c) as CommandResult<C>;
     },
     async receipt(scope: OwnerScope, op: string) {
-      return (await lookup(scope, op))?.result.receipt;
+      const read = async () => (await lookup(scope, op))?.result.receipt ?? await ports.forgetReceipt?.(scope, op);
+      return ports.enter ? ports.enter(scope, { op }, read, () => undefined) : read();
     },
     async answer(input: OwnerScope, raw: Control, run: string, agent: string, call: string, text: string) {
       const scope = scopeOf(input);
@@ -477,7 +520,7 @@ export function liveControls(ports: ControlPorts, holds: Holds, closing: () => b
         return questionId(seat, scope, run, agent, call, control.expectedRev);
       });
       if (!question) return false;
-      const answer = await submit(candidateOf(scope, control, { kind: "answer", run, agent, call, text, question }));
+      const answer = await admitted(candidateOf(scope, control, { kind: "answer", run, agent, call, text, question }));
       return answer.value === true || answer.receipt.state === "pending";
     },
     async waitRecords(input: TrustedScope, request: PageRequest) {
@@ -499,6 +542,21 @@ export function liveControls(ports: ControlPorts, holds: Holds, closing: () => b
         if (signal?.aborted) return fail();
         throw error;
       }
+    },
+  };
+  const enter = ports.enter;
+  if (!enter) return api;
+  return {
+    ...api,
+    answer: (...args: Parameters<typeof api.answer>) => enter(args[0], { op: args[1].op, answer: true }, () => api.answer(...args), () => false),
+    async waitRecords(scope: TrustedScope, request: PageRequest) {
+      const { fields, signal, bytes } = request;
+      const denied = () => boundedPage(emptyPage(scope, signal?.aborted ? "cancelled" : "forbidden"), bytes ?? Number.MAX_SAFE_INTEGER);
+      if (signal?.aborted) return denied();
+      return enter(scope, { waits: true, fields: fields === "all" ? "all" : undefined }, async () => {
+        if (signal?.aborted || signal !== request.signal || fields !== request.fields || bytes !== request.bytes) return denied();
+        return api.waitRecords(scope, request);
+      }, denied);
     },
   };
 }

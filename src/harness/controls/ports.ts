@@ -2,10 +2,11 @@
 // store or callback is part of LiveApi. A pending result has a durable destination.
 import type { Tx } from "@earendil-works/pi-durable";
 import type {
-  ApprovalDelivery, ApprovalsApi, Clock, CommandResult, Control, ForgetStandingResult, LiveCommand, OwnerCandidate, OwnerPort,
+  ApprovalDelivery, ApprovalsApi, Clock, CommandReceipt, CommandResult, Control, ForgetStandingResult, LiveCommand, OwnerCandidate, OwnerPort,
   OwnerScope, PlayerAsk, RunOnChange, TrustedScope,
 } from "../../contract";
 import type { ControlEvent } from "../../contract/trace";
+import type { GenerationPin } from "../../durable/retry";
 import type { Seat } from "../../durable/seat";
 import type { AgentRunner } from "../../loop/runner";
 import type { RunsOn } from "../../loop/types";
@@ -29,6 +30,9 @@ type Apply<K extends LiveCommand["kind"]> = (action: Action<Command<K>>) =>
   Promise<Decision<NonNullable<CommandResult<Command<K>>["value"]>>>;
 
 export interface ControlPorts {
+  /** Acquire a fresh lease for one public operation. */
+  enter?<T>(scope: TrustedScope, request: OwnerCandidate | { op: string; answer?: true } | { waits: true; fields?: "all" }, call: () => Promise<T>, denied: () => T): Promise<T>;
+  forgetReceipt?(scope: OwnerScope, op: string): Promise<CommandReceipt | undefined>;
   closing(): boolean;
   clock: Pick<Clock, "now">;
   owner: OwnerPort;
@@ -46,9 +50,10 @@ export interface ControlPorts {
   head(tx: Tx, candidate: OwnerCandidate, scan: number): Promise<ControlHead | undefined>;
   /** Callbacks compare all domain fields and commit under the supplied transaction,
    * or stage a keyed conditional effect. No nested writer or out-of-transaction action. */
+  captureStop?(candidate: OwnerCandidate, head: ControlHead, selected: readonly LiveMember[]): (() => boolean) | undefined;
   stop?(action: Action<Extract<LiveCommand, { lane: string } | { incarnation: string } | { kind: "pauseTurn" | "letGoTurn" | "stopTurn" }>>,
     selected: readonly LiveMember[]): Promise<Decision<true>>;
-  answer?(action: Action<Command<"answer">>, ask: PlayerAsk): Promise<LocalDecision<true>>;
+  answer?(action: Action<Command<"answer">>, ask: PlayerAsk): Promise<LocalDecision<true> & { pin?: () => boolean }>;
   /** The exhausted standing checkpoint is distinct from Pi's live delay. */
   again?(action: Action<Command<"retry">>, checkpoint: string): Promise<Decision<"again">>;
   /** Resolve a complete allowed selection, including defaults for a changed connection. */
@@ -72,6 +77,9 @@ export interface ControlActor {
   runner: AgentRunner;
   scope: TrustedScope;
   trace: RunTrace;
+  current?(): boolean;
+  /** The seated writer has already verified the exact original operation and Pi pin. */
+  deferred?(candidate: OwnerCandidate, pin: GenerationPin, on?: Required<RunOnChange>): Promise<(() => boolean) | undefined>;
   event(event: Extract<ControlEvent, { kind: "tried_again" | "runs_on" }>): void;
   /** Pure resolution. The synchronous installation is on the existing
    * runner only, immediately before its own stream. Never start a call. */

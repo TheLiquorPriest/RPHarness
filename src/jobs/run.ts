@@ -5,6 +5,7 @@
 // job started from a turn holds that turn's prompt (R-16): its prompt tools and `prompt:` names read
 // the prompt RPH kept for that turn, so a mapper run as a job maps it. A job of a chat that no turn
 // started (the owner's own, as his "Map again") holds the chat's newest kept prompt instead.
+import { beginControls, endControls } from "../harness/stock-controls";
 import type { SubmissionId } from "@earendil-works/pi-durable";
 import type { Watches } from "../harness/watches";
 import type { Message } from "@earendil-works/pi-ai";
@@ -1006,6 +1007,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   if (piece !== undefined) {
     // A stretch's own run: the stretch, which the standing sessions begin, trace and end, is its work; it is over once the stretch is.
     core.hub.started({ run: ask.id, scope, what: "stretch", agents: [], started: env.clock.now() });
+    beginControls(core.hub, trace, "stretch");
     core.usage.begin(ask.id);
     trace.watch((record) => core.usage.record(record));
     // While the turn it is tagged with is open, the chat is told what its agents do as it is told what the turn's own agents do: their tools, their calls made again or refused, and their thinking.
@@ -1031,6 +1033,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
           while (pending.size > 0) await Promise.allSettled([...pending]);
         } finally {
           core.usage.end(ask.id);
+          const retiring = endControls(trace);
+          if (retiring) await retiring;
           core.hub.ended(ask.id);
         }
       },
@@ -1156,6 +1160,15 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     async run(signal, hearing) {
       const startedAt = env.clock.now();
       core.hub.started({ run: ask.id, scope, what: ask.talk !== undefined ? "talk" : "job", agents: [], started: startedAt });
+      try {
+        const enrolled = beginControls(core.hub, trace, ask.talk !== undefined ? "talk" : "job", first?.runner);
+        if (enrolled) await enrolled;
+      } catch (error) {
+        await endControls(trace);
+        core.hub.ended(ask.id);
+        await seated?.end();
+        throw error;
+      }
       core.usage.begin(ask.id);
       heard = hearing;
       trace.watch((record) => {
@@ -1375,6 +1388,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
         // Its cause keeps nothing of the run for the words that still carry it.
         cause?.ended();
         core.usage.end(ask.id);
+        const retiring = endControls(trace);
+        if (retiring) await retiring;
         core.hub.ended(ask.id);
       }
       const reached = outcome.limit ?? timeUp;

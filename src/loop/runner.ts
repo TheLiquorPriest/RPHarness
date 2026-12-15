@@ -880,6 +880,18 @@ export class AgentRunner {
     return this.#o.loop.conversation;
   }
 
+  /** Capture one stretch, even if a kept runner starts another before delivery. */
+  stopTarget() {
+    const stint = this.#stint;
+    if (!stint || stint.halt) return;
+    const current = () => this.#stint === stint && !stint.halt;
+    return { current, stop: () => {
+      if (!current()) return false;
+      this.#halt(stint, { status: "stopped" });
+      return true;
+    } };
+  }
+
   #admission?: { current(): boolean; used(call: number): void };
 
   /** Private seated request boundary. The caller has already committed Pi's

@@ -30,6 +30,7 @@
 // found when they are said, as a start's are. Each stretch of a session's work is an agent the
 // team makes (`stretch`), standing where a lead stands; its `ask_author` says the question to
 // whoever woke it, and waits.
+import { runnerControls } from "../harness/stock-controls";
 import { createHash } from "node:crypto";
 import type { Message, ToolResultMessage } from "@earendil-works/pi-ai";
 import { ConversationIdle, SubmissionSettled, type ConversationId, type JsonObject, type SettledSubmissionRecord, type TaskId } from "@earendil-works/pi-durable";
@@ -2189,6 +2190,8 @@ export class Team implements TeamWork {
       ...(conversation !== undefined ? { resumeParked: () => this.resumeParked(conversation) } : {}),
       cancelParked: (callId, tool, taskId, cp) => this.cancelParked(callId, tool, taskId, cp),
     });
+    const enrolled = runnerControls(d.trace, { runner, connection, model });
+    if (enrolled) await enrolled;
     const compactAtClose =
       stand !== undefined && typeof netClose === "number" && netClose > 0
         ? async (): Promise<void> => {
@@ -2486,6 +2489,8 @@ export class Team implements TeamWork {
       cancelParked: (callId, tool, taskId, cp) => this.cancelParked(callId, tool, taskId, cp),
     });
     // Each as it is laid, which is what it is measured by: one given at hand, its line; at its ratio.
+    const enrolled = runnerControls(d.trace, { runner, connection, model });
+    if (enrolled) await enrolled;
     const laidText = await this.#laidTexts(attachments, ratio());
     return {
       ref,
@@ -4846,6 +4851,8 @@ export class Team implements TeamWork {
       resumeParked: () => this.resumeParked(conv),
       cancelParked: (callId, tool, taskId, nestedCp) => this.cancelParked(callId, tool, taskId, nestedCp),
     });
+    const enrolled = runnerControls(d.trace, { runner, connection, model });
+    if (enrolled) await enrolled;
     const holds = tools.some((tool) => tool.name === "window") && agentWindow !== undefined;
     const member: Member = {
       ref,

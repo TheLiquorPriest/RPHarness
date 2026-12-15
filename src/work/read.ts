@@ -1,11 +1,11 @@
 // §5.delegation. Snapshot-only Pi Durable reads. A signed continuation pins
 // the query, authenticated reader, source, revision and last visited position.
 import { createHmac, timingSafeEqual } from "node:crypto";
-import type { Seat } from "../durable/seat";
+import { RawLimit, trusted, status, type ReadSource, type AccessSlot, bases } from "./records";
 import type { Sequence, TrustedScope } from "../contract/evidence";
 import type { ReadRange, Unavailable } from "../contract/reads";
 import type { WorkApi, WorkPage, WorkRequest, WorkRow, WorkSection, WorkAction, PieceSummary } from "../contract/work";
-import { clocks, counts, detail, digest, directory, domain, events, history, identity, index, joins,
+import { eventPositions, clocks, counts, detail, digest, directory, domain, events, history, identity, index, joins,
   latest, outcomes, pieces, resultVersions, rights, same, seq, size, terminal, versions, type State, type View, type WorkHost } from "./records";
 
 type ReadMethods = Pick<WorkApi, "read" | "list" | "details" | "events" | "check" | "result">;
@@ -17,6 +17,8 @@ interface Cut {
   pos: number;
   inner?: string;
   seek?: number;
+  offsets?: number[];
+  membership?: string;
 }
 type Item<T> = { value?: T; gap?: Unavailable };
 
@@ -64,13 +66,14 @@ export class Reader {
     if (!limit || !visits || size(render()) > max) return this.empty<T>(scope, "overloaded");
     for (let i = 0; cut.pos < cut.count && i + used < visits && page.items.length < limit; i++) {
       if (req.signal?.aborted) return this.empty<T>(scope, "cancelled");
+      const offsets = cut.offsets;
       const { value, gap } = await load(++cut.pos);
       if (value !== undefined) page.items.push(value);
       if (gap) page.gaps.push({ from: seq(cut.pos), to: seq(cut.pos), reason: gap });
       if (size(render()) > max) {
         if (value !== undefined) page.items.pop();
         if (gap) page.gaps.pop();
-        if (i > 0) { cut.pos--; break; }
+        if (i > 0) { cut.pos--; cut.offsets = offsets; break; }
         page.gaps.push({ from: seq(cut.pos), to: seq(cut.pos), reason: "overloaded" });
         if (size(render()) > max) return this.empty<T>(scope, "overloaded");
       }
@@ -78,44 +81,89 @@ export class Reader {
     return req.signal?.aborted ? this.empty<T>(scope, "cancelled") : render();
   }
 
-  async allowed(scope: TrustedScope, state: State, action: WorkAction) {
-    for (const slot of state.slots) if (!await rights(this.host, scope, state, slot, action)) return false;
+  async allowed(scope: TrustedScope, state: State, action: WorkAction, ids?: string[]) {
+    for (const slot of state.slots) if ((!ids || ids.includes(slot.view.id)) && !await rights(this.host, scope, state, slot, action)) return false;
     return true;
   }
 
   async withSeat<T>(scope: TrustedScope, action: WorkAction, query: unknown, req: WorkRequest,
-    denied: (why: Unavailable) => T, read: (seat: Seat, cut?: Cut) => Promise<T>): Promise<T> {
-    if (req.signal?.aborted) return denied("cancelled");
+    denied: (why: Unavailable) => T, read: (seat: ReadSource, cut?: Cut) => Promise<T>): Promise<T> {
+    const signal = req.signal;
+    if (signal?.aborted) return denied("cancelled");
+    if (!trusted(scope)) return denied("forbidden");
+    const stamp = digest(identity(scope));
     if (!await this.host.caller(scope, action, query)) return denied("forbidden");
     const cursor = this.cursor(scope, query, req.cursor);
     if (req.cursor !== undefined && !cursor) return denied("stale");
-    const held = await this.host.hold(scope);
+    if (signal?.aborted) return denied("cancelled");
+    const cancelled = Promise.withResolvers<undefined>();
+    const abort = () => cancelled.resolve(undefined);
+    signal?.addEventListener("abort", abort, { once: true });
     try {
-      if (cursor && cursor.source !== (await clocks.read(held.seat))?.store) return denied("stale");
-      return await read(held.seat, cursor);
-    } finally { held.release(); }
+      const pending = this.host.hold(scope);
+      const held = await Promise.race([pending, cancelled.promise]);
+      if (!held) {
+        void pending.then(late => late.release(), () => {});
+        return denied("cancelled");
+      }
+      try {
+        const source: ReadSource = { seat: held.seat, reads: this.host.limits.rawReads,
+          bytes: this.host.limits.rawBytes, signal, verify: [] };
+        if (cursor && cursor.source !== (await clocks.read(source))?.store) return denied("stale");
+        const result = await read(source, cursor);
+        if (signal?.aborted) return denied("cancelled");
+        for (const allowed of source.verify) if (!await allowed()) return denied("forbidden");
+        if (!await this.host.caller(scope, action, query) || !trusted(scope) || digest(identity(scope)) !== stamp)
+          return denied("forbidden");
+        return signal?.aborted ? denied("cancelled") : result;
+      } catch (error) {
+        if (error instanceof RawLimit) return denied(signal?.aborted ? "cancelled" : "overloaded");
+        throw error;
+      } finally { held.release(); }
+    } finally { signal?.removeEventListener("abort", abort); }
   }
 
-  async state(seat: Seat, scope: TrustedScope, action: WorkAction, key: string, rev?: string) {
+  async state(seat: ReadSource, scope: TrustedScope, action: WorkAction, key: string, rev?: string) {
     const current = await latest.read(seat, key);
-    if (!current || !same(domain(current.scope), domain(scope))) return;
+    if (!current || !trusted(current.scope) || !same(domain(current.scope), domain(scope))) return;
     const view = rev === undefined || current.summary.rev === rev ? current : await versions.read(seat, key, rev);
     if (!view || !view.slots.length || !await this.host.caller(scope, action, view.summary)) return;
-    if (!await this.slot(seat, scope, view, view.slots[0], action)) return;
     return view;
   }
 
-  async slot(seat: Seat, scope: TrustedScope, view: View, key: View["slots"][number], action: WorkAction) {
-    const slot = await pieces.read(seat, key.id, key.rev);
-    if (!slot || slot.view.assignment !== view.summary.assignment || !await rights(this.host, scope, view, slot, action)) return;
-    const current = await latest.read(seat, view.summary.assignment);
-    const now = current?.slots.find(s => s.id === key.id);
-    if (!now || !current) return;
-    if (now.rev !== key.rev) {
-      const live = await pieces.read(seat, key.id, now.rev);
-      if (!live || !await rights(this.host, scope, current, live, action)) return;
-    }
+  async slot(seat: ReadSource, scope: TrustedScope, view: View, key: View["slots"][number], action: WorkAction) {
+    const row = await pieces.read(seat, key.id, key.rev);
+    if (!row || row.view.assignment !== view.summary.assignment) return;
+    const basis = await bases.read(seat, row.basisKey);
+    if (!basis) return;
+    const slot = { ...row, basis };
+    const allowed = async () => {
+      if (!await rights(this.host, scope, view, slot, action)) return false;
+      const current = await latest.read(seat, view.summary.assignment);
+      const now = current?.slots.find(s => s.id === key.id);
+      if (!now || !current) return false;
+      if (now.rev !== key.rev) {
+        const live = await pieces.read(seat, key.id, now.rev);
+        const basis = live && await bases.read(seat, live.basisKey);
+        if (!live || !basis || !await rights(this.host, scope, current, { ...live, basis }, action)) return false;
+      }
+      return !!await this.host.caller(scope, action, slot.view);
+    };
+    if (!await allowed()) return;
+    seat.verify.push(allowed);
     return slot;
+  }
+
+  async visible(seat: ReadSource, scope: TrustedScope, state: View, action: WorkAction, owner?: string) {
+    if (state.slots.length > this.host.limits.pieces) throw new RawLimit();
+    const slots: AccessSlot[] = [];
+    for (const key of state.slots) {
+      const slot = await this.slot(seat, scope, state, key, action);
+      if (slot && (!owner || slot.owner.principal === owner)) slots.push(slot);
+    }
+    if (!slots.length) return;
+    const summary = { ...state.summary, status: status({ slots }) };
+    return { summary, slots };
   }
 
   cut(state: State | View, count: number): Cut {
@@ -123,7 +171,7 @@ export class Reader {
   }
 
   pieces(scope: TrustedScope, state: State, req: WorkRequest = {}, cursor?: Cut) {
-    return this.page<PieceSummary>(scope, ["read", state.summary.assignment], cursor ?? this.cut(state, state.slots.length),
+    return this.page<PieceSummary>(scope, ["read", state.summary.assignment], cursor ?? { ...this.cut(state, state.slots.length), membership: digest(state.slots.map(s => s.view.id)) },
       req, async n => ({ value: state.slots[n - 1].view }));
   }
 
@@ -133,7 +181,41 @@ export class Reader {
       return this.withSeat<Awaited<ReturnType<WorkApi["events"]>>>(scope, action, query, req, why => this.empty(scope, why), async (seat, cursor) => {
         const state = await this.state(seat, scope, action, key, cursor?.rev);
         if (!state || !/^\d+$/.test(after)) return this.empty(scope, "unknown");
-        const cut = cursor ?? this.cut(state, state.events);
+        const access = await this.visible(seat, scope, state, action);
+        if (!access) return this.empty(scope, "forbidden");
+        const membership = digest(access.slots.map(s => s.view.id));
+        if (cursor && cursor.membership !== membership) return this.empty(scope, "stale");
+        const cut = cursor ?? { ...this.cut(state, state.events), membership };
+        // A partial reader walks only the ordered positions of visible pieces.
+        // The cursor and counts never include another custodian's hidden slots.
+        if (access.slots.length !== state.slots.length) {
+          const visible = state.slots.filter(p => access.slots.some(s => s.view.id === p.id));
+          cut.count = visible.reduce((sum, p) => sum + (p.eventCount ?? 0), 0);
+          cut.offsets ??= visible.map(() => 0);
+          const heads = new Map<number, number>();
+          return this.page(scope, query, cut, req, async () => {
+            const offsets = cut.offsets!;
+            let first: number | undefined;
+            for (const [i, slot] of visible.entries()) {
+              if (offsets[i] >= (slot.eventCount ?? 0)) continue;
+              if (!heads.has(i)) {
+                const pos = await eventPositions.read(seat, slot.id, offsets[i] + 1);
+                if (pos === undefined) return { gap: "unknown" };
+                heads.set(i, pos);
+              }
+              if (first === undefined || heads.get(i)! < heads.get(first)!) first = i;
+            }
+            if (first === undefined) return { gap: "unknown" };
+            const event = await events.read(seat, key, heads.get(first));
+            heads.delete(first);
+            cut.offsets = offsets.map((n, i) => i === first ? n + 1 : n);
+            if (!event || event.work.piece !== visible[first].id) return { gap: "unknown" };
+            if (BigInt(event.seq) <= BigInt(after)) return {};
+            const { audience, ...summary } = event;
+            if (!await this.host.caller(scope, action, summary)) return {};
+            return { value: { ...summary, detail: detail(scope, "event", event.id, event.rev, event) } };
+          });
+        }
         // Per-assignment positions are dense. Store-wide event ids need not be.
         let used = 0;
         if ((!cursor || cut.seek !== undefined) && after !== "0") {
@@ -154,8 +236,7 @@ export class Reader {
           const event = await events.read(seat, key, n);
           if (!event) return { gap: "unknown" };
           const { audience, ...visible } = event;
-          const position = state.slots.find(s => s.id === event.work.piece);
-          if (position && !await this.slot(seat, scope, state, position, action)) return {};
+          if (event.work.piece && !access.slots.some(s => s.view.id === event.work.piece)) return {};
           if (!await this.host.caller(scope, action, visible)) return {};
           return { value: { ...visible, detail: detail(scope, "event", event.id, event.rev, event) } };
         }, used);
@@ -172,20 +253,45 @@ export class Reader {
       let count: number;
       let load: (n: number) => Promise<WorkRow[WorkSection["section"]] | undefined>;
       if (section.section === "joins") {
+        const visible = await this.visible(seat, scope, state, "details");
+        if (!visible) return this.empty(scope, "forbidden");
         count = state.joinCount;
+        const dir = visible.slots.length < state.slots.length ? digest(["joins", key, identity(scope)]) : undefined;
+        if (dir) {
+          // A partial reader can page their own joins up to the pinned cut.
+          // Never publish another supervisor's number of appointments.
+          let last = await counts.read(seat, dir) ?? 0;
+          count = 0;
+          while (count < last) {
+            const mid = Math.ceil((count + last) / 2);
+            const position = await index.read(seat, dir, mid);
+            if (position === undefined) return this.empty(scope, "unknown");
+            if (Number(position) <= state.joinCount) count = mid;
+            else last = mid - 1;
+          }
+        }
         load = async n => {
-          const initial = await joins.read(seat, key, n);
+          const position = dir ? Number(await index.read(seat, dir, n)) : n;
+          if (!position) return;
+          const initial = await joins.read(seat, key, position);
           if (!initial) return;
           const active = state.joins.find(j => j.id === initial.join.id);
           const item = active ? await joins.read(seat, key, active.id, active.rev) : await joins.read(seat, key, initial.join.id);
-          if (item && BigInt(item.join.watermark) <= BigInt(state.high)) return item.join;
+          if (!item || BigInt(item.join.watermark) > BigInt(state.high)) return;
+          for (const pos of item.positions) if (!await this.slot(seat, scope, state, pos, "details")) return;
+          return item.join;
         };
       } else if (section.section === "subscriptions") {
-        count = state.subscriptions.length;
-        load = async n => state.subscriptions[n - 1];
+        const visible = await this.visible(seat, scope, state, "details");
+        if (!visible) return this.empty(scope, "forbidden");
+        const subscriptions = state.subscriptions.filter(s => s.reader === digest(identity(scope)) &&
+          s.ids.some(id => visible.slots.some(slot => slot.view.id === id)));
+        count = subscriptions.length;
+        load = async n => subscriptions[n - 1].watch;
       } else if ("join" in section) {
         const item = await joins.read(seat, key, section.join, section.joinRev);
         if (!item || BigInt(item.join.watermark) > BigInt(state.high)) return this.empty(scope, "stale");
+        for (const pos of item.positions) if (!await this.slot(seat, scope, state, pos, "details")) return this.empty(scope, "forbidden");
         count = item.ids.length;
         load = async n => {
           const position = item.positions[n - 1];
@@ -212,15 +318,16 @@ export class Reader {
         if (at && cursor && at !== cursor.rev) return { unavailable: "stale" };
         const state = await this.state(seat, scope, "read", key, cursor?.rev ?? at);
         if (!state) return { unavailable: "unknown" };
-        const bytes = cap(this.host.limits.bytes, req.bytes) - size(state.summary);
-        const page = await this.page<PieceSummary>(scope, ["read", key], cursor ?? this.cut(state, state.slots.length),
-          { ...req, bytes }, async n => {
-            const slot = await this.slot(seat, scope, state, state.slots[n - 1], "read");
-            if (!slot || !await this.host.caller(scope, "read", slot.view)) return {};
-            return { value: slot.view };
-          });
+        const visible = await this.visible(seat, scope, state, "read");
+        if (!visible) return { unavailable: "forbidden" };
+        const bytes = cap(this.host.limits.bytes, req.bytes) - size(visible.summary);
+        const membership = digest(visible.slots.map(s => s.view.id));
+        if (cursor?.membership && membership !== cursor.membership) return { unavailable: "stale" };
+        const cut = cursor ?? { ...this.cut(state, visible.slots.length), membership };
+        const page = await this.page<PieceSummary>(scope, ["read", key], cut, { ...req, bytes },
+          async n => ({ value: visible.slots[n - 1].view }));
         if (page.unavailable) return { unavailable: page.unavailable };
-        return { ...state.summary, ...page };
+        return { ...visible.summary, ...page };
       }),
     list: (scope, filter) => {
       const { owner, session, origin, state: states, at } = filter;
@@ -236,8 +343,9 @@ export class Reader {
           const key = await index.read(seat, dir, n);
           if (!key) return { gap: "unknown" };
           const state = await this.state(seat, scope, "list", key);
-          if (!state || states && !state.slots.some(s => states.includes(s.state))) return {};
-          return { value: state.summary };
+          const visible = state && await this.visible(seat, scope, state, "list", owner);
+          if (!visible || states && !visible.slots.some(s => states.includes(s.view.state))) return {};
+          return { value: visible.summary };
         });
         return same(clock, await clocks.read(seat)) ? page : this.empty(scope, "stale");
       });
@@ -268,9 +376,11 @@ export class Reader {
         const cut = this.cursor(scope, query, range.cursor);
         if (range.cursor !== undefined && (!cut || cut.pos !== range.from || cut.source !== state.source ||
           cut.rev !== target.result.rev)) return fail("stale");
-        const result = await this.host.range(scope, found.result, { ...range, cursor: cut?.inner, bytes, scan });
+        const proof = digest([target, range.from, range.to]);
+        const result = await this.host.range(scope, { ...found.result }, { ...range, cursor: cut?.inner, bytes, scan });
+        if (proof !== digest([target, range.from, range.to])) return fail("stale");
         if (range.signal?.aborted) return fail("cancelled");
-        if (result.revision !== found.result.rev || result.generation !== scope.generation || !same(result.scope, scope.path) ||
+        if (result.epoch !== scope.path.epoch || result.field !== "result" || result.revision !== found.result.rev || result.generation !== scope.generation || !same(result.scope, scope.path) ||
           result.from !== range.from || result.to < result.from || result.to > range.to || size({ ...result, ...found }) > bytes) return fail("stale");
         if (result.next !== undefined) {
           if (result.next !== result.to || result.next <= range.from || !result.cursor) return fail("unknown");

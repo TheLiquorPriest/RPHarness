@@ -247,6 +247,33 @@ export class Seats {
     };
   }
 
+  // RunSessions queues its write from agent_started. Keep the exact promise,
+  // even if it fails before the protected Talk reaches Pi.
+  readonly #starts = new Map<string, { write?: Promise<void> | null }>();
+
+  watchTalkStart(scope: RunScope, turn: string, conversation: ConversationId) {
+    const key = JSON.stringify([sessionKey(scope), turn, conversation]);
+    if (this.#starts.has(key)) return;
+    const slot: { write?: Promise<void> | null } = {};
+    this.#starts.set(key, slot);
+    return {
+      async ready() {
+        const write = slot.write;
+        if (!write) throw new Error("stale");
+        try { await write; }
+        catch { throw new Error("stale"); }
+        if (slot.write !== write) throw new Error("stale");
+      },
+      release: () => { if (this.#starts.get(key) === slot) this.#starts.delete(key); },
+    };
+  }
+
+  startingTalk(scope: RunScope, turn: string, conversation: ConversationId, write: Promise<void>) {
+    const slot = this.#starts.get(JSON.stringify([sessionKey(scope), turn, conversation]));
+    // A second writer cannot satisfy this start, even with the same key.
+    if (slot) slot.write = slot.write === undefined ? write : null;
+  }
+
   readonly activity?: Activity;
   recovery?: (owner: SeatOwner) => import("./recovery").Recovery;
   talkAborted?: SeatOptions["talkAborted"];

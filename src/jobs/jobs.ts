@@ -21,6 +21,7 @@
 // until he answers. Pi durable drains work submitted to it, but a job can still be reading the
 // host's files or pruning its store before there is any such work. Close waits for those starts too.
 import { accounted } from "../durable/activity";
+import { revision, type JobLookup } from "./controls";
 import type { DelegateCall } from "../agents/tools";
 import type { AgentRef, JobAnswer, JobDayCount, JobLimits, JobPage, JobQuery, JobRefusal, JobResumeOptions, JobsApi, JobStart, JobState, JobStopper, JobSwitches, JobView, JsonValue, LimitHit, OwedStart, ResumePoint, RunScope, Scope, SeatUnkept, TagCheck, ToolCtx, Usage, UserScope } from "../contract";
 import type { SayAnswer } from "../standing/api";
@@ -62,6 +63,7 @@ const AGAIN: readonly JobState[] = ["interrupted", "failed", "cancelled"];
 
 /** A job of this process, waiting for its place or running. */
 interface Live {
+  effect?: string;
   view: JobView;
   prepared: PreparedJob;
   /** The settings' keys of its connection's own counts, and their counts. */
@@ -143,7 +145,7 @@ function selection(ids: JobStart["memberIds"]): string[] | undefined {
 
 /** The host reads membership through JobsApi. Neither the trace nor event subscribers receive it. */
 function snapshot({ scope, memberIds, ...view }: JobView, audience: "host" | "watch" = "host"): JobView {
-  return { ...view, scope: { ...scope }, ...(audience === "host" && memberIds !== undefined ? { memberIds: [...memberIds] } : {}) };
+  return { ...view, ...(view.target && { target: { ...view.target } }), ...(view.asks && { asks: structuredClone(view.asks) }), scope: { ...scope }, ...(audience === "host" && memberIds !== undefined ? { memberIds: [...memberIds] } : {}) };
 }
 
 type OwedCall = Parameters<NonNullable<JobsWork["oweFor"]>>[0];
@@ -176,8 +178,26 @@ export class Jobs implements JobsApi, JobsWork {
    */
   readonly #building = new Map<string, Set<Promise<Begun>>>();
 
-  constructor(core: Omit<JobCore, "jobs">) {
+  constructor(core: Omit<JobCore, "jobs">, register?: (locate: JobLookup) => void) {
     this.#core = core;
+    register?.(id => {
+      const live = this.#live.get(id);
+      const pin = live?.prepared.control;
+      if (!live || !pin) return;
+      const { view } = live;
+      const current = () => !this.#closed && !live.left && !live.leaving && !live.controller.signal.aborted &&
+        !live.effect && this.#live.get(id) === live && live.view.target === view.target && live.view.state === view.state;
+      return {
+        pin, view, current,
+        apply: async (command, event) => {
+          if (!current()) return;
+          live.effect = event;
+          if (command.kind === "cancelJob") await this.#stop(live, "cancelled", { by: "user" });
+          else await this.#answer(live, command.answer);
+          await this.#writes.get(id)?.write;
+        },
+      };
+    });
   }
 
   /**
@@ -779,6 +799,11 @@ export class Jobs implements JobsApi, JobsWork {
   async answer(user: string, id: string, word: JobAnswer): Promise<JobView | JobRefusal> {
     const live = await this.#control(user, id, ["asking"]);
     if ("refused" in live) return live;
+    return this.#answer(live, word);
+  }
+
+  #answer(live: Live, word: JobAnswer): JobView | JobRefusal | Promise<JobView> {
+    const id = live.view.id;
     if (word.go === "end") return this.#stop(live, "done", { by: "user" });
     const at = word.askAt;
     if (at !== undefined && !(Number.isInteger(at) && at > 0)) return { refused: "limit", limit: "askAt", value: at };
@@ -1163,7 +1188,7 @@ export class Jobs implements JobsApi, JobsWork {
    */
   #asks(live: Live, usage: Usage): void {
     const { askAt } = live;
-    if (askAt === undefined || live.view.state !== "running") return;
+    if (askAt === undefined || live.controller.signal.aborted || live.view.state !== "running") return;
     const reached = new Budget("job", { tokens: askAt }, undefined, { used: usage, cachedWeight: live.prepared.settings.cachedWeight }).reached(live.prepared.agent)[0];
     if (reached === undefined) return;
     live.view = { ...live.view, state: "asking", asks: { at: askAt, tokens: reached.value } };
@@ -1205,6 +1230,10 @@ export class Jobs implements JobsApi, JobsWork {
 
   /** A job's state changed: it is kept, traced in its run, and told to the host. Resolves once it is kept, or once it could not be (logged). */
   #changed(live: Live): Promise<unknown> {
+    if (live.prepared.control) {
+      live.view = revision(live.view, live.prepared.control, live.effect);
+      delete live.effect;
+    }
     const view = live.view;
     const kept = this.#keep(view);
     live.prepared.trace.event(live.prepared.agent, undefined, { kind: "job", job: snapshot(view, "watch") });

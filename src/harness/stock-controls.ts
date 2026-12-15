@@ -4,6 +4,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type {
   CommandReceipt, Environment, LiveSelection, OwnerCandidate, OwnerScope, RunView, TrustedScope,
 } from "../contract";
+import { jobActions, type JobLookup } from "../jobs/controls";
 import type { HeldSeat, Seats } from "../durable/seats";
 import type { ModelSource } from "../model/source";
 import type { RunTrace } from "../loop/trace";
@@ -11,10 +12,11 @@ import { type Binding, same, sameScope, withAuthority } from "./authority";
 import { digest, named, validCommand, validScope } from "./controls/identity";
 import { type ControlHooks, type ControlPorts } from "./controls/ports";
 import { LiveHub } from "./live";
+import { approvalsFor } from "./controls/approval";
 import { selection } from "./controls/targets";
 import { enroll, type Actor, type Enrollment, type Producer, type Setup } from "./controls/actor";
 
-type LiveAdapters = Pick<ControlPorts, "answer" | "approval" | "answerJob" | "cancelJob" | "again" | "say" | "tell" |
+type LiveAdapters = Pick<ControlPorts, "answer" | "approval" | "answerJob" | "cancelJob" | "confirmJob" | "again" | "say" | "tell" |
   "stopTalk" | "letGoItems" | "handoff"> & {
   forgetReceipt?(scope: OwnerScope, op: string): Promise<CommandReceipt | undefined>;
 };
@@ -54,21 +56,27 @@ type Operation = {
 const installed = new WeakMap<LiveHub, ReturnType<typeof mount>>();
 export const stockControls = (hub: LiveHub) => installed.get(hub);
 
-export function createLiveHub(env: Environment, paired: boolean, seats: () => Seats, models: ModelSource, closing: () => boolean) {
+export function createLiveHub(env: Environment, paired: boolean, seats: () => Seats, models: ModelSource, closing: () => boolean,
+  approvalsCurrent: () => boolean = () => true) {
   if (!paired) return new LiveHub({ log: env.log, store: env.store });
-  const service = mount(env, seats, models, closing);
+  const service = mount(env, seats, models, closing, approvalsCurrent);
   installed.set(service.hub, service);
   return service.hub;
 }
 
-function mount(env: Environment, seats: () => Seats, models: ModelSource, closing: () => boolean) {
+function mount(env: Environment, seats: () => Seats, models: ModelSource, closing: () => boolean, approvalsCurrent: () => boolean) {
   const { owner, authority, durable } = env;
   const live = owner?.live;
+  const producer = authority?.producer;
   const active = () => !!live && env.owner === owner && owner?.live === live && env.authority === authority &&
-    !!authority?.acquire && !!owner.authorize && !!durable && env.durable === durable && !durable.readOnly && !closing() &&
+    authority?.producer === producer && !!authority?.acquire && !!owner.authorize && !!durable && env.durable === durable && !durable.readOnly && !closing() &&
     typeof live.activation === "function" && typeof live.head === "function" && typeof live.actor === "function";
   const calls = new AsyncLocalStorage<Operation | Producer>();
   const actors = new Map<string, Actor>();
+  const approvals = env.approvals && approvalsFor(env.approvals, () => active() && approvalsCurrent(), () => {
+    const ctx = calls.getStore();
+    if (ctx && "binding" in ctx && ctx.current() && ctx.held) return { lease: ctx.binding.lease, seat: ctx.held.seat };
+  });
   const key = (run: string, agent: string) => JSON.stringify([run, agent]);
   const exact = (m: LiveSelection) => {
     const actor = actors.get(key(m.run, m.agent.id));
@@ -234,6 +242,13 @@ function mount(env: Environment, seats: () => Seats, models: ModelSource, closin
         return true;
       };
     },
+    custody(c) {
+      if (!["answerJob", "cancelJob", "approval"].includes(c.variant.kind)) return;
+      const ctx = calls.getStore();
+      if (!ctx || !("binding" in ctx) || !ctx.current()) return;
+      const { actor, agent, run, store, root, checkpoint, origin, basis, use } = ctx.binding.lease;
+      return digest([actor, agent, run, store, root, checkpoint, origin, basis, use]);
+    },
     async forgetReceipt(scope, op) {
       const ctx = calls.getStore();
       if (ctx && "binding" in ctx && ctx.binding.lease.use.kind === "command" &&
@@ -255,7 +270,27 @@ function mount(env: Environment, seats: () => Seats, models: ModelSource, closin
     },
   };
   return {
-    hub, hooks: connected,
+    hub, hooks: connected, approvals,
+    registerJobs(locate: JobLookup) {
+      this.attach(jobActions(env, locate, candidate => {
+        const ctx = calls.getStore();
+        if (!ctx || !("binding" in ctx) || !ctx.current() || !ctx.held || !addressed(ctx.binding, candidate)) return;
+        const { lease } = ctx.binding;
+        const seat = ctx.held.seat;
+        const ready = () => {
+          if (!ctx.current()) return false;
+          const head = receive(candidate);
+          if (!head || !head.job) return false;
+          if (head.job.run === null) return !lease.run && !lease.agent;
+          const actor = actors.get(key(head.job.run, lease.actor));
+          return !!actor && actor.seat === seat && actor.destination(lease) && actor.approved(candidate) &&
+            same(actor.lease.agent, lease.agent) && same(actor.lease.origin, lease.origin) &&
+            same(actor.lease.basis, lease.basis) && actor.lease.checkpoint === lease.checkpoint &&
+            head.members.filter(m => same(m, actor.member)).length === 1;
+        };
+        return { lease, seat, current: ctx.current, ready };
+      }));
+    },
     attach(input: LiveAdapters) {
       for (const k of Object.keys(input)) if (Object.hasOwn(adapters, k)) throw new Error("control_duplicate");
       const { forgetReceipt, ...actions } = input;
@@ -278,6 +313,8 @@ function mount(env: Environment, seats: () => Seats, models: ModelSource, closin
             await actor.close(false);
             throw new Error("control_actor");
           }
+          try { approvals?.add(actor); }
+          catch (error) { await actor.close(false); throw error; }
           actors.set(id, actor);
           enrolled.add(actor);
         },
@@ -287,7 +324,7 @@ function mount(env: Environment, seats: () => Seats, models: ModelSource, closin
             await Promise.all([...enrolled].map(async actor => {
               try { await actor.close(!closing()); }
               catch { seats().activity?.uncertain(actor.member.scope.user); }
-              finally { actors.delete(key(trace.run, actor.member.agent.id)); }
+              finally { approvals?.remove(actor); actors.delete(key(trace.run, actor.member.agent.id)); }
             }));
           } finally { executions.delete(trace); }
         },
@@ -327,17 +364,17 @@ export function endControls(trace: RunTrace) {
 // internal standing mutations to any caller with a retained reference.
 export function publicControls(hub: LiveHub): import("../contract").LiveApi {
   return {
-    command: hub.command, receipt: hub.receipt, waitRecords: hub.waitRecords,
-    pauseLane: hub.pauseLane, letGoLane: hub.letGoLane, stopLane: hub.stopLane,
-    answer: hub.answer, retry: hub.retry, runOn: hub.runOn,
+    command: hub.command.bind(hub), receipt: hub.receipt.bind(hub), waitRecords: hub.waitRecords.bind(hub),
+    pauseLane: hub.pauseLane.bind(hub), letGoLane: hub.letGoLane.bind(hub), stopLane: hub.stopLane.bind(hub),
+    answer: hub.answer.bind(hub), retry: hub.retry.bind(hub), runOn: hub.runOn.bind(hub),
     // These legacy reads carry only a user or filter. The authenticated
     // host uses the enrolled live observation, waitRecords and stock trace.
     running() { throw new Error("forbidden"); },
     async waiting() { throw new Error("forbidden"); },
     subscribe() { throw new Error("forbidden"); },
-    pause: hub.pause, letGo: hub.letGo, say: hub.say, tell: hub.tell,
-    pauseSession: hub.pauseSession, letGoSession: hub.letGoSession, stopSession: hub.stopSession,
-    pauseTurn: hub.pauseTurn, letGoTurn: hub.letGoTurn, stopTurn: hub.stopTurn,
-    pauseJob: hub.pauseJob, letGoJob: hub.letGoJob,
+    pause: hub.pause.bind(hub), letGo: hub.letGo.bind(hub), say: hub.say.bind(hub), tell: hub.tell.bind(hub),
+    pauseSession: hub.pauseSession.bind(hub), letGoSession: hub.letGoSession.bind(hub), stopSession: hub.stopSession.bind(hub),
+    pauseTurn: hub.pauseTurn.bind(hub), letGoTurn: hub.letGoTurn.bind(hub), stopTurn: hub.stopTurn.bind(hub),
+    pauseJob: hub.pauseJob.bind(hub), letGoJob: hub.letGoJob.bind(hub),
   };
 }

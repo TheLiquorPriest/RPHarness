@@ -36,7 +36,7 @@ function input(call: ProtectedCall, op: string, ids: { invocation: string; paren
     permission, permissions: ctx.permissions, right: ctx.right, actions: tool.admission?.actions });
 }
 
-async function toolCheckpoint(tx: Tx, conversation: Operation["fact"]["conversation"], taskId: TaskId,
+export async function toolCheckpoint(tx: Tx, conversation: Operation["fact"]["conversation"], taskId: TaskId,
   name: string, id: string, limit: number, parent?: { task: number; call: string; keyDigest: string }) {
   const task = await tx.task(taskId);
   check(task?.conversationId === conversation && task.kind === "pi.tool" && !task.abortRequested &&
@@ -60,7 +60,15 @@ async function toolCheckpoint(tx: Tx, conversation: Operation["fact"]["conversat
   return { task, checkpoint };
 }
 
-type Destination = Pick<ReturnType<EvidenceProducer["proofs"]>, "confirms" | "decide">;
+type Tools = ReturnType<EvidenceProducer["tools"]>;
+export type Destination = Pick<ReturnType<EvidenceProducer["proofs"]>, "confirms" | "decide"> & {
+  inspect?(tx: Tx, writer: import("../evidence/transaction").EvidenceTransaction, op: string): Promise<void>;
+  local?(op: string, index: number): Promise<boolean>;
+  approved?(ref: Ref): boolean;
+  prepare?: Tools["prepare"];
+  refused?: Tools["refused"];
+  reconcile?: Tools["reconcile"];
+};
 
 export function stockProducer(env: Environment, closing: () => boolean,
   destination?: (...args: Parameters<EvidenceProducer["proofs"]>) => Destination) {
@@ -118,7 +126,7 @@ export function stockProducer(env: Environment, closing: () => boolean,
       return await seat.find(name, seat.own) === caller.conversation &&
         await get(seat, indexKey("talk-admission", source(scope), run)) === lease.checkpoint && current();
     },
-    async authenticate({ binding, seat }, caller, stage) {
+    async authenticate({ binding, seat, service }, caller, stage) {
       const { lease } = binding;
       const work = assignment(lease);
       const record = request(lease);
@@ -143,6 +151,8 @@ export function stockProducer(env: Environment, closing: () => boolean,
           check(same(checkpoint.arguments, stage.call.args) && same(checkpoint.wake ?? null, api.wake ?? null) &&
             same(checkpoint.checkpoint ?? null, api.checkpoint ?? null) &&
             (!stage.admission || task.memos?.["rph.effect.op"] === stage.admission.op), "forbidden");
+          const op = task.memos?.["rph.effect.op"];
+          if (named(op)) await destination?.(binding, seat).inspect?.(tx, service.transaction(lease.scope, tx), op);
         }
         check(binding.current(), "forbidden");
         return key(custody(lease), record, conversation, live.taskId, first);
@@ -204,7 +214,7 @@ export function stockProducer(env: Environment, closing: () => boolean,
         fields.add(key(p.material.source, p.position.part));
         if (p.position.alternative) alternatives.add(key(p.material.source, p.position.part, p.position.alternative));
       }
-      const visible = (ref: Ref) => grants.has(key(ref));
+      const visible = (ref: Ref) => grants.has(key(ref)) || use.kind === "effect" && local?.approved?.(ref) === true;
       const live = () => ready() && binding.current();
       return {
         allows(_, access) {
@@ -242,7 +252,9 @@ export function stockProducer(env: Environment, closing: () => boolean,
           if ("alternative" in proof) return proof.recipient === actor && visible(proof.alternative) &&
             alternatives.has(key(proof.source, proof.field, proof.alternative));
           if ("receipt" in proof) return same(proof.intent.origin, origin) && same(proof.intent.basis, basis) &&
-            (lease.confirmed(proof.intent, proof.receipt) || !!tx && local?.confirms(scope, proof, tx) === true);
+            (["artifact-effect", "window-effect"].includes(proof.receipt.destinationRef?.kind ?? "")
+              ? !!tx && local?.confirms(scope, proof, tx) === true
+              : lease.confirmed(proof.intent, proof.receipt) || !!tx && local?.confirms(scope, proof, tx) === true);
           return local?.confirms(scope, proof, tx) === true;
         },
         decide: local?.decide,
@@ -250,6 +262,7 @@ export function stockProducer(env: Environment, closing: () => boolean,
       };
     },
     tools(binding, seat) {
+      const local = destination?.(binding, seat);
       const { lease } = binding;
       const work = assignment(lease);
       const { scope, use, limits, basis } = lease;
@@ -287,12 +300,24 @@ export function stockProducer(env: Environment, closing: () => boolean,
             return same(expected, admission.intents[index]);
           });
         },
-        async prepare(_, intent, action) {
+        async prepare(s, intent, action) {
+          if (await local?.local?.(intent.op, intent.index)) {
+            check(local?.prepare && use.kind === "effect" && use.local && same(use.intent, intent), "forbidden");
+            return local.prepare(s, intent, action);
+          }
           check(port?.prepare && use.kind === "effect" && same(use.intent, intent) && use.action === action, "forbidden");
           return port.prepare();
         },
-        async refused(expected, id) { return same(use, expected) && await port?.refused?.(id) === true; },
-        async reconcile(_, intent, action, id, mode) {
+        async refused(expected, id) {
+          if (await local?.local?.(expected.intent.op, expected.intent.index))
+            return same(use, expected) && await local?.refused?.(expected, id) === true;
+          return same(use, expected) && await port?.refused?.(id) === true;
+        },
+        async reconcile(s, intent, action, id, mode) {
+          if (await local?.local?.(intent.op, intent.index)) {
+            check(local?.reconcile && use.kind === "recover" && use.op === intent.op && use.index === intent.index, "forbidden");
+            return local.reconcile(s, intent, action, id, mode);
+          }
           check(use.kind === "recover" && use.op === intent.op && use.index === intent.index && port?.reconcile, "unresolved");
           return port.reconcile(intent, action, id, mode);
         },
@@ -306,7 +331,7 @@ export function stockProducer(env: Environment, closing: () => boolean,
         },
       };
     },
-    async result({ binding, service }, call, result, visible, admission) {
+    async result({ binding, service, seat }, call, result, visible, admission) {
       const { lease } = binding;
       const { scope, limits } = lease;
       bounded([result.content, visible], limits.documentBytes);
@@ -320,6 +345,7 @@ export function stockProducer(env: Environment, closing: () => boolean,
         await w.verify(admission.basis);
         await w.verify({ scope: scope.path, reads: [], contracts: [],
           sources: [...admission.approvals, ...admission.intents.flatMap(i => i.consentRef ? [i.consentRef] : [])] });
+        await destination?.(binding, seat).inspect?.(tx, w, admission.op);
         for (const intent of admission.intents) {
           const receipt = await w.recoveryReceipt(intent);
           if (receipt.state === "committed") await w.replayReceipt(intent);

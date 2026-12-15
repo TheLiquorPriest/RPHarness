@@ -40,6 +40,7 @@ export interface WindowUnit {
   outputDigest?: string;
   artifact?: { auth: Authority; inTransaction: ReturnType<typeof createArtifactService>["inTransaction"] };
   draft?: WindowWriter["draft"];
+  stage?(tx: Tx, intent: EffectIntent, receipt: Receipt): Promise<void>;
   // Persist a namespace or release change and any pending delivery in this Tx.
   settle(tx: Tx, command: Command, cut: Cut, receipt: Receipt): Promise<boolean>;
 }
@@ -108,7 +109,8 @@ export async function commitUnit(active: WindowUnit, options: WindowOptions, aut
       },
       async settle(_, __, cmd, receipt, cut) {
         check(current(), "forbidden");
-        if (!fence) check(await confirmed(new Store(options, scope, auth, seat, tx), intent, receipt));
+        check(await confirmed(new Store(options, scope, auth, seat, tx), intent, receipt));
+        await active.stage?.(tx, intent, receipt);
         const actual = await w.finish(intent, prior.seq, { state: "committed", changes: receipt.changes,
           prior: receipt.prior, resultRefs: receipt.resultRefs, destinationRef: receipt.destinationRef });
         check(same(receipt, actual));

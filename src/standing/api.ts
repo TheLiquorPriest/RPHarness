@@ -483,8 +483,13 @@ export interface CauseHandle {
   ended(): void;
 }
 
+/** Rechecked by the caller against the current grant, window role and attachment rights.
+ * A change of definition or revision invalidates the earlier decision. */
+export type DeliveryCheck = (target: { key: SessionKey; membershipRev?: string; window?: string; attached: readonly string[] }) => Promise<boolean>;
+
 /** Words said to a session, or into a shared window. */
 export interface Say {
+  authorize?: DeliveryCheck;
   scope: Scope;
   cause?: CauseHandle;
   from: Speaker;
@@ -533,6 +538,11 @@ export type SayAnswer = (
 
 /** One target prepared for a parked `say` / `ask_author` tool call (`StandingApi.prepareParkedSay`). */
 export interface ParkedSayTarget {
+  /** Check just before Pi admission. Drop releases any prepared wake that was not admitted. */
+  eligible(): Promise<boolean>;
+  drop(): void;
+  who: string;
+  membershipRev?: string;
   key: SessionKey;
   conversation: ConversationId;
   signalKey: string;
@@ -583,7 +593,7 @@ export interface Heard {
  * none where the definition does not stand, the host gives no `durable` port, or a name is given and
  * the host gives no `NamesPort.played`.
  */
-export type Resolved = { key: SessionKey; plays?: { id: string; name: string; user?: true } } | { nobody: true; near?: string[] } | undefined;
+export type Resolved = { key: SessionKey; membershipRev?: string; plays?: { id: string; name: string; user?: true } } | { nobody: true; near?: string[] } | undefined;
 
 /**
  * How the owner's words are said (`LiveApi.tell`): waking or not, urgent or not, and the session and
@@ -606,7 +616,7 @@ export interface StandingApi {
   /** The key a call reaches: where `definition` stands, the host gives `durable`, and `plays` (where named) is named by `NamesPort.played(scope, plays, definition)`; none where the key is the caller's own, or any of these is missing. */
   route(scope: Scope, definition: string, plays: string | undefined, caller: AgentRef): Promise<{ key: SessionKey; plays?: { id: string; name: string; user?: true } } | undefined>;
   /** What `definition` playing `plays` names, as `route` finds it, the caller's own included; nobody, with the nearest names, where the host finds none. */
-  resolve(scope: Scope, definition: string, plays: string | undefined): Promise<Resolved>;
+  resolve(scope: Scope, definition: string, plays: string | undefined, usage?: "address" | "grant"): Promise<Resolved>;
   say(say: Say): Promise<SayAnswer>;
   /** Prepares a parked `say` / `ask_author` (`wait: true`) inside a Pi tool call: resolves targets, handles early `asked` interruptions, registers waking metadata, and returns target conversations/drafts to admit inside the caller's tool commit. */
   prepareParkedSay?(say: Say & { callerConversation: ConversationId; requestId: string }): Promise<ParkedSayPlan>;

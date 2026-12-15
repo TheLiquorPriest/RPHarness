@@ -493,12 +493,12 @@ describe("a standing session's life", () => {
   }
 
   test(
-    "a wait into a window whose every member is gone between its lookup and its words ends at once: no member was woken, and nobody is waited on",
+    "a wait reports every member lost between lookup and delivery without waiting",
     async () => {
       // `character:c-12` is asked for at its lookup twice (its name, then its target), the others once.
       const r = rig({ gone: goneAfter({ gm: 1, head: 1, character: 2 }) });
       const cause = r.standing.cause(r.causeRun("run1", "t1"));
-      expect(await words(r, { window: "campfire", hear: ["gm", "character:c-12", "head"] } as never, "round one", { cause, wait: true })).toEqual({ kind: "window", window: "campfire", answers: [] });
+      expect(await words(r, { window: "campfire", hear: ["gm", "character:c-12", "head"] } as never, "round one", { cause, wait: true })).toEqual({ kind: "off", why: "no-session", nobody: [{ who: "gm" }, { who: "character:c-12" }, { who: "head" }] });
       expect(r.inputs).toEqual([]);
     },
     1000,
@@ -509,7 +509,47 @@ describe("a standing session's life", () => {
     const cause = r.standing.cause(r.causeRun("run1", "t1"));
     const got = await words(r, { window: "campfire", hear: ["gm", "character:c-12", "head"] } as never, "round one", { cause, wait: true });
     expect(got.kind === "window" ? got.answers.map((one) => one.by) : got).toEqual(["gm", "character:c-12"]);
+    expect(got.nobody).toEqual([{ who: "head" }]);
     expect(r.inputs.map((input) => input.key)).toEqual(["gm", "character:c-12"]);
+  });
+
+  test("a passive delivery or a stored lead receives one item and is never a window producer", async () => {
+    const r = rig();
+    const cause = r.standing.cause(r.causeRun("run1", "t1"));
+    const note = { window: "campfire", hear: ["head", "head"] };
+    expect(await words(r, "head", "one", { cause, wake: false, wait: true })).toMatchObject({ kind: "given", became: "inbox" });
+    expect(await words(r, "", "two", { to: note, cause, wake: false, wait: true })).toMatchObject({ kind: "given", became: "inbox" });
+    expect(r.records.get("head")?.items.map((item) => item.text)).toEqual(["one", "two"]);
+    expect(await words(r, "", "three", { to: { ...note, hear: ["author"] }, from: { helper: r.helper }, cause, wait: true })).toEqual({ kind: "window", window: "campfire", answers: [] });
+    expect(r.inputs).toEqual([]);
+  });
+
+  test("a reverse question ends the wait without waking the same peer twice", async () => {
+    const r = rig();
+    const cause = r.standing.cause(r.causeRun("run1", "t1"));
+    const ask = (key: string, other: string) => words(r, "", key, {
+      cause, wait: true, from: { key, agent: { id: key, definition: key, key } }, to: { window: "fire", hear: [other] },
+    });
+    const seen: unknown[] = [];
+    r.scripts.set("gm", async () => { seen.push(await ask("gm", "head")); return "one"; });
+    r.scripts.set("head", async () => { seen.push(await ask("head", "gm")); return "two"; });
+    await words(r, "gm", "begin", { cause, wait: true });
+    await settle();
+    expect(seen).toContainEqual({ kind: "asked", by: "head", words: "head", window: "fire" });
+    expect(seen).toContainEqual({ kind: "window", window: "fire", answers: [] });
+    expect(r.records.get("gm")?.items.filter((item) => item.answer)).toMatchObject([{ text: "two", wake: false }]);
+    expect(r.inputs.map((input) => input.key)).toEqual(["gm", "head"]);
+  });
+
+  test("a denied delivery drops only that peer before it takes a wake", async () => {
+    const r = rig();
+    const cause = r.standing.cause(r.causeRun("run1", "t1"));
+    const sent = await words(r, "", "one", {
+      cause, wait: true, to: { window: "fire", hear: ["gm", "head", "gm"] },
+      authorize: async ({ key }) => key === "gm",
+    });
+    expect(sent).toMatchObject({ kind: "window", answers: [{ by: "gm" }], nobody: [{ who: "head" }] });
+    expect(r.inputs.map((input) => input.key)).toEqual(["gm"]);
   });
 
   test("words to be waited on that cannot be given are taken back: the speaker gets the error, nothing is left waiting, and each session is at rest and answers later words", async () => {

@@ -44,6 +44,7 @@ import { failedOpen } from "../durable/seats";
 import { unkeptOf } from "../durable/unkept";
 import { SeatCarryPending } from "../durable/carry";
 import { effectivePlace, standingSession } from "../durable/standing";
+import { speakPermission } from "../files/definitions";
 import type { Guidance } from "../files/api";
 import type { Moves } from "../files/moved";
 import type { Holds } from "../jobs/hold";
@@ -349,8 +350,15 @@ interface ChatState {
   readerPlaces?: PlaceLine;
 }
 
+type Named = NonNullable<Awaited<ReturnType<NonNullable<NamesPort["played"]>>>>;
+type Destination = Extract<Resolved, { key: string }>;
+type Recipient = Destination & { who: string; kind: "lead" | "helper" | "session" | "stored" };
+
 /** Words as `#deliver` takes them. */
 interface Words {
+  signal?: AbortSignal;
+  authorize?: Say["authorize"];
+  recipient?: Recipient;
   scope: Scope;
   from: Speaker;
   text: string;
@@ -417,11 +425,19 @@ export class Standing implements StandingApi {
     return routed === undefined || !("key" in routed) || routed.key === caller.key ? undefined : routed;
   }
 
-  resolve(scope: Scope, definition: string, plays: string | undefined): Promise<Resolved> {
-    return this.#resolved(scope, definition, plays);
+  async resolve(scope: Scope, definition: string, plays: string | undefined, usage: "address" | "grant" = "address"): Promise<Resolved> {
+    const found = await this.#resolved(scope, definition, plays, usage === "address");
+    if (usage === "grant" && found && "key" in found && found.plays) {
+      // A grant for a person cannot follow that person into a collective.
+      const moves = await this.#d.guidance(scope).moved?.();
+      const actual = splitKey(found.key).definition;
+      if ((moves?.definition(actual) ?? actual) !== (moves?.definition(definition) ?? definition)) return { nobody: true };
+    }
+    return found;
   }
 
-  async #resolved(scope: Scope, asked: string, plays: string | undefined): Promise<Resolved> {
+  async #resolved(scope: Scope, asked: string, plays: string | undefined, address = false): Promise<Resolved> {
+    if (asked === "player") return { nobody: true };
     if (this.#d.records === undefined) return undefined;
     const normScope = scopeOf(scope.user, scope.chat, scope.session, scope.turn);
     const guidance = this.#d.guidance(normScope);
@@ -435,111 +451,96 @@ export class Standing implements StandingApi {
     // A definition named by a name that moved is the new one; a session kept under its old name goes on there, reached by the new.
     const moves = await guidance.moved?.();
     const definition = moves?.definition(asked) ?? asked;
+    if (definition === "player") return { nobody: true };
     if (plays === undefined) return { key: await this.#kept(normScope, moves, definition, definition) };
     const names = this.#d.names;
     if (names?.played === undefined) return undefined;
     const named = await names.played(normScope, plays, definition);
     if (named === undefined) {
+      // Only an address of an actual previous personal session can follow a recasting.
+      // An explicit start or permission pattern never changes definition.
+      if (address && definition === "character") {
+        const key = await this.#kept(normScope, moves, definition, `${definition}:${plays}`);
+        if (await this.#d.records.exists(normScope, key)) {
+          const current = await names.played(normScope, plays);
+          if (current?.playedBy?.definition === "ensemble" && !current.user) {
+            return this.#canonical(normScope, moves, current);
+          }
+        }
+      }
       const near = await names.near?.(normScope, definition, plays);
       return { nobody: true, ...(near !== undefined && near.length > 0 ? { near } : {}) };
+    }
+    if (named.playedBy !== undefined || named.membershipRev !== undefined) {
+      return this.#canonical(normScope, moves, named, definition);
     }
     const parsed = splitKey(named.id);
     let targetDef = definition;
     let targetId = named.id;
     if (parsed.plays !== undefined) {
+      if (parsed.definition !== definition && (definition !== "character" || parsed.definition !== "ensemble" || named.user)) return { nobody: true };
       const routedDef = await guidance.definition(parsed.definition);
-      if (routedDef?.standing === true) {
-        targetDef = moves?.definition(parsed.definition) ?? parsed.definition;
-        targetId = parsed.plays;
-      }
+      if (routedDef?.standing !== true) return { nobody: true };
+      targetDef = moves?.definition(parsed.definition) ?? parsed.definition;
+      targetId = parsed.plays;
     }
     const resolvedPlays = targetId === named.id ? named : { ...named, id: targetId };
     const candidate = `${targetDef}:${targetId}`;
-    let key = await this.#kept(normScope, moves, targetDef, candidate);
-    // If no session exists under `candidate` and `named.id` had no explicit definition prefix, honor any existing standing session in this chat that already plays `targetId` under another standing definition (e.g. an active understudy session).
-    if (parsed.plays === undefined && !(await this.#d.records.exists(normScope, key))) {
-      const existing = await this.#existingSessionForId(this.#chat(normScope.user, normScope.chat), targetId);
-      if (existing !== undefined) key = existing;
-    }
+    const key = await this.#kept(normScope, moves, targetDef, candidate);
     this.#chat(normScope.user, normScope.chat).named.set(key, resolvedPlays);
     return { key, plays: resolvedPlays };
   }
 
-  /** Finds an existing keyed standing session in `chat` (in memory or persisted keys) whose played id equals `id`. */
-  async #existingSessionForId(chat: ChatState, id: string): Promise<SessionKey | undefined> {
-    for (const existing of chat.sessions.keys()) {
-      if (splitKey(existing).plays === id) return existing;
+  /** Canonical identity belongs to this reading of the cast. The old record provides
+   * storage only for a rename of the same definition, never for a recasting. */
+  async #canonical(scope: Scope, moves: Moves | undefined, named: Named, asked?: string): Promise<Destination | { nobody: true }> {
+    const { playedBy, membershipRev } = named;
+    if (!playedBy || !membershipRev?.trim()) return { nobody: true };
+    const { definition, plays } = splitKey(playedBy.key);
+    if (!plays?.trim() || definition !== playedBy.definition || (definition !== "character" && definition !== "ensemble")) return { nobody: true };
+    if (asked !== undefined && definition !== asked) return { nobody: true };
+    if (named.user && definition !== "character") return { nobody: true };
+    if ((await this.#d.guidance(scope).definition(definition))?.standing !== true) return { nobody: true };
+    // A bare member may carry its own display fields. Get the actual player's fields
+    // by typed id, avoiding a collision with an unrelated character of that name.
+    if (named.id !== plays) {
+      if (asked !== undefined || definition !== "ensemble") return { nobody: true };
+      const group = await this.#d.names?.played?.(scope, plays, definition);
+      if (group?.playedBy?.key !== playedBy.key || group.playedBy.definition !== definition || group.membershipRev !== membershipRev || group.id !== plays || group.user) return { nobody: true };
+      named = group;
     }
-    for (const existing of chat.named.keys()) {
-      if (splitKey(existing).plays === id) return existing;
-    }
-    const known = await this.#keys(chat.user, chat.chat);
-    for (const [existing, info] of Object.entries(known)) {
-      if (info.plays === id || splitKey(existing).plays === id) return existing;
-    }
-    return undefined;
+    const key = await this.#kept(scope, moves, definition, playedBy.key);
+    const person = { id: plays, name: named.name, ...(named.user ? { user: true as const } : {}) };
+    this.#chat(scope.user, scope.chat).named.set(key, person);
+    return { key, plays: person, membershipRev };
   }
 
-  /**
-   * Resolves a bare `@<CharacterName>` / `@<GroupName>` (no colon, and not a standing definition name)
-   * via `NamesPort.played` and active/stored standing sessions so grouped or understudied characters
-   * route to their active ensemble/understudy session instead of creating a rogue standalone session.
-   */
-  async #resolveBareName(chat: ChatState, scope: Scope, bare: string, moves: Moves | undefined, preloaded?: { id: string; name: string; user?: true }): Promise<{ key: SessionKey; plays?: { id: string; name: string; user?: true } } | undefined> {
+  async #resolveBareName(chat: ChatState, scope: Scope, bare: string, moves: Moves | undefined, preloaded?: Named): Promise<Resolved> {
     if (this.#d.records === undefined || this.#d.names?.played === undefined) return undefined;
-    if ((await this.#d.records.exists(scope, bare)) === true) return { key: bare };
-    const guidance = this.#d.guidance(scope);
     const named = preloaded ?? (await this.#d.names.played(scope, bare));
     if (named === undefined) return undefined;
-    const resolveWithDef = async (fallbackDef: string, raw: { id: string; name: string; user?: true }): Promise<{ key: SessionKey; plays: { id: string; name: string; user?: true } } | undefined> => {
-      const parsed = splitKey(raw.id);
-      let targetDef = fallbackDef;
-      let targetId = raw.id;
-      if (parsed.plays !== undefined) {
-        const routedDef = await guidance.definition(parsed.definition);
-        if (routedDef?.standing === true) {
-          targetDef = moves?.definition(parsed.definition) ?? parsed.definition;
-          targetId = parsed.plays;
-        }
-      } else {
-        targetDef = moves?.definition(fallbackDef) ?? fallbackDef;
-      }
-      const def = await guidance.definition(targetDef);
-      if (def?.standing !== true) return undefined;
-      const resolvedKey = await this.#kept(scope, moves, targetDef, `${targetDef}:${targetId}`);
-      const playsObj = targetId === raw.id ? raw : { ...raw, id: targetId };
-      chat.named.set(resolvedKey, playsObj);
-      return { key: resolvedKey, plays: playsObj };
-    };
-    // 1. Host returned a full `<def>:<id>` session key directly (e.g. `ensemble:watch` or `understudy:c-1`).
-    if (splitKey(named.id).plays !== undefined) {
-      const direct = await resolveWithDef(splitKey(named.id).definition, named);
-      if (direct !== undefined) return direct;
+    if (named.playedBy !== undefined || named.membershipRev !== undefined) return this.#canonical(scope, moves, named);
+    // Earlier hosts returned a qualified id, or distinguished the user's existing
+    // understudy by its key. Never search every other definition for a matching suffix.
+    const parsed = splitKey(named.id);
+    if (parsed.plays !== undefined) {
+      const definition = moves?.definition(parsed.definition) ?? parsed.definition;
+      if ((await this.#d.guidance(scope).definition(definition))?.standing !== true) return { nobody: true };
+      const key = await this.#kept(scope, moves, definition, `${definition}:${parsed.plays}`);
+      const plays = { ...named, id: parsed.plays };
+      chat.named.set(key, plays);
+      return { key, plays };
     }
-    // 2. Match an already-existing keyed standing session in this chat for `named.id` (e.g. `understudy:c-1`, `character:c-1`, or `ensemble:watch`).
-    const existingById = await this.#existingSessionForId(chat, named.id);
-    if (existingById !== undefined) {
-      chat.named.set(existingById, named);
-      return { key: existingById, plays: named };
-    }
-    // 3. Check if `ensemble` is a standing definition and `NamesPort.played(scope, bare, "ensemble")` routes this character/group to an ensemble session.
-    if ((await guidance.definition("ensemble"))?.standing === true) {
-      const group = await this.#d.names.played(scope, bare, "ensemble");
-      if (group !== undefined) {
-        const routed = await resolveWithDef("ensemble", group);
-        if (routed !== undefined) return routed;
+    if (named.user) {
+      const key = await this.#kept(scope, moves, "understudy", `understudy:${named.id}`);
+      if (await this.#d.records.exists(scope, key)) {
+        chat.named.set(key, named);
+        return { key, plays: named };
       }
     }
-    // 4. Consult `NamesPort.played(scope, bare, "character")` (honoring any `<def>:<id>` prefix it returns, such as `ensemble:<key>`), else fall back to `character:<id>`.
-    if ((await guidance.definition("character"))?.standing === true) {
-      const byChar = await this.#d.names.played(scope, bare, "character");
-      if (byChar !== undefined) {
-        const routed = await resolveWithDef("character", byChar);
-        if (routed !== undefined) return routed;
-      }
-      return resolveWithDef("character", named);
-    }
-    return undefined;
+    const person = await this.#resolved(scope, "character", bare);
+    if (person && "key" in person) return person;
+    return (await this.#resolved(scope, "ensemble", bare)) ?? person;
   }
 
   /** The key a session of `definition` goes on under: `key`, or that key under a name the definition moved from, where a session is kept under that one and none under `key`. */
@@ -553,44 +554,34 @@ export class Standing implements StandingApi {
     return key;
   }
 
-  /**
-   * The key words go to: one at work, met as it is written, or already resolved; a name of whom a
-   * session plays, the key of whom the host finds for it; one the host finds nobody for, itself where
-   * its record is already kept, else nobody, with the names nearest it the host gives, so that no
-   * session is made for it.
-   */
-  async #keyOf(chat: ChatState, scope: Scope, key: SessionKey): Promise<{ key: SessionKey } | { nobody: true; near?: string[] }> {
-    if (chat.leads.has(key) || chat.helperConversations.has(key) || chat.sessions.has(key) || chat.named.has(key)) return { key };
-    const normScope = scopeOf(scope.user, scope.chat, scope.session, scope.turn);
+  /** Resolve addresses afresh, including those saved on a window or a parked listen. */
+  async #keyOf(chat: ChatState, scope: Scope, key: SessionKey): Promise<NonNullable<Resolved>> {
+    if (key === "player") return { nobody: true };
+    if (chat.leads.has(key) || chat.helperConversations.has(key)) return { key };
     const { definition, plays } = splitKey(key);
-    if (plays === undefined) {
-      // A key written by a name that moved is the new one's, and a session kept under the old name is reached by either (a window's members are written by both).
-      const guidance = this.#d.guidance(normScope);
-      const moves = await guidance.moved?.();
-      const now = moves !== undefined && !moves.none ? moves.definition(definition) : definition;
-      if (this.#d.names?.played !== undefined && this.#d.records !== undefined) {
-        const named = await this.#d.names.played(normScope, key);
-        if (named !== undefined && (await guidance.definition(now)) === undefined) {
-          const bare = await this.#resolveBareName(chat, normScope, key, moves, named);
-          if (bare !== undefined) return bare;
-        }
-      }
-      if (moves === undefined || moves.none) return { key };
-      return { key: await this.#kept(normScope, moves, now, now) };
+    const guidance = this.#d.guidance(scope);
+    const moves = await guidance.moved?.();
+    if (plays !== undefined) {
+      const resolved = await this.resolve(scope, definition, plays);
+      if (resolved !== undefined) return resolved;
+      return this.#d.names?.played === undefined ? { key } : { nobody: true };
     }
-    const resolved = await this.#resolved(normScope, definition, plays);
-    if (resolved === undefined) return { key };
-    if ("key" in resolved) return { key: resolved.key };
-    return (await this.#d.records?.exists(normScope, key)) === true ? { key } : resolved;
+    if (this.#d.names?.played && this.#d.records) {
+      const named = await this.#d.names.played(scope, key);
+      if (named && !(await guidance.definition(definition))) {
+        return (await this.#resolveBareName(chat, scope, key, moves, named)) ?? { nobody: true };
+      }
+    }
+    if (moves === undefined || moves.none) return { key };
+    const now = moves.definition(definition);
+    return { key: await this.#kept(scope, moves, now, now) };
   }
 
-  /** A shared window's member as written, as the window keeps it: `@<definition>:<name>` of a definition that stands, as the key of whom the host finds for it, or nobody, with the nearest names it gives; anything else as written. */
   async member(scope: Scope, who: string): Promise<{ who: string } | { nobody: true; near?: string[] }> {
     if (!who.startsWith("@")) return { who };
     const { definition, plays } = splitKey(who.slice(1).trim());
-    if (plays === undefined) return { who };
-    const resolved = await this.#resolved(scope, definition.trim(), plays.trim());
-    if (resolved === undefined) return { who };
+    const resolved = await this.resolve(scope, definition.trim(), plays?.trim());
+    if (resolved === undefined) return plays !== undefined && this.#d.names?.played ? { nobody: true } : { who };
     return "key" in resolved ? { who: `@${resolved.key}` } : resolved;
   }
 
@@ -599,15 +590,10 @@ export class Standing implements StandingApi {
     if (!to.startsWith("@")) return undefined;
     const written = to.slice(1).trim();
     const scope = await this.#ownerScope(user, chat, written, at);
-    const { definition, plays } = splitKey(written);
-    const routed = await this.#resolved(scope, definition, plays);
-    if (routed !== undefined) return "key" in routed ? routed.key : undefined;
-    if (plays === undefined) {
-      const moves = await this.#d.guidance(scope).moved?.();
-      const bare = await this.#resolveBareName(this.#chat(user, chat), scope, written, moves);
-      if (bare !== undefined) return bare.key;
-    }
-    return (await this.#target(this.#chat(user, chat), written, scope)) !== undefined ? written : undefined;
+    const state = this.#chat(user, chat);
+    const resolved = await this.#keyOf(state, scope, written);
+    if ("nobody" in resolved) return undefined;
+    return (await this.#target(state, resolved.key, scope)) !== undefined ? resolved.key : undefined;
   }
 
   /**
@@ -624,6 +610,72 @@ export class Standing implements StandingApi {
     return scopeOf(user, chat, session, turn);
   }
 
+  /** A seat on a window is resolved at use, under the turn that sent the words.
+   * Keep the written name for a refusal after lookup. */
+  async #recipients(chat: ChatState, scope: Scope, from: string, hear: readonly string[]) {
+    const members = new Map<SessionKey, Recipient>();
+    const nobody: { who: SessionKey; near?: string[] }[] = [];
+    for (const who of new Set(hear)) {
+      const found = await this.#keyOf(chat, scope, who);
+      if ("nobody" in found) {
+        nobody.push({ who, ...(found.near ? { near: found.near } : {}) });
+        continue;
+      }
+      if (found.key === from || members.has(found.key)) continue;
+      const kind = await this.#target(chat, found.key, scope);
+      if (kind === undefined) nobody.push({ who });
+      else members.set(found.key, { ...found, who, kind });
+    }
+    return { members, nobody };
+  }
+
+  /** A personal permission cannot authorize a group. Check the current definition
+   * even when Team already resolved a name to schedule the tool. */
+  async #eligible(chat: ChatState, peer: Recipient, words: Words): Promise<boolean> {
+    const { key, who, membershipRev } = peer;
+    const { scope, window, from } = words;
+    if (this.#closed || words.cause?.stopped || words.signal?.aborted) return false;
+    if (peer.plays) {
+      if (membershipRev && words.attached.length && key !== who && splitKey(who).definition === "character" && splitKey(key).definition === "ensemble" && !words.authorize) return false;
+      const now = await this.#keyOf(chat, scope, who);
+      if ("nobody" in now || now.key !== key || now.membershipRev !== membershipRev || now.plays?.user !== peer.plays.user) return false;
+      if (membershipRev && !("owner" in from) && !words.authorize) {
+        const agent = "key" in from ? from.agent : from.helper;
+        const speaker = await this.#d.guidance(scope).definition(agent.definition);
+        if (!speaker) return false;
+        const perm = await speakPermission(speaker, [window ?? `@${key}`], async (name) => {
+          if (window !== undefined || !name.startsWith("@")) return false;
+          const target = splitKey(name.slice(1));
+          const grant = await this.resolve(scope, target.definition, target.plays, "grant");
+          return !!grant && "key" in grant && grant.key === key;
+        });
+        if (!perm.allowed) return false;
+      }
+    }
+    if (words.authorize && !await words.authorize({ key, ...(membershipRev ? { membershipRev } : {}), ...(window ? { window } : {}), attached: words.attached.map((a) => a.name) })) return false;
+    return await this.#target(chat, key, scope) === peer.kind && !this.#closed && !words.cause?.stopped && !words.signal?.aborted;
+  }
+
+  /** Interrupt only an actual reverse edge. A line on the same window does not
+   * grant the speaker access to an unrelated waiter. The reply is already delivered. */
+  async #reverse(chat: ChatState, peer: Recipient, words: Words): Promise<boolean> {
+    const from = speakerId(words.from);
+    const window = words.window!;
+    let heard = false;
+    for (const other of chat.waiters) {
+      if (other.done || other.from !== peer.key) continue;
+      if (other.window === undefined ? other.target !== from : other.window !== window || !other.members.has(from)) continue;
+      this.#finish(other, { kind: "asked", by: from, words: words.text, window });
+      heard = true;
+    }
+    const interrupted = await this.#d.records?.interruptParkedSay?.(chat.user, chat.chat, { target: peer.key, askWindow: window, from, words: words.text, wait: true });
+    if (interrupted?.includes(peer.key)) {
+      await this.#resumeInterrupted(chat, peer.key, words.scope, words.turn);
+      heard = true;
+    }
+    return heard;
+  }
+
   // ---------------------------------------------------------------- saying and listening
 
   async say(say: Say): Promise<SayAnswer> {
@@ -635,14 +687,22 @@ export class Standing implements StandingApi {
     }
     const cause = this.#causeOf(chat, say);
     const turn = scope.turn ?? (await this.#d.head(chat.user, chat.chat)).turn ?? BEFORE_ANY;
+    if (say.signal.aborted || this.#closed) return { kind: "off", why: "stopped" };
+    let recipient: Recipient | undefined;
     let to = say.to;
     if (typeof to === "string") {
       const found = await this.#keyOf(chat, scope, to);
       if ("nobody" in found) return { kind: "off", why: "no-session" };
+      const kind = await this.#target(chat, found.key, scope);
+      if (!kind || found.key === fromId) return { kind: "off", why: "no-session" };
+      recipient = { ...found, who: to, kind };
       to = found.key;
     }
-    const waiter = say.wait ? this.#waiter(chat, fromId, typeof to === "string" ? to : to.window, typeof to === "string" ? undefined : to.window) : undefined;
+    const waiter = say.wait && say.wake && recipient?.kind !== "stored" ? this.#waiter(chat, fromId, typeof to === "string" ? to : to.window, typeof to === "string" ? undefined : to.window) : undefined;
     const words: Words = {
+      signal: say.signal,
+      ...(say.authorize ? { authorize: say.authorize } : {}),
+      ...(recipient ? { recipient } : {}),
       scope,
       from: say.from,
       text: say.text,
@@ -697,7 +757,8 @@ export class Standing implements StandingApi {
 
   async prepareParkedSay(say: Say & { callerConversation: ConversationId; requestId: string }): Promise<ParkedSayPlan> {
     const records = this.#d.records;
-    if (records?.ensureConversation === undefined) return { kind: "immediate", answer: await this.say(say) };
+    if (say.signal.aborted || this.#closed) return { kind: "immediate", answer: { kind: "off", why: "stopped" } };
+    if (!say.wake || records?.ensureConversation === undefined) return { kind: "immediate", answer: await this.say(say) };
     const scope = scopeOf(say.scope.user, say.scope.chat, say.scope.session, say.scope.turn);
     const chat = this.#chat(scope.user, scope.chat);
     const fromId = speakerId(say.from);
@@ -712,6 +773,11 @@ export class Standing implements StandingApi {
       const key = found.key;
       const kind = await this.#target(chat, key, scope);
       if (kind === undefined) return { kind: "immediate", answer: { kind: "off", why: "no-session" } };
+      if (kind === "stored" || kind === "helper") return { kind: "immediate", answer: await this.say(say) };
+      const peer = { ...found, who: say.to, kind };
+      const delivery: Words = { scope, turn, from: say.from, text: say.text, attached: say.attached, wake: say.wake, urgent: say.urgent, ...(cause ? { cause } : {}), ...(say.authorize ? { authorize: say.authorize } : {}) };
+      const eligible = () => say.signal.aborted ? Promise.resolve(false) : this.#eligible(chat, peer, delivery);
+      if (key === fromId || !await eligible()) return { kind: "immediate", answer: { kind: "off", why: "no-session" } };
       // Check early `asked` / mid-piece `answered` against both in-memory waiters and durable parked `say`/`ask_author` tasks.
       let heard = false;
       const speakers = say.onBehalfOf !== undefined ? [fromId, say.onBehalfOf] : [fromId];
@@ -753,6 +819,7 @@ export class Standing implements StandingApi {
         if (lead?.conversation === undefined || records.admitOn === undefined) return { kind: "immediate", answer: await this.say(say) };
         const hearsAtWork = await this.#hearsAtWork(scope, key);
         const steer = say.urgent || hearsAtWork;
+        if (!await eligible() || chat.leads.get(key) !== lead) return { kind: "immediate", answer: { kind: "off", why: "no-session" } };
         const itemId = this.#d.ids();
         const leadData: SaidData = {
           id: itemId,
@@ -763,7 +830,7 @@ export class Standing implements StandingApi {
           turn,
           wake: say.wake,
           urgent: say.urgent,
-          waits: true,
+          ...(steer ? { waits: true } : {}),
           ...(say.askWindow !== undefined ? { window: say.askWindow } : {}),
           ...(say.purpose !== undefined ? { purpose: say.purpose } : {}),
           ...(say.leave !== undefined ? { leave: say.leave } : {}),
@@ -771,23 +838,28 @@ export class Standing implements StandingApi {
           session: say.scope.session,
           at,
         };
-        if (steer) {
-          await records.admitOn(chat.user, chat.chat, lead.conversation, leadData, { passive: false, whenBusy: "steer", requestId: `${say.requestId}:${key}` });
-          lead.cause?.run.trace?.event(lead.ref, undefined, heardEvent(heardOfSaid(leadData), leadData.wake, "request"));
-        } else {
-          await records.admitOn(chat.user, chat.chat, lead.conversation, leadData, { passive: true, requestId: `${say.requestId}:${key}` });
-        }
+        const result = await records.admitOn(chat.user, chat.chat, lead.conversation, leadData, {
+          requestId: `${say.requestId}:${key}`, ...(steer ? { passive: false, whenBusy: "steer" } : { passive: true }),
+        });
+        if (result.status === "unanswered") return { kind: "immediate", answer: { kind: "off", why: "no-session" } };
+        if (steer) lead.cause?.run.trace?.event(lead.ref, undefined, heardEvent(heardOfSaid(leadData), leadData.wake, "request"));
         this.#pulse();
         this.#notifyHeard(chat);
+        if (!steer || result.status === "done" || chat.leads.get(key) !== lead) {
+          return { kind: "immediate", answer: { kind: "given", item: itemId, became: steer ? "at-work" : "inbox" } };
+        }
         return { kind: "park", callerKey: fromId, turn, session: say.scope.session, targets: [], directTargets: [key], waitingOn: [key] };
       }
-      if (kind !== "session") return { kind: "immediate", answer: await this.say(say) };
       const session = this.#session(chat, key);
       const record = await session.record;
       await records.waitForReadyReporters?.(chat.user, chat.chat, key);
       const conv = await records.ensureConversation(chat.user, chat.chat, key);
       const restartRun = session.stretch === undefined ? await record.fromRestart?.() : undefined;
       const hearsAtWork = await this.#hearsAtWork(scope, key);
+      if (!await eligible()) {
+        this.#rest(chat, session);
+        return { kind: "immediate", answer: { kind: "off", why: "no-session" } };
+      }
       const itemId = this.#d.ids();
       const data: SaidData = {
         id: itemId,
@@ -816,6 +888,10 @@ export class Standing implements StandingApi {
       }
       const whenBusy: "steer" | "followUp" = say.urgent || hearsAtWork ? "steer" : "followUp";
       const target: ParkedSayTarget = {
+        who: peer.who,
+        ...(peer.membershipRev ? { membershipRev: peer.membershipRev } : {}),
+        eligible,
+        drop: () => this.#dropWake(chat, session, itemId),
         key,
         conversation: conv,
         signalKey: "t:0",
@@ -830,36 +906,11 @@ export class Standing implements StandingApi {
 
     // Window wait (`say` or `ask_author` into a shared window).
     const { window: winName, hear } = say.to;
-    if (!say.wake) return { kind: "immediate", answer: await this.say(say) };
     const line: WindowLine = { id: this.#d.ids(), from: say.from, text: say.text, turn, urgent: say.urgent, at, delivered: new Set(), heardBy: new Set([fromId]) };
     let lines = chat.windows.get(winName);
     if (lines === undefined) chat.windows.set(winName, (lines = []));
     lines.push(line);
-    const endedFor = new Set<string>();
-    for (const other of chat.waiters) {
-      if (other.done || other.window !== winName || other.from === fromId) continue;
-      endedFor.add(other.from);
-      this.#finish(other, { kind: "asked", by: fromId, words: say.text, window: winName });
-    }
-    const interrupted = (await records.interruptParkedSay?.(chat.user, chat.chat, { window: winName, from: fromId, words: say.text, wait: true })) ?? [];
-    for (const who of interrupted) {
-      endedFor.add(who);
-      await this.#resumeInterrupted(chat, who, scope, turn);
-    }
-    const members = new Map<SessionKey, "lead" | "helper" | "session" | "stored">();
-    const nobody: { who: SessionKey; near?: string[] }[] = [];
-    for (const named of new Set(hear)) {
-      const found = await this.#keyOf(chat, scope, named);
-      if ("nobody" in found) {
-        nobody.push({ who: named, ...(found.near !== undefined ? { near: found.near } : {}) });
-        continue;
-      }
-      if (found.key === fromId || members.has(found.key)) continue;
-      const kind = await this.#target(chat, found.key, scope);
-      if (kind === undefined) nobody.push({ who: named });
-      else members.set(found.key, kind);
-    }
-    const unfound = nobody.length > 0 ? { nobody } : {};
+    const { members, nobody } = await this.#recipients(chat, scope, fromId, hear);
     if (members.size === 0) {
       this.#pulse();
       if (nobody.length > 0) return { kind: "immediate", answer: { kind: "off", why: "no-session", nobody } };
@@ -867,75 +918,90 @@ export class Standing implements StandingApi {
     }
     const targets: ParkedSayTarget[] = [];
     const directTargets: SessionKey[] = [];
-    const resumes: (() => void)[] = [];
-    const baseWords: Words = { scope, from: say.from, text: say.text, attached: say.attached, ...(say.attachedBy !== undefined ? { attachedBy: say.attachedBy } : {}), wake: say.wake, urgent: say.urgent, turn, window: winName, ...(say.weighty === true ? { weighty: true as const } : {}), ...(say.purpose !== undefined ? { purpose: say.purpose } : {}), ...(say.leave !== undefined ? { leave: say.leave } : {}), ...(cause !== undefined ? { cause } : {}) };
-    for (const [key, kind] of members) {
-      const memberAttached = say.attachedBy?.get(key) ?? say.attached;
-      if (endedFor.has(key)) {
-        line.delivered.add(key);
-        const targetSession = chat.sessions.get(key);
-        const working = targetSession?.stretch;
-        if (targetSession !== undefined && working !== undefined && working.ref !== undefined) {
-          const itemId = this.#d.ids();
-          const item: InboxItem = { id: itemId, to: key, from: say.from, text: say.text, attached: memberAttached, turn, wake: say.wake, urgent: say.urgent, window: winName, ...(say.weighty === true ? { weighty: true as const } : {}), ...(say.purpose !== undefined ? { purpose: say.purpose } : {}), ...(say.leave !== undefined ? { leave: say.leave } : {}), ...(cause !== undefined ? { cause: cause.run.ids } : {}), at };
-          const record = await targetSession.record;
-          await record.take([item.id], working.id);
-          working.waitedItems.add(item.id);
-          this.#took(chat, targetSession, working, item);
-          working.run?.trace?.event(working.ref, undefined, heardEvent(heardOf(item), item.wake, "listen"));
+    const resumes = new Map<string, () => void>();
+    const baseWords: Words = { scope, signal: say.signal, from: say.from, text: say.text, attached: say.attached, ...(say.authorize ? { authorize: say.authorize } : {}), wake: say.wake, urgent: say.urgent, turn, window: winName, ...(say.weighty === true ? { weighty: true as const } : {}), ...(say.purpose !== undefined ? { purpose: say.purpose } : {}), ...(say.leave !== undefined ? { leave: say.leave } : {}), ...(cause !== undefined ? { cause } : {}) };
+    try {
+      for (const [key, peer] of members) {
+        const memberAttached = this.#attachments(peer, say);
+        const words = { ...baseWords, attached: memberAttached };
+        const eligible = () => say.signal.aborted ? Promise.resolve(false) : this.#eligible(chat, peer, words);
+        if (!await eligible()) {
+          nobody.push({ who: peer.who });
+          continue;
         }
-        if (kind === "session") directTargets.push(key);
-        continue;
-      }
-      if (kind !== "session") {
-        await this.#deliver(chat, key, { ...baseWords, attached: memberAttached, requestId: `${say.requestId}:${key}` });
+        if (await this.#reverse(chat, peer, words)) {
+          line.delivered.add(key);
+          continue;
+        }
+        if (peer.kind !== "session") {
+          const got = await this.#deliver(chat, key, { ...words, recipient: peer, requestId: `${say.requestId}:${key}` });
+          if (got) line.delivered.add(key);
+          else nobody.push({ who: peer.who });
+          continue;
+        }
+        const session = this.#session(chat, key);
+        const record = await session.record;
+        await records.waitForReadyReporters?.(chat.user, chat.chat, key);
+        const conv = await records.ensureConversation(chat.user, chat.chat, key);
+        const restartRun = session.stretch === undefined ? await record.fromRestart?.() : undefined;
+        const hearsAtWork = await this.#hearsAtWork(scope, key);
+        const itemId = this.#d.ids();
+        const data: SaidData = {
+          id: itemId,
+          to: key,
+          from: say.from,
+          text: say.text,
+          attached: memberAttached,
+          turn,
+          wake: true,
+          urgent: say.urgent,
+          waits: true,
+          window: winName,
+          ...(say.weighty === true ? { weighty: true as const } : {}),
+          ...(say.purpose !== undefined ? { purpose: say.purpose } : {}),
+          ...(say.leave !== undefined ? { leave: say.leave } : {}),
+          ...(cause !== undefined ? { cause: cause.run.ids } : {}),
+          session: say.scope.session,
+          at,
+        };
+        if (!await eligible()) {
+          this.#rest(chat, session);
+          nobody.push({ who: peer.who });
+          continue;
+        }
+        session.waking.set(itemId, { from: fromId, owner: "owner" in say.from, turn, session: say.scope.session, ...(say.purpose !== undefined ? { purpose: say.purpose } : {}), ...(cause !== undefined ? { cause } : {}) });
+        if (cause !== undefined) {
+          cause.pending.add(itemId);
+          this.#itemCause.set(itemId, cause);
+        }
+        const signalKey = `t:${targets.length}`;
+        const whenBusy: "steer" | "followUp" = say.urgent || hearsAtWork ? "steer" : "followUp";
+        targets.push({
+          who: peer.who,
+          ...(peer.membershipRev ? { membershipRev: peer.membershipRev } : {}),
+          eligible,
+          drop: () => {
+            resumes.delete(key);
+            line.delivered.delete(key);
+            this.#dropWake(chat, session, itemId);
+          },
+          key,
+          conversation: conv,
+          signalKey,
+          requestId: `${say.requestId}:${key}`,
+          data,
+          ...(restartRun !== undefined ? { passive: false, whenBusy: "steer" as const, restartRun } : { whenBusy }),
+        });
         line.delivered.add(key);
-        continue;
+        if (restartRun !== undefined) resumes.set(key, () => this.#resumeGeneration(chat, session, restartRun, baseWords, inboxItemOf(data)));
       }
-      const session = this.#session(chat, key);
-      const record = await session.record;
-      await records.waitForReadyReporters?.(chat.user, chat.chat, key);
-      const conv = await records.ensureConversation(chat.user, chat.chat, key);
-      const restartRun = session.stretch === undefined ? await record.fromRestart?.() : undefined;
-      const hearsAtWork = await this.#hearsAtWork(scope, key);
-      const itemId = this.#d.ids();
-      const data: SaidData = {
-        id: itemId,
-        to: key,
-        from: say.from,
-        text: say.text,
-        attached: memberAttached,
-        turn,
-        wake: true,
-        urgent: say.urgent,
-        waits: true,
-        window: winName,
-        ...(say.weighty === true ? { weighty: true as const } : {}),
-        ...(say.purpose !== undefined ? { purpose: say.purpose } : {}),
-        ...(say.leave !== undefined ? { leave: say.leave } : {}),
-        ...(cause !== undefined ? { cause: cause.run.ids } : {}),
-        session: say.scope.session,
-        at,
-      };
-      session.waking.set(itemId, { from: fromId, owner: "owner" in say.from, turn, session: say.scope.session, ...(say.purpose !== undefined ? { purpose: say.purpose } : {}), ...(cause !== undefined ? { cause } : {}) });
-      if (cause !== undefined) {
-        cause.pending.add(itemId);
-        this.#itemCause.set(itemId, cause);
-      }
-      const signalKey = `t:${targets.length}`;
-      const whenBusy: "steer" | "followUp" = say.urgent || hearsAtWork ? "steer" : "followUp";
-      targets.push({
-        key,
-        conversation: conv,
-        signalKey,
-        requestId: `${say.requestId}:${key}`,
-        data,
-        ...(restartRun !== undefined ? { passive: false, whenBusy: "steer" as const, restartRun } : { whenBusy }),
-      });
-      line.delivered.add(key);
-      if (restartRun !== undefined) resumes.push(() => this.#resumeGeneration(chat, session, restartRun, baseWords, inboxItemOf(data)));
+    } catch (error) {
+      for (const target of targets) target.drop();
+      throw error;
     }
     this.#pulse();
+    const unfound = nobody.length > 0 ? { nobody } : {};
+    if (line.delivered.size === 0 && nobody.length) return { kind: "immediate", answer: { kind: "off", why: "no-session", nobody } };
     if (targets.length === 0 && directTargets.length === 0) return { kind: "immediate", answer: { kind: "window", window: winName, answers: [], ...unfound } };
     const waitingOn = [...targets.map((t) => t.key), ...directTargets];
     return {
@@ -948,8 +1014,14 @@ export class Standing implements StandingApi {
       directTargets,
       waitingOn,
       ...unfound,
-      ...(resumes.length > 0 ? { afterAdmit: () => { for (const fn of resumes) fn(); } } : {}),
+      ...(resumes.size > 0 ? { afterAdmit: () => { for (const fn of resumes.values()) fn(); } } : {}),
     };
+  }
+
+  #dropWake(chat: ChatState, session: Session, itemId: string): void {
+    this.#unwake(session, itemId);
+    this.#rest(chat, session);
+    this.#pulse();
   }
 
   /** Takes up a surviving `#fromRestart` run on `key` after its parked `say`/`ask_author` tool call received an early `asked` signal. */
@@ -976,10 +1048,8 @@ export class Standing implements StandingApi {
 
   /**
    * Words into a window: a line of it for those who listen to it, and to each session of `hear` but the
-   * speaker; a wait on another member's words there ends on these where they ask back, or where that
-   * wait woke nobody. Each name is looked up first, and every member found is put on the wait at once,
-   * before any is given the words, so that no member's stretch ends the wait before the others are on
-   * it. A name that finds nobody is given nothing, and comes back with the names nearest it.
+   * speaker. Register the whole set before dispatch so a quick answer cannot end
+   * the wait before the last member is on it. A name that finds nobody is given nothing, and comes back with the names nearest it.
    */
   async #intoWindow(chat: ChatState, window: string, hear: readonly SessionKey[], words: Words, wait: boolean): Promise<{ id: string; became: "at-work" | "inbox" | "woken"; reached: number; nobody: { who: SessionKey; near?: string[] }[] }> {
     const fromId = speakerId(words.from);
@@ -987,51 +1057,42 @@ export class Standing implements StandingApi {
     let lines = chat.windows.get(window);
     if (lines === undefined) chat.windows.set(window, (lines = []));
     lines.push(line);
-    const endedFor = new Set<string>();
-    for (const other of chat.waiters) {
-      if (other.done || other.window !== window || other.from === fromId) continue;
-      if (!wait && other.members.size > 0) continue;
-      endedFor.add(other.from);
-      this.#finish(other, { kind: "asked", by: fromId, words: words.text, window });
-    }
-    const interrupted = (await this.#d.records?.interruptParkedSay?.(chat.user, chat.chat, { window, from: fromId, words: words.text, wait })) ?? [];
-    for (const who of interrupted) {
-      endedFor.add(who);
-      await this.#resumeInterrupted(chat, who, words.scope, words.turn);
-    }
-    // A member written by a name goes to the session of whom the host finds for it, once; one it finds nobody for, to none.
-    const members = new Map<SessionKey, "lead" | "helper" | "session" | "stored">();
-    const nobody: { who: SessionKey; near?: string[] }[] = [];
-    for (const named of new Set(hear)) {
-      const found = await this.#keyOf(chat, words.scope, named);
-      if ("nobody" in found) {
-        nobody.push({ who: named, ...(found.near !== undefined ? { near: found.near } : {}) });
+    const { members, nobody } = await this.#recipients(chat, words.scope, fromId, hear);
+    const waiter = words.waiter;
+    if (waiter) for (const [key, peer] of members) if (peer.kind === "session") waiter.members.set(key, undefined);
+    let became: "at-work" | "inbox" | "woken" = "inbox";
+    for (const [key, peer] of members) {
+      const memberReqId = words.requestId !== undefined ? `${words.requestId}:${key}` : undefined;
+      const delivery = { ...words, recipient: peer, attached: this.#attachments(peer, words), window, ...(memberReqId ? { requestId: memberReqId } : {}) };
+      if (wait && words.wake && !await this.#eligible(chat, peer, delivery)) {
+        nobody.push({ who: peer.who });
+        waiter?.members.delete(key);
         continue;
       }
-      if (found.key === fromId || members.has(found.key)) continue;
-      const kind = await this.#target(chat, found.key, words.scope);
-      if (kind === undefined) nobody.push({ who: named });
-      else members.set(found.key, kind);
-    }
-    const waiter = words.waiter !== undefined && words.wake ? words.waiter : undefined;
-    if (waiter !== undefined) for (const [key, kind] of members) if (kind === "session" && !endedFor.has(key)) waiter.members.set(key, undefined);
-    let became: "at-work" | "inbox" | "woken" = "inbox";
-    for (const key of members.keys()) {
-      const memberReqId = words.requestId !== undefined ? `${words.requestId}:${key}` : undefined;
-      const memberAttached = words.attachedBy?.get(key) ?? words.attached;
-      const got = await this.#deliver(chat, key, { ...words, attached: memberAttached, window, ...(endedFor.has(key) ? { heard: true } : {}), ...(memberReqId !== undefined ? { requestId: memberReqId } : {}) });
+      if (wait && words.wake && await this.#reverse(chat, peer, delivery)) {
+        line.delivered.add(key);
+        waiter?.members.delete(key);
+        continue;
+      }
+      const got = await this.#deliver(chat, key, delivery);
       if (got === undefined) {
-        // Gone between its lookup and its words: it is waited on no more.
-        if (waiter?.members.get(key) === undefined) waiter?.members.delete(key);
+        nobody.push({ who: peer.who });
+        waiter?.members.delete(key);
         continue;
       }
       line.delivered.add(key);
       if (got.became === "woken" || (became === "inbox" && got.became === "at-work")) became = got.became;
     }
-    if (waiter !== undefined && !waiter.done && waiter.members.size > 0 && [...waiter.members.values()].every((one) => one !== undefined)) this.#finish(waiter, { kind: "window", window, answers: [...waiter.members.values()].map((one) => one!) });
+    if (waiter !== undefined && !waiter.done && [...waiter.members.values()].every((one) => one !== undefined)) this.#finish(waiter, { kind: "window", window, answers: [...waiter.members.values()].map((one) => one!) });
     this.#pulse();
     this.#notifyHeard(chat);
     return { id: line.id, became, reached: line.delivered.size, nobody };
+  }
+
+  /** A filter computed for one reader must never be reused for a different one. */
+  #attachments(peer: Recipient, words: Pick<Say, "attached" | "attachedBy">) {
+    if (!peer.plays) return words.attached;
+    return words.attachedBy?.get(peer.key) ?? (words.attachedBy || peer.key !== peer.who ? [] : words.attached);
   }
 
   /** A say that waits, registered before its words go anywhere, so no stretch can end before it is known. */
@@ -1121,6 +1182,21 @@ export class Standing implements StandingApi {
     if (removed) this.#pulse();
   }
 
+  /** Parked calls can retain an old personal key. Never widen an explicit
+   * filter to all speakers if the cast can no longer resolve it. */
+  async #listenKeys(chat: ChatState, scope: Scope, keys: readonly SessionKey[] | undefined): Promise<SessionKey[]> {
+    const result = new Set<SessionKey>();
+    for (const key of keys ?? []) {
+      if (!key.includes(":") && !key.startsWith("@")) {
+        if (key !== "player") result.add(key);
+        continue;
+      }
+      const found = await this.#keyOf(chat, scope, key.startsWith("@") ? key.slice(1) : key);
+      if ("key" in found) result.add(found.key);
+    }
+    return [...result];
+  }
+
   /** Non-blocking poll for parked `listen`: returns `{ ready: true, heard }` when ready to answer, or `{ ready: false }` when caller should park on `HEARD_SIGNAL`. */
   async pollListen(listen: { scope: Scope; who: Speaker; cause?: CauseHandle; from?: SessionKey[]; until?: SessionKey[]; onlyUnheard?: boolean; helpersPending?: boolean; ignoreBusy?: SessionKey; windows?: string[]; conversation?: ConversationId }): Promise<{ ready: true; heard: Heard[]; steered?: true } | { ready: false }> {
     const chat = this.#chat(listen.scope.user, listen.scope.chat);
@@ -1131,7 +1207,9 @@ export class Standing implements StandingApi {
     const session = "key" in listen.who ? chat.sessions.get(listen.who.key) : undefined;
     const working = session?.stretch;
     const cause = listen.cause !== undefined ? this.#causes.get(listen.cause.ids.run) : (working?.cause ?? chat.leads.get(whoId)?.cause);
-    const { items: found, steered } = await this.#unheard(chat, listen.who, whoId, listen.from, listen.windows ?? [], listen.conversation);
+    const from = await this.#listenKeys(chat, listen.scope, listen.from);
+    if (listen.from?.length && !from.length) return { ready: true, heard: [] };
+    const { items: found, steered } = await this.#unheard(chat, listen.who, whoId, from, listen.windows ?? [], listen.conversation);
     // If a waiting `say(wait: true)` / `ask_author` or urgent owner steer is already queued to steer into `whoId`'s next request,
     // never park in `listen` (and never withdraw that submission — Pi will lay it immediately at the next request).
     if (steered) return { ready: true, heard: await this.#hear(chat, listen.who, whoId, found, cause, listen.conversation), steered: true };
@@ -1141,7 +1219,8 @@ export class Standing implements StandingApi {
     }
     if (listen.until !== undefined && listen.until.length > 0) {
       let allIdle = true;
-      for (const key of listen.until) {
+      for (const key of await this.#listenKeys(chat, listen.scope, listen.until)) {
+        if (key === whoId || key === listen.ignoreBusy) continue;
         if (!this.#idle(chat, key)) {
           allIdle = false;
           break;
@@ -1179,11 +1258,14 @@ export class Standing implements StandingApi {
       for (;;) {
         if (listen.signal.aborted || this.#closed) return [];
         const changed = this.#changed.promise;
-        const { items: found } = await this.#unheard(chat, listen.who, whoId, listen.from, listen.windows ?? [], listen.conversation);
+        const from = await this.#listenKeys(chat, listen.scope, listen.from);
+        if (listen.from?.length && !from.length) return [];
+        const { items: found } = await this.#unheard(chat, listen.who, whoId, from, listen.windows ?? [], listen.conversation);
         if (listen.onlyUnheard === true) {
           return await this.#hear(chat, listen.who, whoId, found, cause);
         } else if (listen.until !== undefined && listen.until.length > 0) {
-          if (listen.until.every((key) => this.#idle(chat, key))) return await this.#hear(chat, listen.who, whoId, found, cause);
+          const until = await this.#listenKeys(chat, listen.scope, listen.until);
+          if (until.every((key) => key === whoId || key === listen.ignoreBusy || this.#idle(chat, key))) return await this.#hear(chat, listen.who, whoId, found, cause);
         } else if (found.length > 0) {
           return await this.#hear(chat, listen.who, whoId, found, cause);
         } else if (!this.#busyFor(chat, whoId, cause, undefined, listen.ignoreBusy)) {
@@ -1370,7 +1452,8 @@ export class Standing implements StandingApi {
     ) return true;
     const parkedOn = parked?.waitingOn.get(session.key);
     const hasWaits = session.waits > 0 || (parkedOn !== undefined && parkedOn.size > 0);
-    if (!hasWaits || seen.has(session)) return false;
+    if (!hasWaits) return false;
+    if (seen.has(session)) return true;
     seen.add(session);
     const on = new Set<SessionKey>(session.waitingOn.keys());
     if (parkedOn !== undefined) for (const key of parkedOn) on.add(key);
@@ -1392,7 +1475,6 @@ export class Standing implements StandingApi {
   async #target(chat: ChatState, key: SessionKey, scope: Scope): Promise<"lead" | "helper" | "session" | "stored" | undefined> {
     if (chat.leads.has(key)) return "lead";
     if (chat.helperConversations.has(key)) return "helper";
-    if (chat.sessions.has(key)) return "session";
     const { definition, plays } = splitKey(key);
     const found = await this.#d.guidance(scope).definition(definition);
     if (found === undefined) return undefined;
@@ -1441,8 +1523,14 @@ export class Standing implements StandingApi {
    * stretch begun (`woken`). Undefined where `key` reaches nobody.
    */
   async #deliver(chat: ChatState, key: SessionKey, words: Words, untold?: TraceEvent[]): Promise<{ id: string; became: "at-work" | "inbox" | "woken" } | undefined> {
-    const kind = await this.#target(chat, key, words.scope);
+    const peer = words.recipient;
+    if (peer && !await this.#eligible(chat, peer, words)) return undefined;
+    const kind = peer?.kind ?? await this.#target(chat, key, words.scope);
     if (kind === undefined) return undefined;
+    if (!peer && words.answer && splitKey(key).plays !== undefined && this.#d.names?.played) {
+      const current = await this.#keyOf(chat, words.scope, key);
+      if ("nobody" in current || current.key !== key) return undefined;
+    }
     // Non-waiting, unpurposed agent `say` to the turn's resting standing lead after the turn has already ended/released waits passively in its inbox for the player's next turn rather than waking a ghost turn.
     if (
       words.wake &&
@@ -1511,7 +1599,8 @@ export class Standing implements StandingApi {
     const records = this.#d.records;
     if (kind === "stored") {
       if (records?.admitOn !== undefined) {
-        await records.admitOn(chat.user, chat.chat, `lead:${key}`, saidData, { passive: true, requestId: words.requestId ?? `said:${id}` });
+        const result = await records.admitOn(chat.user, chat.chat, `lead:${key}`, saidData, { passive: true, requestId: words.requestId ?? `said:${id}` });
+        if (result.status === "unanswered") return undefined;
       } else {
         await this.#d.store.update({ user: chat.user }, leadInbox(chat.chat, key), (current) => [...storedWords(current), { ...one.heard, wake: one.wake }] as unknown as JsonValue);
       }
@@ -1526,15 +1615,21 @@ export class Standing implements StandingApi {
     if (heard) {
       if (lead?.cause !== undefined) lead.cause.run.trace?.event(lead.ref, undefined, heardEvent(one.heard, one.wake, "listen"));
     } else if (records?.admitOn !== undefined && conv !== undefined) {
+      if (lead && chat.leads.get(key) !== lead) return undefined;
+      if (kind === "helper" && chat.helperConversations.get(key) !== conv) return undefined;
+      const result = await records.admitOn(chat.user, chat.chat, conv, saidData, {
+        requestId: words.requestId ?? `said:${id}`, ...(steerLead ? { passive: false, whenBusy: "steer" } : { passive: true }),
+      });
+      if (result.status === "unanswered") return undefined;
       if (steerLead) {
-        await records.admitOn(chat.user, chat.chat, conv, saidData, { passive: false, whenBusy: "steer", requestId: words.requestId ?? `said:${id}` });
         if (lead.cause !== undefined) {
           for (const event of untold ?? []) lead.cause.run.trace?.host(event);
           untold = undefined;
           lead.cause.run.trace?.event(lead.ref, undefined, heardEvent(one.heard, one.wake, "request"));
         }
-      } else {
-        await records.admitOn(chat.user, chat.chat, conv, saidData, { passive: true, requestId: words.requestId ?? `said:${id}` });
+      }
+      if (words.waiter && words.window === undefined && (result.status === "done" || (lead && !steerLead))) {
+        this.#finish(words.waiter, { kind: "given", item: id, became });
       }
     } else if (steerLead && lead.runner.tell(inboxText(await this.#inboxPart(words.scope), [heardEntry(one.heard)]), "steer")) {
       if (lead.cause !== undefined) {
@@ -1556,7 +1651,7 @@ export class Standing implements StandingApi {
   }
 
   /** Words to a session, given while it counts them as being given (`Session.giving`): it is live meanwhile. */
-  async #toSession(chat: ChatState, key: SessionKey, words: Words, heard: boolean, untold: TraceEvent[] | undefined): Promise<{ id: string; became: "at-work" | "inbox" | "woken" }> {
+  async #toSession(chat: ChatState, key: SessionKey, words: Words, heard: boolean, untold: TraceEvent[] | undefined): Promise<{ id: string; became: "at-work" | "inbox" | "woken" } | undefined> {
     const session = this.#session(chat, key);
     session.giving += 1;
     try {
@@ -1567,7 +1662,7 @@ export class Standing implements StandingApi {
     }
   }
 
-  async #give(chat: ChatState, session: Session, words: Words, heard: boolean, untold: TraceEvent[] | undefined): Promise<{ id: string; became: "at-work" | "inbox" | "woken" }> {
+  async #give(chat: ChatState, session: Session, words: Words, heard: boolean, untold: TraceEvent[] | undefined): Promise<{ id: string; became: "at-work" | "inbox" | "woken" } | undefined> {
     const key = session.key;
     const record = await session.record;
     const payload: Omit<InboxItem, "id" | "at"> = {
@@ -1612,6 +1707,7 @@ export class Standing implements StandingApi {
       if (words.wake) await this.#d.records?.waitForReadyReporters?.(chat.user, chat.chat, key);
       // Check if a surviving parked generation from a restart is waiting on this session's conversation.
       const restartTask = working === undefined ? await record.fromRestart?.() : undefined;
+      if (words.recipient && (words.authorize || words.recipient.membershipRev) && !await this.#eligible(chat, words.recipient, words)) return undefined;
       if (restartTask !== undefined) {
         const admitted = await record.giveSaid(payload, {
           ...(words.requestId !== undefined ? { requestId: words.requestId } : {}),
@@ -1664,6 +1760,17 @@ export class Standing implements StandingApi {
         throw error;
       }
       const item = admitted.item;
+      if (words.wake && (admitted.status === "done" || admitted.status === "unanswered")) {
+        // A replay of an already settled submission has no future producer.
+        chat.untold.delete(preId);
+        this.#unwake(session, preId);
+        const waiter = words.waiter;
+        if (waiter && !waiter.done) {
+          if (waiter.window === undefined) this.#finish(waiter, { kind: "off", why: "stopped" });
+          else if (!waiter.members.get(key)) waiter.members.delete(key);
+        }
+        return admitted.status === "done" ? { id: item.id, became: "at-work" } : undefined;
+      }
       if (words.wake && admitted.status === "placed") {
         untold = undefined;
         this.#pulse();
@@ -1686,7 +1793,8 @@ export class Standing implements StandingApi {
       return { id: item.id, became };
     }
     // Non-Pi fallback for unit-test fake records (`FakeRecord`).
-    const item = await record.give(payload);
+    if (!heard && words.recipient && (words.authorize || words.recipient.membershipRev) && !await this.#eligible(chat, words.recipient, words)) return undefined;
+    const item = await record.give(words.waiter && words.window ? { ...payload, waits: true } : payload);
     words.waiter?.items.add(item.id);
     const working = session.stretch;
     if (working !== undefined && working.ref !== undefined && (heard || (steered && working.runner?.working === true))) {
@@ -2186,7 +2294,8 @@ export class Standing implements StandingApi {
         stretch.left = true;
         return { kind: "off", why: "stopped" };
       }
-      const plays = session.plays ?? (await this.#plays(chat, asked, session));
+      const plays = await this.#plays(asked, session);
+      if (splitKey(session.key).plays !== undefined && this.#d.names?.played && !plays) throw new Error("no-session");
       const purposed = items.findLast((item) => item.wake && item.purpose !== undefined);
       if (purposed?.purpose !== undefined) stretch.purpose = purposed.purpose;
       // The earliest of the items it begins with that wakes: who it answers a question to, and whether its window was weighty.
@@ -2538,12 +2647,13 @@ export class Standing implements StandingApi {
   }
 
   /** What a session plays, by the id its key names, where the host names it. */
-  async #plays(chat: ChatState, scope: Scope, session: Session): Promise<{ id: string; name: string; user?: true } | undefined> {
+  async #plays(scope: Scope, session: Session): Promise<Destination["plays"]> {
     const { definition, plays } = splitKey(session.key);
     if (plays === undefined) return undefined;
-    const named = chat.named.get(session.key) ?? (await this.#d.names?.played?.(scope, plays, definition));
-    if (named !== undefined) session.plays = named;
-    return named;
+    const now = await this.#resolved(scope, definition, plays);
+    if (!now || !("key" in now) || now.key !== session.key) return undefined;
+    if (now.plays) session.plays = now.plays;
+    return now.plays;
   }
 
   /** A stretch took an item: it no longer wakes, its speaker is answered where it woke the stretch or is waited on, and its cause counts the stretch. */
@@ -2588,6 +2698,9 @@ export class Standing implements StandingApi {
       const fromId = speakerId(item.from);
       if (stretch.waitedItems.has(item.id)) waitedSpeakers.add(fromId);
       if (item.window === undefined) continue;
+      // An ordinary wait can have been interrupted and removed before the
+      // stretch finishes. Durable waits already have their own reporter.
+      if (item.waits && !stretch.waitedItems.has(item.id) && !this.#waited(chat, item.id)) back.set(fromId, item.from);
       for (const waiter of chat.waiters) {
         if (waiter.window !== item.window || !waiter.items.has(item.id)) continue;
         if (waiter.done) {
@@ -2813,6 +2926,7 @@ export class Standing implements StandingApi {
         false,
         undefined,
       );
+      if (!given) throw new Error("no-session");
       if (given.id !== itemId) {
         this.#leadWaiters.delete(itemId);
         this.#leadWaiters.set(given.id, resolve);
@@ -3474,6 +3588,8 @@ export class Standing implements StandingApi {
     const found = await this.#keyOf(state, scope, named);
     if ("nobody" in found) return false;
     const key = found.key;
+    const kind = await this.#target(state, key, scope);
+    if (!kind) return false;
     const wake = options.wake ?? true;
     const urgent = options.urgent ?? false;
     // Where no turn of the chat is known (a process that has played none), under the turn of the newest piece of the session's own work, so that they come after it on the line.
@@ -3485,6 +3601,7 @@ export class Standing implements StandingApi {
       {
         scope,
         from: { owner: true },
+        recipient: { ...found, who: named, kind },
         text: words,
         attached: [],
         wake,
@@ -3612,15 +3729,22 @@ export class Standing implements StandingApi {
   }
 
   /** Resolves a standing session key for window operations (`@gm`, `@Mara`, `gm`, `character:c1`). */
-  async #windowKey(user: string, chat: string, named: SessionKey): Promise<{ key: SessionKey; scope: Scope }> {
+  async #windowKey(user: string, chat: string, named: SessionKey, actor?: WindowActor): Promise<{ key: SessionKey; scope: Scope } | undefined> {
     const head = await this.#d.head(user, chat);
     const headSession = head?.session !== undefined && head.session !== "" ? head.session : undefined;
     let key: SessionKey = named;
-    if (named.startsWith("@")) {
-      const written = named.slice(1).trim();
+    if (named.startsWith("@") || named.includes(":")) {
+      const written = named.startsWith("@") ? named.slice(1).trim() : named;
       const lookupSession = headSession ?? this.#d.records?.sessionOf(written) ?? "standing";
-      const resolved = await this.ownerKey(user, chat, named, { session: lookupSession, ...(head?.turn !== undefined ? { turn: head.turn } : {}) });
-      key = resolved ?? written;
+      const resolved = await this.ownerKey(user, chat, `@${written}`, { session: lookupSession, ...(head?.turn !== undefined ? { turn: head.turn } : {}) });
+      if (resolved === undefined) return undefined;
+      if (actor && "by" in actor && written !== resolved) {
+        const { definition, plays } = splitKey(written);
+        const scope = scopeOf(user, chat, lookupSession, head?.turn);
+        const grant = await this.resolve(scope, definition, plays, "grant");
+        if (!grant || !("key" in grant) || grant.key !== resolved) return undefined;
+      }
+      key = resolved;
     }
     const session = headSession ?? this.#d.records?.sessionOf(key) ?? "standing";
     const scope: Scope = scopeOf(user, chat, session, head?.turn);
@@ -3661,7 +3785,9 @@ export class Standing implements StandingApi {
 
   /** Reads what a standing session currently holds in its Pi conversation window, largest first (`4.48 (d)`). */
   async holding(user: string, chat: string, named: SessionKey): Promise<StandingWindowView> {
-    const { key, scope } = await this.#windowKey(user, chat, named);
+    const target = await this.#windowKey(user, chat, named);
+    if (!target) return { key: named, tokens: 0, count: 0, atWork: false, items: [] };
+    const { key, scope } = target;
     const chatState = this.#chat(user, chat);
     const { activeTurn, activeTurns } = this.#activeWindowTurns(chatState, key);
     const effectiveScope = activeTurn !== undefined ? scopeOf(user, chat, scope.session, activeTurn) : scope;
@@ -3685,7 +3811,9 @@ export class Standing implements StandingApi {
 
   /** Lets named items go in a standing session's Pi conversation by another's hand — calling no model (`4.48 (d)`). */
   async letGoWindow(user: string, chat: string, named: SessionKey, items: readonly { name: string; note?: string }[], actor: WindowActor, why?: string): Promise<StandingLetGoResult> {
-    const { key, scope } = await this.#windowKey(user, chat, named);
+    const target = await this.#windowKey(user, chat, named, actor);
+    if (!target) return { ok: false, why: "not_held", name: items[0]?.name ?? "" };
+    const { key, scope } = target;
     if (this.#d.records?.letGoWindow === undefined) return { ok: false, why: "not_held", name: items[0]?.name ?? "" };
     const guidance = this.#d.guidance(scope);
     const [windowPart, ratio] = await Promise.all([guidance.part("window"), this.#d.windowRatio?.(scope) ?? Promise.resolve(DEFAULT_SETTINGS.tokens.charsPerToken)]);
@@ -3699,7 +3827,9 @@ export class Standing implements StandingApi {
 
   /** Hands off a standing session's Pi conversation via `pi.reset` by another's hand — calling no model (`4.48 (d)`). */
   async handoffWindow(user: string, chat: string, named: SessionKey, handoff: { note: string; keep?: readonly string[] }, actor: WindowActor, why?: string): Promise<StandingHandoffResult> {
-    const { key, scope } = await this.#windowKey(user, chat, named);
+    const target = await this.#windowKey(user, chat, named, actor);
+    if (!target) return { ok: false, why: "not_held", name: handoff.keep?.[0] ?? "" };
+    const { key, scope } = target;
     const chatState = this.#chat(user, chat);
     const { activeTurn, activeTurns } = this.#activeWindowTurns(chatState, key);
     const effectiveScope = activeTurn !== undefined ? scopeOf(user, chat, scope.session, activeTurn) : scope;

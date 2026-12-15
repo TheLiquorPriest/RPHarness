@@ -10,7 +10,7 @@ import { type ListenCall, namesOf, type TeamWork } from "./tools";
 function oneOrMany(args: Readonly<Record<string, JsonValue>>, name: string): string[] {
   const value = args[name];
   const names = typeof value === "string" ? [value] : namesOf(args, name);
-  return names.map((each) => each.trim()).filter((each) => each !== "");
+  return [...new Set(names.map((each) => each.trim()).filter((each) => each !== ""))];
 }
 
 export function listenTool(work: TeamWork, own: ToolText | undefined): OwnTool {

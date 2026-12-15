@@ -8,6 +8,7 @@ import { join } from "node:path";
 import type { AuthorityLease, AuthorityLimits, AuthorityUse, Ref, Start, TrustedRunScope, WorkAction, WorkEvent, WorkLimits, WorkOrigin } from "../../src/contract";
 import type { ExecutorScope } from "../../src/contract/executor";
 import type { ConversationId } from "@earendil-works/pi-durable";
+import { SeatWork } from "../../src/durable/work";
 import { Seats } from "../../src/durable/seats";
 import { digest as textDigest } from "../../src/evidence/storage";
 import { createEvidence } from "../../src/evidence/service";
@@ -189,6 +190,22 @@ async function fixture(disk = false) {
   }
   return { ...await open(), env, controller, folder, open, scope, owner, members, party, clock, events, reports, flags, call, recover };
 }
+
+test("a child conversation number cannot select a different memory writer", async () => {
+  const original = await fixture();
+  const other = await fixture();
+  expect(original.child).toBe(other.child);
+  let active: SeatWork | undefined;
+  const unused = async (): Promise<never> => { throw Error("unexpected"); };
+  await rigAgent({ id: "child", definition: "helper" }, [], {
+    loop: await original.seat.loop(original.child, { fresh: true }, original.seat.own),
+    evidence: { begin: unused, admit: unused, attach(work) { if (work instanceof SeatWork) active = work; } },
+  });
+  expect(active?.onSeat(original.seat)).toBe(true);
+  expect(active?.onSeat(other.seat)).toBe(false);
+  await original.close();
+  expect(active?.onSeat(original.seat)).toBe(false);
+});
 
 for (const disk of [false, true]) test("one Pi receipt reports the exact admitted run " + (disk ? "after SQLite reopen" : "in memory"), async () => {
   const f = await fixture(disk);

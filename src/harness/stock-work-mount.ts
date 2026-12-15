@@ -3,6 +3,7 @@
 import { LiveDoc, type ConversationId, type SubmissionId, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import type { AssignmentLocator, AssignmentMember, Environment, TrustedRunScope } from "../contract";
 import type { ExecutorScope } from "../contract/executor";
+import { JOBS } from "../durable/jobs";
 import { KEYS, type Seat } from "../durable/seat";
 import { heardSequence } from "../durable/said";
 import { createEvidence } from "../evidence/service";
@@ -23,13 +24,15 @@ function check(test: unknown): asserts test {
 
 function role(item: AssignmentMember, saved?: { [key: string]: unknown }) {
   return digest([item.agent, item.run, item.parent, item.supervisor, item.custody, item.expires, item.key, item.node,
-    saved?.operation, saved?.parent, saved?.level, saved?.session, saved?.cacheSession, saved?.fork]);
+    saved?.operation, saved?.parent, saved?.level, saved?.session, saved?.cacheSession, saved?.fork, ...(saved?.child ? [saved.child] : [])]);
 }
 
 export function mountStockWork(env: Environment, services: Mount) {
   const work = env.work;
   const port = work?.assignments;
   if (port === undefined) return;
+  check(port && (port.child === undefined || typeof port.child === "function") &&
+    (port.saved === undefined || typeof port.saved === "function" && !!port.child));
   check(port && [port.writer, port.producer, port.edge, port.invocation, port.request, port.member, port.material]
     .every(method => typeof method === "function"));
   const authority = env.authority;
@@ -83,7 +86,17 @@ export function mountStockWork(env: Environment, services: Mount) {
     const seat = seatOf(binding);
     if (!await tx.conversation(conversation) || !await tx.conversation(item.parent as ConversationId)) return;
     if (item.peer || item.parent === conversation) {
-      return (await tx.doc(KEYS, item.key, 0)).id === conversation ? "ready" as const : undefined;
+      const keyed = (await tx.doc(KEYS, item.key, 0)).id;
+      if (keyed === conversation) return "ready" as const;
+      // A job key names the anchor. The job task owns the conversation
+      // where its first agent and that agent's kept children actually live.
+      if (item.peer || item.agent || !item.run || !keyed || item.key !== "job:" + item.run) return;
+      const job = await tx.doc(JOBS, item.run, { task: 0, conversation: 0 });
+      if (job.conversation !== conversation || !job.task) return;
+      const task = await tx.task(job.task as TaskId);
+      if (task?.kind === "rph.job" && task.conversationId === keyed && same(task.input, { job: item.run }) &&
+        !task.abortRequested && !["terminal", "completing"].includes(task.state.status)) return "ready" as const;
+      return;
     }
     // Kept helpers created by a tool need not have a named session key.
     // Their parent's saved member is the independent route in that case.

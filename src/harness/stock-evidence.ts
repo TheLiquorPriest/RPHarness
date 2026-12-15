@@ -4,6 +4,7 @@ import type { ConversationId, TaskId } from "@earendil-works/pi-durable";
 import type {
   AgentRef, AuthorityUse, Delivery, Environment, EvidenceApi, Ref, RunScope, ToolAdmission, TrustedRunScope, TrustedScope,
 } from "../contract";
+import type { ChildPin } from "../work/children";
 import type { Seat } from "../durable/seat";
 import type { Seats, SeatSettings } from "../durable/seats";
 import { SeatWork } from "../durable/work";
@@ -33,7 +34,7 @@ type Stage =
   | { kind: "result"; admission: ToolAdmission }
   | { kind: "edit" | "reader" | "cancel" };
 
-export type RunnerEvidence = (options: Pick<RunnerOptions, "agent" | "trace" | "session" | "operation">, loop: WorkMaker) => Hooks;
+export type RunnerEvidence = (options: Pick<RunnerOptions, "agent" | "trace" | "session" | "operation">, loop: WorkMaker, child?: ChildPin) => Hooks;
 
 type Active = { binding: Binding; seat: Seat; service: Service };
 type Proofs = Pick<EvidenceHost, "allows" | "current" | "lineage" | "confirms" | "decide">;
@@ -231,7 +232,7 @@ export function createStockEvidence(deps: {
     producer.effect(scope, use, () => bound(scope, use, run));
 
   function runner(holding: () => Seat | undefined, talk = false): RunnerEvidence {
-    return ({ agent, trace, session, operation }, loop) => {
+    return ({ agent, trace, session, operation }, loop, child) => {
       const captured = producer.capture?.() ?? (<T>(run: () => Promise<T>) => run());
       const conversation = loop.conversation;
       check(conversation !== undefined, "forbidden");
@@ -245,7 +246,11 @@ export function createStockEvidence(deps: {
           const { user, chat, session, turn } = caller.scope;
           check(!owner || owner === producer.custody?.(lease), "forbidden");
           const held = holding();
-          const owned = held ? held === a.seat : await producer.owns?.(a.binding, caller, loop, a.seat);
+          const owned = child
+            ? owner === child.custody && attached?.onSeat(a.seat) && (!held || held === a.seat) && child.run === caller.run &&
+              child.session === caller.session && child.role === caller.role && same(child.agent, caller.agent) &&
+              child.conversation === conversation && lease.origin.assignment && lease.origin.conversation === String(conversation)
+            : held ? held === a.seat : await producer.owns?.(a.binding, caller, loop, a.seat);
           const proof = await producer.authenticate?.(a, caller, stage);
           const identity = key(scope, target, lease.checkpoint, lease.root, lease.store, lease.basis, lease.origin, lease.actor, proof ?? null);
           check((stamp === undefined || stamp === identity) && same(agent, caller.agent) && same(caller.agent, lease.agent) &&

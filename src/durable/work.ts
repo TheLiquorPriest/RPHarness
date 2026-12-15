@@ -93,6 +93,7 @@ export class SeatWork implements AgentWork {
   /** `rph.said` item ids (`SaidData.id`) already accounted for in `this.#messages`, including re-placed carry entries. */
   readonly #seenSaidIds = new Set<string>();
   readonly #seat: Seat;
+  onSeat(seat: Seat): boolean { return this.#seat === seat && !seat.closing; }
   readonly #o: LoopOptions;
   readonly #tools: LoopHeldTool[];
   readonly #listeners = new Set<(event: AgentEvent) => void>();

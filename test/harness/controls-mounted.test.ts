@@ -1,12 +1,15 @@
 // Independent owner observations over the public factory and real Pi writer.
+import { AsyncLocalStorage } from "node:async_hooks";
 import { normalizeContext } from "@earendil-works/pi-ai";
 import { expect, test } from "bun:test";
 import type {
-  AuthorityLease, AuthorityUse, Control, Environment, LiveCommand, LiveObservation, LiveSelection, OwnerCandidate,
+  ApprovalAsk, ApprovalSettled, ApprovalTarget, AuthorityLease, AuthorityUse, Control, Environment, LiveCommand, LiveObservation, LiveSelection, OwnerCandidate,
   OwnerScope, PageRequest, StockTraceRecord, TrustedRunScope,
 } from "../../src/contract";
 import { Seats } from "../../src/durable/seats";
-import { beginControls, createLiveHub, endControls, runnerControls, stockControls } from "../../src/harness/stock-controls";
+import { beginControls, createLiveHub, endControls, publicControls, runnerControls, stockControls } from "../../src/harness/stock-controls";
+import { createStockEvidence } from "../../src/harness/stock-evidence";
+import { stockProducer } from "../../src/harness/stock-producer";
 import { RunTrace } from "../../src/loop/trace";
 import { DEFAULT_SETTINGS } from "../../src/harness/settings";
 import { routes } from "../../src/harness/controls/routes";
@@ -16,13 +19,21 @@ import { createHarness } from "../../src/harness";
 import { putWait, readWait } from "../../src/harness/controls/waits";
 import { candidateOf, digest, family } from "../../src/harness/controls/identity";
 import { gate, rigModels, scriptedModel, type Answer } from "../../src/testing/rig";
-import { request, stage } from "./support";
+import { request, said, stage } from "./support";
 
 const invalid = async (): Promise<never> => { throw new Error("unexpected"); };
 const reply: Answer = { pieces: [{ text: "<reply>7</reply>" }] };
 
-async function mounted(answers: Answer[], enabled = true) {
-  const s = await stage({ answers: [], durable: true, config: "calls:\n  retryWaitSeconds: 60\n" });
+async function mounted(answers: Answer[], enabled = true, confirm = false) {
+  const questions: ApprovalAsk[] = [];
+  const settlements: ApprovalSettled[] = [];
+  const writes: string[] = [];
+  const approvedCalls: string[] = [];
+  const s = await stage({ answers: [], durable: true, ...(confirm && {
+    files: { ".agents/lead/tools.yml": 'tools:\n  ledger_open: "held"\n' },
+    tools: { ledger_open: { tier: "write", lane: "engine", description: "ledger_open",
+      run: async () => { writes.push("7"); return said("7"); } } },
+  }), config: "calls:\n  retryWaitSeconds: 60\n" });
   await s.harness.close();
   const req = request("round", { lead: "lead" });
   const { user, chat } = req.scope;
@@ -31,7 +42,7 @@ async function mounted(answers: Answer[], enabled = true) {
   const ref = { space: "harbour", kind: "grant", id: "local", rev: "r1", digest: "first" };
   const scope: TrustedRunScope = {
     user, chat, session, turn, host: s.env.id, principal: "reader", generation: "one", grant: ref,
-    path: { space: ref.space, branch: "main", epoch: "epoch" },
+    path: { space: ref.space, branch: "main", epoch: "epoch", attempt: "assignment" },
   };
   const envTrace: StockTraceRecord[] = [];
   const first = scriptedModel(answers, { clock: s.clock, id: "one", provider: "primary" });
@@ -39,21 +50,27 @@ async function mounted(answers: Answer[], enabled = true) {
   const listed = rigModels([first, second]);
   const approvals = new Map<string, string>();
   const state = {
-    allowed: true, active: new AbortController(), generation: "one", leases: 0, actors: 0, presses: 0,
+    allowed: true, commandActor: undefined as string | undefined, active: new AbortController(), generation: "one", leases: 0, actors: 0, presses: 0,
     observed: undefined as LiveObservation | undefined, read: undefined as (() => Promise<string | undefined>) | undefined,
     member: undefined as LiveSelection | undefined, use: undefined as AuthorityUse | undefined, lost: false,
     before: undefined as (() => Promise<void>) | undefined,
+    verify: undefined as (() => boolean) | undefined,
   };
+  const producing = new AsyncLocalStorage<AuthorityUse>();
+  const record = { kind: "evidence", action: "record", target: ref } as const;
+  const lead = { id: "lead-1", definition: "lead", job: "job-2" };
   const lease = (use: AuthorityUse, producer = false): AuthorityLease => {
     const at = state.active;
     const generation = state.generation;
-    const member = state.member;
+    const member = state.member ?? (producer ? { agent: lead, run: lead.job } : undefined);
     let released = false;
     state.leases++;
     return {
       scope: use.kind === "command" ? owner(use.op) : scope,
-      root: session, store: "book", actor: "worker", checkpoint: "cut", agent: member?.agent, run: member?.run,
-      origin: { root: ref }, basis: { scope: scope.path, sources: [], contracts: [], reads: [] }, use,
+      root: session, store: "book", actor: (!producer && state.commandActor) || member?.agent.id || lead.id, checkpoint: "cut", agent: member?.agent, run: member?.run,
+      origin: { assignment: "work", attempt: "assignment", run: member?.run ?? lead.job, session,
+        job: member?.agent.job ?? (!member && use.kind === "command" && use.action === "cancelJob" ? lead.job : undefined),
+        conversation: !member || member.agent.job ? "10" : "2" }, basis: { scope: scope.path, sources: [], contracts: [], reads: [] }, use,
       cursorKey: new Uint8Array(32).fill(8),
       limits: { rows: 10, bytes: 8192, scan: 50, preview: 10, chunk: 64, nodes: 64, depth: 5, documentBytes: 8192,
         pieces: 10, observers: 10, graph: 5, inputBytes: 8192, minCheckMs: 1, maxCheckMs: 10, retryMs: 5 },
@@ -69,7 +86,26 @@ async function mounted(answers: Answer[], enabled = true) {
     ...s.env,
     authority: {
       inventory: () => "ready",
-      async acquire() { if (state.use && state.allowed) return lease(state.use); },
+      producer: {
+        capture: () => run => producing.run(record, run),
+        record: () => producing.getStore() ? { session, role: state.member?.kind === "stretch" ? "stretch" : "job", parts: [], withdrawn: [] } : undefined,
+        async authorize(call) {
+          if (!producing.getStore()) return;
+          if (call.name === "todo") return { approvals: [], units: [] };
+          const target = questions[0]?.target;
+          if (target && call.name === "ledger_open" && call.permission?.answer?.go === true && digest(call.args) === target.argsDigest) {
+            approvedCalls.push(target.id);
+            // No separate authority to execute a write in this fixture.
+            return undefined;
+          }
+        },
+        recover: (op, index, run) => producing.run({ kind: "recover", op, index }, run),
+      },
+      async acquire() {
+        const producer = producing.getStore();
+        if (producer) return lease(producer, true);
+        if (state.use && state.allowed) return lease(state.use);
+      },
       seat: () => ({ check: () => "owned", interrupted: () => false }),
     },
     owner: {
@@ -83,6 +119,10 @@ async function mounted(answers: Answer[], enabled = true) {
         head: () => state.observed,
         actor(run, agent) {
           if (agent.definition !== "lead") return;
+          if (agent.job) {
+            expect(agent).toEqual(lead);
+            expect(run).toBe(lead.job);
+          }
           const member: LiveSelection = { id: "lead", run, agent, kind: agent.job ? "job" : "stretch",
             ...(agent.job && { job: agent.job }), scope: { user, chat, session }, generation: scope.generation, incarnation: "first" };
           state.member = member;
@@ -93,15 +133,19 @@ async function mounted(answers: Answer[], enabled = true) {
               state.read = read;
               return () => { state.actors--; state.read = undefined; };
             },
-            approved,
+            approved: candidate => approved(candidate) && (state.verify?.() ?? true),
           };
         },
       } : undefined,
     },
     trace: { event: r => s.trace.event(r), delta: d => s.trace.delta(d), flush: () => s.trace.flush(),
       record: r => envTrace.push(r), stream() {} },
-    approvals: { permission: async () => "auto", asked: invalid, settled: invalid },
-    evidence: { validate: async () => ({ status: "current" }), publish: invalid, resolve: invalid },
+    approvals: {
+      permission: async () => confirm ? "confirm" : "auto",
+      asked: async (_, ask) => { questions.push(ask); return undefined; },
+      settled: async (_, _id, how) => { settlements.push(how); },
+    },
+    evidence: { validate: async () => ({ status: "current" }), publish: invalid, resolve: async () => ({ status: "resolved", sources: [] }) },
     work: { authorize: invalid, resolveRecipient: invalid, checkBasis: invalid, record: invalid },
     contracts: { connect() {}, registry: invalid, prepare: invalid, decision: invalid, finish: invalid },
   };
@@ -123,7 +167,7 @@ async function mounted(answers: Answer[], enabled = true) {
     await s.trace.seen(r => r.event.kind === "job" && ["done", "failed", "cancelled", "interrupted"].includes(r.event.job.state));
     return h.jobs!.get(user, job.id);
   }
-  function press(op: string, variant: LiveCommand, attempt?: string) {
+  function press(op: string, variant: LiveCommand, attempt = scope.path.attempt) {
     const member = state.member!;
     const kind = variant.kind === "answer" ? "player" : "agent" in variant ? "agent" : "turn" in variant ? "turn" : "target" in variant ? "job" : "key" in variant ? "session" : "run";
     const id = variant.kind === "answer" ? variant.question : "agent" in variant ? variant.agent : "turn" in variant ? variant.turn! : "key" in variant ? variant.key : member.run;
@@ -140,19 +184,43 @@ async function mounted(answers: Answer[], enabled = true) {
       control, owner: owner(op),
     };
   }
+  function jobPress(op: string, variant: Extract<LiveCommand, { kind: "answerJob" | "cancelJob" | "pauseJob" | "letGoJob" }>) {
+    const { target } = variant;
+    const { run, rev, job } = target;
+    const control: Control = { op, expectedRev: rev, epoch: scope.path.epoch, attempt: scope.path.attempt, ...(run && { run }) };
+    approvals.set(op, candidateOf(owner(op), control, variant).argsDigest);
+    const use: AuthorityUse = { kind: "command", op, action: variant.kind, target: { ...ref, kind: "job", rev, id: job } };
+    const head = { epoch: control.epoch, attempt: control.attempt, run: run ?? undefined, rev, generation: scope.generation, members: state.member ? [state.member] : [],
+      target: job, job: target };
+    return (other = h) => {
+      state.use = use;
+      state.observed = head;
+      return other.live.command!(owner(op), control, variant);
+    };
+  }
+  function approve(op: string, target: ApprovalTarget, go = false) {
+    const member = state.member!;
+    const { run, rev, id } = target;
+    const control: Control = { op, run, expectedRev: rev, epoch: scope.path.epoch, attempt: scope.path.attempt };
+    const answer = go ? { go: true } as const : { go: false } as const;
+    approvals.set(op, candidateOf(owner(op), control, { kind: "approval", target, answer }).argsDigest);
+    state.use = { kind: "command", op, action: "approval", target: { ...ref, kind: "approval", rev, id } };
+    state.observed = { run, rev, epoch: scope.path.epoch, generation: scope.generation, members: [member],
+      attempt: scope.path.attempt, target: id, approval: target };
+    return () => h.approvals.decide!(owner(op), control, target, answer);
+  }
   function waits(signal?: AbortSignal) {
     const { branch } = scope.path;
     state.use = { kind: "summary", target: { ...ref, kind: "waits", id: branch, rev: scope.generation,
       digest: digest(["waits", branch, scope.generation, null, null]) } };
     return h.live.waitRecords!(scope, { signal });
   }
-  return { s, h, env, state, start, press, open, waits, envTrace, first, second, scope };
+  return { s, h, env, state, owner, start, press, jobPress, approve, questions, settlements, approvedCalls, writes, open, waits, envTrace, first, second, scope };
 }
 
 test("a mounted owner's exact retry uses the newly approved stream once and the receipt survives reopen", async () => {
   const x = await mounted([{ pieces: [], end: "cut" }]);
   const { h, s, state } = x;
-  x.scope.path.attempt = "assignment";
   try {
     const done = x.start();
     await Promise.race([s.trace.seen(r => r.event.kind === "call_failed"), done.then(outcome => { throw new Error(JSON.stringify(outcome)); })]);
@@ -163,7 +231,16 @@ test("a mounted owner's exact retry uses the newly approved stream once and the 
     expect("holdStanding" in h.live).toBe(false);
     expect(() => h.live.running(x.scope.user)).toThrow("forbidden");
     await expect(h.live.waiting(x.scope.user)).rejects.toThrow("forbidden");
+    expect(() => h.live.subscribe({ user: x.scope.user }, () => {})).toThrow("forbidden");
     expect(await h.live.pause(x.scope.user, run)).toBe(false);
+    expect((await x.press("pause", { kind: "pause", run }).send()).value).toBe(true);
+    expect((await x.press("held", { kind: "retry", run, agent: agent.id }, attempt).send()).value).toBeNull();
+    expect(await state.read!()).toBe(attempt);
+    expect((await x.press("release", { kind: "letGo", run }).send()).value).toBe(true);
+    state.commandActor = "retired";
+    expect((await x.press("retired", { kind: "retry", run, agent: agent.id }, attempt).send()).value).toBeNull();
+    state.commandActor = undefined;
+    await x.first.received(1);
     const change = x.press("choice", { kind: "runOn", run, agent: agent.id, on: { connection: "alternate", model: "two", effort: "high" } }, attempt);
     expect(await change.send()).toMatchObject({ receipt: { state: "pending" } });
     const retry = x.press("again", { kind: "retry", run, agent: agent.id }, attempt);
@@ -199,10 +276,9 @@ test("mounted run and job holds compose, retain a single cause and settle the sa
     const { run } = state.member!;
     const pause = x.press("pause", { kind: "pause", run });
     expect((await pause.send()).value).toBe(true);
-    const target = { job: run, generation: "one", rev: "r1", run };
-    const job = x.press("job", { kind: "pauseJob", target });
-    state.observed!.job = target;
-    expect((await job.send()).value).toBe(true);
+    const target = (await h.jobs!.get(x.scope.user, run))!.target!;
+    const job = x.jobPress("job", { kind: "pauseJob", target });
+    expect((await job()).value).toBe(true);
     held.open();
     await Promise.race([s.trace.seen(r => r.event.kind === "paused"), done.then(() => { throw new Error("ended"); })]);
     await s.clock.idle();
@@ -213,9 +289,8 @@ test("mounted run and job holds compose, retain a single cause and settle the sa
     expect((await x.press("drop", { kind: "letGo", run }).send()).value).toBe(true);
     await s.clock.idle();
     expect(x.first.requests).toHaveLength(1);
-    const release = x.press("release", { kind: "letGoJob", target });
-    state.observed!.job = target;
-    expect((await release.send()).value).toBe(true);
+    const release = x.jobPress("release", { kind: "letGoJob", target });
+    expect((await release()).value).toBe(true);
     expect((await done)?.state).toBe("done");
     const after = await x.waits();
     expect(after.items[0]?.id).toBe(before.items[0]?.id);
@@ -266,9 +341,12 @@ test("changed grants, wrong actors and retained commands cannot address a newer 
     const done = x.start();
     await s.trace.seen(r => r.event.kind === "call_started");
     const { run, agent } = state.member!;
+    await x.first.received(1);
     const observe = state.read!;
     const attempt = await observe();
-    const stale = x.press("stale", { kind: "retry", run, agent: agent.id }, attempt + "x");
+    const invalid = x.press("invalid", { kind: "retry", run, agent: agent.id }, attempt + "x");
+    expect((await invalid.send()).receipt.state).toBe("refused");
+    const stale = x.press("stale", { kind: "retry", run, agent: agent.id }, "a".repeat(64));
     expect((await stale.send()).receipt.reason).toBe("stale");
     const other = x.press("other", { kind: "retry", run, agent: "other" }, attempt);
     expect((await other.send()).receipt.reason).toBe("forbidden");
@@ -310,6 +388,7 @@ test("losing the mandate after Run On returns prevents the deferred request", as
     const done = x.start();
     await s.trace.seen(r => r.event.kind === "call_started");
     const { run, agent } = state.member!;
+    await x.first.received(1);
     const change = x.press("choice", { kind: "runOn", run, agent: agent.id, on: { connection: "alternate", model: "two" } }, await state.read!());
     expect((await change.send()).receipt.state).toBe("pending");
     state.use = undefined;
@@ -345,17 +424,22 @@ test("a Stop committed for one stretch can never reach its successor on the same
   try {
     const conversation = await seat.conversation(agent.id, seat.own);
     const loop = await seat.loop(conversation, { fresh: true }, seat.own, () => ({ run, what: "stretch", agent, scope: root }));
+    const service = createStockEvidence({ env, seats, settings: () => seats.latest,
+      producer: stockProducer(env, () => false).producer });
+    const options = { agent, operation: "stretch" as const, session: root.session, trace };
+    const evidence = service.runner(() => seat)(options, loop);
     const { runner, scripted } = await rigAgent(agent, [
       { pieces: [{ hold: first }, { text: "1" }] }, { pieces: [{ hold: second }, { text: "2" }] },
-    ], { trace, clock: s.clock, loop });
+    ], { ...options, evidence, clock: s.clock, loop });
     await runnerControls(trace, { runner, model: scripted.agentModel(),
       connection: { id: "local", label: "local", name: "local", choice: { user: root.user, connectionId: "local", model: null } } });
     const work = runner.start({ messages: [message("1")] });
     await s.trace.seen(r => r.event.kind === "call_started");
+    const api = publicControls(hub);
     const stop = { kind: "stopSession", key: agent.key, incarnation: "first" } as const;
     const stale = x.press("stale", stop);
     state.observed!.members = [{ ...state.member!, id: "retired" }];
-    expect((await hub.command(stale.owner, stale.control, stop)).receipt.reason).toBe("stale");
+    expect((await api.command!(stale.owner, stale.control, stop)).receipt.reason).toBe("stale");
     const old = x.press("old", stop);
     const pending = Promise.withResolvers<void>();
     const allow = Promise.withResolvers<void>();
@@ -363,22 +447,23 @@ test("a Stop committed for one stretch can never reach its successor on the same
     state.before = async () => {
       if (++checks === 2) { pending.resolve(); await allow.promise; }
     };
-    const command = hub.command(old.owner, old.control, stop);
+    const command = api.command!(old.owner, old.control, stop);
     await pending.promise;
     first.open();
     expect((await work.done).status).toBe("done");
     const next = runner.start({ messages: [message("2")] });
     try {
       await s.trace.seen(r => r.event.kind === "call_started" && r.event.call === 2);
+      await scripted.received(2);
       allow.resolve();
       expect((await command).receipt.state).toBe("pending");
-      expect((await hub.command(old.owner, old.control, stop)).receipt.state).toBe("pending");
+      expect((await api.command!(old.owner, old.control, stop)).receipt.state).toBe("pending");
       expect(runner.working).toBe(true);
       const fresh = x.press("new", stop);
-      const result = await hub.command(fresh.owner, fresh.control, stop);
+      const result = await api.command!(fresh.owner, fresh.control, stop);
       expect(result.receipt.state).toBe("effective");
       expect((await next.done).status).toBe("stopped");
-      expect(await hub.command(fresh.owner, fresh.control, stop)).toEqual(result);
+      expect(await api.command!(fresh.owner, fresh.control, stop)).toEqual(result);
       expect(scripted.requests).toHaveLength(2);
     } finally { allow.resolve(); second.open(); next.stop(); await next.done; }
   } finally {
@@ -491,4 +576,200 @@ test("loss after a committed press returns uncertain and permits only the origin
     expect(state.leases).toBe(0);
     expect(await h.live.receipt!(press.owner, press.control.op)).toBeUndefined();
   } finally { held.open(); await x.h.close(); }
+});
+
+for (const go of [false, true]) test(`the paired approvals writer delivers go=${go} once to the original parked task`, async () => {
+  const x = await mounted([{ pieces: [{ call: "ledger_open", args: {}, id: "write" }] }, reply], true, true);
+  const { s, h, questions, settlements } = x;
+  try {
+    const done = x.start();
+    await Promise.race([s.trace.seen(r => r.event.kind === "approval_asked"),
+      done.then(() => { throw new Error("ended"); })]);
+    await s.clock.idle();
+    const ask = questions[0]!;
+    const target = ask.target!;
+    expect(target).toMatchObject({ id: ask.id, tool: "ledger_open", callId: ask.callId, lane: "engine", argsDigest: digest(ask.args) });
+    expect((await h.approvals.answer(x.scope.user, ask.id, { go: true })).answered).toBe(false);
+    const wrong = x.approve("wrong", { ...target, lane: "other" });
+    expect((await wrong()).receipt.state).toBe("refused");
+    const lost = x.approve("lost", target);
+    let checks = 0;
+    x.state.verify = () => ++checks < 3;
+    expect((await lost()).receipt.state).toBe("refused");
+    expect(checks).toBe(3);
+    expect(await h.live.receipt!(x.owner("lost"), "lost")).toBeUndefined();
+    expect(settlements).toHaveLength(0);
+    x.state.verify = undefined;
+    const send = x.approve("grant", target, go);
+    const result = await send();
+    expect(result).toMatchObject({ delivery: { answered: true }, receipt: { state: "effective" } });
+    expect(await send()).toEqual(result);
+    expect((await done)?.state).toBe("done");
+    expect(settlements).toEqual([{ answered: { go } }]);
+    expect(x.approvedCalls).toEqual(go ? [target.id] : []);
+    expect(x.writes).toHaveLength(0);
+    expect(await send()).toEqual(result);
+    expect(x.state.leases).toBe(0);
+    await h.close();
+    const reopened = x.open();
+    try {
+      expect(await reopened.live.receipt!(x.owner("grant"), "grant")).toEqual(result.receipt);
+      x.state.commandActor = "other";
+      expect(await reopened.live.receipt!(x.owner("grant"), "grant")).toBeUndefined();
+    } finally { await reopened.close(); }
+  } finally { await h.close(); }
+});
+
+test("answerJob binds the exact asking revision and resumes the same job once", async () => {
+  const x = await mounted([{ pieces: [{ call: "todo", args: { items: [] } }], usage: { input: 1000, output: 100 } }, reply]);
+  const { s, h } = x;
+  try {
+    const view = await h.jobs!.start(request("round").scope, { agent: "lead", brief: "7", limits: { askAt: 1000 } });
+    if ("refused" in view) throw new Error("job");
+    expect(view.target).toBeDefined();
+    await s.trace.seen(r => r.event.kind === "paused");
+    const target = (await h.jobs!.get(x.scope.user, view.id))!.asks!.target!;
+    expect(target.questionRev).toBeDefined();
+    await expect(h.jobs!.answer(x.scope.user, view.id, { go: "end" })).rejects.toThrow("forbidden");
+    const answer = { go: "on", askAt: 3000 } as const;
+    const invalid = x.jobPress("invalid", { kind: "answerJob", target, answer: { go: "on", askAt: 0 } });
+    expect((await invalid()).receipt.state).toBe("refused");
+    const stale = x.jobPress("stale", { kind: "answerJob", target: { ...target, questionRev: "other" }, answer });
+    expect((await stale()).receipt.state).toBe("refused");
+    const send = x.jobPress("on", { kind: "answerJob", target, answer });
+    const result = await send();
+    expect(result).toMatchObject({ receipt: { state: "effective" }, value: { state: "running" } });
+    expect(await send()).toEqual(result);
+    await s.trace.seen(r => r.event.kind === "job" && r.event.job.state === "done");
+    expect(x.first.requests).toHaveLength(2);
+    expect(await send()).toEqual(result);
+  } finally { await h.close(); }
+});
+
+for (const queued of [true, false]) test(`cancelJob settles once for an exact ${queued ? "queued" : "active"} job`, async () => {
+  const held = gate();
+  const x = await mounted([{ pieces: [{ hold: held }, { text: "1" }] }]);
+  const { h, scope } = x;
+  try {
+    if (queued) await h.jobs!.setSwitches(scope.user, { held: true });
+    const view = await h.jobs!.start(request("round").scope, { agent: "lead", brief: "7" });
+    if ("refused" in view) throw new Error("job");
+    if (!queued) await x.first.received(1);
+    expect(view.target?.run).toBe(queued ? null : view.id);
+    expect("stopTurn" in h.jobs!).toBe(false);
+    expect("cancelFor" in h.jobs!).toBe(false);
+    await expect(h.jobs!.cancel(scope.user, view.id)).rejects.toThrow("forbidden");
+    await expect(h.jobs!.letGo(scope.user, view.id)).rejects.toThrow("forbidden");
+    const send = x.jobPress("cancel", { kind: "cancelJob", target: view.target! });
+    const result = await send();
+    expect(result).toMatchObject({ receipt: { state: "effective" }, value: { state: "cancelled" } });
+    expect(await send()).toEqual(result);
+    expect((await h.jobs!.get(scope.user, view.id))?.state).toBe("cancelled");
+    expect(x.first.requests).toHaveLength(queued ? 0 : 1);
+  } finally { held.open(); await h.close(); }
+});
+
+test("a pending cancellation recovers from its stored transition on reopen without redelivery", async () => {
+  const { env, h, open, state, scope, jobPress, owner } = await mounted([]);
+  const jobs = env.store.jobs;
+  const keep = jobs.set.bind(jobs);
+  let delivered = 0;
+  jobs.set = async (scope, job) => {
+    await keep(scope, job);
+    if (job.state === "cancelled") {
+      delivered++;
+      state.allowed = false;
+    }
+  };
+  let reopened: typeof h | undefined;
+  try {
+    await h.jobs!.setSwitches(scope.user, { held: true });
+    const view = await h.jobs!.start(request("round").scope, { agent: "lead", brief: "7" });
+    if ("refused" in view) throw new Error("job");
+    const send = jobPress("lost", { kind: "cancelJob", target: view.target! });
+    expect((await send()).receipt.state).toBe("uncertain");
+    await h.close();
+    reopened = open();
+    state.allowed = true;
+    const receipt = () => reopened!.live.receipt!(owner("lost"), "lost");
+    expect((await receipt())?.state).toBe("pending");
+    state.commandActor = "other";
+    expect(await receipt()).toBeUndefined();
+    expect((await send(reopened)).receipt.state).toBe("refused");
+    state.commandActor = undefined;
+    const confirmed = await send(reopened);
+    expect(confirmed.receipt.state).toBe("effective");
+    expect(await send(reopened)).toEqual(confirmed);
+    expect(await receipt()).toEqual(confirmed.receipt);
+    expect(delivered).toBe(1);
+  } finally { jobs.set = keep; await h.close(); await reopened?.close(); }
+});
+
+test("a committed queued cancellation cannot follow a job into its running revision", async () => {
+  const held = gate();
+  const x = await mounted([{ pieces: [{ hold: held }, { text: "1" }] }]);
+  const { h, scope, state } = x;
+  const checked = Promise.withResolvers<void>();
+  const deliver = Promise.withResolvers<void>();
+  try {
+    await h.jobs!.setSwitches(scope.user, { held: true });
+    const view = await h.jobs!.start(request("round").scope, { agent: "lead", brief: "7" });
+    if ("refused" in view) throw new Error("job");
+    const send = x.jobPress("before", { kind: "cancelJob", target: view.target! });
+    let checks = 0;
+    state.before = async () => {
+      if (++checks === 2) { checked.resolve(); await deliver.promise; }
+    };
+    const pending = send();
+    await checked.promise;
+    await h.jobs!.setSwitches(scope.user, { held: false });
+    await x.first.received(1);
+    deliver.resolve();
+    expect((await pending).receipt.state).toBe("pending");
+    const now = await h.jobs!.get(scope.user, view.id);
+    expect(now?.state).toBe("running");
+    expect(now?.target?.rev).not.toBe(view.target!.rev);
+    const current = x.jobPress("after", { kind: "cancelJob", target: now!.target! });
+    expect((await current()).receipt.state).toBe("effective");
+    expect(x.first.requests).toHaveLength(1);
+  } finally { deliver.resolve(); held.open(); await h.close(); }
+});
+
+test("only the still approved answer can end the asking job", async () => {
+  const x = await mounted([{ pieces: [{ call: "todo", args: { items: [] } }], usage: { input: 1000, output: 100 } }]);
+  const { s, h, state, scope } = x;
+  try {
+    const view = await h.jobs!.start(request("round").scope, { agent: "lead", brief: "7", limits: { askAt: 1000 } });
+    if ("refused" in view) throw new Error("job");
+    await s.trace.seen(r => r.event.kind === "paused");
+    const target = (await h.jobs!.get(scope.user, view.id))!.asks!.target!;
+    const variant = { kind: "answerJob", target, answer: { go: "end" } } as const;
+    let checks = 0;
+    state.before = async () => { if (++checks === 2) state.lost = true; };
+    const revoked = x.jobPress("revoked", variant);
+    expect((await revoked()).receipt.state).toBe("uncertain");
+    state.before = undefined;
+    state.lost = false;
+    expect((await revoked()).receipt.state).toBe("pending");
+    expect((await h.jobs!.get(scope.user, view.id))!.asks!.target).toEqual(target);
+    const send = x.jobPress("end", variant);
+    const result = await send();
+    expect(result).toMatchObject({ receipt: { state: "effective" }, value: { state: "done" } });
+    expect(await send()).toEqual(result);
+    expect(x.first.requests).toHaveLength(1);
+  } finally { await h.close(); }
+});
+
+test("a replacement activation cannot claim the previous queue entry", async () => {
+  const { h, state, scope, jobPress } = await mounted([]);
+  try {
+    await h.jobs!.setSwitches(scope.user, { held: true });
+    const view = await h.jobs!.start(request("round").scope, { agent: "lead", brief: "7" });
+    if ("refused" in view) throw new Error("job");
+    state.active.abort();
+    state.active = new AbortController();
+    const send = jobPress("replacement", { kind: "cancelJob", target: view.target! });
+    expect((await send()).receipt.state).toBe("refused");
+    expect((await h.jobs!.get(scope.user, view.id))?.state).toBe("queued");
+  } finally { await h.close(); }
 });

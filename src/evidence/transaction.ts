@@ -1,6 +1,6 @@
 // §5.delivery, §5.revisions, §5.recovery. These writes join the Pi checkpoint or effect.
 // Pi orders commits. Source identity, negative reads and recipients belong to the host.
-import type { ContextView, ConversationId, EntryId, Tx } from "@earendil-works/pi-durable";
+import type { ContextView, ConversationId, EntryId, ToolTaskInput, ToolTaskResult, Tx } from "@earendil-works/pi-durable";
 import type { Basis, Delivery, EffectIntent, EventAck, EvidenceEdge, Receipt, Ref, ReleaseCut, Sequence, SourceMaterial, SourceNote, TrustedScope } from "../contract/evidence";
 import { range } from "./reads";
 import type { RequestPart } from "./request";
@@ -14,8 +14,14 @@ export type StoredSource = { source: Ref; basis: Basis; dependencies: Ref[] };
 export type Effect = { intent: EffectIntent; target: Ref; receipt: Receipt };
 type Outcome = Omit<Receipt, "op" | "index" | "seq" | "attempt" | "state"> & { state: Exclude<Receipt["state"], "pending"> };
 type Observation = Omit<Delivery, "offeredSeq" | "placedSeq" | "visibleSeq" | "sentSeq" | "responseSeq" | "acknowledgedSeq">;
+type ResultLink = { invocation: string; op: string; fact: string; answer?: string };
 export type StoredNote = { item: SourceNote; seq: Sequence };
 export type Field = { total: number; chunk: number; digest: string };
+
+function resultLink({ admission, fact }: Operation): ResultLink {
+  return { invocation: admission.invocation, op: admission.op, fact: key(fact, admission.work) };
+}
+
 export const refsOf = (basis: Basis): Ref[] => [
   ...basis.sources, ...basis.contracts, ...basis.reads.flatMap((r) => [r.query, r.visibility, r.collection]),
 ];
@@ -308,15 +314,47 @@ export class EvidenceTransaction {
     const results: { entry: number; op: string; digest: string }[] = [];
     for (const [at, entry] of view.entries.entries()) {
       const task = entry.byTaskId;
-      if (!task || entry.kind !== "pi.tool-result" || entry.model?.length !== 1) continue;
+      if (!task || entry.kind !== "pi.tool-result" || entry.conversationId !== conversation || entry.model?.length !== 1) continue;
       const message = entry.model[0];
-      if (message?.role !== "toolResult" || view.contributions[at]?.[0] !== message) continue;
+      const contribution = view.contributions[at];
+      if (message?.role !== "toolResult" || contribution?.length !== 1 || contribution[0] !== message) continue;
       const item = await this.#docs.read<{ invocation: string; op: string }>(effect,
         key(this.#store, "invocation", conversation, task));
-      if (item?.invocation !== key(this.scope, conversation, task)) continue;
-      const row = await this.operation(item.op);
-      if (!row?.answer || row.phase !== "closed" || row.fact.task !== task || row.fact.call !== message.toolCallId ||
-        row.fact.tool !== message.toolName || row.fact.conversation !== conversation || row.admission.parent) continue;
+      const recorded = await this.#docs.read<ResultLink>(effect, key(this.#store, "tool-result", conversation, task));
+      if (recorded !== undefined) check(recorded && item && recorded.invocation === item.invocation &&
+        recorded.op === item.op && recorded.fact, "unreadable");
+      // Pi also writes errors without a tool admission. Untracked entries
+      // and other scopes remain in entries without a link in results.
+      if (item === undefined) continue;
+      check(item && typeof item.op === "string" && item.op && typeof item.invocation === "string" && item.invocation, "unreadable");
+      if (item.invocation !== key(this.scope, conversation, task)) continue;
+      this.#docs.budget.visit();
+      const pi = await this.#docs.tx.task(task);
+      const input = pi?.input as ToolTaskInput | undefined;
+      const result = pi?.state.status === "terminal" ? pi.state.outcome.result as ToolTaskResult | undefined : undefined;
+      check(pi?.kind === "pi.tool" && pi.conversationId === conversation && pi.owner &&
+        input?.kind === "model" && input.callId === message.toolCallId && result?.kind === "model" &&
+        result.entryId === entry.id, "unreadable");
+      const row = await this.#recordedOperation(item.op);
+      check(row && row.admission.invocation === item.invocation && row.fact.identity && row.fact.argsDigest &&
+        row.fact.task === task && row.fact.call === message.toolCallId && row.fact.tool === message.toolName &&
+        row.fact.conversation === conversation && !row.admission.parent && !row.fact.parent && row.fact.custody && row.admission.work.run &&
+        (!recorded || recorded.fact === resultLink(row).fact), "unreadable");
+      if (recorded) check(recorded.answer === (row.answer ? key(row) : undefined), "unreadable");
+      if (!row.answer) {
+        // A carrier can settle from a parked child without supplying an
+        // answer of its own. The child's answer cannot fill that gap.
+        check(message.isError || row.phase === "closed" && row.parked, "unknown");
+      } else check(row.phase === "closed", "unreadable");
+      // A previous post can have the same scope but a different checkpoint.
+      // Never adopt its operation or excuse drift within the current run.
+      if (row.fact.custody !== custody) {
+        check(row.admission.work.run !== work.run, "forbidden");
+        continue;
+      }
+      check(key(row.admission.work) === key(work), "forbidden");
+      if (!row.answer) continue;
+      check(recorded, "unreadable");
       this.#docs.budget.consume(message.content);
       const digest = key(message.content);
       if (row.answer.visible === digest || row.answer.actual === key(message.content, message.isError))
@@ -417,14 +455,19 @@ export class EvidenceTransaction {
     return { sourceStore, generation, id, seq, status: byId ? "recorded" : "duplicate" };
   }
 
-  // Pi protects the arguments. The invocation row only needs their digest and the
-  // exact approved order. Reserve every unit before opening a participant.
-  async operation(op: string): Promise<Operation | undefined> {
+  // Only claim may compare a previous run's record. Every operation
+  // returned to a caller must also pass the original custody check.
+  async #recordedOperation(op: string) {
     this.#allow({ action: "recover", op });
     const row = await this.#docs.read<Operation>(effect, key(this.#store, "operation", op));
+    if (row !== undefined) check(row?.admission?.op === op && row.fact && key(row.admission.scope) === key(this.scope), "forbidden");
+    return row;
+  }
+
+  async operation(op: string): Promise<Operation | undefined> {
+    const row = await this.#recordedOperation(op);
     if (row) {
       check(!this.host.custody || this.host.custody === row.fact.custody, "forbidden");
-      check(key(row.admission.scope) === key(this.scope) && row.admission.op === op, "forbidden");
       // JSON omits the explicit chatless discriminator. Restore only from the authenticated scope.
       Object.assign(row.admission.scope, { chat: this.scope.chat });
     }
@@ -436,9 +479,22 @@ export class EvidenceTransaction {
     const op = row.admission.op;
     check(row.phase === "closed" && key(await this.operation(op)) === key(row));
     check(!row.answer || key(row.answer) === key(answer), "conflict");
-    await this.#docs.put(effect, key(this.#store, "operation", op), { ...row, answer }, true);
+    const closed = { ...row, answer };
+    if (this.host.custody && !row.fact.parent) {
+      // Pi drops task memos at settlement. Bind the exact closed record
+      // while the producer still has the authenticated execute checkpoint.
+      const id = key(this.#store, "tool-result", row.fact.conversation, row.fact.task);
+      const previous = await this.#docs.read<ResultLink>(effect, id);
+      const link = resultLink(row);
+      const next = { ...link, answer: key(closed) };
+      check(key(previous) === key(link) || key(previous) === key(next), "unreadable");
+      await this.#docs.put(effect, id, next, true);
+    }
+    await this.#docs.put(effect, key(this.#store, "operation", op), closed, true);
   }
 
+  // Reserve every unit before opening a participant. Keep the original
+  // task binding independent of the reverse index used for recovery.
   async invocation(row: Operation) {
     this.#record(row);
     const { admission, targets, fact } = row;
@@ -458,6 +514,9 @@ export class EvidenceTransaction {
         owner.admission.invocation === admission.parent, "forbidden");
     }
     check(await this.#docs.put(effect, key(this.#store, "invocation", fact.conversation, fact.task), { invocation, op }));
+    if (this.host.custody && !fact.parent) {
+      check(await this.#docs.put(effect, key(this.#store, "tool-result", fact.conversation, fact.task), resultLink(row)));
+    }
     check(await this.#docs.put(effect, key(this.#store, "operation", op), row));
     for (const [index, intent] of intents.entries()) {
       const target = targets[index]!;

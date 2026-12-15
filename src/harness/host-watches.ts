@@ -23,6 +23,7 @@ import type {
   WatchSubscription,
   WatchesApi,
 } from "../contract";
+import { StockReads } from "./stock-reads";
 import { traceReads } from "../durable/trace-index";
 import type { ReadHost } from "../durable/read-index";
 import type { Seat } from "../durable/seat";
@@ -99,6 +100,7 @@ function decodeCursor(cursor: string | undefined): { pi?: Cursor; bound?: number
 
 export interface HostWatchesDeps {
   reads?: ReadHost;
+  stock?: StockReads;
   seats: Seats;
   trace: TraceRecorder;
   hub: LiveHub;
@@ -107,6 +109,8 @@ export interface HostWatchesDeps {
 
 /** Implements `Harness.watches` over Pi Durable views/graphs/entries and `TraceRecorder` + `LiveHub`. */
 export class HostWatches implements WatchesApi {
+  static storage = StockReads.create;
+  readonly #protected: boolean;
   readonly #seats: Seats;
   readonly #trace: TraceRecorder;
   readonly #hub: LiveHub;
@@ -119,7 +123,9 @@ export class HostWatches implements WatchesApi {
   readonly streamRange?: WatchesApi["streamRange"];
 
   constructor(deps: HostWatchesDeps) {
-    if (deps.reads) Object.assign(this, traceReads(deps.reads));
+    this.#protected = !!deps.stock;
+    if (deps.stock) Object.assign(this, deps.stock.watches());
+    else if (deps.reads) Object.assign(this, traceReads(deps.reads));
     this.#seats = deps.seats;
     this.#trace = deps.trace;
     this.#hub = deps.hub;
@@ -296,10 +302,12 @@ export class HostWatches implements WatchesApi {
   }
 
   runRecords(user: string, target: { chat?: string; session?: string; run: string }, options?: TraceReadOptions): Promise<TraceRecord[]> {
+    if (this.#protected) return Promise.reject(new Error("forbidden"));
     return this.#trace.readRun(user, target, options);
   }
 
   turnRecords(scope: { user: string; chat: string; session?: string; turn: string }, options?: TraceReadOptions): Promise<TraceRecord[]> {
+    if (this.#protected) return Promise.reject(new Error("forbidden"));
     return this.#trace.readTurn(scope, options);
   }
 
@@ -486,6 +494,7 @@ export class HostWatches implements WatchesApi {
   }
 
   #ensureOpen(): void {
+    if (this.#protected) throw new Error("forbidden");
     if (this.#closed) throw new Error("The harness is closed.");
   }
 }

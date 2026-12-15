@@ -5,6 +5,11 @@ import type {
   ApprovalDelivery, ApprovalsApi, Clock, CommandResult, Control, ForgetStandingResult, LiveCommand, OwnerCandidate, OwnerPort,
   OwnerScope, PlayerAsk, RunOnChange, TrustedScope,
 } from "../../contract";
+import type { ControlEvent } from "../../contract/trace";
+import type { Seat } from "../../durable/seat";
+import type { AgentRunner } from "../../loop/runner";
+import type { RunsOn } from "../../loop/types";
+import type { RunTrace } from "../../loop/trace";
 import type { HeldSeat } from "../../durable/seats";
 import type { Activation, HoldSelector } from "../../jobs/hold";
 import type { ControlHead, LiveMember } from "./targets";
@@ -44,7 +49,8 @@ export interface ControlPorts {
   stop?(action: Action<Extract<LiveCommand, { lane: string } | { incarnation: string } | { kind: "pauseTurn" | "letGoTurn" | "stopTurn" }>>,
     selected: readonly LiveMember[]): Promise<Decision<true>>;
   answer?(action: Action<Command<"answer">>, ask: PlayerAsk): Promise<LocalDecision<true>>;
-  retry?: Apply<"retry">;
+  /** The exhausted standing checkpoint is distinct from Pi's live delay. */
+  again?(action: Action<Command<"retry">>, checkpoint: string): Promise<Decision<"again">>;
   /** Resolve a complete allowed selection, including defaults for a changed connection. */
   resolveModel?(action: Omit<Action<Command<"runOn">>, "tx">, prior?: RunOnChange): Promise<Required<RunOnChange> | undefined>;
   say?: Apply<"say">;
@@ -61,7 +67,19 @@ export interface ControlPorts {
   connect?(hooks: ControlHooks): void;
 }
 
+export interface ControlActor {
+  seat: Seat;
+  runner: AgentRunner;
+  scope: TrustedScope;
+  trace: RunTrace;
+  event(event: Extract<ControlEvent, { kind: "tried_again" | "runs_on" }>): void;
+  /** Pure resolution. The synchronous installation is on the existing
+   * runner only, immediately before its own stream. Never start a call. */
+  resolve(on: Required<RunOnChange>): { route: RunsOn; current(): boolean } | undefined;
+}
+
 export interface ControlHooks {
+  actor(actor: ControlActor): () => void;
   decide: NonNullable<ApprovalsApi["decide"]>;
   forgetStanding(user: string, chat: string, key: string, incarnation: string, control: Control, owner: OwnerScope): Promise<ForgetStandingResult>;
   /** Restore the exact selectors at run/agent admission, before the first Pi request. */

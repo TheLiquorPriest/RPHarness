@@ -42,11 +42,17 @@ export function createWork(host: WorkHost) {
 
   async function run<T>(scope: TrustedScope, tx: Tx | undefined, op: string, change: (tx: Tx) => Promise<T>): Promise<T | WorkReply<never>> {
     // Inside an existing commit a refusal must propagate to roll it back.
-    if (tx) return change(tx);
+    const guarded = async (writer: Tx) => {
+      host.writer?.check();
+      const value = await change(writer);
+      host.writer?.check();
+      return value;
+    };
+    if (tx) return guarded(tx);
     const held = await host.hold(scope);
     try {
-      const result = await held.seat.harness.commit(change, held.seat.own);
-      runtime.install(held.seat);
+      const result = await held.seat.harness.commit(guarded, held.seat.own);
+      if (!host.writer) runtime.install(held.seat);
       return result;
     } catch (error) {
       if (error instanceof Refusal) return fail(op, error);
@@ -71,6 +77,7 @@ export function createWork(host: WorkHost) {
         if (executor && action === "settle" && Array.isArray(args) && args[1]?.state === "interrupted")
           key.push(caller.checkpoint);
         const hash = digest([identity(scope), action, input, executor]);
+        const proof = digest([identity(scope), caller.session, caller.checkpoint]);
         const memo = await memos.get(tx, ...key);
         if (executor) check(same(await attempts.get(tx, executor.submission), executor), "submission");
         if (memo) {
@@ -88,7 +95,7 @@ export function createWork(host: WorkHost) {
         let slot: Slot | undefined;
         if ("origin" in command) {
           check(action === "start", "invalid");
-          const clock = await clocks.get(tx) ?? { store: id(), seq: "0" as const };
+          const clock = await clocks.get(tx) ?? { store: host.writer?.store ?? id(), seq: "0" as const };
           await clocks.put(tx, clock);
           state = { scope, owners: [scope.principal], session: caller.session, source: clock.store,
             summary: { assignment: id(), origin: command.origin, rev: id(), status: "active" },
@@ -116,7 +123,7 @@ export function createWork(host: WorkHost) {
               const cause = state.stopped ? "stopped" : command.expectedRev !== slot.view.rev ? "conflict" : "question";
               await late.put(tx, { scope, value: input, cause }, ...key, hash);
               const reply = fail(op, new Refusal(cause));
-              await memos.put(tx, { hash, assignment: state.summary.assignment, reply }, ...key);
+              await memos.put(tx, { hash, proof, assignment: state.summary.assignment, reply }, ...key);
               return reply;
             }
             check(!state.stopped, "stopped");
@@ -155,7 +162,7 @@ export function createWork(host: WorkHost) {
         const record = receipt(op, slot?.view.current?.attempt ?? state.summary.assignment, state.high);
         if (slot?.view.result) record.resultRefs = [slot.view.result.result];
         const reply = { ok: true as const, receipt: record, ...value } as WorkReply<T>;
-        await memos.put(tx, { hash, assignment: state.summary.assignment, reply, selected }, ...key);
+        await memos.put(tx, { hash, proof, assignment: state.summary.assignment, reply, selected }, ...key);
         return reply;
       });
     }
@@ -196,6 +203,7 @@ export function createWork(host: WorkHost) {
       delete slot.finished;
       delete slot.started;
       delete slot.beforePause;
+      delete slot.existing;
       delete slot.cut;
       delete view.result;
       delete view.latestPartial;
@@ -512,6 +520,9 @@ export function createWork(host: WorkHost) {
           check(attempt === s.work.attempt, "attempt");
           await runtime.withdraw(tx, state, child);
           child.view.state = outcome.state;
+          // A terminal Pi receipt cannot be resumed under its old request id.
+          // An executor checkpoint can still interrupt a live submission.
+          if (outcome.state === "interrupted" && host.writer?.reporting) child.view.freshness = "stale";
           if (outcome.state === "completed") {
             const result = { work: s.work, result: outcome.result, provisional: false };
             check(!await outcomes.get(tx, s.work, outcome.result), "conflict");
@@ -555,7 +566,7 @@ export function createWork(host: WorkHost) {
   const { writes, executor } = methods();
   const work: WorkApi = { ...reader.api, ...writes };
   return {
-    work, executor, inTransaction: (tx: Tx) => methods(tx), install: (seat: Seat) => runtime.install(seat),
+    work, executor, runtime, inTransaction: (tx: Tx) => methods(tx), install: (seat: Seat) => runtime.install(seat),
     async adopt(tx: Tx, scope: TrustedScope, input: Pick<Start, "origin" | "basis">, piece: Start["pieces"][0], link: LegacyLink) {
       check(trusted(scope));
       const op = digest(["legacy", domain(scope), link.conversation, link.request]);
@@ -576,6 +587,7 @@ export function createWork(host: WorkHost) {
         slot.view.current?.submission === submission && slot.view.rev === command.expectedRev, "conflict");
       check(await host.caller(scope, "admit", { command, submission }, tx) &&
         await rights(host, scope, state, slot, "admit") && await runtime.valid(state, slot));
+      if (host.writer) check(await host.writer.absent(tx, slot.placement!.executor), "unknown");
       slot.view.state = "queued";
       slot.view.freshness = "current";
       delete slot.reason;

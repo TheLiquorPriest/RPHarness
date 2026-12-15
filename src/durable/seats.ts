@@ -204,6 +204,49 @@ function realFile(file: string, make: boolean): string {
 }
 
 export class Seats {
+  // Recovery authority is held only by the live operation on this exact Pi
+  // Session. A conversation number in a different open has no such proof.
+  readonly #claims = new WeakMap<Seat, { claims: Map<number, () => boolean>; recovery: import("./recovery").Recovery }>();
+  readonly #deferredStops = new WeakMap<Seat, Set<number>>();
+  #guarded = false;
+  #writerObserver = false;
+  guardRecovery(authority: import("../contract").AuthorityPort | undefined) {
+    this.#guarded = true;
+    this.#writerObserver = !!authority?.seat;
+    const observer = ({ user, chat, session }: SeatOwner) => {
+      try { return authority?.seat?.({ user, chat, session }); }
+      catch { return undefined; }
+    };
+    if (this.records) this.records.interrupted = (owner, run) => {
+      try { return observer(owner)?.interrupted(run) === true; }
+      catch { return false; }
+    };
+    this.recovery = owner => {
+      const policy = observer(owner);
+      return {
+        claim: policy ? "observed" : !this.#writerObserver && !authority?.seat ? "local" : undefined,
+        check: key => policy?.check({ ...key }) ?? "unknown",
+        until: key => policy?.until?.({ ...key }),
+        report() {},
+      };
+    };
+  }
+
+  claimRecovery(seat: Seat, conversation: number, current: () => boolean) {
+    const opened = this.#claims.get(seat);
+    if (!opened || !opened.recovery.claim || this.#deferredStops.get(seat)?.has(conversation) ||
+        opened.claims.has(conversation) || !current()) throw new Error("seat-authority");
+    const { claims, recovery } = opened;
+    let admitted = false;
+    const proof = () => admitted && current();
+    claims.set(conversation, proof);
+    return {
+      recovery,
+      admit() { admitted = true; },
+      release() { if (claims.get(conversation) === proof) claims.delete(conversation); },
+    };
+  }
+
   readonly activity?: Activity;
   recovery?: (owner: SeatOwner) => import("./recovery").Recovery;
   talkAborted?: SeatOptions["talkAborted"];
@@ -353,7 +396,29 @@ export class Seats {
     this.#log = log;
     this.latest = settings;
     this.#open = async options => {
-      try { return await open(options); }
+      try {
+        if (!this.#guarded) return await open(options);
+        const claims = new Map<number, () => boolean>();
+        const recovery = options.recovery;
+        const deferred = new Set<number>();
+        const seat = await open({ ...options, recovery: {
+          check: key => {
+            const proof = claims.get(key.conversation);
+            if (proof && !proof()) return "unknown";
+            const state = recovery?.check(key) ?? "unknown";
+            return state === "unknown" && proof && recovery?.claim === "local" && key.kind !== "reporter" ? "owned" : state;
+          },
+          until: key => recovery?.until?.(key),
+          report: (key, result) => {
+            if (key.kind === "generation" && (result === "held" || result === "unknown") &&
+                options.stopsAtOpen?.has(key.conversation)) deferred.add(key.conversation);
+            recovery?.report(key, result);
+          },
+        } });
+        if (deferred.size) this.#deferredStops.set(seat, deferred);
+        if (recovery) this.#claims.set(seat, { claims, recovery });
+        return seat;
+      }
       finally { options.activity?.ready(); }
     };
     this.records = means.records;
@@ -914,10 +979,12 @@ export class Seats {
   #counted(owner: SeatOwner, held: HeldSeat): HeldSeat {
     const key = sessionKey(owner);
     this.#working.set(key, (this.#working.get(key) ?? 0) + 1);
+    const finished = this.#guarded ? this.activity?.begin(owner.user, "uncheckpointed") : undefined;
     let counted = true;
     const uncount = (): void => {
       if (!counted) return;
       counted = false;
+      finished?.();
       const holds = (this.#working.get(key) ?? 1) - 1;
       if (holds > 0) this.#working.set(key, holds);
       else this.#working.delete(key);
@@ -1153,7 +1220,10 @@ export class Seats {
         return seat;
       });
       // Its stops ended, they are let go.
-      opening.seat = stops.size > 0 ? opened.then(async (seat) => (await this.records?.clearStops(owner), seat)) : opened;
+      opening.seat = stops.size > 0 ? opened.then(async seat => {
+        if (!this.#deferredStops.has(seat)) await this.records?.clearStops(owner);
+        return seat;
+      }) : opened;
       open = opening;
       OPEN.set(file, open);
       void open.seat.then(

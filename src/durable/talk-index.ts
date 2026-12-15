@@ -32,6 +32,32 @@ interface ThreadState {
   members: Member[];
 }
 
+export async function threadHead(seat: Seat, scope: TrustedRunScope) {
+  return (await get<ThreadState>(seat, thread(scope)))?.head;
+}
+
+// A chatless aggregate has its own independent grant and place. Never
+// expose the local thread's one-item tree as the user's catalog.
+export async function mirrorHead(tx: Tx, scope: TrustedRunScope, store: string, origin: string, head: TalkHead) {
+  const proof = key(catalog(scope), "aggregate");
+  const identity = key(scope.session, store);
+  const selected = await current<string>(tx, proof);
+  if (selected !== undefined && selected !== identity) throw new Error("talk-catalog");
+  if (!selected) await put(tx, proof, identity);
+  const address = key(proof, head.view.session);
+  const prior = await current<{ origin: string; seq: string; rev: string }>(tx, address);
+  if (prior) {
+    if (prior.origin !== origin || (head.activitySeq === prior.seq && head.rev !== prior.rev)) throw new Error("talk-origin");
+    if (BigInt(head.activitySeq) <= BigInt(prior.seq)) return;
+  }
+  await indexHead(tx, scope, head);
+  await put(tx, address, { origin, seq: head.activitySeq, rev: head.rev });
+}
+
+export async function aggregate(seat: Seat, scope: TrustedRunScope, store: string) {
+  return await get<string>(seat, key(catalog(scope), "aggregate")) === key(scope.session, store);
+}
+
 export async function indexHead(tx: Tx, scope: TrustedScope, head: TalkHead): Promise<void> {
   const id = key(catalog(scope), head.view.session, head.rev);
   const old = await current<TalkHead>(tx, id);
@@ -400,7 +426,7 @@ export class TalkIndex {
   }
 }
 
-export function talkReads(host: ReadHost, live: (scope: TrustedRunScope, run: string, generation: string) => "active" | "parked" | "unknown") {
+export function talkReads(host: ReadHost, live: (scope: TrustedRunScope, run: string, generation: string) => "active" | "parked" | "unknown", newest = false) {
   const present = (scope: TrustedRunScope, value: TalkHead) => {
     const head = plain(value);
     delete head.view.run;
@@ -427,8 +453,9 @@ export function talkReads(host: ReadHost, live: (scope: TrustedRunScope, run: st
         select: head => present({ ...scope, session: head.view.session } as TrustedRunScope, head),
       });
     },
-    page(scope, request) {
-      return new Read(host, scope, request).page<TalkEntrySummary>(key(thread(scope), "entries"), request, {
+    async page(scope, request) {
+      const page = await new Read(host, scope, request).page<TalkEntrySummary>(key(thread(scope), "entries"), request, {
+        reverse: newest,
         invalid: !identifier(scope.session) ? "forbidden" : undefined,
         empty: async seat => {
           const state = await get<ThreadState>(seat, thread(scope));
@@ -457,6 +484,8 @@ export function talkReads(host: ReadHost, live: (scope: TrustedRunScope, run: st
           return copy;
         },
       });
+      if (newest) page.items.reverse();
+      return page;
     },
     entryRange(scope, id, field, revision, from, to, budget = {}) {
       return new Read(host, scope, budget).range(key(thread(scope), id, revision, field), field, revision, from, to,

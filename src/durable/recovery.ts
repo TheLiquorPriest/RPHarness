@@ -10,6 +10,8 @@ type RecordOfTask = NonNullable<Awaited<ReturnType<Tx["task"]>>>;
 export type RecoveryKey = { task: TaskId; conversation: ConversationId; kind: "generation" | "reporter" | "listen" };
 export type RecoveryResult = "unknown" | "held" | "pending" | "saved" | "duplicate" | "impossible" | "poll" | "terminal";
 export interface Recovery {
+  /** Only an opening with a known producer policy can accept local claims. */
+  claim?: "observed" | "local";
   // Bound by the host to this exact store and writer generation. No asynchronous
   // user code inside Pi transactions. Return held for an outstanding owner hold.
   check(key: RecoveryKey): "owned" | "held" | "unknown";

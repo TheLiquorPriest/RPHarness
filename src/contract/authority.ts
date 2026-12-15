@@ -43,6 +43,9 @@ export interface AuthorityLimits {
 export interface AuthorityLease {
   readonly scope: TrustedRunScope;
   readonly root: Id;
+  /** Independently authorized aggregate for chatless talk heads. Both
+   * selections and grants remain pinned by current() through publication. */
+  readonly catalog?: { scope: TrustedRunScope; root: Id; store: Id };
   readonly store: Id;
   readonly actor: Id;
   readonly run?: Id;
@@ -72,4 +75,11 @@ export interface AuthorityPort {
   /** Constant time. Ready only while admission is barred, every store has
    * been accounted for and every writer lease and recovery check is current. */
   inventory(scope: HostUserScope): InventoryState;
+  /** Exclusive writer observation for this open only. No task or run id on
+   * its own proves ownership. Recheck the writer and checkpoint on each call. */
+  seat?(owner: { user: Id; chat: Id | undefined; session: Id }): {
+    check(key: { task: number; conversation: number; kind: "generation" | "reporter" | "listen" }): "owned" | "held" | "unknown";
+    until?(key: { task: number; conversation: number; kind: "generation" | "reporter" | "listen" }): Promise<void> | undefined;
+    interrupted(run: Id): boolean;
+  } | undefined;
 }

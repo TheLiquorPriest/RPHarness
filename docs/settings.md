@@ -460,6 +460,9 @@ so that an agent's check before each request reads nothing where nothing changed
 gives no watch, or the watch is off, the files are read again before each request. One watch serves
 every chat of a user, so only the shipped and global levels set these.
 
+On macOS the [folder host](folder-host.md) defaults to polling. With `files.watchPolling` off,
+RPH reads the files again before each request. Turn it on to keep the watch between requests.
+
 | Key | Takes | Default | Levels | What it is |
 |---|---|---|---|---|
 | `files.watch` | yes or no | yes | shipped, global | **Watch the guidance files.** Whether RPH watches the files guidance is loaded from, so that a change is noticed as it is made. Off, they are read again before each of an agent's requests. |

@@ -29,9 +29,10 @@ export type { ExecutionEnv, FileChange, FileInfo, FileSystem, FileWatcher, Watch
 export type { NodeWatchOptions } from "@earendil-works/pi-durable/env/node";
 export { FileError } from "@earendil-works/pi-durable/env";
 
-/** The environment of this machine (Pi's `NodeExecutionEnv`): commands run in `cwd` (the process's own when absent), and a watch goes as `watch` says (Pi's defaults when absent). */
+/** Pi's environment on this machine. On macOS, opening and closing native watches can block the calling thread in FSEvents. */
 export function machineEnv(options: { cwd?: string; watch?: NodeWatchOptions } = {}): ExecutionEnv {
-  return new NodeExecutionEnv({ cwd: options.cwd ?? process.cwd(), ...(options.watch !== undefined ? { watch: options.watch } : {}) });
+  const watch: NodeWatchOptions | undefined = process.platform === "darwin" && options.watch?.mode === undefined ? { ...options.watch, mode: "polling" } : options.watch;
+  return new NodeExecutionEnv({ cwd: options.cwd ?? process.cwd(), watch });
 }
 
 /** Whether two looks at a file found the same file on its disk (Pi's `FileInfo.dev` and `ino`); an environment that cannot tell a file's identity cannot tell them apart. */

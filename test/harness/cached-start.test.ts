@@ -295,7 +295,7 @@ for (const MARKS of MARKED) describe(`on ${MARKS.name}, where the provider keeps
     const made = await on(MARKS, steps, {
       filesPort: ear.wrap,
       tools: { fixture_tide: tide },
-      config: "stack:\n  pins:\n    - { file: persistent-workspace/plan.md, agent: chief }\n",
+      config: "files:\n  watchPolling: true\nstack:\n  pins:\n    - { file: persistent-workspace/plan.md, agent: chief }\n",
       files: { ".agents/chief.md": chief, [`chats/${plan}`]: "Fixture plan: sail at the first tide.\n" },
     });
     s = made.s;
@@ -353,7 +353,7 @@ for (const MARKS of MARKED) describe(`on ${MARKS.name}, where the provider keeps
     const made = await on(MARKS, steps, {
       filesPort: ear.wrap,
       tools: { fixture_gone: fixture("Fixture tool: the plan is torn up.", () => rm(at())), fixture_back: fixture("Fixture tool: the plan is written again.", () => writeFile(at(), "Fixture plan: sail at the third tide.\n")) },
-      config: "stack:\n  pins:\n    - { file: persistent-workspace/plan.md, agent: chief }\n",
+      config: "files:\n  watchPolling: true\nstack:\n  pins:\n    - { file: persistent-workspace/plan.md, agent: chief }\n",
       files: { ".agents/chief.md": chief, [`chats/${plan}`]: "Fixture plan: sail at the first tide.\n" },
     });
     s = made.s;

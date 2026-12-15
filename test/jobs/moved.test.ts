@@ -19,6 +19,7 @@ test("a job kept under a definition's old name, carried on after the name moved,
   const ear = heard();
   const s = (open = await stage({
     filesPort: ear.wrap,
+    config: "files:\n  watchPolling: true\n",
     files: { ".agents/keeper.md": COUNTER("keeper") },
     answers: [{ pieces: [{ call: "todo", args: { items: [{ text: "count the bells", done: false }] }, id: "c-1" }] }, { pieces: [{ text: "Seven bells." }] }],
   }));

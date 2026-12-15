@@ -7,9 +7,8 @@
 //     "search": { "hits": 20, "snippetChars": 80 },
 //     "tools": { "commandTimeoutSeconds": 30, "maxAnswerBytes": 1048576 } }
 //
-// A value that is not a whole number above 0 (for `flushFolders`, not true or false) is passed over
-// for the default. A file that does not read is the defaults whole. The three keys of the disk
-// (`diskConfig`) are read once, as the host is made: they make its environment.
+// Only positive whole numbers, a boolean for `flushFolders` and Pi's "native" or "polling" for
+// `watchMode` override the defaults. The disk keys are read once when the host makes its environment.
 
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -83,6 +82,10 @@ export async function diskConfig(env: ExecutionEnv, host: string): Promise<DiskC
   const poll = whole(files.watchPollMs, 0);
   return {
     flushFolders: typeof files.flushFolders === "boolean" ? files.flushFolders : true,
-    watch: { ...(max > 0 ? { maxDirectories: max } : {}), ...(poll > 0 ? { pollIntervalMs: poll } : {}) },
+    watch: {
+      ...(files.watchMode === "native" || files.watchMode === "polling" ? { mode: files.watchMode } : {}),
+      ...(max > 0 ? { maxDirectories: max } : {}),
+      ...(poll > 0 ? { pollIntervalMs: poll } : {}),
+    },
   };
 }

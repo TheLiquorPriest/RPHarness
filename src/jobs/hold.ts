@@ -1,3 +1,5 @@
+// §5.1. The Pi Durable beforeTurn gate reads these holds via Runner. A committed
+// owner hold composes with legacy and internal reasons on the same gate.
 // The owner's hand on the runs going on (§14 Live, §13.5 Jobs; C-19): a run held makes no further
 // request, in any of its agents, until it is let go, and what the owner says to a run is heard by its
 // main agent at its next request as his words. A run is held for one of three reasons that stand
@@ -8,7 +10,7 @@
 // session of a chat apart (release 1.2.2): its agent waits before each request, in whatever run its
 // stretch counts to, while the rest of the run goes on. A piece of a session's work runs in a run of
 // its own, which is held too while a run of the turn it is tagged with is held.
-import type { AgentRef } from "../contract";
+import type { AgentRef, RunScope } from "../contract";
 import type { RunHold } from "../loop";
 
 /** Why a run is held: the owner paused it; every job is held; a job reached the point it asks him about. */
@@ -16,7 +18,7 @@ export type HoldReason = "paused" | "all" | "asking";
 
 /** One run's state: what holds it, who hears the owner, what he said and has not been heard, and who is told when it is held or let go. */
 interface RunState {
-  readonly reasons: Set<HoldReason>;
+  readonly reasons: Set<HoldReason | "owner">;
   /** The run's main agent: the first agent that appeared in it, which hears the owner. */
   main: string | undefined;
   readonly said: string[];
@@ -49,8 +51,55 @@ export function jobCauseHold(user: string, job: string): string {
   return `job-cause ${JSON.stringify([user, job])}`;
 }
 
+export type HoldSelector =
+  | { kind: "lane" | "turn"; chat: string; id: string }
+  | { kind: "session"; chat: string; id: string; incarnation: string }
+  | { kind: "run"; id: string; generation: string }
+  | { kind: "job"; id: string };
+
+function laneHold(user: string, chat: string, lane: string): string {
+  return `lane ${JSON.stringify([user, chat, lane])}`;
+}
+
+function holdId(user: string, selector: HoldSelector) {
+  switch (selector.kind) {
+    case "lane": return laneHold(user, selector.chat, selector.id);
+    case "session": return sessionHold(user, selector.chat, selector.id);
+    case "turn": return turnHold(user, selector.chat, selector.id);
+    case "job": return jobCauseHold(user, selector.id);
+    case "run": return selector.id;
+  }
+}
+
 export class Holds {
   readonly #runs = new Map<string, RunState>();
+  readonly #also = new Map<string, () => readonly string[]>();
+
+  /** Read the same effective bindings that gate a job or a tagged piece. */
+  boundReasons(run: string): ("turn" | "job" | "run")[] | undefined {
+    return this.#also.get(run)?.().filter((id) => this.held(id)).map((id) =>
+      id.startsWith("turn ") ? "turn" : id.startsWith("job-cause ") ? "job" : "run");
+  }
+
+  /** Project a committed Pi hold. Releasing one must never release an internal pause. */
+  project(user: string, selector: HoldSelector, held: boolean): void {
+    const id = holdId(user, selector);
+    if (held) this.add(id, "owner");
+    else if (this.drop(id, "owner") && selector.kind !== "run" && !this.held(id)) this.close(id);
+  }
+
+  laneHeld(user: string, chat: string, lane: string): boolean {
+    return this.held(laneHold(user, chat, lane));
+  }
+
+  #agentIds(agent: AgentRef, scope: RunScope): string[] {
+    if (scope.chat === undefined) return [];
+    const ids: string[] = [];
+    if (agent.key !== undefined) ids.push(sessionHold(scope.user, scope.chat, agent.key));
+    if (agent.agentLane !== undefined) ids.push(laneHold(scope.user, scope.chat, agent.agentLane));
+    return ids;
+  }
+
   /** What loads a user's holds kept past a restart, where something keeps them (the live hub's store); each user's load, once. */
   #load: ((user: string) => Promise<void>) | undefined;
   readonly #loaded = new Map<string, Promise<void>>();
@@ -79,9 +128,18 @@ export class Holds {
    * work is tagged with, while that turn's run is open); what the owner says goes to its own run alone.
    */
   of(run: string, also?: () => readonly string[]): RunHold {
+    if (also) this.#also.set(run, also);
     const agent: RunHold["agent"] = (agent, scope) => {
-      const id = agent.key === undefined || scope.chat === undefined ? undefined : sessionHold(scope.user, scope.chat, agent.key);
-      return id !== undefined && this.held(id) ? this.#bare(id) : undefined;
+      const own = this.#agentIds(agent, scope);
+      if (!own.some((id) => this.held(id))) return undefined;
+      const ids = () => [...own, run, ...(also?.() ?? [])];
+      const holds = this;
+      return {
+        get held() { return ids().some((id) => holds.held(id)); },
+        reason: "paused",
+        until: (signal) => this.#untilNone(ids, signal),
+        said: () => [],
+      };
     };
     if (also === undefined) return this.#bare(run, agent);
     const holds = this;
@@ -122,6 +180,7 @@ export class Holds {
   reasonOf(run: string): HoldReason | undefined {
     const reasons = this.#runs.get(run)?.reasons;
     if (reasons === undefined) return undefined;
+    if (reasons.has("owner")) return "paused";
     return (["paused", "all", "asking"] as const).find((reason) => reasons.has(reason));
   }
 
@@ -186,11 +245,12 @@ export class Holds {
 
   /** Whether the run is held for this reason. */
   heldFor(run: string, reason: HoldReason): boolean {
-    return this.#runs.get(run)?.reasons.has(reason) ?? false;
+    const reasons = this.#runs.get(run)?.reasons;
+    return !!reasons && (reasons.has(reason) || (reason === "paused" && reasons.has("owner")));
   }
 
   /** Holds the run for `reason`: false where it already was. */
-  add(run: string, reason: HoldReason): boolean {
+  add(run: string, reason: HoldReason | "owner"): boolean {
     const state = this.#state(run);
     if (state.reasons.has(reason)) return false;
     const was = state.reasons.size > 0;
@@ -200,7 +260,7 @@ export class Holds {
   }
 
   /** Lets the run go of `reason`: false where it was not held for it. The run goes on once nothing holds it. */
-  drop(run: string, reason: HoldReason): boolean {
+  drop(run: string, reason: HoldReason | "owner"): boolean {
     const state = this.#runs.get(run);
     if (state === undefined || !state.reasons.delete(reason)) return false;
     this.#changed(state, true);
@@ -222,6 +282,7 @@ export class Holds {
 
   /** The run ended: nothing of it is kept, and a runner still waiting on it is let go. */
   close(run: string): void {
+    this.#also.delete(run);
     const state = this.#runs.get(run);
     if (state === undefined) return;
     this.#runs.delete(run);

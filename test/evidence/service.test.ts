@@ -298,6 +298,7 @@ test("a real Pi tool task persists the operation before dispatch and keeps host 
   const id = await rig.seat.conversation("writer", rig.seat.own);
   const conversation = (await rig.seat.harness.conversation(id, rig.seat.own))!;
   let decision: FenceDecision | undefined;
+  const replayed: ToolAdmission[] = [];
   host.decide = async (_, fence, committed, tx) => {
     expect(fence.pinned).toEqual([source]);
     expect(tx).toBeDefined();
@@ -318,16 +319,25 @@ test("a real Pi tool task persists the operation before dispatch and keeps host 
       expect(id).toBe(key(actor, intent, action, "one"));
       return decision!;
     },
-    async replay() { throw new Error("unexpected"); },
+    async replay(admission, receipts) {
+      expect(receipts).toMatchObject([{ op: admission.op, state: "committed" }]);
+      replayed.push(admission);
+      return said("");
+    },
   });
   let recorded = 0;
   let receiptCount = 0;
   try {
-    const update = tool("update", async (_, ctx) => {
+    const update: LoopTool = tool("update", async (args, ctx) => {
       const one = ctx.admission!.intents[0]!;
       const prior = await service.commit(actor, (w) => w.reserve(one));
       if (!prior.created && prior.receipt.state === "pending") recorded++;
       const receipt = await service.commit(actor, (w) => w.finish(one, prior.receipt.seq, outcome));
+      await expect(admit({ tool: update, ctx, args: { changed: true } })).rejects.toThrow("conflict");
+      await expect(admit({ tool: update, ctx, args, gateArgs: args })).rejects.toThrow("conflict");
+      const again = await admit({ tool: update, ctx, args });
+      expect(again.replay).toBeDefined();
+      expect(again.admission).toEqual(ctx.admission!);
       const result = { ...said("Changed."), receipts: [receipt] };
       ctx.onUpdate(result);
       return result;
@@ -347,6 +357,7 @@ test("a real Pi tool task persists the operation before dispatch and keeps host 
     });
     expect((await clock.settle(runner.start({ messages: [user("Change.")] }).done)).status).toBe("done");
     expect(recorded).toBe(1);
+    expect(replayed).toHaveLength(1);
     expect(receiptCount).toBe(1);
     expect(JSON.stringify(recorder.records)).not.toContain("receipts");
   } finally { await rig.close(); }

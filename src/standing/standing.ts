@@ -34,6 +34,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { ConversationId, EntryId, SubmissionId, TaskId } from "@earendil-works/pi-durable";
 import type { AgentRef, BeginAtResult, CallFailureKind, ChatPort, JsonObject, JsonValue, LimitHit, Log, NamesPort, RunOutcome, Scope, SeatUnkept, SessionAtWork, StandingHandoffResult, StandingLetGoResult, StandingView, StandingWindowView, StorePort, StretchView, TraceEvent, TurnReleasePoint, Usage } from "../contract";
 import { heardOfSaid, inboxItemOf, type SaidData } from "../durable/said";
+import { accounted, type Activity } from "../durable/activity";
 import type { HelperReporterInput } from "../durable/helpers";
 import { outsideCall } from "../durable/seat";
 import type { RunTrace } from "../loop/trace";
@@ -73,10 +74,13 @@ export interface OwnerRun extends CauseRun {
   bound(): PieceBond | undefined;
   /** The run is over: its trace is flushed, the live view told, its writes waited for. */
   end(): Promise<void>;
+  /** Release local registration when the seat parks without a terminal event. */
+  retire?(): Promise<void>;
 }
 
 /** What the standing sessions of a process are made with (RPH 3.6 gives each). */
 export interface StandingDeps {
+  activity?: Activity;
   /** The chat port: the line a stretch follows (`line`), the chat a branch was made from (`source`), and the scene a piece belongs to (`scene`). */
   chat: Pick<ChatPort, "line" | "source" | "scene">;
   /** Optional scene explicitly set on an active turn (`TurnRequest.scene`). */
@@ -266,6 +270,7 @@ interface Session {
   /** Fallback fake-record driver flag (used only when `record.pi !== true` in unit tests). */
   drivingFake: boolean;
   readonly waking: Map<string, Waking>;
+  wakeDone?: () => void;
   /** Says of its agent that wait now, and what they wait on (keys). */
   waits: number;
   readonly waitingOn: Map<string, number>;
@@ -714,7 +719,11 @@ export class Standing implements StandingApi {
 
   // ---------------------------------------------------------------- saying and listening
 
-  async say(say: Say): Promise<SayAnswer> {
+  say(say: Say): Promise<SayAnswer> {
+    return accounted(this.#d.activity, say.scope.user, "uncheckpointed", () => this.#say(say));
+  }
+
+  async #say(say: Say): Promise<SayAnswer> {
     const scope = scopeOf(say.scope.user, say.scope.chat, say.scope.session, say.scope.turn);
     const chat = this.#chat(scope.user, scope.chat);
     const fromId = speakerId(say.from);
@@ -792,7 +801,11 @@ export class Standing implements StandingApi {
     return { ...(await this.#waitOn(chat, say.from, waiter, say.signal)), ...unfound };
   }
 
-  async prepareParkedSay(say: Say & { callerConversation: ConversationId; requestId: string }): Promise<ParkedSayPlan> {
+  prepareParkedSay(say: Say & { callerConversation: ConversationId; requestId: string }): Promise<ParkedSayPlan> {
+    return accounted(this.#d.activity, say.scope.user, "uncheckpointed", () => this.#prepareParkedSay(say));
+  }
+
+  async #prepareParkedSay(say: Parameters<Standing["prepareParkedSay"]>[0]): ReturnType<Standing["prepareParkedSay"]> {
     const records = this.#d.records;
     if (say.signal.aborted || this.#closed) return { kind: "immediate", answer: { kind: "off", why: "stopped" } };
     if (!say.wake || records?.ensureConversation === undefined) return { kind: "immediate", answer: await this.say(say) };
@@ -920,7 +933,7 @@ export class Standing implements StandingApi {
         at,
       };
       if (say.wake) {
-        session.waking.set(itemId, { from: fromId, owner: "owner" in say.from, turn, session: say.scope.session, ...(say.purpose !== undefined ? { purpose: say.purpose } : {}), ...(cause !== undefined ? { cause } : {}) });
+        this.#wake(chat, session, itemId, { from: fromId, owner: "owner" in say.from, turn, session: say.scope.session, ...(say.purpose !== undefined ? { purpose: say.purpose } : {}), ...(cause !== undefined ? { cause } : {}) });
         if (cause !== undefined) {
           cause.pending.add(itemId);
           this.#itemCause.set(itemId, cause);
@@ -1017,7 +1030,7 @@ export class Standing implements StandingApi {
           nobody.push({ who: peer.who });
           continue;
         }
-        session.waking.set(itemId, { from: fromId, owner: "owner" in say.from, turn, session: say.scope.session, ...(say.purpose !== undefined ? { purpose: say.purpose } : {}), ...(cause !== undefined ? { cause } : {}) });
+        this.#wake(chat, session, itemId, { from: fromId, owner: "owner" in say.from, turn, session: say.scope.session, ...(say.purpose !== undefined ? { purpose: say.purpose } : {}), ...(cause !== undefined ? { cause } : {}) });
         if (cause !== undefined) {
           cause.pending.add(itemId);
           this.#itemCause.set(itemId, cause);
@@ -1211,7 +1224,7 @@ export class Standing implements StandingApi {
   /** Signals sleeping parked `listen` tool tasks on `chat`'s seat whenever new words arrive or a session finishes work. */
   #notifyHeard(chat: ChatState, options?: { waitForTask?: TaskId; excludeTaskId?: TaskId; onlyOpenBusy?: boolean }): void {
     if (this.#closed || this.#d.records?.notifyHeard === undefined) return;
-    this.#hold(this.#d.records.notifyHeard(chat.user, chat.chat, options).catch(() => undefined));
+    this.#hold(chat.user, this.#d.records.notifyHeard(chat.user, chat.chat, options).catch(() => undefined));
   }
 
   /** Registers a Pi Durable parked `listen` tool task on `who`'s standing session and notifies sleeping peers once parked. */
@@ -1674,7 +1687,7 @@ export class Standing implements StandingApi {
           : await records.admitOn(chat.user, chat.chat, `lead:${key}`, saidData, options);
         if (!result || result.status === "unanswered") return undefined;
       } else {
-        await this.#d.store.update({ user: chat.user }, leadInbox(chat.chat, key), (current) => [...storedWords(current), { ...one.heard, wake: one.wake }] as unknown as JsonValue);
+        await this.#update({ user: chat.user }, leadInbox(chat.chat, key), (current) => [...storedWords(current), { ...one.heard, wake: one.wake }] as unknown as JsonValue);
       }
       this.#told(chat, words.scope, untold);
       this.#notifyHeard(chat);
@@ -1808,7 +1821,7 @@ export class Standing implements StandingApi {
         if (words.wake) {
           if (untold !== undefined) chat.untold.set(item.id, untold);
           untold = undefined;
-          session.waking.set(item.id, { from: speakerId(words.from), owner: "owner" in words.from, turn: item.turn, session: words.scope.session, ...(words.purpose !== undefined ? { purpose: words.purpose } : {}), ...(words.cause !== undefined ? { cause: words.cause } : {}) });
+          this.#wake(chat, session, item.id, { from: speakerId(words.from), owner: "owner" in words.from, turn: item.turn, session: words.scope.session, ...(words.purpose !== undefined ? { purpose: words.purpose } : {}), ...(words.cause !== undefined ? { cause: words.cause } : {}) });
           if (words.cause !== undefined) {
             words.cause.pending.add(item.id);
             this.#itemCause.set(item.id, words.cause);
@@ -1825,7 +1838,7 @@ export class Standing implements StandingApi {
       words.waiter?.items.add(preId);
       if (words.wake) {
         if (untold !== undefined) chat.untold.set(preId, untold);
-        session.waking.set(preId, { from: speakerId(words.from), owner: "owner" in words.from, turn: payload.turn, session: words.scope.session, ...(payload.purpose !== undefined ? { purpose: payload.purpose } : {}), ...(words.cause !== undefined ? { cause: words.cause } : {}) });
+        this.#wake(chat, session, preId, { from: speakerId(words.from), owner: "owner" in words.from, turn: payload.turn, session: words.scope.session, ...(payload.purpose !== undefined ? { purpose: payload.purpose } : {}), ...(words.cause !== undefined ? { cause: words.cause } : {}) });
         if (words.cause !== undefined) {
           words.cause.pending.add(preId);
           this.#itemCause.set(preId, words.cause);
@@ -1902,7 +1915,7 @@ export class Standing implements StandingApi {
     }
     let became: "at-work" | "inbox" | "woken" = session.listening > 0 ? "at-work" : "inbox";
     if (words.wake) {
-      session.waking.set(item.id, { from: speakerId(words.from), owner: "owner" in words.from, turn: item.turn, session: words.scope.session, ...(payload.purpose !== undefined ? { purpose: payload.purpose } : {}), ...(words.cause !== undefined ? { cause: words.cause } : {}) });
+      this.#wake(chat, session, item.id, { from: speakerId(words.from), owner: "owner" in words.from, turn: item.turn, session: words.scope.session, ...(payload.purpose !== undefined ? { purpose: payload.purpose } : {}), ...(words.cause !== undefined ? { cause: words.cause } : {}) });
       if (words.cause !== undefined) {
         words.cause.pending.add(item.id);
         this.#itemCause.set(item.id, words.cause);
@@ -1964,7 +1977,7 @@ export class Standing implements StandingApi {
         }),
     );
     session.tail = next;
-    NO_RUN(() => this.#hold(next));
+    NO_RUN(() => this.#hold(chat.user, next));
   }
 
   /** Picks the anchor item governing a Pi generation's chat line: newest active lead waiter, else newest waking item, else newest item. */
@@ -2075,7 +2088,7 @@ export class Standing implements StandingApi {
         }),
     );
     session.tail = next;
-    NO_RUN(() => this.#hold(next));
+    NO_RUN(() => this.#hold(chat.user, next));
   }
 
   /** Runs one newly created Pi run on `session` from its placed `rph.said` entries. */
@@ -2215,7 +2228,7 @@ export class Standing implements StandingApi {
     if (session.stretch !== undefined || session.drivingFake) return;
     session.drivingFake = true;
     NO_RUN(() =>
-      this.#hold(
+      this.#hold(chat.user,
         (async () => {
           let picked: { turn: string; session: string; cause?: CauseState } | undefined;
           try {
@@ -2252,9 +2265,18 @@ export class Standing implements StandingApi {
     return owner === undefined ? undefined : { turn: owner.turn, session: owner.session };
   }
 
+  #wake(chat: ChatState, session: Session, id: string, waking: Waking) {
+    session.wakeDone ??= this.#d.activity?.begin(chat.user, "uncheckpointed");
+    session.waking.set(id, waking);
+  }
+
   /** An item no longer counts as waking in this process: a stretch took it, or it waits off the line or for its cause's next words. */
   #unwake(session: Session, item: string, options?: { keepWaiter?: boolean; end?: { status: StretchStatus; error?: string } }): void {
     session.waking.delete(item);
+    if (!session.waking.size) {
+      session.wakeDone?.();
+      session.wakeDone = undefined;
+    }
     if (options?.keepWaiter !== true) {
       this.#resolveLeadWaiter(item, options?.end ?? { status: "stopped" });
     }
@@ -2639,7 +2661,7 @@ export class Standing implements StandingApi {
             session.again.add(data.id);
             retried.add(data.id);
             if (waking !== undefined) {
-              session.waking.set(data.id, waking);
+              this.#wake(chat, session, data.id, waking);
               if (waking.cause !== undefined) {
                 waking.cause.pending.add(data.id);
                 this.#itemCause.set(data.id, waking.cause);
@@ -2656,7 +2678,7 @@ export class Standing implements StandingApi {
         await record.giveBackSaid(piRun.runKey, piRun.entryIds, reItems, { status: finalStatus, words, stretch: stretch.id, ...(failure !== undefined ? { why: failure } : {}), back: true }).catch((error: unknown) => this.#d.log.warn("Words from a stretch that ended before its first request could not be returned to Pi's inbox.", { key: session.key, stretch: stretch.id, error: errorText(error) }));
       } else if (piRun === undefined && finalStatus === "failed" && stretch.work === undefined && !stretch.stopped && !this.#closed) {
         // Non-Pi fallback retry for `FakeRecord` unit tests.
-        this.#again(session, stretch, wakings);
+        this.#again(chat, session, stretch, wakings);
       }
       for (const item of stretch.took) {
         this.#resolveLeadWaiter(item.id, {
@@ -2667,13 +2689,15 @@ export class Standing implements StandingApi {
           usage: outcome?.usage ?? emptyUsage(),
         });
       }
-      if (stretch.left !== true) {
+      if (stretch.left === true) {
+        if (own?.retire) this.#hold(chat.user, own.retire());
+      } else {
         this.#answer(chat, session, stretch, finalStatus, words, failure, beforeFirst, failureKind);
         this.#pulse();
         const endedRun = own !== undefined ? this.#ownerEnded(own, stretch.ref, outcome ?? { status: "failed", released: false, usage: emptyUsage() }) : Promise.resolve();
-        if (own !== undefined) this.#hold(endedRun);
+        if (own !== undefined) this.#hold(chat.user, endedRun);
         if (turn !== BEFORE_ANY && this.#d.onStretchEnded !== undefined) {
-          this.#hold(endedRun.then(() => this.#d.onStretchEnded?.(whereScope)));
+          this.#hold(chat.user, endedRun.then(() => this.#d.onStretchEnded?.(whereScope)));
         }
       }
     }
@@ -2690,13 +2714,13 @@ export class Standing implements StandingApi {
    * back: each that woke it and was not woken again so before. They leave the stretch's answers, so
    * whoever said them is answered by the stretch that takes them; words woken again once already wait.
    */
-  #again(session: Session, stretch: Stretch, wakings: ReadonlyMap<string, Waking>): void {
+  #again(chat: ChatState, session: Session, stretch: Stretch, wakings: ReadonlyMap<string, Waking>): void {
     const again = new Set<string>();
     for (const [id, waking] of wakings) {
       if (session.again.has(id) || (waking.cause !== undefined && (waking.cause.stopped || waking.cause.run.signal.aborted))) continue;
       session.again.add(id);
       again.add(id);
-      session.waking.set(id, waking);
+      this.#wake(chat, session, id, waking);
       if (waking.cause !== undefined) {
         waking.cause.pending.add(id);
         this.#itemCause.set(id, waking.cause);
@@ -2823,7 +2847,7 @@ export class Standing implements StandingApi {
     if (this.#d.records?.answerDirectParkedSay !== undefined) {
       const run = stretch.about ?? stretch.run?.ids.run;
       const producer = stretch.ref && run ? { agent: stretch.ref, run } : undefined;
-      this.#hold(
+      this.#hold(chat.user,
         this.#d.records
           .answerDirectParkedSay(chat.user, chat.chat, { ...answer, ...(producer ? { producer } : {}) })
           .then(async (signaled) => {
@@ -2833,7 +2857,7 @@ export class Standing implements StandingApi {
       );
     }
     if (this.#d.records?.parkedWaitersOf !== undefined) {
-      this.#hold(
+      this.#hold(chat.user,
         this.#d.records
           .parkedWaitersOf(chat.user, chat.chat, session.key)
           .then(async (waiters) => {
@@ -2869,7 +2893,7 @@ export class Standing implements StandingApi {
         const fromRef: AgentRef = stretch.ref ?? { id: `@${session.key}`, definition: session.definition, key: session.key };
         const deliverScope: Scope = scopeOf(chat.user, chat.chat, stretch.session, stretch.turn);
         session.answering += 1;
-        this.#hold(
+        this.#hold(chat.user,
           (async () => {
             const delegation = await this.#d.guidance(deliverScope).part("delegation");
             const line =
@@ -2913,7 +2937,7 @@ export class Standing implements StandingApi {
     for (const id of back.keys()) {
       session.answering += 1;
       session.replyingTo.set(id, (session.replyingTo.get(id) ?? 0) + 1);
-      this.#hold(
+      this.#hold(chat.user,
         this.#deliver(chat, id, { scope: deliverScope, from: { key: session.key, agent: ref }, text: words, attached: [], wake: false, urgent: false, turn: stretch.turn, cause: stretch.cause, answer: true })
           .catch((error: unknown) => this.#d.log.error("A standing session's last words could not be given back to whoever spoke to it.", { key: session.key, to: id, error: errorText(error) }))
           .finally(() => {
@@ -2950,7 +2974,11 @@ export class Standing implements StandingApi {
   }
 
   /** Wakes a standing lead session for a turn (`4.45 (a)`): delivers the turn's message under the turn's cause and resolves when the stretch ends. */
-  async wakeLead(wake: { scope: Scope & { turn: string }; key: SessionKey; text: string; cause: CauseHandle; purpose?: string; resume?: boolean }): Promise<{ item: string; done: Promise<{ status: StretchStatus; words: string; error?: string; limit?: LimitHit; usage: Usage }> }> {
+  wakeLead(wake: { scope: Scope & { turn: string }; key: SessionKey; text: string; cause: CauseHandle; purpose?: string; resume?: boolean }): Promise<{ item: string; done: Promise<{ status: StretchStatus; words: string; error?: string; limit?: LimitHit; usage: Usage }> }> {
+    return accounted(this.#d.activity, wake.scope.user, "uncheckpointed", () => this.#wakeLead(wake));
+  }
+
+  async #wakeLead(wake: Parameters<Standing["wakeLead"]>[0]): ReturnType<Standing["wakeLead"]> {
     const chat = this.#chat(wake.scope.user, wake.scope.chat);
     const register = () => {
       chat.over.delete(wake.scope.turn);
@@ -3114,11 +3142,15 @@ export class Standing implements StandingApi {
         }),
     );
     session.tail = next;
-    NO_RUN(() => this.#hold(next));
+    NO_RUN(() => this.#hold(chat.user, next));
   }
 
   /** Takes up a surviving parked Pi generation of a standing job after a restart (`4.45 (c)`). */
-  async resumeJobStretch(resume: { scope: Scope & { chat: string }; key: SessionKey; runKey: SubmissionId; cause: CauseHandle; purpose?: string; leave?: string[]; signal?: AbortSignal }): Promise<SayAnswer> {
+  resumeJobStretch(resume: { scope: Scope & { chat: string }; key: SessionKey; runKey: SubmissionId; cause: CauseHandle; purpose?: string; leave?: string[]; signal?: AbortSignal }): Promise<SayAnswer> {
+    return accounted(this.#d.activity, resume.scope.user, "uncheckpointed", () => this.#resumeJobStretch(resume));
+  }
+
+  async #resumeJobStretch(resume: Parameters<Standing["resumeJobStretch"]>[0]): ReturnType<Standing["resumeJobStretch"]> {
     if (this.#closed) return { kind: "off", why: "stopped" };
     const chat = this.#chat(resume.scope.user, resume.scope.chat);
     const session = this.#session(chat, resume.key);
@@ -3207,7 +3239,7 @@ export class Standing implements StandingApi {
         }),
     );
     session.tail = next;
-    NO_RUN(() => this.#hold(next));
+    NO_RUN(() => this.#hold(chat.user, next));
     return promise;
   }
 
@@ -3431,7 +3463,7 @@ export class Standing implements StandingApi {
       if (turn !== undefined) {
         const chat = this.#chats.get(chatKey(scope.user, scope.chat));
         for (const helper of chat?.asyncHelpers ?? []) if (helper.turn === turn) helper.stop();
-        if (this.#d.records?.abortTurnHelpers !== undefined) this.#hold(this.#d.records.abortTurnHelpers(scope.user, scope.chat, turn).catch(() => undefined));
+        if (this.#d.records?.abortTurnHelpers !== undefined) this.#hold(scope.user, this.#d.records.abortTurnHelpers(scope.user, scope.chat, turn).catch(() => undefined));
       }
     }
     if (ownOnly === undefined && !atNext) {
@@ -3483,7 +3515,7 @@ export class Standing implements StandingApi {
           const taken = legacy.filter((_, at) => places[at] !== null);
           if (taken.length > 0) {
             const ids = new Set(taken.map((word) => word.item));
-            await store.update({ user: chat.user }, leadInbox(chat.chat, key), (current) => {
+            await this.#update({ user: chat.user }, leadInbox(chat.chat, key), (current) => {
               const left = storedWords(current).filter((word) => !ids.has(word.item));
               return left.length > 0 ? (left as unknown as JsonValue) : undefined;
             });
@@ -3511,10 +3543,10 @@ export class Standing implements StandingApi {
         chat.leads.delete(key);
         for (const waiter of chat.waiters) if (!waiter.done && waiter.target === key && waiter.window === undefined) this.#finish(waiter, { kind: "off", why: "left" });
         const records = this.#d.records;
-        if (records?.answerDirectParkedSay !== undefined) this.#hold(records.answerDirectParkedSay(chat.user, chat.chat, { by: key, off: "left" }).catch(() => undefined));
+        if (records?.answerDirectParkedSay !== undefined) this.#hold(chat.user, records.answerDirectParkedSay(chat.user, chat.chat, { by: key, off: "left" }).catch(() => undefined));
         if (lead.conversation !== undefined && records?.queuedOn !== undefined && records.admitOn !== undefined) {
           const conv = lead.conversation;
-          this.#hold(
+          this.#hold(chat.user,
             (async () => {
               const left = await records.queuedOn!(chat.user, chat.chat, conv);
               if (left.length === 0) return;
@@ -3530,9 +3562,8 @@ export class Standing implements StandingApi {
           this.#fakeMail.delete(boxKey);
           if (left !== undefined && left.length > 0) {
             const kept = left.map(({ heard, wake }) => ({ ...heard, wake }));
-            this.#hold(
-              this.#d.store
-                .update({ user: chat.user }, leadInbox(chat.chat, key), (current) => [...storedWords(current), ...kept] as unknown as JsonValue)
+            this.#hold(chat.user,
+              this.#update({ user: chat.user }, leadInbox(chat.chat, key), (current) => [...storedWords(current), ...kept] as unknown as JsonValue)
                 .catch((error: unknown) => this.#d.log.error("Words said to a lead its run did not hear could not be kept for its next run.", { chat: chat.chat, key, error: errorText(error) })),
             );
           }
@@ -3698,7 +3729,11 @@ export class Standing implements StandingApi {
     chat.sessions.delete(session.key);
   }
 
-  async tell(user: string, chat: string, named: SessionKey, words: string, options: OwnerWords = {}): Promise<"at-work" | "inbox" | "woken" | false> {
+  tell(user: string, chat: string, named: SessionKey, words: string, options: OwnerWords = {}): Promise<"at-work" | "inbox" | "woken" | false> {
+    return accounted(this.#d.activity, user, "uncheckpointed", () => this.#tell(user, chat, named, words, options));
+  }
+
+  async #tell(user: string, chat: string, named: SessionKey, words: string, options: OwnerWords): Promise<"at-work" | "inbox" | "woken" | false> {
     if (words.trim() === "") return false;
     const state = this.#chat(user, chat);
     const scope = await this.#ownerScope(user, chat, named, options);
@@ -3742,7 +3777,11 @@ export class Standing implements StandingApi {
   }
 
   /** The owner's words said into a window (`LiveApi.tell`), after the window took them (`SharedWindows.say` by the owner): to the sessions of `hear` as payloads unless `wake`, and traced as a run of the host's word; in the session and under the turn the host names, else at the chat's head. */
-  async tellWindow(user: string, chat: string, window: string, life: WindowLife, hear: readonly SessionKey[], words: string, options: OwnerWords & { weighty?: true } = {}): Promise<"window"> {
+  tellWindow(user: string, chat: string, window: string, life: WindowLife, hear: readonly SessionKey[], words: string, options: OwnerWords & { weighty?: true } = {}): Promise<"window"> {
+    return accounted(this.#d.activity, user, "uncheckpointed", () => this.#tellWindow(user, chat, window, life, hear, words, options));
+  }
+
+  async #tellWindow(user: string, chat: string, window: string, life: WindowLife, hear: readonly SessionKey[], words: string, options: OwnerWords & { weighty?: true }): Promise<"window"> {
     const state = this.#chat(user, chat);
     const head = options.session !== undefined && options.turn !== undefined ? undefined : await this.#d.head(user, chat);
     const turn = options.turn ?? head?.turn;
@@ -3987,7 +4026,7 @@ export class Standing implements StandingApi {
         this.#notifyHeard(chat);
       }
     })();
-    NO_RUN(() => this.#hold(finish));
+    NO_RUN(() => this.#hold(chat.user, finish));
   }
 
   /** Takes up a surviving `wait: false` helper (`rph.helper` with `wakeStarter: true`) found on a newly opened chat seat when its starter standing session is at rest. */
@@ -4022,7 +4061,7 @@ export class Standing implements StandingApi {
         }
       })(),
     );
-    this.#hold(work);
+    this.#hold(chat.user, work);
   }
 
   async turnLeft(scope: Scope): Promise<void> {
@@ -4042,7 +4081,7 @@ export class Standing implements StandingApi {
       this.#rest(chat!, session);
     }
     await this.#d.records?.leaveTurn?.(scope.user, scope.chat, turn);
-    await this.#d.store.update({ user: scope.user }, closedScenesKey(scope.chat), (current) => {
+    await this.#update({ user: scope.user }, closedScenesKey(scope.chat), (current) => {
       if (!Array.isArray(current)) return current;
       const kept = current.filter((one) => !(typeof one === "object" && one !== null && !Array.isArray(one) && (one as { turn?: unknown }).turn === turn));
       return kept as unknown as JsonValue;
@@ -4084,6 +4123,7 @@ export class Standing implements StandingApi {
     for (const [key, one] of state.sessions) {
       if (!sessions.has(one.session)) continue;
       for (const id of one.parkedListens) state.parkedListens.delete(id);
+      one.wakeDone?.();
       state.sessions.delete(key);
       state.leads.delete(key);
       state.named.delete(key);
@@ -4130,17 +4170,22 @@ export class Standing implements StandingApi {
     const met = chat.known.has(key);
     chat.known.add(key);
     record.catch(() => {
+      session.wakeDone?.();
       if (chat.sessions.get(key) === session) chat.sessions.delete(key);
     });
-    this.#hold(record);
-    if (!met) this.#hold(this.#remember(chat, key, definition, plays?.id));
+    this.#hold(chat.user, record);
+    if (!met) this.#hold(chat.user, this.#remember(chat, key, definition, plays?.id));
     return session;
+  }
+
+  #update(...args: Parameters<StorePort["update"]>) {
+    return accounted(this.#d.activity, args[0].user, "pendingWrites", () => this.#d.store.update(...args));
   }
 
   /** Keeps the chat's standing keys, so its sessions are listed whether or not this process opened them. */
   async #remember(chat: ChatState, key: SessionKey, definition: string, plays: string | undefined): Promise<void> {
     try {
-      await this.#d.store.update({ user: chat.user }, chatKeys(chat.chat), (current) => {
+      await this.#update({ user: chat.user }, chatKeys(chat.chat), (current) => {
         const known = keysOf(current);
         if (known[key] !== undefined && (plays === undefined || known[key].plays === plays)) return current;
         return { ...known, [key]: { definition, ...(plays !== undefined ? { plays } : {}) } } as unknown as JsonValue;
@@ -4254,13 +4299,14 @@ export class Standing implements StandingApi {
       for (const helper of chat.asyncHelpers) {
         if (helper.left === true) continue;
         helper.left = true;
-        if (helper.held !== undefined) this.#hold(helper.held.close());
+        if (helper.held !== undefined) this.#hold(chat.user, helper.held.close());
         else helper.stop();
       }
       for (const waiter of chat.waiters) this.#finish(waiter, { kind: "off", why: "stopped" });
     }
     this.#pulse();
     while (this.#going.size > 0) await Promise.allSettled([...this.#going]);
+    for (const chat of this.#chats.values()) for (const session of chat.sessions.values()) session.wakeDone?.();
     for (const [id] of [...this.#leadWaiters]) this.#resolveLeadWaiter(id, { status: "stopped" });
   }
 
@@ -4275,7 +4321,7 @@ export class Standing implements StandingApi {
       ...(session.recordNow !== undefined ? { recordNow: session.recordNow } : {}),
     };
     this.#leftStretches.set(`${chatKey(chat.user, chat.chat)}\u0000${session.key}`, entry);
-    this.#hold(
+    this.#hold(chat.user,
       session.record.then((record) => {
         entry.recordNow = record;
         return record.leave(stretch.id);
@@ -4284,11 +4330,9 @@ export class Standing implements StandingApi {
   }
 
   /** Work begun here that no caller waits for: `close` waits for it. */
-  #hold(work: Promise<unknown>): void {
-    const going = work.then(
-      () => undefined,
-      () => undefined,
-    );
+  #hold(user: string, work: Promise<unknown>): void {
+    const release = this.#d.activity?.begin(user, "uncheckpointed") ?? (() => undefined);
+    const going = work.then(release, release);
     this.#going.add(going);
     void going.then(() => this.#going.delete(going));
   }
@@ -4297,7 +4341,7 @@ export class Standing implements StandingApi {
     if (scene === "") return;
     const rawTurn = turn ?? (await this.#d.head(user, chat)).turn;
     const closingTurn = rawTurn !== undefined && rawTurn !== BEFORE_ANY ? rawTurn : undefined;
-    await this.#d.store.update({ user }, closedScenesKey(chat), (current) => {
+    await this.#update({ user }, closedScenesKey(chat), (current) => {
       const list: (string | { scene: string; turn?: string })[] = Array.isArray(current)
         ? current.filter((one): one is string | { scene: string; turn?: string } =>
             typeof one === "string" || (typeof one === "object" && one !== null && !Array.isArray(one) && typeof (one as { scene?: unknown }).scene === "string"),

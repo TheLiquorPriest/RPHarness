@@ -63,10 +63,10 @@ export function stockWindows(env: Environment, seats: Seats, producer: WindowPro
     check(s.chat && "session" in s, "forbidden");
     return legacy(s as TrustedChatScope, name);
   };
-  function bound(binding: Binding, hold?: WindowOptions["hold"], signal?: AbortSignal) {
+  function bound(binding: Binding, hold?: WindowOptions["hold"], signal?: AbortSignal, seated?: Seat) {
     const { scope, limits, cursorKey } = binding.lease;
     const facts = producer.facts(binding);
-    let held: Seat | undefined;
+    let held = seated;
     const auth = windowAuthority(binding, facts, () => !closed, tx => held ?? facts.seat(tx));
     const options: WindowOptions = {
       now: () => env.clock.now(), cursorKey, limits: () => limits,
@@ -139,6 +139,10 @@ export function stockWindows(env: Environment, seats: Seats, producer: WindowPro
         return !!t?.artifact && t.state === "active" && reference(ref, binding.lease.scope.path.space) && auth.allows(t, "read", ref);
       } };
     },
+    async proof(binding: Binding, seat: Seat, intent: EffectIntent, receipt: Receipt, tx: Tx) {
+      const { options, auth } = bound(binding, undefined, undefined, seat);
+      return confirmed(new Store(options, binding.lease.scope, auth, seat, tx), intent, receipt);
+    },
     async confirmed(binding: Binding, intent: EffectIntent, receipt: Receipt, tx: Tx) {
       const { use, scope } = binding.lease;
       if (use.kind !== "effect" || !use.local || !same(use.intent, intent)) return false;
@@ -183,7 +187,7 @@ export function stockWindows(env: Environment, seats: Seats, producer: WindowPro
         let result: Awaited<ReturnType<typeof commitUnit>> | undefined;
         try {
           await producer.unit(admission, action, async active => {
-            const { options, auth } = bound(active.binding);
+            const { options, auth } = bound(active.binding, undefined, undefined, active.seat);
             result = await commitUnit(active, options, auth, action, admission);
           });
         } catch (e) {
@@ -208,7 +212,7 @@ export function stockWindows(env: Environment, seats: Seats, producer: WindowPro
         command.to !== head.target || use.target.id !== command.to ||
         !matches(candidate, head) || !same(command, candidate.variant) || !await binding.authorize(candidate, "effect") ||
         !current()) return { state: "refused", reason: "forbidden" };
-      const { options, auth } = bound(binding);
+      const { options, auth } = bound(binding, undefined, undefined, seat);
       const writer: WindowWriter = {
         ...options,
         authorize: async () => current() && auth.current() && same(command, action.command) && same(candidate, action.candidate) && same(head, action.head),

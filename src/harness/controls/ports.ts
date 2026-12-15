@@ -2,7 +2,7 @@
 // store or callback is part of LiveApi. A pending result has a durable destination.
 import type { Tx } from "@earendil-works/pi-durable";
 import type {
-  ApprovalDelivery, ApprovalsApi, Clock, CommandReceipt, CommandResult, Control, ForgetStandingResult, LiveCommand, OwnerCandidate, OwnerPort,
+  ApprovalDelivery, ApprovalsApi, Clock, CommandReceipt, CommandResult, Control, JobState, JobTarget, ForgetStandingResult, LiveCommand, OwnerCandidate, OwnerPort,
   OwnerScope, PlayerAsk, RunOnChange, TrustedScope,
 } from "../../contract";
 import type { ControlEvent } from "../../contract/trace";
@@ -25,13 +25,18 @@ export type Decision<T> =
 export type Forgot = Omit<Extract<ForgetStandingResult, { forgot: true }>, "receipt">;
 export type ForgetReason = Extract<ForgetStandingResult, { forgot: false }>["why"];
 type LocalDecision<T> = Extract<Decision<T>, { state: "effective" | "refused" }>;
-export type Action<C> = { tx: Tx; current(): boolean; candidate: OwnerCandidate; head: ControlHead; command: C };
+export type Action<C> = {
+  tx: Tx; current(): boolean; candidate: OwnerCandidate; head: ControlHead; command: C;
+  /** Reserve only in the current transaction. Deliver once it has committed. */
+  stage?(pin: () => boolean, deliver: () => Promise<void>): void;
+};
 type Apply<K extends LiveCommand["kind"]> = (action: Action<Command<K>>) =>
   Promise<Decision<NonNullable<CommandResult<Command<K>>["value"]>>>;
 
 export interface ControlPorts {
   /** Acquire a fresh lease for one public operation. */
   enter?<T>(scope: TrustedScope, request: OwnerCandidate | { op: string; answer?: true } | { waits: true; fields?: "all" }, call: () => Promise<T>, denied: () => T): Promise<T>;
+  custody?(candidate: OwnerCandidate): string | undefined;
   forgetReceipt?(scope: OwnerScope, op: string): Promise<CommandReceipt | undefined>;
   closing(): boolean;
   clock: Pick<Clock, "now">;
@@ -62,10 +67,11 @@ export interface ControlPorts {
   tell?: Apply<"tell">;
   answerJob?: Apply<"answerJob">;
   cancelJob?: Apply<"cancelJob">;
+  confirmJob?(candidate: OwnerCandidate, event: string): Promise<{ target: JobTarget; state: JobState } | undefined>;
   stopTalk?: Apply<"stopTalk">;
   letGoItems?: Apply<"letGoItems">;
   handoff?: Apply<"handoff">;
-  approval?(action: Action<Extract<OwnerCandidate["variant"], { kind: "approval" }>>): Promise<LocalDecision<ApprovalDelivery>>;
+  approval?(action: Action<Extract<OwnerCandidate["variant"], { kind: "approval" }>>): Promise<LocalDecision<ApprovalDelivery> & { pin?: () => boolean }>;
   forgetStanding?(action: Action<Extract<OwnerCandidate["variant"], { kind: "forgetStanding" }>>):
     Promise<{ state: "effective"; value: Forgot } | { state: "refused"; reason: ForgetReason }>;
   /** At construction only. The assembly retains the private adapters. */

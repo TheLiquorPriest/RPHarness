@@ -781,13 +781,40 @@ export class TraceRecorder {
       // or early `run_started` emitted before `seats.hold`). Keep items of runs not yet ended (bounded)
       // so they commit once the seat opens, and discard runs that already ended unkept.
       const endedRuns = new Set<string>();
+      // Cancellation before admission has job events but no run_ended. Match only
+      // that job's own records, never a parent reporting another job's state.
+      const endedJobs = new Map<string, number>();
+      const jobKey = (item: PendingItem) => {
+        if (item.kind !== "record" || item.record.event.kind !== "job") return;
+        const { run, scope, event: { job } } = item.record;
+        if (job.id !== run || job.scope.user !== scope.user || job.scope.chat !== scope.chat ||
+            job.scope.session !== scope.session || job.scope.turn !== scope.turn) return;
+        return JSON.stringify([item.binding, scope.user, scope.chat, scope.session, scope.turn, run, job.started]);
+      };
       for (const item of batch) {
-        if (item.kind === "record" && item.record.event.kind === "run_ended") endedRuns.add(item.record.run);
+        if (item.kind !== "record") continue;
+        const { run, event } = item.record;
+        if (event.kind === "run_ended") endedRuns.add(run);
+        if (event.kind === "job" && ["done", "cancelled", "failed", "off-path", "interrupted"].includes(event.job.state)) {
+          const id = jobKey(item);
+          if (id !== undefined) endedJobs.set(id, item.order);
+        }
       }
+      const keepJob = (item: PendingItem) => {
+        if (!endedJobs.size || item.kind !== "record") return true;
+        const id = jobKey(item);
+        if (id === undefined || item.order > (endedJobs.get(id) ?? -1)) return true;
+        item.written?.();
+        return false;
+      };
+      // An earlier detached batch can have requeued its prefix while this batch
+      // waited on the chain. Later admissions sharing an id stay buffered.
+      if (endedJobs.size) queue.pending = queue.pending.filter(keepJob);
       const kept = batch.filter((item) => {
         const run = item.kind === "record" ? item.record.run : item.run;
-        if (endedRuns.has(run)) item.written?.();
-        return !endedRuns.has(run);
+        if (!endedRuns.has(run)) return keepJob(item);
+        item.written?.();
+        return false;
       });
       if (kept.length > 0) {
         queue.pending.unshift(...kept);

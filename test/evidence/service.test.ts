@@ -14,6 +14,7 @@ import { projectRequest, requestLaid } from "../../src/durable/context";
 import { replaceAtView } from "../../src/durable/edits";
 import { SAID_SIGNAL } from "../../src/durable/said";
 import { Seat } from "../../src/durable/seat";
+import { Seats } from "../../src/durable/seats";
 import { memorySeat } from "../../src/testing/rig/seat";
 import { createEvidence } from "../../src/evidence/service";
 import { requestHooks, type RequestPlan } from "../../src/evidence/request";
@@ -841,7 +842,12 @@ test("a held writer pages Pi decisions under the original grant without returnin
     })).rejects.toThrow("rollback");
     await seat.close();
     const before = await readFile(file);
-    const { dev, ino } = await stat(file, { bigint: true });
+    const metadata = async () => {
+      const { dev, ino, size, mode, mtimeNs, ctimeNs } = await stat(file, { bigint: true });
+      return { dev, ino, size, mode, mtimeNs, ctimeNs };
+    };
+    const initial = await metadata();
+    const { dev, ino } = initial;
     const enrollment = { scope: current, chat: CHAT, session: old.session, file: { dev, ino },
       writer: "primary", store: "local", history: [old.generation], barred: true };
     const hold: WriterHold = { current: () => enrollment, original: op => op === "next" ? current : old };
@@ -864,18 +870,27 @@ test("a held writer pages Pi decisions under the original grant without returnin
     const first = await page();
     expect(first).toEqual({ items: [{ op: "a", index: 2 }, { op: "a", index: 11 }], done: false });
     await expect(page({ op: "z", index: 0 })).rejects.toThrow();
-    expect(await page(first.items.at(-1))).toEqual({ items: [{ op: "z", index: 0 }], done: true });
+    const last = await page(first.items.at(-1));
+    expect(last).toEqual({ items: [{ op: "z", index: 0 }], done: false });
     await expect(page(first.items.at(-1))).rejects.toThrow();
-    expect(await held.pending("g2", undefined, 1, 65536, signal)).toEqual({ items: [{ op: "next", index: 0 }], done: true });
+    await expect(held.pending("g2", last.items[0], 1, 65536, signal)).rejects.toThrow();
+    expect(await page(last.items[0])).toEqual({ items: [], done: true });
+    await expect(page(last.items[0])).rejects.toThrow();
+    const one = await held.pending("g2", undefined, 1, 65536, signal);
+    expect(one).toEqual({ items: [{ op: "next", index: 0 }], done: false });
+    expect(await held.pending("g2", one.items[0], 1, 65536, signal)).toEqual({ items: [], done: true });
     await expect(held.pending("g0", undefined, 1, 65536, signal)).rejects.toThrow();
     await expect(held.pending("g1", undefined, 1, 64, signal)).rejects.toThrow();
     const cancel = new AbortController();
-    const reading = held.pending("g1", undefined, 1, 65536, cancel.signal);
+    const previous = await held.pending("g2", undefined, 1, 65536, signal);
+    const reading = held.pending("g2", previous.items[0], 1, 65536, cancel.signal);
     setImmediate(() => cancel.abort());
     await expect(reading).rejects.toThrow();
     expect(await readFile(file)).toEqual(before);
+    expect(await metadata()).toEqual(initial);
     const revoking = await bind({});
-    const interrupted = revoking.pending("g1", undefined, 1, 65536, signal);
+    const pending = await revoking.pending("g2", undefined, 1, 65536, signal);
+    const interrupted = revoking.pending("g2", pending.items[0], 1, 65536, signal);
     setImmediate(revoking.close);
     await expect(interrupted).rejects.toThrow();
     expect(revoking.writer.current()).toBeUndefined();
@@ -883,19 +898,22 @@ test("a held writer pages Pi decisions under the original grant without returnin
     await expect(page()).rejects.toThrow();
     expect(held.writer.current()?.writer).toBe("primary");
     enrollment.barred = true;
-    const replacing = page();
+    const beforeReplacement = await held.pending("g2", undefined, 1, 65536, signal);
+    const replacing = held.pending("g2", beforeReplacement.items[0], 1, 65536, signal);
     setImmediate(() => { enrollment.writer = "replacement"; });
     await expect(replacing).rejects.toThrow();
     enrollment.writer = "primary";
     expect(held.writer.current()).toBeUndefined();
     held.close();
+    const incomplete = await bind({});
+    const beforeDamage = await incomplete.pending("g2", undefined, 1, 65536, signal);
     const broken = await open();
     try {
       await broken.harness.commit(async tx => {
         (await tx.doc(effect, key("damaged"), null)).value = "{";
       }, broken.own);
     } finally { await broken.close(); }
-    const incomplete = await bind({});
+    await expect(incomplete.pending("g2", beforeDamage.items[0], 1, 65536, signal)).rejects.toThrow();
     // Even the first page needs the tail of Pi's id-ordered scan.
     await expect(incomplete.pending("g1", undefined, 1, 65536, signal)).rejects.toThrow();
     incomplete.close();
@@ -914,11 +932,65 @@ test("a held writer pages Pi decisions under the original grant without returnin
     const stamp = await stat(earlier, { bigint: true });
     const historic = await observeWriter(port, { ...hold, current: () => ({ ...enrollment, earlier: true,
       file: { dev: stamp.dev, ino: stamp.ino } }) }, signal);
-    expect(await historic.pending("g1", undefined, 1, 65536, signal)).toEqual({
-      items: [{ op: intent.op, index: 0 }], done: true,
-    });
+    const earlierPage = await historic.pending("g1", undefined, 1, 65536, signal);
+    expect(earlierPage).toEqual({ items: [{ op: intent.op, index: 0 }], done: false });
+    expect(await historic.pending("g1", earlierPage.items[0], 1, 65536, signal)).toEqual({ items: [], done: true });
     historic.close();
   } finally { await seat.close(); await s.close(); }
+});
+
+test("a recovery cursor cannot cross a closed or reopened Pi writer on the same file", async () => {
+  const stageOwner = await stage({ durable: true, answers: [] });
+  const port = stageOwner.host.durable!;
+  const scope = { ...actor, user: reader, chat: CHAT };
+  const seats = new Seats(port, stageOwner.host.log, DEFAULT_SETTINGS.durable);
+  try {
+    const file = await port.file(scope);
+    const seed = await Seat.open({ file, chat: CHAT, restartLimit: 3, progressMs: 0, persistWithinMs: 0, report: () => undefined });
+    try { await fixture(seed).service.commit(scope, w => w.reserve(intent, source)); }
+    finally { await seed.close(); }
+    const { dev, ino } = await stat(file, { bigint: true });
+    const signal = new AbortController().signal;
+    const held = await observeWriter(port, {
+      current: () => ({ scope, chat: CHAT, session: scope.session, file: { dev, ino }, history: [],
+        store: "local", writer: "primary", barred: true }),
+      original: (op, index) => op === intent.op && index === intent.index ? scope : undefined,
+    }, signal);
+    seats.guardRecovery({ acquire: async () => undefined, inventory: () => "ready", seat: () => held.writer });
+    const page = (after?: { op: string; index: number }) => held.pending(scope.generation, after, 1, 65536, signal);
+    const start = async (cold?: { op: string; index: number }) => {
+      const opened = await seats.hold(scope, seats.latest);
+      try {
+        if (cold) await expect(page(cold)).rejects.toThrow();
+        const first = await page();
+        expect(first.items).toEqual([{ op: intent.op, index: 0 }]);
+        return first.items[0]!;
+      } finally { await opened.letGo(); }
+    };
+    try {
+      const cold = await page();
+      expect(cold.done).toBe(false);
+      const lost = await start(cold.items[0]);
+      await seats.letGo(scope);
+      await expect(page(lost)).rejects.toThrow();
+      const replaced = await start();
+      await seats.letGo(scope);
+      const reopened = await seats.hold(scope, seats.latest);
+      try {
+        expect(held.writer.current()?.writer).toBe("primary");
+        await expect(page(replaced)).rejects.toThrow();
+        const fresh = await page();
+        expect(fresh).toEqual({ items: [{ op: intent.op, index: 0 }], done: false });
+        const { service } = fixture(reopened.seat);
+        await service.commit(scope, async w => {
+          const reserved = await w.reserve(intent, source);
+          await w.finish(intent, reserved.receipt.seq, outcome);
+        });
+        expect(await page(fresh.items[0])).toEqual({ items: [], done: true });
+        expect(await page()).toEqual({ items: [], done: true });
+      } finally { await reopened.letGo(); }
+    } finally { held.close(); }
+  } finally { await seats.close(true); await stageOwner.close(); }
 });
 
 test("SQLite recovery can find a chatless reservation by its Pi task and cancel before dispatch after rights change", async () => {
@@ -951,8 +1023,9 @@ test("SQLite recovery can find a chatless reservation by its Pi task and cancel 
         store: "local", writer: "writer", barred: true }),
       original: (op, n) => op === intent.op && n === 0 ? s : undefined,
     }, signal);
-    const pending = () => held.pending(s.generation, undefined, 1, 65536, signal);
-    expect(await pending()).toEqual({ items: [{ op: intent.op, index: 0 }], done: true });
+    const pending = (after?: { op: string; index: number }) => held.pending(s.generation, after, 1, 65536, signal);
+    const page = await pending();
+    expect(page).toEqual({ items: [{ op: intent.op, index: 0 }], done: false });
     seat = await open();
     const { service, host } = fixture(seat);
     host.allows = (_, access) => access.action === "recover";
@@ -969,6 +1042,7 @@ test("SQLite recovery can find a chatless reservation by its Pi task and cancel 
     expect(prior.receipt.state).toBe("refused");
     await expect(service.commit(s, w => w.finish(intent, prior.receipt.seq, outcome))).rejects.toThrow("conflict");
     await seat.close();
+    expect(await pending(page.items[0])).toEqual({ items: [], done: true });
     expect(await pending()).toEqual({ items: [], done: true });
     held.close();
   } finally {

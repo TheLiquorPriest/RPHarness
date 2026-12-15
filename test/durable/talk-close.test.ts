@@ -121,6 +121,7 @@ test("a saved Stop survives unknown and held writers and ends only the interrupt
         } else {
           expect(observed.writer.check({ task, conversation, kind: "generation" })).toBe("unknown");
           expect(await observed.pending("g1", undefined, 1, 65536, signal)).toEqual({ done: true, items: [] });
+          await expect(observed.pending("g1", { op: run, index: 0 }, 1, 65536, signal)).rejects.toThrow();
           await expect(observeWriter({ ...port }, authority, signal)).rejects.toThrow();
           expect(live).toBeUndefined();
           expect((await seat.harness.getTask(task, seat.own))?.state).toMatchObject({ status: "terminal", outcome: { status: "aborted" } });

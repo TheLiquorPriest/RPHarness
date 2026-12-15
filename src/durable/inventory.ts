@@ -12,7 +12,7 @@ import type { AuthorityPort, DurablePort, EffectIntent, HostUserScope, TrustedSc
 import type { Operation } from "../evidence/operations";
 import { effect, isRef, key, sequence } from "../evidence/storage";
 import type { Effect } from "../evidence/transaction";
-import { openSeatStore } from "./seat";
+import { openSeatStore, type Seat } from "./seat";
 import { placeOf, writerAt } from "./seats";
 
 type Enrollment = {
@@ -110,29 +110,39 @@ export async function observeWriter(port: DurablePort, hold: WriterHold, signal:
   };
 
   let scanning = false;
-  let continuation: { generation: string; last: Memo } | undefined;
+  let continuation: { generation: string; instance: symbol | undefined; last: Memo } | undefined;
   async function pending(forGeneration: string, after: Memo | undefined, rows: number, bytes: number, cancel: AbortSignal) {
     cancel.throwIfAborted();
+    const previous = after === undefined ? undefined : continuation;
     requireProof(!scanning && generations.has(forGeneration) && index(rows) && rows && index(bytes) && bytes &&
-      (after === undefined || continuation?.generation === forGeneration && isDeepStrictEqual(continuation.last, after)));
-    const cursor = after && { ...after };
+      (after === undefined || previous?.generation === forGeneration && isDeepStrictEqual(previous.last, after)));
+    continuation = undefined;
+    // The file and enrollment can outlive a Pi opening. Never resume its
+    // scan on another writer, or switch between a writer and a cold read.
     const initial = opened();
-    requireProof(initial && (!initial.instance || initial.seat && !earlier));
+    requireProof(initial && (!initial.instance || initial.seat && !earlier) &&
+      (!previous || previous.instance === initial.instance));
+    const { instance } = initial;
+    let active: Seat | undefined;
     function check() {
       cancel.throwIfAborted();
+      requireProof(sample()?.barred && !active?.closing);
       const now = opened();
-      requireProof(sample()?.barred && now && now.instance === initial!.instance);
+      requireProof(now && now.instance === instance);
     }
     scanning = true;
-    continuation = undefined;
     try {
       check();
       requireProof(await locate() === path);
       check();
-      const request: Inspection = { first, generations, forGeneration, after: cursor, rows, bytes, check,
+      const request: Inspection = { first, generations, forGeneration, after: previous?.last, rows, bytes, check,
         original: (op, n) => original.call(hold, op, n) };
       const inspect = async () => {
-        if (initial.seat) return (await initial.seat).pendingRecovery(request);
+        if (initial.seat) {
+          active = await initial.seat;
+          check();
+          return active.pendingRecovery(request);
+        }
         const { storage } = await openSeatStore({ file: real, inspect: true, readOnly: true, busyTimeoutMs: 0 });
         try { return await inspectPending(storage, request); }
         finally { await storage.close(context); }
@@ -140,7 +150,7 @@ export async function observeWriter(port: DurablePort, hold: WriterHold, signal:
       const result = await inspect();
       requireProof(await locate() === path);
       check();
-      if (!result.done) continuation = { generation: forGeneration, last: { ...result.items.at(-1)! } };
+      if (!result.done) continuation = { generation: forGeneration, instance, last: { ...result.items.at(-1)! } };
       return result;
     } catch {
       cancel.throwIfAborted();
@@ -295,5 +305,7 @@ export async function inspectPending(storage: Storage, request: Inspection) {
     } while (cursor !== undefined);
   }
   check();
-  return { items, done: !excluded };
+  // Recovery may consume this entire page. Only the next complete scan
+  // strictly beyond its last key can attest that nothing follows it.
+  return { items, done: items.length === 0 };
 }

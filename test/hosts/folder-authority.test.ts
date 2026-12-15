@@ -825,17 +825,23 @@ test("a real committed Pi receipt reconciles after revocation and a lost finish 
       }, signal);
       try {
         expect(await held.pending("g2", undefined, 1, 65536, signal)).toEqual({ done: true, items: [] });
-        return await held.pending(scope.generation, undefined, 1, 65536, signal);
+        const page = await held.pending(scope.generation, undefined, 1, 65536, signal);
+        if (!page.done) {
+          const last = page.items.at(-1)!;
+          await expect(held.pending(scope.generation, { ...last, index: last.index + 1 }, 1, 65536, signal)).rejects.toThrow();
+          expect(await held.pending(scope.generation, last, 1, 65536, signal)).toEqual({ done: true, items: [] });
+        }
+        return page;
       } finally { held.close(); }
     };
     await expect(inventory({ ...f.grant.scope, generation: "g2" })).rejects.toThrow("unavailable");
-    expect(await inventory(f.grant.scope)).toEqual({ done: true, items: [{ op: "save", index: 2 }] });
+    expect(await inventory(f.grant.scope)).toEqual({ done: false, items: [{ op: "save", index: 2 }] });
     await expect(f.inventoryState()).rejects.toThrow();
     const finish = f.port.finish;
     f.port.finish = async (...args) => { await finish(...args); throw new Error("lost finish"); };
     await expect(f.recover()).rejects.toThrow("lost finish");
     await f.restart();
-    expect(await inventory(f.grant.scope)).toEqual({ done: true, items: [{ op: "save", index: 2 }] });
+    expect(await inventory(f.grant.scope)).toEqual({ done: false, items: [{ op: "save", index: 2 }] });
     expect(await f.pending()).toBe(true);
     expect(await pendingFor(f.grant.store)).toEqual([{ op: "save", index: 2 }]);
     await expect(f.inventoryState()).rejects.toThrow();

@@ -44,7 +44,7 @@ async function mounted(answers: Answer[], enabled = true, confirm = false, files
   const s = await stage({ answers: [], durable: true, files,
     ...(speech && { shipped: { ".agents/lead.md": LEAD_FILE.replace("tools: [", 'speaks: ["@player"]\ntools: [say, ') } }),
     ...(confirm && {
-    files: { ".agents/lead/tools.yml": 'tools:\n  ledger_open: "held"\n' },
+    files: { ...files, ".agents/lead/tools.yml": 'tools:\n  ledger_open: "held"\n' },
     tools: { ledger_open: { tier: "write", lane: "engine", description: "ledger_open",
       run: async () => { writes.push("7"); return said("7"); } } },
   }), config: "calls:\n  retryWaitSeconds: 60\n" });
@@ -1426,14 +1426,24 @@ test("loss after a committed press returns uncertain and permits only the origin
 });
 
 for (const go of [false, true]) test(`the paired approvals writer delivers go=${go} once to the original parked task`, async () => {
-  const x = await mounted([{ pieces: [{ call: "ledger_open", args: { value: "hidden-argument" }, id: "write" }] }, reply], true, true);
+  const x = await mounted([{ pieces: [{ call: "ledger_open", args: { value: "hidden-argument" }, id: "write" }] }, reply], true, true, {
+    ".rules/hidden-start.md": "---\ndescription: hidden-description\ntitle: hidden-title\nagents: [lead]\nat: run-start\nfact: todo.open < 1\n---\nhidden-body\n",
+  });
   const { s, h, questions, settlements, scope, state, envTrace } = x;
-  const pending: StockTraceRecord["event"]["kind"][] = ["run_started", "agent_started", "call_started", "call_ended", "tool_started", "approval_asked"];
+  const pending: StockTraceRecord["event"]["kind"][] = ["run_started", "agent_started", "rule_fired", "call_started", "call_ended", "tool_started", "approval_asked"];
   async function compare(reader: typeof h, kinds: StockTraceRecord["event"]["kind"][], phase: "active" | "ended") {
     const { run, agent } = state.member!;
     const { generation, path } = scope;
     const expected = kinds.map((kind, i) => ({ seq: i + 1, kind }));
+    const [fired] = s.trace.of("rule_fired");
+    expect(fired?.event.firing).toMatchObject({ rule: "hidden-start", title: "hidden-title", moment: "run-start",
+      agent, action: "remind", fact: { name: "todo.open" } });
+    expect(JSON.stringify(x.first.requests[0]?.messages)).toContain("hidden-body");
     expect(envTrace.map(({ seq, event }) => ({ seq, kind: event.kind }))).toEqual(expected);
+    const redacted: StockTraceRecord["event"] = { kind: "rule_fired", firing: null };
+    const live = envTrace.find(row => row.event.kind === "rule_fired")!;
+    expect(live.event).toEqual(redacted);
+    expect(live).toMatchObject({ seq: fired!.seq, at: fired!.at, agent, run, generation });
     expect(envTrace[0]?.revision).toBeDefined();
     expect(envTrace.every(row => row.run === run && row.agent?.id === agent.id && row.revision === envTrace[0]?.revision)).toBe(true);
     expect(envTrace.map(row => row.seq)).toEqual(s.trace.records.filter(row => row.run === run).map(row => row.seq));
@@ -1455,6 +1465,15 @@ for (const go of [false, true]) test(`the paired approvals writer delivers go=${
         expect(item.attempt).toBe(row.attempt);
       }
     }
+    const { seq } = live;
+    const page = await reader.watches.tracePage!({ scope, run, generation },
+      { after: seq - 1, at: seq, seqs: [seq], agent: agent.id, limit: 1, scan: 1 });
+    expect(page.items).toMatchObject([{ kind: "rule_fired", seq, agent }]);
+    const ref = page.items[0]!.detail!;
+    state.use = readUse(path.space, "trace-detail", run, generation, "event", ref);
+    const text = JSON.stringify(redacted);
+    const detail = await reader.evidence!.range(scope, ref, "event", { from: 0, to: text.length });
+    expect(detail).toMatchObject({ text, total: text.length, missing: [] });
     state.use = previous;
   }
   try {

@@ -668,6 +668,7 @@ export type ControlEvent =
 type PublicResult = Omit<ToolResult, "sources" | "receipts"> & { sources?: never; receipts?: never };
 type ToolEvent = Extract<TraceEvent, { kind: "tool_started" | "tool_update" | "tool_ended" }>;
 export type StockTraceEvent = Exclude<TraceEvent, ToolEvent> | ControlEvent
+  | { kind: "rule_fired"; firing: null }
   | (Extract<ToolEvent, { kind: "tool_started" }> & { invocation: Id | null })
   | (Extract<ToolEvent, { kind: "tool_update" }> & { invocation: Id | null; partial: PublicResult })
   | (Extract<ToolEvent, { kind: "tool_ended" }> & { invocation: Id | null; result: PublicResult; resultRef: Ref | null });

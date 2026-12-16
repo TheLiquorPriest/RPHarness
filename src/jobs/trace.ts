@@ -2,7 +2,7 @@
 // record links the terminal revision to the final call and run head.
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Tx } from "@earendil-works/pi-durable";
-import type { Environment, StockTraceRecord, TraceEvent, TraceRecord } from "../contract";
+import type { AgentRef, Environment, StockTraceRecord, TraceEvent, TraceRecord } from "../contract";
 import { capacity, charge, digest as rowDigest, type ReadLimits } from "../durable/read-index";
 import type { Projection, TraceRecorder } from "../durable/trace";
 import { jobHigh, jobRecorded } from "../durable/trace-index";
@@ -17,7 +17,7 @@ export type FailedCall = Pick<StockTraceRecord, "path" | "generation" | "run"> &
   ended: Mark; failed: Mark; terminal: Mark; error: Extract<TraceEvent, { kind: "call_failed" }>["failure"];
 };
 
-function summary(event: TraceEvent, agent: string) {
+function summary(event: TraceEvent, agent: AgentRef) {
   const { kind } = event;
   switch (kind) {
     case "run_started":
@@ -25,14 +25,17 @@ function summary(event: TraceEvent, agent: string) {
       break;
     case "resumed":
       if ("run" in event) {
-        if (event.run === "job" && event.agents.length === 1 && event.agents[0] === agent)
-          return { kind, run: event.run, agents: [agent], after: event.after };
+        if (event.run === "job" && event.agents.length === 1 && event.agents[0] === agent.id)
+          return { kind, run: event.run, agents: [agent.id], after: event.after };
         break;
       }
       return { kind, call: event.call, ms: event.ms };
     case "agent_started":
       return { kind, definition: event.definition, connection: event.connection, model: event.model, session: event.session,
         given: [], operation: event.operation, resumed: event.resumed };
+    case "rule_fired":
+      if (same(event.firing.agent, agent)) return { kind, firing: null };
+      break;
     case "prompt_notices": return { kind, notices: [] };
     case "tool_unheld": return { kind, definition: event.definition, tool: event.tool, reason: event.reason };
     case "connection_wait": return { kind, connection: event.connection, for: event.for, ms: event.ms };
@@ -123,7 +126,7 @@ export async function jobTrace(env: Environment, trace: RunTrace, actor: Actor, 
   return {
     project(record: TraceRecord): TraceRecord | undefined {
       if (record.run !== run || !record.agent || record.agent.id !== member.agent.id || terminal) return;
-      const event = summary(record.event, member.agent.id);
+      const event = summary(record.event, member.agent);
       if (!event || !current() || !same(record.agent, member.agent) || !same(record.scope, trace.scope)) return;
       if (event.kind === "call_started") {
         failure = undefined;
@@ -132,8 +135,9 @@ export async function jobTrace(env: Environment, trace: RunTrace, actor: Actor, 
       const model = event.kind === "call_started" || event.kind === "call_ended" || event.kind === "call_failed";
       if (model && event.call !== call?.number) return;
       const { seq, at, agent } = record;
-      const safe = { seq, at, agent, run, scope: record.scope, event };
-      const row: StockTraceRecord = { ...safe, path: scope.path, generation: scope.generation, revision: execution,
+      const base = { seq, at, agent, run, scope: record.scope };
+      const safe = event.kind === "rule_fired" ? record : { ...base, event };
+      const row: StockTraceRecord = { ...base, event, path: scope.path, generation: scope.generation, revision: execution,
         ...(model && { attempt: call!.attempt }) };
       if (charge(row, capacity(limits)) < 0) return safe;
       const mark = { seq, rev: rowDigest(row) };

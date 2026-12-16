@@ -1432,12 +1432,12 @@ test("the factory binds signed talk requests and nested tool calls to the active
 });
 
 for (const schedule of ["live", "SQLite reopen", "fresh grant", "missing source", "missing operation",
-  "wrong invocation", "changed custody", "changed answer", "changed history"] as const)
+  "wrong invocation", "changed custody", "changed answer", "changed history", "live drift"] as const)
 test(`a protected Talk keeps prior tool results as history across posts: ${schedule}`, async () => {
   const sent: string[] = [];
   const fetch = Object.assign(async (_: unknown, init?: RequestInit) => {
     sent.push(String(init?.body));
-    const turn = sent.length % 2
+    const turn = sent.length % 2 || schedule === "live drift" && sent.length === 2
       ? { tool: { id: "action" + sent.length, name: "tool_search", input: { words: "slot" } } }
       : { text: "Green" };
     return new Response(anthropicStream(anthropicTurn(turn)), { headers: { "content-type": "text/event-stream" } });
@@ -1447,7 +1447,7 @@ test(`a protected Talk keeps prior tool results as history across posts: ${sched
   const requests: string[] = [];
   const claim = EvidenceTransaction.prototype.claim;
   const claims = spyOn(EvidenceTransaction.prototype, "claim").mockImplementation(async function (this: EvidenceTransaction, ...args) {
-    if (requests.length === 2) {
+    if (requests.length === 2 && schedule !== "live drift") {
       const [op] = admissions.keys();
       await expect(this.operation(op!)).rejects.toThrow("forbidden");
       await expect(this.recovering(op!)).rejects.toThrow("forbidden");
@@ -1457,8 +1457,22 @@ test(`a protected Talk keeps prior tool results as history across posts: ${sched
     return claim.apply(this, args);
   });
   let changed = false;
+  let original: string | undefined;
   const put = Documents.prototype.put;
   const writes = spyOn(Documents.prototype, "put").mockImplementation(async function (this: Documents, token, id, value, replace) {
+    // The third request carries the first result and adds a second.
+    // Change the original operation before a fourth request can use it.
+    if (schedule === "live drift" && token === effect && value && typeof value === "object" && "admission" in value) {
+      if (sent.length === 1) original = id;
+      if (sent.length === 3 && !changed) {
+        const doc = await this.tx.doc(effect, original!, null);
+        const row: Operation = JSON.parse(doc.value);
+        expect(row.fact.call).toBe("action1");
+        row.fact.identity = key("other");
+        doc.value = JSON.stringify(row);
+        changed = true;
+      }
+    }
     // Faults in private storage before the next request reads the result.
     if (token === effect && sent.length === 3 && value && typeof value === "object") {
       if ("answer" in value && "admission" in value) {
@@ -1540,8 +1554,29 @@ test(`a protected Talk keeps prior tool results as history across posts: ${sched
       return ticket;
     };
     const first = await send("morning", "Beacon");
-    expect(sent).toHaveLength(2);
     expect(sent[1]).toContain('"tool_use_id":"action1"');
+    if (schedule === "live drift") {
+      expect(changed).toBe(true);
+      expect(sent).toHaveLength(3);
+      expect(requests).toHaveLength(4);
+      expect(admissions.size).toBe(3);
+      await h.close();
+      const seats = new Seats(f.active.durable, f.active.log, DEFAULT_SETTINGS.durable);
+      const hold = await seats.hold(THREAD, seats.latest);
+      try {
+        const read = snapshot(hold.seat, new Budget({ scan: 3, bytes: 65536 }));
+        const { scope, work } = [...admissions.values()][0]!;
+        const claims = await Promise.all(requests.slice(1).map(request => read<{ results: { op: string }[] }>(delivery,
+          key(partition(scope, first.store), "request", scope.path, scope.generation, work, "keeper-1", request))));
+        const [a, b] = admissions.keys();
+        expect(claims.map(c => c?.results.map(r => r.op))).toEqual([[a], [a, b], undefined]);
+      } finally {
+        await hold.letGo();
+        await seats.close(true);
+      }
+      return;
+    }
+    expect(sent).toHaveLength(2);
     if (schedule === "changed history") {
       await h.close();
       const seats = new Seats(f.active.durable, f.active.log, DEFAULT_SETTINGS.durable);

@@ -1,6 +1,6 @@
 // §5.delivery, §5.revisions, §5.recovery. These writes join the Pi checkpoint or effect.
 // Pi orders commits. Source identity, negative reads and recipients belong to the host.
-import { LiveDoc, type ContextView, type ConversationId, type EntryId, type TaskId, type ToolTaskInput, type ToolTaskResult, type Tx } from "@earendil-works/pi-durable";
+import { LiveDoc, type CommitObservation, type Session, type ContextView, type ConversationId, type EntryId, type TaskId, type ToolTaskInput, type ToolTaskResult, type Tx } from "@earendil-works/pi-durable";
 import type { Basis, Delivery, DeliveryPacket, EffectIntent, EventAck, EvidenceEdge, Receipt, Ref, ReleaseCut, Sequence, SourceMaterial, SourceNote, TrustedScope } from "../contract/evidence";
 import { range } from "./reads";
 import type { RequestPart } from "./request";
@@ -145,6 +145,75 @@ async function requestClaim(read: Read, host: EvidenceHost, scope: TrustedScope,
 
 function seal(packet: DeliveryPacket, custody: string, placement?: string) {
   return placement === undefined ? key(packet, custody) : key(packet, custody, placement);
+}
+
+type Contribution = { entry: number; op: string; digest: string };
+type ResultProof = {
+  owner: string;
+  request: string;
+  stamp: string;
+  // Only positions in the last durable claim. A foreign invocation has
+  // no result position and can never supply an operation or output.
+  tasks: Map<TaskId, { identity: string; position?: number }>;
+  documents: Set<string>;
+  limit: number;
+};
+
+// One live runner, one prior claim. A cold or replaced seat always starts
+// from the three original indexes and the actual Pi tool task.
+export class ResultHistory {
+  #session?: Session;
+  #watch?: CommitObservation;
+  #last?: ResultProof;
+
+  close() {
+    this.#watch?.detach();
+    this.#watch = undefined;
+    this.#session = undefined;
+    this.#last = undefined;
+  }
+
+  attach(session: Session) {
+    if (this.#session === session) return;
+    this.close();
+    this.#session = session;
+    this.#watch = session.observeCommits({
+      advance: ({ changes }) => {
+        const prior = this.#last;
+        if (!prior) return;
+        if (changes.length > prior.limit || changes.some(change =>
+          change.type === "task" ? prior.tasks.has(change.value.id) :
+          change.type === "document" && change.record.kind === effect.definition.kind &&
+            !!change.record.key && prior.documents.has(change.record.key))) this.#last = undefined;
+      },
+      end: () => this.close(),
+    });
+  }
+
+  #owns(tx: Tx) {
+    const session = this.#session;
+    return session && "ownsTransaction" in session && typeof session.ownsTransaction === "function" && session.ownsTransaction(tx) === true;
+  }
+
+  async previous(docs: Documents, owner: string, task: TaskId) {
+    const prior = this.#last;
+    if (!prior || owner !== prior.owner || !this.#owns(docs.tx)) return;
+    // Pi 1.10 can begin a callback while earlier writes are unpublished.
+    // Its indexed conversation scan touches ALL_KEYS (session/keys.js).
+    // Wait for that publication and its observer before using any position.
+    // The page and the storage lookahead cost at most two rows.
+    docs.budget.visit(2);
+    await docs.tx.scanConversations({ ownerTaskId: task }, 1);
+    if (prior !== this.#last) return;
+    const claim = await docs.read<{ results: Contribution[] }>(delivery, prior.request);
+    check(claim && key(claim) === prior.stamp, "unreadable");
+    return { tasks: prior.tasks, results: claim.results };
+  }
+
+  remember(tx: Tx, proof: ResultProof) {
+    // For just one foreign result, the original two reads are cheaper.
+    if (this.#owns(tx)) this.#last = proof.documents.size >= 3 ? proof : undefined;
+  }
 }
 
 export class EvidenceTransaction {
@@ -390,7 +459,7 @@ export class EvidenceTransaction {
     return seq;
   }
 
-  async claim(work: WorkRef, request: string, recipient: string, conversation: ConversationId, view: ContextView) {
+  async claim(work: WorkRef, request: string, recipient: string, conversation: ConversationId, view: ContextView, history?: ResultHistory) {
     this.#record({ work, request, recipient, conversation });
     check(!!request && !!recipient);
     await checkView(this.#docs.tx, conversation, view);
@@ -405,23 +474,55 @@ export class EvidenceTransaction {
     // edited or inherited contribution never inherits the result's proof.
     check(view.entries.length <= this.#scan, "overloaded");
     const generation = await requestGeneration(this.#docs.tx, conversation);
-    const results: { entry: number; op: string; digest: string }[] = [];
+    const results: Contribution[] = [];
+    const owner = key(this.#store, this.scope, custody, work, recipient, conversation, generation.input, !!this.host.child);
+    const prior = await history?.previous(this.#docs, owner, generation.task);
+    const tasks: ResultProof["tasks"] = new Map();
+    const documents = new Set<string>();
     for (const [at, entry] of view.entries.entries()) {
       const task = entry.byTaskId;
       if (!task || entry.kind !== "pi.tool-result" || entry.conversationId !== conversation || entry.model?.length !== 1) continue;
       const message = entry.model[0];
       const contribution = view.contributions[at];
       if (message?.role !== "toolResult" || contribution?.length !== 1 || contribution[0] !== message) continue;
-      const item = await this.#docs.read<{ invocation: string; op: string }>(effect,
-        key(this.#store, "invocation", conversation, task));
-      const recorded = await this.#docs.read<ResultLink>(effect, key(this.#store, "tool-result", conversation, task));
+      const invocation = key(this.#store, "invocation", conversation, task);
+      const link = key(this.#store, "tool-result", conversation, task);
+      const identity = key(entry.id, task, message.toolCallId, message.toolName, message.isError);
+      const keep = (position?: number) => {
+        if (!history) return;
+        tasks.set(task, { identity, position });
+        documents.add(invocation);
+        documents.add(link);
+        if (position !== undefined) documents.add(key(this.#store, "operation", results[position]!.op));
+      };
+      const saved = prior?.tasks.get(task);
+      if (prior && saved?.identity === identity) {
+        this.#docs.budget.visit();
+        if (saved.position === undefined) {
+          keep();
+          continue;
+        }
+        const result = prior.results[saved.position];
+        check(result && result.entry === entry.id, "unreadable");
+        this.#allow({ action: "recover", op: result.op });
+        this.#docs.budget.consume(message.content);
+        check(key(message.content) === result.digest, "unreadable");
+        results.push(result);
+        keep(results.length - 1);
+        continue;
+      }
+      const item = await this.#docs.read<{ invocation: string; op: string }>(effect, invocation);
+      const recorded = await this.#docs.read<ResultLink>(effect, link);
       if (recorded !== undefined) check(recorded && item && recorded.invocation === item.invocation &&
         recorded.op === item.op && recorded.fact, "unreadable");
       // Pi also writes errors without a tool admission. Untracked entries
       // and other scopes remain in entries without a link in results.
       if (item === undefined) continue;
       check(item && typeof item.op === "string" && item.op && typeof item.invocation === "string" && item.invocation, "unreadable");
-      if (item.invocation !== key(this.scope, conversation, task)) continue;
+      if (item.invocation !== key(this.scope, conversation, task)) {
+        if (recorded) keep();
+        continue;
+      }
       this.#docs.budget.visit();
       const pi = await this.#docs.tx.task(task);
       const input = pi?.input as ToolTaskInput | undefined;
@@ -457,8 +558,10 @@ export class EvidenceTransaction {
       }
       this.#docs.budget.consume(message.content);
       const digest = key(message.content);
-      if (row.answer.visible === digest || row.answer.actual === key(message.content, message.isError))
+      if (row.answer.visible === digest || row.answer.actual === key(message.content, message.isError)) {
         results.push({ entry: entry.id, op: item.op, digest });
+        keep(results.length - 1);
+      }
     }
     const entries = view.entries.map(entry => entry.id);
     const placement = recipient === this.scope.principal
@@ -473,7 +576,9 @@ export class EvidenceTransaction {
       const first = await this.#docs.read<string>(index, address);
       if (!first) await this.#docs.put(index, address, id);
     }
-    check(await this.#docs.put(delivery, id, { conversation, custody, entries, results, placement, subject, turns, ...generation }), "uncertain");
+    const claim = { conversation, custody, entries, results, placement, subject, turns, ...generation };
+    check(await this.#docs.put(delivery, id, claim), "uncertain");
+    history?.remember(this.#docs.tx, { owner, request: id, stamp: key(claim), tasks, documents, limit: this.#scan });
     this.#claim = { id, conversation, placement, ...generation };
   }
 

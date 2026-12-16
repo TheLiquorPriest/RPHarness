@@ -686,9 +686,9 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
   const write = { lane: "book", actions: ["record"] };
   const registration: ContractRegistration = { rights, policy: { window_write: write, artifact_create: write, artifact_revise: write,
     artifact_lock: write, artifact_amend: write, artifact_sign: write, artifact_share: write, artifact_bind: write, contract_rebind: write } };
-  async function open() {
+  async function open(threeSources = false) {
     const host = await createFolderHost({ user, dir, durable: true, clock: new FakeClock(),
-      authority: { key: secret, connect(c) { controller = c; }, limits: () => candidates ? { ...limits, scan: 100 } : limits,
+      authority: { key: secret, connect(c) { controller = c; }, limits: () => threeSources ? { ...limits, scan: 100 } : limits,
         registry: () => ({ rev: "one", actions: standing ? ["reply.release", "phase.play", "draft.accept", "draft.edit"] : ["reply.release"],
           roles: standing ? ["editor"] : [], predicates: [] }),
         async hold() { return { current: () => true, release() {} }; },
@@ -904,7 +904,8 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
         ["absent", "missing", "request", "deny", "stale", "abort", "actor", "conversation", "incarnation",
           "replaced", "roster", "later", "dispatch"]) {
         if (delegated && variant === "plain") await rm(layout);
-        const { host, under } = await open();
+        const threeSources = scene.length > 0 && (candidates || variant === "first" || variant === "reopen");
+        const { host, under } = await open(threeSources);
         const authority = host.authority!;
         const port = authority.producer!;
         if (standing && variant === "reopen") Reflect.deleteProperty(port.contractTools!, "choose");
@@ -934,7 +935,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
           digest: hash([variant === "request" ? { ...req, carry: "all" } : req]) };
         // Use the three registered files for both successful stretches.
         // Later fault injections keep their original one-file assignment.
-        const files = scene.length && (candidates || first || variant === "reopen") ? scene.map(name => "@global/" + name) : input.files;
+        const files = threeSources ? scene.map(name => "@global/" + name) : input.files;
         const initial = { ...input, ...at, files, agent: undefined, run: undefined, rights: [], origin,
           grant: "prior-" + variant, access: { ...record, target } };
         const cancel = new AbortController();
@@ -1343,7 +1344,9 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
               }
               expect(JSON.stringify(bindings)).toContain(bindingRev);
               expect(events.filter(e => e === "workflow")).toHaveLength(2);
-              expect(outputs(0).length > 0).toBe(!first);
+              expect(model.requests).toHaveLength(10);
+              expect(outputs(0)).toHaveLength(first ? 0 : 9);
+              expect(outputs(9)).toHaveLength(first ? 9 : 18);
               for (const a of [...operations.values()].slice(before)) expect(a.work.conversation).toBe(String(lead));
               expect(result).toMatchObject({ status: "released", released: true, reply: "amber" });
               expect(sent).toEqual(["amber"]);

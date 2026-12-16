@@ -600,7 +600,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     mounted?.connect(evidence);
     env.evidence?.connectOutbox?.(evidence.outbox);
   }
-  const jobs = new Jobs({ env, workTools, evidence, contractTools: mounted?.mount, controlProducer: producers?.producer, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios, recordGeneralRun, onTurnJobStarted: markTurnTagged, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) }, controls?.registerJobs.bind(controls));
+  const jobs = new Jobs({ env, jobTrace: storageReads?.job.bind(storageReads), workTools, evidence, contractTools: mounted?.mount, controlProducer: producers?.producer, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios, recordGeneralRun, onTurnJobStarted: markTurnTagged, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) }, controls?.registerJobs.bind(controls));
   const jobCore: JobCore = { env, workTools, evidence, contractTools: mounted?.mount, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, jobs, ratios, recordGeneralRun, onTurnJobStarted: markTurnTagged, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) };
   // The owner's stops of the turns a close leaves: waited for before the seats close, and none counts after.
   const leftStops = new LeftStops();

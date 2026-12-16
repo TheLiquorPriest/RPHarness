@@ -99,6 +99,11 @@ export class RunTrace {
     this.#writers.push(watcher);
   }
 
+  /** Keep a resumed job's events above its authenticated prefix. */
+  continueAfter(high: number) {
+    this.#seq = Math.max(this.#seq, high);
+  }
+
   /** Stock control events share this run's sequence with ordinary events. */
   control(agent: AgentRef, event: ControlEvent, publish: (record: Omit<AgentRecord, "event"> & { event: ControlEvent }) => void) {
     publish({ seq: ++this.#seq, run: this.run, scope: this.scope, at: this.clock.now(), agent, event });

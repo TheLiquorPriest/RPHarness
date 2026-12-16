@@ -1058,6 +1058,11 @@ export class Jobs implements JobsApi, JobsWork {
   #enqueue(view: JobView, prepared: PreparedJob, own: readonly ConnectionCounts[], options?: { deferStart?: boolean }): Live {
     const { promise, resolve } = Promise.withResolvers<JobView>();
     const release = this.#core.seats.activity?.begin(view.scope.user, "uncheckpointed");
+    // Resuming without a new enrollment must not carry an old execution's proof.
+    if (!prepared.control && view.target) {
+      const { target: _previous, ...rest } = view;
+      view = rest;
+    }
     const ofDefinition = prepared.atOnce;
     const purposeBound = prepared.purposeBound;
     const live: Live = {

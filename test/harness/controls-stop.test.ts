@@ -1,3 +1,6 @@
+import { mkdir, open as create, stat } from "node:fs/promises";
+import { dirname } from "node:path";
+import { initializeWriter, observeWriter } from "../../src";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { expect, spyOn, test } from "bun:test";
 import type {
@@ -322,6 +325,28 @@ test("a parked Stop waits for the selected chatless Close projection and cannot 
 for (const parked of [false, true]) test(`the original ${parked ? "parked" : "active"} Assistant stops once on its authenticated writer`, async () => {
   const x = await fixture();
   const { hold, state, trace, head, press, open, run } = x;
+  const port = x.env.durable!;
+  let physical: Awaited<ReturnType<typeof observeWriter>> | undefined;
+  let last: Parameters<NonNullable<typeof physical>["writer"]["check"]>[0] | undefined;
+  if (!parked) {
+    const file = await port.file({ user: USER, chat: CHAT });
+    await mkdir(dirname(file), { recursive: true });
+    await (await create(file, "wx", 0o600)).close();
+    const { dev, ino } = await stat(file, { bigint: true });
+    const { host, user, principal, generation, grant, session } = x.scope;
+    const hold = { current: () => ({ scope: { host, user, principal, generation, grant }, chat: CHAT, session,
+      store: "book", writer: "owner", attempt: "start", earlier: false, history: [], barred: true, file: { dev, ino } }), original: () => undefined };
+    await initializeWriter(port, hold, state.active.signal);
+    const { writer } = physical = await observeWriter(port, hold, state.active.signal);
+    x.env.authority!.seat = owner => owner.user === USER && owner.chat === CHAT && owner.session === session ? {
+      interrupted: writer.interrupted,
+      check(key) {
+        last = key;
+        expect(writer.check({ ...key, task: key.task + 1 })).toBe("unknown");
+        return state.owned ? writer.check(key) : "held";
+      },
+    } : undefined;
+  }
   let h = open();
   try {
     const talking = x.talk(h);
@@ -351,7 +376,9 @@ for (const parked of [false, true]) test(`the original ${parked ? "parked" : "ac
     expect(trace.some(r => r.event.kind === "run_ended")).toBe(false);
     expect(await head(h)).toEqual(before);
     const stop = press("approved", before.rev);
+    if (physical) expect(physical.writer.check(last!)).toBe("unknown");
     const result = await stop.send(h.live);
+    if (physical) expect(physical.writer.check(last!)).toBe("unknown");
     expect(result.receipt.state).toBe("effective");
     await talking;
     expect(trace.filter(r => r.event.kind === "run_ended")).toMatchObject([{ event: { outcome: { status: "stopped" } } }]);
@@ -372,7 +399,7 @@ for (const parked of [false, true]) test(`the original ${parked ? "parked" : "ac
     expect((await x.close("after-stop", stopped.rev).send(h)).state).toBe("effective");
     expect(await stop.read(h.live)).toEqual(result.receipt);
     expect(x.s.model.requests).toHaveLength(1);
-  } finally { hold.open(); await h.close(); }
+  } finally { hold.open(); await h.close(); physical?.close(); }
   expect(state.leases).toBe(0);
 });
 

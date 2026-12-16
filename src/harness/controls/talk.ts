@@ -34,7 +34,7 @@ export interface TalkLookup {
 export interface TalkBinding {
   lease: AuthorityLease;
   members: readonly LiveSelection[];
-  active(conversation: number, task: number): boolean;
+  active(conversation: number): boolean;
   parked(run: string): boolean;
   current(): boolean;
   writer(): boolean;
@@ -117,7 +117,7 @@ export function talkStops(seats: Seats, lookup: TalkLookup, binding: (candidate:
       const producer = thread.producer;
       if (!member || !producer || thread.run !== run || thread.begun !== run || thread.conversation !== conversation ||
           thread.left || thread.stop.signal.aborted || producer.run !== run || producer.scope.generation !== generation ||
-          source(scope) !== source(producer.scope) || !same(producer.agent, member.agent) || !ctx.active(conversation, task)) return false;
+          source(scope) !== source(producer.scope) || !same(producer.agent, member.agent) || !ctx.active(conversation)) return false;
       try { producer.check(); return producer.seat() === seat; } catch { return false; }
     };
     if (!valid()) return;
@@ -151,7 +151,9 @@ export function talkStops(seats: Seats, lookup: TalkLookup, binding: (candidate:
       return live?.taskId === task && live.inputs[0] === submission && original?.kind === "pi.generation" &&
         original.conversationId === conversation && !original.abortRequested && original.state.status !== "terminal" &&
         original.state.status !== "completing" && first?.conversationId === conversation && first.status === "placed" &&
-        await matches(tx) && valid();
+        await matches(tx) && valid() && (!thread ||
+          (original.state.status === "running" || original.state.status === "waiting") &&
+          seat.activeTalk(conversation, task, submission, run, about.agent) && valid());
     };
     return {
       current: valid, reserve,

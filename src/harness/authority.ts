@@ -82,18 +82,16 @@ function complete(lease: AuthorityLease) {
 
 function denied(): never { throw new Error("forbidden"); }
 
-/** A legacy environment has none of the paired ports. A partial installation
- * cannot silently fall through to legacy dispatch. */
-export function participating(env: Environment) {
+/** An explicit issuer must supply the corresponding enforcement ports. */
+export function checkAuthority(env: Environment) {
   const { authority, evidence, owner, work, contracts, trace, approvals } = env;
-  if ([authority, evidence, owner, work, contracts, trace.record, trace.stream].every(p => p === undefined)) return false;
+  if (authority === undefined) return;
   if (!env.durable || env.durable.readOnly || ![
     authority?.acquire, authority?.inventory, evidence?.resolve, evidence?.validate, evidence?.publish,
     owner?.authorize, work?.authorize, work?.resolveRecipient, work?.checkBasis, work?.record,
     contracts?.connect, contracts?.prepare, contracts?.decision, contracts?.finish, contracts?.registry,
     approvals?.permission, approvals?.asked, approvals?.settled, trace.record, trace.stream,
   ].every(method => typeof method === "function")) denied();
-  return true;
 }
 
 function leaseStamp(lease: AuthorityLease) {

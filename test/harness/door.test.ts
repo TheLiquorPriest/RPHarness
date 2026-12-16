@@ -10,6 +10,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { FilesPort, JsonValue, RunScope } from "../../src/contract";
+import { localScope } from "../../src";
 import { Seat } from "../../src/durable/seat";
 import { isStoredSessionDoc, SESSION_DOC } from "../../src/durable/session-record";
 import type { KeptWindow } from "../../src/loop/window";
@@ -128,6 +129,15 @@ test("a read with into writes its window's part and lays a line; read into the s
   const part = window?.parts.find((one) => one.name === "shelves");
   expect(part?.versions.map((version) => version.text.includes(LEDGER))).toEqual([true, false]);
   expect(part?.versions.at(-1)?.text).toContain("# Fixture harbor ledger");
+  const scope = localScope(s.env.id, request("t1").scope);
+  const head = await s.harness.windows.head!(scope, "ledger");
+  if ("unavailable" in head) throw Error(head.unavailable);
+  const page = await s.harness.windows.page!(scope, head.name, head.revision, "history", { limit: 1 });
+  expect(page.more).toBe(true);
+  const row = page.items[0]!;
+  if (row.section !== "history") throw Error(row.section);
+  const text = await s.harness.evidence!.range(scope, row.detail, "text", { from: 0, to: 100 });
+  expect(text.text).toContain("# Fixture harbor ledger");
 });
 
 test("the count follows the connection's own reports: a provider that reports a token for each character puts an answer past the door that the setting's ratio would lay whole", async () => {

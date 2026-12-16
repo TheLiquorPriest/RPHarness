@@ -2,7 +2,7 @@
 // its thread, its answer reaching the sink as it is written; a message while it works goes into its
 // work at its next call; the next message goes on from the thread's work, after a restart too; each
 // message is a run of the live view's and the trace's as a talk, and the thread a talk session that
-// stays open. A host with no place for databases has no talk. Every text is invented.
+// stays open. A talk in memory lasts for this harness. Every text is invented.
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { rigModels } from "../../src/testing/rig";
 import { anthropicStream, anthropicTurn } from "../model/support";
@@ -13,7 +13,7 @@ import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { join } from "node:path";
 import { observeWriter } from "../../src/durable/inventory";
-import { inspectEarlierTalk, reserveEarlierTalk, type EarlierTalkCall } from "../../src";
+import { localScope, inspectEarlierTalk, reserveEarlierTalk, type EarlierTalkCall } from "../../src";
 import { rootKey } from "../../src/durable/sessions";
 import { Seat } from "../../src/durable/seat";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
@@ -370,6 +370,25 @@ test("a talk runs the agent in its thread: its answer streams to the sink, a mes
   expect(after).toContain("Fixture: how many nights?");
   expect(s.trace.of("resumed").filter((r) => "run" in r.event && r.event.run === "talk")).toEqual([]);
 
+  {
+    const scope = localScope(s.env.id, THREAD);
+    const talks = s.harness.talks!;
+    expect(await talks.backfill!({ ...scope, generation: "other" })).toBe("forbidden");
+    expect(await talks.backfill!(scope)).toBe("ready");
+    expect(await talks.head!(scope)).toMatchObject({ indexState: "ready" });
+    expect((await talks.heads!(scope.user, { chat: scope.chat ?? null, scope }, {})).items).toHaveLength(1);
+    const firstPage = await talks.page!(scope, { limit: 1 });
+    expect(firstPage.more).toBe(true);
+    const entry = firstPage.items[0]!;
+    expect((await talks.entryRange!(scope, entry.id, "text", entry.revision, 0, 40)).text).toBe(third.text);
+    expect((await s.harness.evidence!.range(scope, entry.detail, "text", { from: 0, to: 40 })).text).toBe(third.text);
+    const target = { scope, run: runs[1]!.run, generation: scope.generation };
+    const watches = s.harness.watches!;
+    expect((await watches.runHeads!(scope, target.run, {})).items[0]?.state).toBe("ended");
+    const records = await watches.tracePage!(target, {});
+    const ended = records.items.find(row => row.kind === "call_ended")!;
+    expect((await watches.streamRange!(target, ended.agent!.id, ended.call!, ended.attempt!, "text", 0, 80)).text).toBe(second.text);
+  }
   const viewAtClose = (await s.harness.talks!.get(THREAD))!;
   const ordinary = await s.harness.talks!.read(THREAD);
   await s.harness.close();
@@ -509,9 +528,9 @@ test("bounded talk replay tracks each conversation independently and leaves a st
   }
 });
 
-test("a host with no place for databases has no talk", async () => {
+test("a host with no place for databases can read talks on its memory seat", async () => {
   const s = (open = await stage({ durable: false, answers: [] }));
-  expect(s.harness.talk).toBeUndefined();
+  expect(await s.harness.talks!.list(THREAD.user, { chat: THREAD.chat })).toEqual({ talks: [] });
 });
 
 async function protectedTalk(answers: StageOptions["answers"], fetch?: StageOptions["fetch"],
@@ -750,6 +769,10 @@ test("a signed continuation of an unindexed talk leaves catch-up to its owner an
       await ticket.run(() => h.talk!(where, "keeper", message, new WatchedSink()));
     };
     await send("next", "two");
+    const view = await h.talks!.get(where);
+    expect(view).toBeDefined();
+    expect((await h.talks!.list(where.user, { chat: CHAT })).talks).toContainEqual(view!);
+    expect((await h.talks!.read(where)).entries.length).toBeGreaterThan(old.entries.length);
     const page = await f.enroll(input("page", readUse(space, "talk-page", session, generation)));
     const read = (cursor?: string) => page.run(scope => h.talks!.page!(scope, { limit: 2, cursor }));
     expect(await read()).toMatchObject({ items: [], unavailable: "indexing" });
@@ -1574,7 +1597,7 @@ test("factory reads an enrolled talk on the live writer and on a reopened observ
     });
     pin.current = true;
     expect(() => createHarness({ ...fixture.active, evidence: undefined })).toThrow("forbidden");
-    await expect(h.talks!.read(THREAD)).rejects.toThrow("forbidden");
+    expect((await h.talks!.read(THREAD)).entries.length).toBeGreaterThan(0);
     await expect(sender.run(() => h.talk!(THREAD, "keeper", message, sink))).rejects.toThrow("forbidden");
   } finally {
     await fixture.close();
@@ -2136,9 +2159,9 @@ test(`the authenticated job registry commits exact ${carried ? "nested" : "direc
     ".workflows/roster.md": "---\ncontracts: " + JSON.stringify(header) + "\n---\n",
   } });
   try {
-    const absent = await f.s.harness.definitions.tools(THREAD);
-    expect(absent.some(t => t.name === "artifact_create")).toBe(false);
-    expect(absent.some(t => t.name === "window_write")).toBe(true);
+    const localTools = await f.s.harness.definitions.tools(THREAD);
+    expect(localTools.some(t => t.name === "artifact_create")).toBe(true);
+    expect(localTools.some(t => t.name === "window_write")).toBe(true);
     const h = await f.reopen();
     const listed = await h.definitions.tools(THREAD);
     for (const name of Object.keys(rights)) expect(listed.filter(t => t.name === name && t.from === "rph")).toHaveLength(1);

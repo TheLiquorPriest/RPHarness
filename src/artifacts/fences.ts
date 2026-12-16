@@ -48,7 +48,7 @@ async function verify(ctx: Context, intent: EffectIntent, action: string, expect
   requireThat(fits(intent, ctx.limits) && intent.actor === ctx.s.principal && intent.op && intent.target && intent.argsDigest &&
     intent.kind && intent.origin.attempt && intent.origin.assignment && action &&
     Number.isSafeInteger(intent.index) && intent.index >= 0, "forbidden");
-  const checkpoint = ctx.auth.checkpoint(intent, action);
+  const checkpoint = ctx.auth.checkpoint?.(intent, action);
   requireThat(id(checkpoint?.bindingRev) && (expected === undefined || checkpoint.bindingRev === expected), "unresolved");
   checkProof(ctx, intent, action, { bindingRev: checkpoint.bindingRev });
   current(ctx, intent.basis);
@@ -110,7 +110,7 @@ async function validateDecision(ctx: Context, r: Reservation, d: FenceDecision) 
       receipt.attempt === r.intent.origin.attempt && typeof receipt.seq === "string" && /^(0|[1-9][0-9]*)$/.test(receipt.seq) &&
       refs.some(ref => ref?.space === r.fence.scope.space && ref.id === r.intent.target &&
         [ref.kind, ref.rev, ref.digest].every(v => typeof v === "string" && v.length > 0)) &&
-      await ctx.auth.confirmed(r.intent, receipt, r.local ? ctx.tx : undefined), "conflict");
+      await ctx.auth.confirmed?.(r.intent, receipt, r.local ? ctx.tx : undefined), "conflict");
   } else requireThat(d.state === "aborted" && typeof d.cause === "string" && d.cause.trim(), "unresolved");
 }
 
@@ -144,7 +144,7 @@ export function participants(o: Options) {
     if (key === undefined && fence === undefined && abort === undefined) return;
     requireThat(key === hash([ctx.s, intent, action, local]) && id(fence) &&
       (abort === undefined || (!local && typeof abort === "string" && /^[a-f0-9]{64}$/.test(abort))), "conflict");
-    const checkpoint = local ? ctx.auth.checkpoint(intent, action) : undefined;
+    const checkpoint = local ? ctx.auth.checkpoint?.(intent, action) : undefined;
     const bindingRev = local ? checkpoint?.bindingRev : expected;
     requireThat((!local || checkpoint?.local === true) && id(bindingRev) &&
       fence === fenceId(ctx.s, intent, action, bindingRev), "conflict");
@@ -211,7 +211,7 @@ export function participants(o: Options) {
       }
       // Pinning can await a window writer. A withdrawn lease must roll the
       // entire reservation back before this Pi transaction returns.
-      const checkpoint = ctx.auth.checkpoint(intent, action);
+      const checkpoint = ctx.auth.checkpoint?.(intent, action);
       requireThat(checkpoint?.local === local && checkpoint.bindingRev === fence.bindingRev, "unresolved");
       live();
       return { prepared: true, fence: local ? fence : { ...fence, pinned: [] }, checks: [{ ...check, fence: fence.id }] };
@@ -410,7 +410,7 @@ export function participants(o: Options) {
         r.intent.argsDigest === hash([release.part, release.order]), "conflict");
       await validateDecision(ctx, r, decision);
       const v = await verify(ctx, r.intent, fence.action);
-      requireThat(v.local && v.check.status === "satisfied" && same(v.fence, r.fence) && ctx.auth.held(r.fence), "stale");
+      requireThat(v.local && v.check.status === "satisfied" && same(v.fence, r.fence) && ctx.auth.held?.(r.fence), "stale");
       await ctx.put(reservations, { ...r, decision, ...(release && { release }) }, r.intent.op, r.intent.index);
       return decision;
     }, existing);

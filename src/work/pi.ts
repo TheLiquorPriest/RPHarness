@@ -39,26 +39,29 @@ export interface Member {
 }
 
 type Request = { work: WorkRef; submission: string; limits: WorkLimits; prior?: WorkRef; existing?: LegacyLink };
-export interface QueueFacts {
+type QueueBinding = Pick<Binding, "current"> & {
+  lease: Pick<Binding["lease"], "scope" | "actor" | "origin" | "limits" | "basis" | "store" | "use">;
+};
+export interface QueueFacts<B extends QueueBinding = Binding> {
   // Resolve an existing Team member and its remaining aggregate allowance at
   // this cut. These are local, read-only lookups under the host pin.
-  member(binding: Binding, tx: Tx, actor: string, request?: Request): Promise<Member | undefined>;
+  member(binding: B, tx: Tx, actor: string, request?: Request): Promise<Member | undefined>;
   // A saved Team role must still match when the asynchronous reporter runs,
   // even after the last call has consumed the remaining budget.
-  reporter?(binding: Binding, tx: Tx, executor: ExecutorScope, role: string): Promise<boolean>;
+  reporter?(binding: B, tx: Tx, executor: ExecutorScope, role: string): Promise<boolean>;
   // Charge against the owning run's existing aggregate budget. A denial
   // leaves no draft. A successful pin commits with the attempt.
-  charge(binding: Binding, tx: Tx, member: Member, request: Request): Promise<boolean>;
-  acceptance(binding: Binding, tx: Tx, call: Dispatch, to: string, ref: Ref, limits: WorkLimits): Promise<TrustedRunScope | undefined>;
+  charge(binding: B, tx: Tx, member: Member, request: Request): Promise<boolean>;
+  acceptance(binding: B, tx: Tx, call: Dispatch, to: string, ref: Ref, limits: WorkLimits): Promise<TrustedRunScope | undefined>;
   // Authenticated, bounded original material. Never a transcript or a tool argument.
-  material(binding: Binding, tx: Tx, recipient: string, refs: Ref[], bytes: number):
+  material(binding: B, tx: Tx, recipient: string, refs: Ref[], bytes: number):
     Promise<{ source: SourceMaterial; text: string; name: string }[] | undefined>;
-  speaker(binding: Binding, tx: Tx, sender: string): Promise<Speaker | undefined>;
-  notice(binding: Binding, tx: Tx, notice: Notice): Promise<string | undefined>;
-  queue(binding: Binding, tx: Tx, node: string): Promise<ConversationId | undefined>;
-  pending(binding: Binding, tx: Tx, node: string, ids: readonly SubmissionId[], remaining: number): Promise<string[]>;
+  speaker(binding: B, tx: Tx, sender: string): Promise<Speaker | undefined>;
+  notice(binding: B, tx: Tx, notice: Notice): Promise<string | undefined>;
+  queue(binding: B, tx: Tx, node: string): Promise<ConversationId | undefined>;
+  pending(binding: B, tx: Tx, node: string, ids: readonly SubmissionId[], remaining: number): Promise<string[]>;
   // Evidence owns the immutable field, under the verified producer partition.
-  evidence(binding: Binding, seat: Seat): {
+  evidence(binding: B, seat: Seat): {
     parts(tx: Tx): Pick<EvidenceTransaction, "part">;
     field(tx: Tx, producer: ExecutorScope, ref: Ref, text: string): Promise<void>;
     range: WorkHost["range"];
@@ -79,7 +82,7 @@ const custody = family<Pick<Member, "conversation" | "custody" | "scope" | "acto
 const pinned = ({ conversation, custody, scope, actor, node, peer, key, expires, owed, role, registration }: Member) =>
   ({ conversation, custody, scope, actor, node, peer, key, expires, owed, ...(role && { role }), ...(registration && { registration }) });
 
-function matches(binding: Binding, member: Member | undefined, actor: string, now: number): member is Member {
+function matches(binding: QueueBinding, member: Member | undefined, actor: string, now: number): member is Member {
   return !!member && binding.current() && member.actor === actor && trusted(member.scope) &&
     same(domain(member.scope), domain(binding.lease.scope)) && named(member.scope.session) &&
     named(member.scope.generation) && named(member.scope.principal) && named(member.key) && named(member.node) &&
@@ -92,7 +95,7 @@ function exact(scope: ExecutorScope, other: TrustedRunScope) {
   return sameScope(base, other);
 }
 
-export function queueAdapter(binding: Binding, seat: Seat, deps: QueueFacts, now: () => number,
+export function queueAdapter<B extends QueueBinding>(binding: B, seat: Seat, deps: QueueFacts<B>, now: () => number,
   check: () => void, resolveSources: EvidencePort["resolve"], phase?: Phase) {
   const { lease } = binding;
   const { documentBytes, inputBytes, scan } = lease.limits;

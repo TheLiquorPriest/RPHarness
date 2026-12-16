@@ -6,7 +6,7 @@ import { hash } from "./declarations";
 import { allowed, discloseAttestation, discloseBook, disclosed } from "./disclosure";
 import { block, slice } from "./content";
 import { access, artifactRef, attestations, authorized, bindings, catalog, type Context, counters, heads, history, listing, marks,
-  type Options, partCount, partIndex, permitted, positions, Refusal, requireThat, same, selected } from "./store";
+  type DataOptions as Options, partCount, partIndex, permitted, positions, Refusal, requireThat, same, selected } from "./store";
 
 const size = (v: unknown) => Buffer.byteLength(JSON.stringify(v));
 function sign(ctx: Context, query: unknown) {

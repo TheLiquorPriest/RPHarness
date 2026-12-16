@@ -18,6 +18,7 @@ import type { Message } from "@earendil-works/pi-ai";
 import type { StockWorkTools } from "../harness/stock-work-tools";
 import { WORK_TOOLS } from "../tools/work";
 import { workChildren } from "../work/children";
+import { localHubs } from "../harness/local-controls";
 import { stockSpeech } from "../harness/stock-speech";
 import { stockRunner, type StockEvidence } from "../harness/stock-evidence";
 import { AGENT_TOOLS, agentDrop, agentMessage, askAuthor, delegate, listenTool, readerSettingsOf, sayTool, task, Team, type TeamDeps } from "../agents";
@@ -723,7 +724,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   };
   const teamDeps: TeamDeps = {
     children,
-    speech: stockSpeech(core.hub),
+    speech: stockSpeech(core.hub), playerSpeech: localHubs.get(core.hub)?.speech,
     jobOpening: producer ? async (agent, loop, capture) => {
       check(seated && seated.loop === loop && !opening, "forbidden");
       const bound = await openJob(env, producer, core.seats, settings.durable, seated, asked, agent, capture, assignment);

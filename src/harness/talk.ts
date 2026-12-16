@@ -203,15 +203,15 @@ export class Talks {
           source(scope) !== source(thread.producer.scope)) return "unknown";
       try { thread.producer.check(); return "active"; } catch { return "unknown"; }
     }, deps.core.sessions));
-    else if (deps.index) Object.assign(this.api, talkReads(deps.index.host, deps.index.live));
+    else if (deps.index) Object.assign(this.api, talkReads(deps.index.host, deps.index.live, true));
     const stock = deps.stock;
-    if (stock) this.api.backfill = async (scope, signal) => {
+    if (stock || deps.index) this.api.backfill = async (scope, signal) => {
       const key = threadKey(scope);
       if (this.#closing || this.#threads.has(key) || this.#admissions.has(key)) return "unavailable";
       const batch = Promise.withResolvers<void>();
       this.#admissions.set(key, batch.promise);
       try {
-        return await stock.backfill(scope, signal, async limits => {
+        const select: Parameters<StockReads["backfill"]>[2] = async limits => {
           const raw = await deps.core.env.store.get({ user: scope.user }, recordKey(scope));
           if (charge(raw, capacity(limits), signal) < 0) throw new RangeError("talk-budget");
           const record = recordOf(raw, true);
@@ -219,7 +219,20 @@ export class Talks {
           if (record.agents.length > limits.scan) throw new RangeError("talk-budget");
           return (seat, owner, writer) => backfillTalk(seat, scope, owner, this.#view(scope, record), record.agents,
             writer, talkEntries, agent => talkKey(scope, agent), signal);
-        });
+        };
+        if (stock) return await stock.backfill(scope, signal, select);
+        if (signal?.aborted) return "cancelled";
+        const { writer, host } = deps.index!;
+        const held = await host.hold(scope);
+        try {
+          if (!writer.writable(scope, held.seat)) return "forbidden";
+          const project = await select(writer.limits(scope));
+          const head = await project?.(held.seat, scope.grant.digest, writer);
+          return head?.indexState === "preparing" ? "indexing" : head?.indexState ?? "unknown";
+        } finally { await held.letGo(); }
+      } catch (error) {
+        return signal?.aborted ? "cancelled" : error instanceof RangeError ? "overloaded" :
+          error instanceof Error && error.message === "forbidden" ? "forbidden" : "unavailable";
       } finally {
         if (this.#admissions.get(key) === batch.promise) this.#admissions.delete(key);
         batch.resolve();
@@ -707,7 +720,6 @@ export class Talks {
   /** The user's threads, as the host pages through them. */
   readonly api: TalksApi = {
     list: async (user, where, page) => {
-      if (this.#d.stock) throw new Error("forbidden");
       const chat = where.chat ?? undefined;
       const prefix = `${RECORDS}/${chatSegment(chat)}/`;
       const limit = page?.limit ?? (await this.#settings(chat !== undefined ? { user, chat, session: "any" } : { user })).talk.page;
@@ -725,13 +737,11 @@ export class Talks {
     },
 
     get: async (scope) => {
-      if (this.#d.stock) throw new Error("forbidden");
       const record = await this.#record(scope);
       return record !== undefined ? this.#view(scope, record) : undefined;
     },
 
     read: async (scope, page) => {
-      if (this.#d.stock) throw new Error("forbidden");
       const record = await this.#record(scope);
       if (record === undefined) return { entries: [] };
       const settings = await this.#settings(scope);

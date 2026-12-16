@@ -85,7 +85,7 @@ export type StockEvidence = ReturnType<typeof createStockEvidence>;
 
 export function stockRunner(env: Environment, stock: StockEvidence | undefined, seat: () => Seat | undefined,
   job?: (lease: Binding["lease"]) => boolean): RunnerEvidence | undefined {
-  if (!stock && !env.authority && !env.evidence && !env.contracts && !env.owner && !env.work) return;
+  if (!stock && !env.authority) return;
   if (stock?.env === env) return stock.runner(seat, false, job);
   if (stock?.talkEnv?.(env)) return stock.runner(() => undefined, true);
   const denied = async (): Promise<never> => { throw new Error("forbidden"); };

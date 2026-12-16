@@ -58,21 +58,22 @@ export interface Authority extends Library {
   // Authenticate a witness derived from the selected documents in this reader/writer.
   predicateValue(work: WorkRef, use: NonNullable<Binding["use"]>, artifact: Ref, proof: Ref): boolean | undefined;
   // Independent checkpoint lookup comparing every intent field, action and expected binding.
-  checkpoint(intent: EffectIntent, action: string): { bindingRev: string; local: boolean } | undefined;
-  held(fence: Fence): boolean;
+  checkpoint?(intent: EffectIntent, action: string): { bindingRev: string; local: boolean } | undefined;
+  held?(fence: Fence): boolean;
   // Verify exact destination and revision against the writer's Tx or the peer's durable record.
-  confirmed(intent: EffectIntent, receipt: Receipt, tx?: Tx): Promise<boolean>;
+  confirmed?(intent: EffectIntent, receipt: Receipt, tx?: Tx): Promise<boolean>;
   windows?: WindowBridge;
 }
 
-export interface Options {
+export interface Options extends DataOptions { port: ContractsPort }
+export interface DataOptions {
   hold(scope: TrustedScope): Promise<HeldSeat>;
   withAuthority<T>(scope: TrustedScope, mode: "read" | "write" | "recover", run: (auth: Authority) => Promise<T>): Promise<T>;
   limits(scope: TrustedScope): Limits;
   now(): number;
   cursorKey: Uint8Array;
   releaseAction: string;
-  port: ContractsPort;
+  port: Pick<ContractsPort, "registry">;
 }
 
 export class Refusal extends Error {
@@ -151,7 +152,7 @@ export const receipts = family<{ digest: string; stamp: string; reply: JsonValue
 export class Context {
   readonly namespace: string;
   private visits = 0;
-  constructor(readonly options: Options, readonly s: TrustedScope, readonly auth: Authority,
+  constructor(readonly options: DataOptions, readonly s: TrustedScope, readonly auth: Authority,
     readonly limits: Limits, readonly seat: HeldSeat["seat"], readonly tx?: Tx) {
     this.namespace = hash([s.host, s.user, s.chat, s.path.space, s.path.branch]);
   }
@@ -175,7 +176,7 @@ export class Context {
 }
 
 export type Existing = { tx: Tx; seat: HeldSeat["seat"]; auth: Authority; scope: TrustedScope };
-export async function access<T>(options: Options, scope: TrustedScope, mode: "read" | "write" | "recover" | "lookup",
+export async function access<T>(options: DataOptions, scope: TrustedScope, mode: "read" | "write" | "recover" | "lookup",
   run: (ctx: Context) => Promise<T>, existing?: Existing): Promise<T> {
   const s = structuredClone(scope);
   requireThat(Object.hasOwn(s, "chat") && s.host && s.user && s.principal && s.path.space && s.path.branch && s.path.epoch && s.generation && s.grant, "forbidden");

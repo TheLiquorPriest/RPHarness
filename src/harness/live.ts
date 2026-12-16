@@ -50,6 +50,7 @@ export interface LiveDeps {
 export interface LiveHubOptions {
   /** §5.1. Supplied only by the trusted assembly. Paired hosts must use the owner boundary. */
   controls?: ControlPorts;
+  press?(execute: ReturnType<typeof liveControls>["execute"], user: string, command: Extract<LiveCommand, { agent: string }>): Promise<boolean | RetryResult>;
   /** Where a listener that throws, or that is cut off, is reported. */
   log?: Log;
   /** Where the owner's pause of a session, and of a job's run, is kept past a restart; none: in memory alone. */
@@ -99,6 +100,7 @@ interface Subscriber {
 }
 
 export class LiveHub implements LiveApi {
+  readonly #press?: LiveHubOptions["press"];
   readonly #controls?: ReturnType<typeof liveControls>;
   readonly #pending = new Set<Promise<unknown>>();
   readonly #runs = new Map<string, Omit<RunView, "held" | "sessions">>();
@@ -117,6 +119,7 @@ export class LiveHub implements LiveApi {
   readonly #writes = new Map<string, Promise<void>>();
   #live: LiveDeps | undefined;
   #record: ((record: TraceRecord) => void) | undefined;
+  #stream?: (scope: RunScope, delta: Parameters<TracePort["delta"]>[0]) => void;
 
   constructor(options: LiveHubOptions = {}) {
     const ports = options.controls;
@@ -141,7 +144,8 @@ export class LiveHub implements LiveApi {
     this.#log = options.log;
     // Legacy store keys have no branch or incarnation proof. Leave those
     // historical records untouched when the paired Pi boundary is present.
-    this.#store = ports ? undefined : options.store;
+    this.#press = options.press;
+    this.#store = ports && !options.press ? undefined : options.store;
     const store = this.#store;
     if (store !== undefined) this.holds.loadWith((user) => this.#load(store, user));
   }
@@ -187,8 +191,9 @@ export class LiveHub implements LiveApi {
   }
 
   /** Connects a durable trace recorder called synchronously for every non-synthetic trace event. */
-  recordWith(record: (record: TraceRecord) => void): void {
+  recordWith(record: (record: TraceRecord) => void, stream?: (scope: RunScope, delta: Parameters<TracePort["delta"]>[0]) => void): void {
     this.#record = record;
+    this.#stream = stream;
   }
 
   /**
@@ -207,6 +212,7 @@ export class LiveHub implements LiveApi {
       },
       delta: (delta) => {
         port.delta(delta);
+        if (durable) this.#stream?.(scope, delta);
         this.#send({ type: "delta", scope, delta }, scope, delta.run, backlog);
       },
       flush: () => port.flush(),
@@ -364,23 +370,29 @@ export class LiveHub implements LiveApi {
   }
 
   async answer(user: string, run: string, agent: string, call: string, text: string, control?: Control, owner?: OwnerScope) {
+    if (this.#press && this.#controls && !control && !owner) return (await this.#track(this.#press(this.#controls.execute, user, { kind: "answer", run, agent, call, text, question: "" }))) === true;
     if (!control || !owner || owner.user !== user || !this.#controls) return false;
     return this.#track(this.#controls.answer(owner, control, run, agent, call, text));
   }
 
   async retry(user: string, run: string, agent: string, control?: Control, owner?: OwnerScope): Promise<RetryResult> {
+    if (this.#press && this.#controls && !control && !owner) {
+      const value = await this.#track(this.#press(this.#controls.execute, user, { kind: "retry", run, agent }));
+      return value === "now" || value === "again" ? value : null;
+    }
     if (!control || !owner || owner.user !== user || !this.#controls) return null;
     return (await this.command(owner, control, { kind: "retry", run, agent })).value;
   }
 
   async runOn(user: string, run: string, agent: string, on: RunOnChange, control?: Control, owner?: OwnerScope) {
+    if (this.#press && this.#controls && !control && !owner) return (await this.#track(this.#press(this.#controls.execute, user, { kind: "runOn", run, agent, on: { ...on } }))) === true;
     if (!control || !owner || owner.user !== user || !this.#controls) return false;
     const answer = await this.command(owner, control, { kind: "runOn", run, agent, on });
     return answer.value === true || answer.receipt.state === "pending";
   }
 
   async pause(user: string, run: string): Promise<boolean> {
-    if (this.#controls) return false;
+    if (this.#controls && !this.#press) return false;
     if (this.#live?.closing()) return false;
     const paused = this.#owns(user, run) && this.holds.add(run, "paused");
     // A job's run keeps its id past a restart: its pause is kept for the run that goes on, and the press answers once it is.
@@ -391,7 +403,7 @@ export class LiveHub implements LiveApi {
   }
 
   async letGo(user: string, run: string): Promise<boolean> {
-    if (this.#controls) return false;
+    if (this.#controls && !this.#press) return false;
     if (this.#live?.closing()) return false;
     const freed = this.#owns(user, run) && this.holds.drop(run, "paused");
     if (freed) await this.#keep(user, runHoldKey(run), false);
@@ -400,14 +412,14 @@ export class LiveHub implements LiveApi {
   }
 
   say(user: string, run: string, words: string): boolean {
-    if (this.#controls) return false;
+    if (this.#controls && !this.#press) return false;
     if (this.#live?.closing()) return false;
     return this.#owns(user, run) && this.holds.say(run, words);
   }
 
   async tell(user: string, chat: string, to: string, words: string, options: OwnerWords = {}): Promise<"at-work" | "inbox" | "woken" | "window" | false> {
     const live = this.#live;
-    if (this.#controls || live === undefined || live.closing() || words.trim() === "") return false;
+    if ((this.#controls && !this.#press) || live === undefined || live.closing() || words.trim() === "") return false;
     const at = { ...(options.session !== undefined ? { session: options.session } : {}), ...(options.turn !== undefined ? { turn: options.turn } : {}) };
     if (to.startsWith("@")) {
       const key = await live.standing.ownerKey(user, chat, to, at);
@@ -442,13 +454,13 @@ export class LiveHub implements LiveApi {
   }
 
   async pauseSession(user: string, chat: string, key: string): Promise<boolean> {
-    if (this.#controls) return false;
+    if (this.#controls && !this.#press) return false;
     if (this.#live?.closing()) return false;
     return this.holdStanding(user, chat, key);
   }
 
   async letGoSession(user: string, chat: string, key: string): Promise<boolean> {
-    if (this.#controls) return false;
+    if (this.#controls && !this.#press) return false;
     if (this.#live?.closing()) return false;
     return this.releaseStanding(user, chat, key);
   }
@@ -460,12 +472,12 @@ export class LiveHub implements LiveApi {
   }
 
   async stopSession(user: string, chat: string, key: string): Promise<boolean> {
-    if (this.#controls) return false;
+    if (this.#controls && !this.#press) return false;
     return this.stopStanding(user, chat, key);
   }
 
   async pauseTurn(user: string, chat: string, turn: string): Promise<boolean> {
-    if (this.#controls) return false;
+    if (this.#controls && !this.#press) return false;
     if (this.#live?.closing()) return false;
     const paused = this.holds.holdTurn(user, chat, turn);
     if (paused) await this.#keep(user, turnHoldKey(chat, turn), true);
@@ -473,7 +485,7 @@ export class LiveHub implements LiveApi {
   }
 
   async letGoTurn(user: string, chat: string, turn: string): Promise<boolean> {
-    if (this.#controls) return false;
+    if (this.#controls && !this.#press) return false;
     if (this.#live?.closing()) return false;
     const freed = this.holds.letGoTurn(user, chat, turn);
     if (freed) await this.#keep(user, turnHoldKey(chat, turn), false);
@@ -482,12 +494,12 @@ export class LiveHub implements LiveApi {
   }
 
   async stopTurn(user: string, chat: string, turn: string, options?: { only?: "owed"; atNextRequest?: boolean }): Promise<boolean> {
-    if (this.#controls) return false;
+    if (this.#controls && !this.#press) return false;
     return (await this.#live?.stopTurn?.(user, chat, turn, options)) ?? false;
   }
 
   async pauseJob(user: string, job: string): Promise<boolean> {
-    if (this.#controls) return false;
+    if (this.#controls && !this.#press) return false;
     if (this.#live?.closing()) return false;
     const owns = this.#owns(user, job) || ((await this.#live?.ownsJob?.(user, job)) === true);
     if (!owns || this.#live?.closing()) return false;
@@ -498,7 +510,7 @@ export class LiveHub implements LiveApi {
   }
 
   async letGoJob(user: string, job: string): Promise<boolean> {
-    if (this.#controls) return false;
+    if (this.#controls && !this.#press) return false;
     if (this.#live?.closing()) return false;
     const freed = this.holds.letGoJobCause(user, job);
     if (freed) await this.#keep(user, jobCauseHoldKey(job), false);

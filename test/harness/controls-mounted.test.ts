@@ -36,6 +36,23 @@ import { request, said, stage } from "./support";
 const invalid = async (): Promise<never> => { throw new Error("unexpected"); };
 const reply: Answer = { pieces: [{ text: "<reply>7</reply>" }] };
 
+test("a local lead asks the player and accepts an answer from the owner", async () => {
+  const s = await stage({ durable: true,
+    shipped: { ".agents/lead.md": LEAD_FILE.replace("tools: [", 'speaks: ["@player"]\ntools: [say, ') },
+    answers: [{ pieces: [{ call: "say", id: "question", args: { to: "@player", text: "Q", wait: true } }] }, reply] });
+  const req = request("round", { lead: "lead" });
+  const done = s.turn(req);
+  await Promise.race([s.trace.seen(r => r.event.kind === "spoke"), done.then(r => { throw Error(JSON.stringify(r.outcome)); })]);
+  await s.clock.idle();
+  const live = s.harness.live;
+  for (let i = 0; i < 100 && !live.running(req.scope.user)[0]?.asking?.length; i++) await Bun.sleep(2);
+  const { run, asking } = live.running(req.scope.user)[0]!;
+  const ask = asking![0]!;
+  expect(await live.answer!("other", run, ask.agent.id, ask.call, "9")).toBe(false);
+  expect(await live.answer!(req.scope.user, run, ask.agent.id, ask.call, "7")).toBe(true);
+  expect((await done).outcome.status).toBe("released");
+});
+
 async function mounted(answers: Answer[], enabled = true, confirm = false, files?: Record<string, string>, speech = false) {
   const questions: ApprovalAsk[] = [];
   const settlements: ApprovalSettled[] = [];
@@ -1055,9 +1072,10 @@ test("a mounted owner's exact retry uses the newly approved stream once and the 
     const attempt = await state.read!();
     expect(attempt).toBeDefined();
     expect("holdStanding" in h.live).toBe(false);
-    expect(() => h.live.running(x.scope.user)).toThrow("forbidden");
-    await expect(h.live.waiting(x.scope.user)).rejects.toThrow("forbidden");
-    expect(() => h.live.subscribe({ user: x.scope.user }, () => {})).toThrow("forbidden");
+    expect(h.live.running(x.scope.user).some(v => v.run === run)).toBe(true);
+    expect(h.live.running("another-user")).toEqual([]);
+    expect(await h.live.waiting(x.scope.user)).toBeArray();
+    h.live.subscribe({ user: x.scope.user }, () => {})();
     expect(await h.live.pause(x.scope.user, run)).toBe(false);
     expect((await x.press("pause", { kind: "pause", run }).send()).value).toBe(true);
     expect((await x.press("held", { kind: "retry", run, agent: agent.id }, attempt).send()).value).toBeNull();

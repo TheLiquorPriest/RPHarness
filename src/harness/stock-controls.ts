@@ -11,6 +11,7 @@ import type { RunTrace } from "../loop/trace";
 import { type Binding, same, sameScope, withAuthority } from "./authority";
 import { digest, named, validCommand, validScope } from "./controls/identity";
 import { type ControlHooks, type ControlPorts } from "./controls/ports";
+import { localHubs } from "./local-controls";
 import { LiveHub } from "./live";
 import { approvalsFor } from "./controls/approval";
 import { talkStops, type TalkLookup } from "./controls/talk";
@@ -462,8 +463,10 @@ export function runnerControls(trace: RunTrace, setup: Setup) {
 
 export function beginControls(hub: LiveHub, trace: RunTrace, what: RunView["what"], first?: Setup["runner"]) {
   const service = stockControls(hub);
-  if (!service) return;
-  service.begin(trace, what);
+  const local = localHubs.get(hub);
+  if (local) executions.set(trace, local.begin(trace, what));
+  else if (service) service.begin(trace, what);
+  else return;
   const run = executions.get(trace);
   if (run && first) {
     const setup = prepared.get(first);
@@ -474,7 +477,8 @@ export function beginControls(hub: LiveHub, trace: RunTrace, what: RunView["what
 }
 
 export function endControls(trace: RunTrace) {
-  return executions.get(trace)?.end();
+  const run = executions.get(trace);
+  return run?.end().finally(() => executions.delete(trace));
 }
 
 // A proxy over the hub itself would also expose the hold registry and
@@ -484,11 +488,7 @@ export function publicControls(hub: LiveHub): import("../contract").LiveApi {
     command: hub.command.bind(hub), receipt: hub.receipt.bind(hub), waitRecords: hub.waitRecords.bind(hub),
     pauseLane: hub.pauseLane.bind(hub), letGoLane: hub.letGoLane.bind(hub), stopLane: hub.stopLane.bind(hub),
     answer: hub.answer.bind(hub), retry: hub.retry.bind(hub), runOn: hub.runOn.bind(hub),
-    // These legacy reads carry only a user or filter. The authenticated
-    // host uses the enrolled live observation, waitRecords and stock trace.
-    running() { throw new Error("forbidden"); },
-    async waiting() { throw new Error("forbidden"); },
-    subscribe() { throw new Error("forbidden"); },
+    running: hub.running.bind(hub), waiting: hub.waiting.bind(hub), subscribe: hub.subscribe.bind(hub),
     pause: hub.pause.bind(hub), letGo: hub.letGo.bind(hub), say: hub.say.bind(hub), tell: hub.tell.bind(hub),
     pauseSession: hub.pauseSession.bind(hub), letGoSession: hub.letGoSession.bind(hub), stopSession: hub.stopSession.bind(hub),
     pauseTurn: hub.pauseTurn.bind(hub), letGoTurn: hub.letGoTurn.bind(hub), stopTurn: hub.stopTurn.bind(hub),

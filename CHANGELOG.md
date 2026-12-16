@@ -2,6 +2,21 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 1.2.2.5.01 "Stock" (alpha), 16 Dec 2026
+
+**Changed**
+
+- RPH now runs on Pi 1.10.0. Outside tools keep their declared permissions and recovery policy. Pi’s ContextView supplies the history of a request, and evidence records which sources reached a recipient and how far delivery got.
+- Hosts can page talks, traces and shared windows and fetch long fields by range. On reopening a session, the harness reconciles waiting and running tasks with Pi’s records.
+- An assignment can contain smaller pieces of work, each with its own attempt and result. Artifacts keep earlier revisions. A workflow can require a particular revision, lock or approval before a phase, draft change or reply proceeds.
+- Agents can ask `@player` a question. The owner can answer a waiting call, retry a failed call or choose a connection, model and effort with `runOn`. When several agents are thinking, the next waiting stretch in the same lane goes first.
+
+**For a host**
+
+- Install the pinned Pi packages and the matching patches in `package.json`. Bundle the Stock guidance with the tools. When packaging a pinned build, pass the verified commit and tag target to `buildIdentity` from `rp-harness/contract`.
+- `createHarness(env)` mounts the local services by default. Authenticate the user in the app and call `localScope(env.id, scope)` from `rp-harness` with the session and turn the app selected. Keep grants, paths and generations out of request bodies. Hosts supplying an explicit authority still supply its matching ports.
+- Keep each cursor with its original scope and query. Use the revision from the window head for every section of that snapshot. A missing coverage record leaves delivery unknown. Existing talk reads and live subscriptions remain available.
+
 ## 1.2.2.4.21 (patch of "Michel Delving", alpha), 15 Dec 2026
 
 **Mended**

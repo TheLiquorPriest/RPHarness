@@ -17,6 +17,7 @@
 // briefing, laid out by the given part.
 import type { StockWorkTools } from "./stock-work-tools";
 import { workChildren } from "../work/children";
+import { localHubs } from "./local-controls";
 import { stockSpeech } from "./stock-speech";
 import { stockRunner, type StockEvidence } from "./stock-evidence";
 import { beginControls, endControls, runnerControls } from "./stock-controls";
@@ -338,6 +339,7 @@ export interface TurnCore {
   turn?: TurnHandoff;
   evidence?: StockEvidence;
   workTools?: StockWorkTools;
+  localBooks?: ReturnType<typeof import("./local-artifacts").localArtifacts>;
   contractTools?: import("./stock-contract-tools").ContractMount;
   replies?: import("./stock-reply").ReplyOwner;
   env: Environment;
@@ -491,6 +493,7 @@ export class Turn {
   readonly #runners = new Map<string, AgentRunner>();
   /** The workflows the lead's briefing was handed whole for a situation of the turn, by name. */
   #workflowsHanded: string[] = [];
+  #chosen = new Set<string>();
   /** Every agent's work in flight, with its runner, so a stop or the turn's time reaches each. */
   readonly #working = new Set<{ runner: AgentRunner; work: Work }>();
   /** The turn's run as the cause of the stretches its words wake (`Standing.cause`). */
@@ -1458,7 +1461,7 @@ export class Turn {
         } },
       }),
       children: workChildren(this.#c.env),
-      speech: stockSpeech(this.#c.hub),
+      speech: stockSpeech(this.#c.hub), playerSpeech: localHubs.get(this.#c.hub)?.speech,
       evidence: stockRunner(this.#c.env, this.#c.evidence, () => this.#seat?.seat),
       cancelWork: this.#c.workTools?.cleanup(() => this.#seat?.seat),
       env: this.#env,
@@ -2564,7 +2567,10 @@ export class Turn {
       runOf: (agent) => this.#runOf(agent),
       workflows: {
         admit: this.#c.contractTools?.workflow,
-        traced: (agent: AgentRef, event: WorkflowEvent) => this.#trace.event(agent, this.#parents.get(agent.id), event),
+        traced: (agent: AgentRef, event: WorkflowEvent) => {
+          if (event.by === "chosen") this.#chosen.add(event.workflow);
+          this.#trace.event(agent, this.#parents.get(agent.id), event);
+        },
         handed: (agent: AgentRef) => (agent.id === this.#lead.id ? this.#workflowsHanded : []),
       },
       session: {
@@ -3858,6 +3864,8 @@ export class Turn {
     const draft = this.#draft;
     if (draft === undefined) return { order: 0, count: 0, again: false };
     const had = draft.part(name);
+    const refusal = await this.#c.localBooks?.blocked(this.scope, [...this.#workflowsHanded, ...this.#chosen], "draft.accept");
+    if (refusal) throw new Error(refusal);
     const owner = this.#c.replies;
     if (accept) await accept();
     else if (owner) await owner.change(this.scope, { by, run: this.run, call: parent.call }, "write", name, { text }, beats);
@@ -3922,6 +3930,8 @@ export class Turn {
     if (draft.isReleased(call.part)) return answer(words("part_out", { part: call.part }), true);
     const edit: PartEdit | undefined = call.text !== undefined ? { text: call.text } : call.old !== undefined && call.new !== undefined ? { old: call.old, new: call.new, all: call.all } : undefined;
     if (edit === undefined) return answer(words("part_unasked", { part: call.part }), true);
+    const refusal = await this.#c.localBooks?.blocked(this.scope, [...this.#workflowsHanded, ...this.#chosen], "draft.edit");
+    if (refusal) return answer(refusal, true);
     const owner = this.#c.replies;
     if (owner && (!ctx.admission || ctx.signal.aborted)) return answer(words("not_held", { tool: "reply_edit" }), true);
     const result = owner && mend(draft.part(call.part)!.text, edit);
@@ -4067,11 +4077,14 @@ export class Turn {
   async #releaseCheck(by: AgentRef, form: ReleaseForm): Promise<ReleaseCheck | undefined> {
     const hooks = this.#hooks;
     const active = hooks && await hooks.any("before-release");
-    if (!active && !this.#c.replies) return undefined;
+    const books = this.#c.localBooks;
+    const selected = books && (await this.#guidance?.workflows())?.some(w => Object.hasOwn(w.header, "contracts"))
+      ? () => books.blocked(this.scope, [...this.#workflowsHanded, ...this.#chosen], "reply.release") : undefined;
+    if (!active && !this.#c.replies && !selected) return undefined;
     return {
-      ...(this.#c.replies && { place: (text: string, current: () => boolean) => this.#place(text, form, by, [], true, current) }),
+      ...((this.#c.replies || selected) && { place: (text: string, current: () => boolean) => this.#place(text, form, by, [], true, current) }),
       waits: () => { if (active) this.#say("hook_waits"); },
-      check: async (text) => !active ? undefined : (await hooks.run("before-release", { scope: scopeJson(this.scope), reply: { form, text, by: agentJson(by) } }, { agent: by })).blocked?.reason,
+      check: async (text) => await selected?.() ?? (!active ? undefined : (await hooks.run("before-release", { scope: scopeJson(this.scope), reply: { form, text, by: agentJson(by) } }, { agent: by })).blocked?.reason),
     };
   }
 

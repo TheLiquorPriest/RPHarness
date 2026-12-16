@@ -46,7 +46,10 @@ test("the wait before a call is made again is said in words, never as a count of
   const turn = s.turn(request("t1", { lead: "lead" }), sink);
   await s.trace.seen((record) => record.event.kind === "call_failed");
   await s.clock.idle();
-  s.clock.advance(5_000);
+  const { run, agent } = s.trace.of("call_failed")[0]!;
+  expect(await s.harness.live.runOn!(USER, run, agent!.id, { connection: "rig", model: "scripted", effort: "off" })).toBe(true);
+  expect(await s.harness.live.retry!("other", run, agent!.id)).toBeNull();
+  expect(await s.harness.live.retry!(USER, run, agent!.id)).toBe("now");
 
   expect((await turn).outcome.status).toBe("released");
   expect(sink.lines.map((line) => line.line)).toContain("A call to the model failed (the provider is busy). Trying again in 5 seconds, try 2 of 3.");

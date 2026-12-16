@@ -8,6 +8,7 @@ import { checkView, replaceAtView, type LaidRequest } from "../durable/edits";
 import type { Fence } from "../contract/contracts";
 import { matchFence, matchReceipt, type Operation } from "./operations";
 import type { WorkEvent, WorkRef } from "../contract/work";
+import type { Seat } from "../durable/seat";
 import { bounded, Budget, isRef, sequence, check, canonical, cut, delivery, dependency, digest, Documents, effect, field, inbox, index, key, note, noteList, outbox, partition, revision, valid, type Access, type EvidenceHost, type Read } from "./storage";
 
 export type StoredSource = { source: Ref; basis: Basis; dependencies: Ref[] };
@@ -154,9 +155,12 @@ type ResultProof = {
   stamp: string;
   // Only positions in the last durable claim. A foreign invocation has
   // no result position and can never supply an operation or output.
-  tasks: Map<TaskId, { identity: string; position?: number }>;
+  tasks: Map<TaskId, { identity: string; position?: number; owner?: TaskId }>;
   documents: Set<string>;
   limit: number;
+  budget: Budget;
+  covered?: boolean;
+  recheckTasks?: boolean;
 };
 
 // One live runner, one prior claim. A cold or replaced seat always starts
@@ -165,9 +169,12 @@ export class ResultHistory {
   #session?: Session;
   #watch?: CommitObservation;
   #last?: ResultProof;
+  readonly #documents = new Map<string, () => void>();
 
   close() {
     this.#watch?.detach();
+    for (const detach of this.#documents.values()) detach();
+    this.#documents.clear();
     this.#watch = undefined;
     this.#session = undefined;
     this.#last = undefined;
@@ -181,13 +188,55 @@ export class ResultHistory {
       advance: ({ changes }) => {
         const prior = this.#last;
         if (!prior) return;
-        if (changes.length > prior.limit || changes.some(change =>
+        // Never scan an oversized publication. Exact document observations
+        // can cover the indexes and operations, but not the Pi task table.
+        if (changes.length > prior.limit) {
+          if (prior.covered) prior.recheckTasks = true;
+          else this.#last = undefined;
+          return;
+        }
+        if (changes.some(change =>
           change.type === "task" ? prior.tasks.has(change.value.id) :
           change.type === "document" && change.record.kind === effect.definition.kind &&
             !!change.record.key && prior.documents.has(change.record.key))) this.#last = undefined;
       },
       end: () => this.close(),
     });
+  }
+
+  // Attach outside the mutation line, after the delivery commit. Until
+  // every address is watched, the commit observer invalidates on overflow
+  // as before. Spend only the visits left over from this same request.
+  async follow(seat: Seat) {
+    const prior = this.#last;
+    if (this.#session !== seat.harness) return;
+    for (const [id, detach] of this.#documents) {
+      if (prior?.documents.has(id)) continue;
+      detach();
+      this.#documents.delete(id);
+    }
+    if (!prior || prior.documents.size > prior.limit) return;
+    const missing = prior.documents.size - this.#documents.size;
+    if (missing > prior.budget.remaining) return;
+    const invalidate = () => { this.#last = undefined; };
+    for (const id of prior.documents) {
+      if (this.#documents.has(id)) continue;
+      prior.budget.visit();
+      const watch = await seat.harness.observeDoc(effect, id, {
+        advance: invalidate,
+        end: () => {
+          this.#documents.delete(id);
+          invalidate();
+        },
+      }, seat.own);
+      if (!watch || this.#last !== prior) {
+        watch?.detach();
+        if (this.#last === prior) invalidate();
+        return;
+      }
+      this.#documents.set(id, watch.detach);
+    }
+    prior.covered = true;
   }
 
   #owns(tx: Tx) {
@@ -207,7 +256,7 @@ export class ResultHistory {
     if (prior !== this.#last) return;
     const claim = await docs.read<{ results: Contribution[] }>(delivery, prior.request);
     check(claim && key(claim) === prior.stamp, "unreadable");
-    return { tasks: prior.tasks, results: claim.results };
+    return { tasks: prior.tasks, results: claim.results, recheckTasks: prior.recheckTasks };
   }
 
   remember(tx: Tx, proof: ResultProof) {
@@ -488,12 +537,22 @@ export class EvidenceTransaction {
       const invocation = key(this.#store, "invocation", conversation, task);
       const link = key(this.#store, "tool-result", conversation, task);
       const identity = key(entry.id, task, message.toolCallId, message.toolName, message.isError);
-      const keep = (position?: number) => {
+      const keep = (position?: number, owner?: TaskId) => {
         if (!history) return;
-        tasks.set(task, { identity, position });
+        tasks.set(task, { identity, position, owner });
         documents.add(invocation);
         documents.add(link);
         if (position !== undefined) documents.add(key(this.#store, "operation", results[position]!.op));
+      };
+      const terminalOwner = async () => {
+        this.#docs.budget.visit();
+        const pi = await this.#docs.tx.task(task);
+        const input = pi?.input as ToolTaskInput | undefined;
+        const result = pi?.state.status === "terminal" ? pi.state.outcome.result as ToolTaskResult | undefined : undefined;
+        check(pi?.kind === "pi.tool" && pi.conversationId === conversation && pi.owner &&
+          input?.kind === "model" && input.callId === message.toolCallId && result?.kind === "model" &&
+          result.entryId === entry.id, "unreadable");
+        return pi.owner;
       };
       const saved = prior?.tasks.get(task);
       if (prior && saved?.identity === identity) {
@@ -504,11 +563,12 @@ export class EvidenceTransaction {
         }
         const result = prior.results[saved.position];
         check(result && result.entry === entry.id, "unreadable");
+        if (prior.recheckTasks) check(await terminalOwner() === saved.owner, "unreadable");
         this.#allow({ action: "recover", op: result.op });
         this.#docs.budget.consume(message.content);
         check(key(message.content) === result.digest, "unreadable");
         results.push(result);
-        keep(results.length - 1);
+        keep(results.length - 1, saved.owner);
         continue;
       }
       const item = await this.#docs.read<{ invocation: string; op: string }>(effect, invocation);
@@ -523,18 +583,12 @@ export class EvidenceTransaction {
         if (recorded) keep();
         continue;
       }
-      this.#docs.budget.visit();
-      const pi = await this.#docs.tx.task(task);
-      const input = pi?.input as ToolTaskInput | undefined;
-      const result = pi?.state.status === "terminal" ? pi.state.outcome.result as ToolTaskResult | undefined : undefined;
-      check(pi?.kind === "pi.tool" && pi.conversationId === conversation && pi.owner &&
-        input?.kind === "model" && input.callId === message.toolCallId && result?.kind === "model" &&
-        result.entryId === entry.id, "unreadable");
+      const taskOwner = await terminalOwner();
       const row = await this.#recordedOperation(item.op);
       check(row && row.admission.invocation === item.invocation && row.fact.identity && row.fact.argsDigest &&
         row.fact.task === task && row.fact.call === message.toolCallId && row.fact.tool === message.toolName &&
         row.fact.conversation === conversation && !row.admission.parent && !row.fact.parent && row.fact.custody && row.admission.work.run &&
-        (!recorded || recorded.fact === resultLink(row, recorded.input, pi.owner).fact), "unreadable");
+        (!recorded || recorded.fact === resultLink(row, recorded.input, taskOwner).fact), "unreadable");
       if (recorded) check(recorded.answer === (row.answer ? key(row) : undefined), "unreadable");
       if (!row.answer) {
         // A carrier can settle from a parked child without supplying an
@@ -560,7 +614,7 @@ export class EvidenceTransaction {
       const digest = key(message.content);
       if (row.answer.visible === digest || row.answer.actual === key(message.content, message.isError)) {
         results.push({ entry: entry.id, op: item.op, digest });
-        keep(results.length - 1);
+        keep(results.length - 1, taskOwner);
       }
     }
     const entries = view.entries.map(entry => entry.id);
@@ -578,7 +632,7 @@ export class EvidenceTransaction {
     }
     const claim = { conversation, custody, entries, results, placement, subject, turns, ...generation };
     check(await this.#docs.put(delivery, id, claim), "uncertain");
-    history?.remember(this.#docs.tx, { owner, request: id, stamp: key(claim), tasks, documents, limit: this.#scan });
+    history?.remember(this.#docs.tx, { owner, request: id, stamp: key(claim), tasks, documents, limit: this.#scan, budget: this.#docs.budget });
     this.#claim = { id, conversation, placement, ...generation };
   }
 

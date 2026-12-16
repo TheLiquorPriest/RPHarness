@@ -7,7 +7,7 @@ import type { SessionsApi } from "../contract/harness";
 import type { WorkEvent } from "../contract/work";
 import { missing, page, range, unavailable } from "./reads";
 import { bounded, Budget, isRef, sequence, check, cut, dependency, effect, held, index, key, noteList, outbox, partition, snapshot, valid, type Read } from "./storage";
-import { EvidenceTransaction, claimOf, fresh, packetOf, type DeliveryHost, type StoredNote } from "./transaction";
+import { EvidenceTransaction, claimOf, fresh, packetOf, type DeliveryHost, type ResultHistory, type StoredNote } from "./transaction";
 
 export function createEvidence(host: DeliveryHost) {
   const root = (scope: TrustedScope) => partition(scope, host.store(scope));
@@ -29,15 +29,17 @@ export function createEvidence(host: DeliveryHost) {
   };
   const transaction = (scope: TrustedScope, tx: Tx) => new EvidenceTransaction(host, scope, tx);
 
-  async function commit<T>(scope: TrustedScope, write: (writer: EvidenceTransaction, tx: Tx) => Promise<T>): Promise<T> {
+  async function commit<T>(scope: TrustedScope, write: (writer: EvidenceTransaction, tx: Tx) => Promise<T>, history?: ResultHistory): Promise<T> {
     check(valid(host, scope, { action: "record", value: null }), "forbidden");
-    return held(host, scope, (seat) => {
+    return held(host, scope, async (seat) => {
       check(!seat.closing, "closed");
-      return seat.harness.commit(async tx => {
+      const committed = await seat.harness.commit(async tx => {
         const result = await write(transaction(scope, tx), tx);
         check(valid(host, scope, { action: "record", value: null }), "forbidden");
         return result;
       }, seat.own);
+      if (history) await history.follow(seat);
+      return committed;
     });
   }
 

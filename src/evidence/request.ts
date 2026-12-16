@@ -178,7 +178,7 @@ export function requestHooks(service: ReturnType<typeof createEvidence>, scope: 
               ...(known ? { size: value.length, unit: "utf16", span: { ...span, part: position.part, digest: digest(value) } } : {}),
             });
           }
-        }));
+        }, status === "request-visible" ? plan.history : undefined));
       }
       try {
         await record("request-visible", new Set(anchors.keys()));

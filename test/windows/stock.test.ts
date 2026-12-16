@@ -1454,6 +1454,9 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
                 continue;
               }
               expect(model.requests).toHaveLength(7);
+              expect(outputs(0)).toHaveLength(first ? 0 : 6);
+              expect(outputs(5)).toHaveLength(first ? 5 : 11);
+              expect(outputs(6)).toHaveLength(first ? 6 : 12);
               const created = resultOf(model.requests[5]!, "create").revision;
               expect(created).toMatchObject({ rev: made.rev, digest: made.contentDigest, parts: made.parts });
               expect(made.parts.every(p => p.kind === "window-part")).toBe(true);

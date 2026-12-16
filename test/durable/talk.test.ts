@@ -17,11 +17,11 @@ import { artifactTarget } from "../../src/harness/authority-artifacts";
 import { readUse, talkUse } from "../../src/harness/stock-reads";
 import { createHarness } from "../../src/harness";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { artifactUnit, type ContractFacet } from "../../src/harness/stock-contract-tools";
+import { artifactUnit } from "../../src/harness/stock-contract-tools";
 import { definitionRef, hash } from "../../src/artifacts/declarations";
 import { digest, same } from "../../src/harness/authority";
-import { windowUnit, type WindowPlan } from "../../src/windows/checkpoint";
-import type { Entry } from "../../src/windows/authority";
+import { windowUnit } from "../../src/windows/checkpoint";
+import type { ContractFacet, ProducerPort, WindowDirectoryEntry as Entry, WindowPlan } from "rp-harness/contract";
 import type { AuthorityLease, AuthorityPort, AuthorityUse, DeliveryOutbox, DeliveryPacket, TrustedRunScope, FenceDecision, Receipt, Ref, RunScope, ToolAdmission, WorkRef } from "../../src/contract";
 import { fauxAssistantMessage, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai";
 import { stamp } from "../../src/durable/spent";
@@ -1233,7 +1233,7 @@ test(`the authenticated job registry commits exact ${carried ? "nested" : "direc
         return value;
       },
     };
-    Object.assign(producer, { contractTools: facet });
+    Object.assign(producer, { contractTools: facet } satisfies Pick<ProducerPort, "contractTools">);
     producer.authorize = async (call, admission, proof) => {
       if (carried && call.name === "tool_use" && call.from === "rph") return { approvals: [], units: [] };
       if (!held?.current() || call.requiredRight !== "start" || call.from !== "rph") return;

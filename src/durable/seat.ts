@@ -1202,6 +1202,12 @@ export class Seat {
     return made.id;
   }
 
+  /** Identify the current Pi session document across opens and replacements. */
+  async leadIncarnation(session: string): Promise<string | undefined> {
+    const record = await this.#storage.findDocument({ scope: { kind: "session" }, kind: "rph.session", key: session }, "current", this.own);
+    if (record) return createHash("sha256").update(JSON.stringify([this.#user, this.chat, session, record.id, record.createdAt])).digest("hex");
+  }
+
   /** The conversation of an RPH key where one was made; none, and nothing made, where none was. */
   async find(key: string, context: Context): Promise<ConversationId | undefined> {
     return (await this.harness.snapshot(KEYS, key, context))?.id as ConversationId | undefined;

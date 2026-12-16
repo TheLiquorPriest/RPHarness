@@ -13,7 +13,7 @@
 // where it is opened as that window (`DraftDeps.window`), its making (the lead its owner, its writers
 // by name) and every change of a part, a version, go to the window's record in the turn's folder
 // (`windows/reply/`), its parts staying where the draft keeps them.
-import type { AgentRef, FilesPort, Log, Scope } from "../contract";
+import type { AgentRef, FilesPort, Log, Scope, WindowEdit as PartEdit } from "../contract";
 
 /** The name of the part of a reply written in one piece: what guidance, rules and `reply:<part>` call it. */
 export const WHOLE_PART = "reply";
@@ -47,7 +47,7 @@ export function isPartName(name: string): boolean {
 }
 
 /** A change made to a part by someone other than its writer: a passage and what replaced it (every place it stood, with `all`), or the part's whole new text. */
-export type PartEdit = { old: string; new: string; all: boolean } | { text: string };
+export type { PartEdit };
 
 /** A text mended by an edit: the text it becomes, how many places changed, and where the first change begins; or why nothing changed. */
 export function mend(text: string, edit: PartEdit): { ok: true; text: string; times: number; at?: number } | { ok: false; why: "unmatched" | "ambiguous"; times?: number } {

@@ -53,8 +53,10 @@ afterEach(async () => {
 const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [todo]\n---\nFixture keeper: you answer the user about the lighthouse.\n";
 const THREAD: RunScope = { user: USER, chat: CHAT, session: "talk-1" };
 
-for (const chat of [CHAT, undefined]) test(`earlier talk comparison requires the closed thread and its independent run links (${chat ?? "chatless"})`, async () => {
-  const s = open = await stage({ durable: true, files: { ".agents/keeper.md": KEEPER },
+for (const fixed of [false, true]) for (const chat of [CHAT, undefined]) test(`earlier talk comparison requires the closed thread and its independent run links (${chat ?? "chatless"}${fixed ? ", fixed" : ""})`, async () => {
+  const marker = "F-314159";
+  const keeper = fixed ? KEEPER.replace("tools:", "given: [file:@global/notes/a.md]\ntools:") : KEEPER;
+  const s = open = await stage({ durable: true, files: { ".agents/keeper.md": keeper, "notes/a.md": marker },
     answers: [{ pieces: [{ text: "A" }] }, { pieces: [{ text: "B" }] }] });
   const { user, session } = THREAD;
   const scope = { user, session, ...(chat ? { chat } : {}) };
@@ -87,6 +89,7 @@ for (const chat of [CHAT, undefined]) test(`earlier talk comparison requires the
     inspectEarlierTalk(s.env, { current: () => selection, accepts }, signal);
   const first = new WatchedSink(), second = new WatchedSink();
   await s.harness.talk!(scope, "keeper", "  one\nline", first);
+  expect(JSON.stringify(s.model.requests[0]!.messages).includes(marker)).toBe(fixed);
   expect(await compare(await select())).toBe("unavailable");
   await s.harness.close();
   const initial = await compare(await select());
@@ -108,6 +111,7 @@ for (const chat of [CHAT, undefined]) test(`earlier talk comparison requires the
       { question: "  one\nline", answer: first.text }, { question: "two", answer: second.text },
     ] });
     expect(initial.observation).not.toBe(result.observation);
+    expect(JSON.stringify(result)).not.toContain(marker);
     expect(result.exchanges.flatMap(e => [e.question, e.answer])).toEqual(ordinary.map(e => e.kind === "tool" ? "" : e.text));
     const inspect = (verify: typeof accepts) => inspectEarlierTalk(s.env, { current: () => selected, accepts: verify }, new AbortController().signal);
     expect(await inspect(call => accepts({ ...call, definition: "other" }))).toBe("unavailable");
@@ -165,13 +169,44 @@ for (const chat of [CHAT, undefined]) test(`earlier talk comparison requires the
       return accepts(call);
     })).toBe("unavailable");
     await rename(displaced, path);
-    // Change only the last stored answer. Earlier pairs may not escape
-    // when the remainder disagrees with the completed call or was hidden.
     const source = new DatabaseSync(pathToFileURL(path).href + "?mode=ro&immutable=1", { readOnly: true });
-    let last;
+    let last, brief;
     try {
+      brief = source.prepare(`SELECT b.id FROM entries b JOIN entries a ON a.id = b.id - 1
+        WHERE json_extract(a.record, '$.kind') = 'pi.system' AND a.commit_seq = b.commit_seq AND
+        json_type(b.record, '$.data.fixed') = 'true' AND instr(b.record, ?) > 0`).get(marker);
       last = source.prepare("SELECT id, record FROM entries WHERE json_extract(record, '$.kind') = 'pi.assistant' ORDER BY id DESC LIMIT 1").get();
     } finally { source.close(); }
+    expect(!!brief).toBe(fixed);
+    if (brief) {
+      const change = (assignment: string, offset = 0) => {
+        const db = new DatabaseSync(path);
+        try { expect(db.prepare(`UPDATE entries SET ${assignment} WHERE id = ? + ?`).run(brief.id, offset).changes).toBe(1); }
+        finally { db.close(); }
+      };
+      change("id = id + 1000, record = json_set(record, '$.id', id + 1000)");
+      expect(await compare(selected)).toBe("unavailable");
+      change("id = id - 1000, record = json_set(record, '$.id', id - 1000)", 1000);
+      for (const [alter, restore] of [
+        ["commit_seq = commit_seq + 1", "commit_seq = commit_seq - 1"],
+        ["record = json_set(record, '$.kind', 'other')", "record = json_set(record, '$.kind', 'rph.input')"],
+        ["record = json_set(record, '$.data', json_object('as', 'message'))", "record = json_set(record, '$.data', json_object('fixed', json('true')))"],
+        ["record = json_set(record, '$.data.laid', json('true'))", "record = json_remove(record, '$.data.laid')"],
+        ["record = json_set(record, '$.data.fixed', 1)", "record = json_set(record, '$.data.fixed', json('true'))"],
+        ["record = json_set(record, '$.model[0].role', 'assistant')", "record = json_set(record, '$.model[0].role', 'user')"],
+        ["record = json_set(record, '$.model[0].content', json_array(json_extract(record, '$.model[0].content')))",
+          "record = json_set(record, '$.model[0].content', json_extract(record, '$.model[0].content[0]'))"],
+        ["record = json_set(record, '$.model[0].frame', 1)", "record = json_remove(record, '$.model[0].frame')"],
+        ["record = json_set(record, '$.edits', json_array())", "record = json_remove(record, '$.edits')"],
+      ] as const) {
+        change(alter);
+        expect(await compare(selected)).toBe("unavailable");
+        change(restore);
+        expect(await compare(selected)).toMatchObject({ kind: "unverified", exchanges: result.exchanges });
+      }
+    }
+    // Change only the last stored answer. Earlier pairs may not escape
+    // when the remainder disagrees with the completed call or was hidden.
     if (!last || typeof last.record !== "string" || typeof last.id !== "number") throw new Error("missing");
     const { id } = last;
     const original = JSON.parse(last.record);

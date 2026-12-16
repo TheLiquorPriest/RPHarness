@@ -346,14 +346,28 @@ function compareClosed(path: string, scope: RunScope, agent: string, turns: numb
     check(!continued.size && accounted.size === 3 * turns && generations.size === turns);
     for (const key of ids("tasks")) check(generations.delete(key));
     check(!generations.size);
+    // Seat.#begin appended a talk's optional fixed brief immediately after
+    // its first baseline in the same commit. Check the shape in SQLite so
+    // neither the baseline nor the private brief enters the projection.
+    const context = db.prepare(`SELECT commit_seq, CASE WHEN length(CAST(record AS BLOB)) <= ? THEN
+      json_extract(record, '$.id') = id AND json_extract(record, '$.conversationId') = conversation_id AND
+      json_type(record, '$.edits') IS NULL AND (json_extract(record, '$.kind') = 'pi.system' OR (
+        commit_seq = ? AND commit_seq > 0 AND json_extract(record, '$.kind') = ? AND
+        json_type(record, '$.id') = 'integer' AND json_type(record, '$.conversationId') = 'integer' AND
+        (SELECT count(*) FROM json_each(record)) = 5 AND
+        json_type(record, '$.data.fixed') = 'true' AND (SELECT count(*) FROM json_each(record, '$.data')) = 1 AND
+        json_array_length(record, '$.model') = 1 AND (SELECT count(*) FROM json_each(record, '$.model[0]')) = 3 AND
+        json_extract(record, '$.model[0].role') = 'user' AND json_type(record, '$.model[0].content') = 'text' AND
+        length(json_extract(record, '$.model[0].content')) > 0 AND json_type(record, '$.model[0].timestamp') = 'integer'
+      )) END AS ok FROM entries WHERE id = ?`);
+    let baseline: { id: number; commit: number } | undefined;
     for (const key of ids("entries")) {
       if (accounted.delete(key)) continue;
       budget.visit();
-      check(db.prepare(`SELECT CASE WHEN length(CAST(record AS BLOB)) <= ? THEN
-        json_extract(record, '$.kind') = 'pi.system' AND json_extract(record, '$.id') = id AND
-        json_extract(record, '$.conversationId') = conversation_id AND json_type(record, '$.edits') IS NULL
-        END AS ok
-        FROM entries WHERE id = ?`).get(budget.maximum, key)?.ok === 1);
+      const opening = baseline && key === baseline.id + 1 && key < inputs[0]!.entry ? baseline.commit : null;
+      const entry = context.get(budget.maximum, opening, INPUT, key);
+      check(entry?.ok === 1 && typeof entry.commit_seq === "number");
+      baseline ??= { id: key, commit: entry.commit_seq };
     }
     check(!accounted.size);
     return calls;

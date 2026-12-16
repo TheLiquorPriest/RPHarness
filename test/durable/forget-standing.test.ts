@@ -1,6 +1,7 @@
 // §5.1. Invented keys and scopes on the same Pi seats as standing.test.ts,
 // including the original key's fork, passive inbox and a reopened SQLite seat.
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { createHash } from "node:crypto";
 import { copyFile, mkdtemp, readFile, rename, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -859,11 +860,15 @@ test("work holds and deferred alias writes exclude retirement and stale records 
 
 test("a mounted cut hides stale listing data and replay leaves a deliberate replacement intact", async () => {
   const f = await mounted();
+  const summary = (h = f.h) => h.sessions.standingSummary(scope.user, scope.chat, key);
+  expect((await summary())?.incarnation).toBe(f.incarnation);
   const result = await f.press();
   expect(result.forgot).toBeTrue();
   await f.host.store.set(address, f.listing, { [key]: { definition: "guide" }, [other]: { definition: other } });
   expect((await f.h.sessions.standing(scope.user, scope.chat)).map(view => view.key)).toEqual([other]);
   expect(await f.read()).toBeUndefined();
+  expect(await summary()).toBeUndefined();
+  expect((await f.h.sessions.standingPage(scope.user, scope.chat, { limit: 2 })).items.map(i => i.key)).toEqual([other]);
   await f.h.close();
   const seat = await f.restart();
   const id = await f.seed(seat, key);
@@ -873,6 +878,7 @@ test("a mounted cut hides stale listing data and replay leaves a deliberate repl
   const fresh = await f.read(reopened);
   expect(fresh).toBeString();
   expect(fresh).not.toBe(f.incarnation);
+  expect((await summary(reopened))?.incarnation).toBe(fresh);
   expect(await f.press(reopened)).toEqual(result);
   expect(await f.read(reopened)).toBe(fresh);
   expect((await reopened.sessions.standing(scope.user, scope.chat)).map(view => view.key).sort()).toEqual([other, key].sort());
@@ -991,6 +997,137 @@ test("an unconfigured paired owner cannot start a retirement or bypass an accept
     expect(await hostKeys(f)).toContain(key);
   } finally { await denied.close(); }
   expect(await f.press(f.start())).toMatchObject({ forgot: true });
+});
+
+test("standing controls page 47 cold keys without history and revalidate one exact key and its pause after restart", async () => {
+  const f = await fixture();
+  const { user, chat } = address;
+  const names = Array.from({ length: 45 }, (_, n) => `keeper-${n}`);
+  await f.seat.harness.commit(async tx => {
+    for (const name of names) await tx.doc(INDEX, name, null);
+    await tx.appendEntry(f.sibling, { kind: "fixture", data: { text: "z".repeat(65536) } });
+  }, f.seat.own);
+  await f.detach();
+  const { store } = f.host;
+  const get = store.get.bind(store);
+  let reads = 0, files = 0, roots = 0, catalog = 0;
+  const durable = { ...f.port, file: async (o: Parameters<DurablePort["file"]>[0]) => { files++; return f.port.file(o); },
+    earlierSessions: async () => { roots++; return []; } };
+  const start = () => {
+    const h = createHarness({ ...f.host, durable, store: { ...store, get: async (s, k) => {
+      if (k === f.listing) catalog++;
+      if (k.startsWith("holds/session/")) reads++;
+      return get(s, k);
+    } } });
+    cleanup.push(() => h.close());
+    return h;
+  };
+  const h = start();
+  const scan = spyOn(SqliteStorage.prototype, "scanDocuments");
+  const entries = spyOn(SqliteStorage.prototype, "scanEntries");
+  const page = (cursor?: string) => h.sessions.standingPage(user, chat, { limit: 7, cursor });
+  try {
+    const first = await page();
+    expect(first.gaps).toBe(0);
+    expect(first.items).toHaveLength(7);
+    expect([files, roots, catalog, reads]).toEqual([1, 0, 0, 7]);
+    expect(scan.mock.calls.map(([q, n]) => [q.kind, n])).toEqual([["rph.standing", 7]]);
+    const idle = first.items[0]!;
+    expect(idle).toMatchObject({ key, session: "st-guide-a", state: "idle", incarnation: f.incarnation });
+    expect(await h.sessions.standingSummary(user, chat, key)).toEqual(idle);
+    expect(await h.sessions.standingSummary(user, chat, alias)).toBeUndefined();
+    expect(scan).toHaveBeenCalledTimes(1);
+    expect(reads).toBe(8);
+    expect((await page(first.next + "x")).unavailable).toBe("stale");
+    expect((await h.sessions.standingPage("else", chat, { cursor: first.next, limit: 2 })).unavailable).toBe("stale");
+    const small = await h.sessions.standingPage(user, chat, { limit: 7, bytes: 410 });
+    expect(small.items).toEqual([idle]);
+    expect((await page(small.next)).items[0]?.key).toBe(other);
+    const found = first.items.map(i => i.key);
+    let cursor = first.next;
+    while (cursor && found.length < 47) {
+      const next = await page(cursor);
+      expect(next.next).not.toBe(cursor);
+      found.push(...next.items.map(i => i.key));
+      cursor = next.next;
+    }
+    expect(found).toEqual([key, other, ...names]);
+    expect(cursor).toBeUndefined();
+    expect(entries).not.toHaveBeenCalled();
+    expect([roots, catalog]).toEqual([0, 0]);
+    expect(await h.live.pauseSession(user, chat, key)).toBeTrue();
+    const held = await h.sessions.standingSummary(user, chat, key);
+    expect(held?.state).toBe("paused");
+    expect(held?.rev).not.toBe(idle.rev);
+    expect((await h.sessions.standingSummary(user, chat, other))?.state).toBe("idle");
+    await h.close();
+    const reopened = start();
+    expect(await reopened.sessions.standingSummary(user, chat, key)).toMatchObject({ state: "paused", incarnation: idle.incarnation });
+    expect(await reopened.live.letGoSession(user, chat, key)).toBeTrue();
+    const before = await reopened.sessions.standingSummary(user, chat, key);
+    expect(before?.state).toBe("idle");
+    expect(await reopened.live.pauseSession(user, chat, key)).toBeTrue();
+    expect(await reopened.live.letGoSession(user, chat, key)).toBeTrue();
+    const released = await reopened.sessions.standingSummary(user, chat, key);
+    expect(released?.rev).not.toBe(before?.rev);
+    const unrelated = await f.restart();
+    await unrelated.harness.commit(tx => tx.appendEntry(f.sibling, { kind: "fixture", data: { n: 2 } }), unrelated.own);
+    await f.detach();
+    expect(await reopened.sessions.standingSummary(user, chat, key)).toEqual(released);
+    const writer = await f.restart();
+    await writer.admitSaid(f.conv, { id: "new", to: key, from: { owner: true }, text: "7",
+      attached: [], turn: "t", wake: false, urgent: false, at: 1 }, { passive: true });
+    await f.detach();
+    const queued = await reopened.sessions.standingSummary(user, chat, key);
+    expect(queued?.incarnation).toBe(released?.incarnation);
+    expect(queued?.rev).not.toBe(released?.rev);
+    const next = await f.restart();
+    await next.harness.commit(async tx => { (await tx.doc(INDEX, key, null)).stretches.push("new"); }, next.own);
+    await f.detach();
+    const worked = await reopened.sessions.standingSummary(user, chat, key);
+    expect(worked?.incarnation).toBe(f.incarnation);
+    expect(worked?.rev).not.toBe(queued?.rev);
+  } finally { scan.mockRestore(); entries.mockRestore(); }
+});
+
+test("a failed hold lookup advances the cursor and a cancelled cold read frees an arriving writer", async () => {
+  const f = await fixture();
+  await f.detach();
+  const { user, chat } = address;
+  const stop = new AbortController();
+  let waiting = Promise.withResolvers<void>();
+  const blocked = Promise.withResolvers<undefined>();
+  const { store } = f.host;
+  let fail = true;
+  const h = createHarness({ ...f.host, durable: f.port, store: { ...store, async get(s, k) {
+    if (k.startsWith("holds/session/")) {
+      if (fail) throw new Error("missing");
+      waiting.resolve();
+      return blocked.promise;
+    }
+    return store.get(s, k);
+  } } });
+  cleanup.push(() => h.close());
+  const first = await h.sessions.standingPage(user, chat, { limit: 1 });
+  expect(first).toMatchObject({ items: [], gaps: 1 });
+  expect(first.next).toBeString();
+  const next = await h.sessions.standingPage(user, chat, { limit: 1, cursor: first.next });
+  expect(next).toEqual({ items: [], gaps: 1 });
+  fail = false;
+  const pending = h.sessions.standingSummary(user, chat, key, stop.signal);
+  await waiting.promise;
+  try {
+    stop.abort();
+    await expect(pending).rejects.toThrow();
+    await expect(h.sessions.standingPage(user, chat, { signal: stop.signal })).rejects.toThrow();
+    waiting = Promise.withResolvers<void>();
+    const overlap = h.sessions.standingPage(user, chat, { limit: 1 });
+    await waiting.promise;
+    expect((await h.sessions.open(address)).id).toBe(address.session);
+    expect((await overlap).unavailable).toBe("unavailable");
+  } finally { blocked.resolve(undefined); }
+  expect((await h.sessions.standingSummary(user, chat, key))?.incarnation).toBe(f.incarnation);
+  expect((await h.sessions.standingPage(user, chat)).items.map(item => item.key)).toEqual([key, other]);
 });
 
 test("the unpaired factory keeps ordinary file and memory sessions independent of retirement", async () => {

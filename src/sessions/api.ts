@@ -63,6 +63,7 @@ export interface SessionsDeps {
   compactStore?(user: string, chat: string): Promise<CompactView>;
   earlier?(user: string, chat: string): Promise<EarlierStore[]>;
   standingDeletion?: Required<Pick<SessionsApi, "incarnation" | "forgetStanding">>;
+  summaries?: Pick<SessionsApi, "standingPage" | "standingSummary">;
   standing?: {
     views(user: string, chat: string): Promise<StandingView[]>;
     stretches(user: string, chat: string, turn: string): Promise<StretchView[]>;
@@ -226,6 +227,15 @@ export function sessionsApi(store: PiSessionStore, d: SessionsDeps): SessionsApi
       forgetStanding: d.standingDeletion.forgetStanding,
     } : {}),
     standing: async (user, chat) => (await d.standing?.views(user, chat)) ?? [],
+    standingPage: async (user, chat, request) => {
+      request?.signal?.throwIfAborted();
+      return d.summaries?.standingPage(user, chat, request) ?? { items: [], gaps: 0, unavailable: "absent" };
+    },
+    standingSummary: async (user, chat, key, signal) => {
+      signal?.throwIfAborted();
+      if (typeof key !== "string" || !key) return undefined;
+      return d.summaries?.standingSummary(user, chat, key, signal);
+    },
     earlier: async (user, chat) => (await d.earlier?.(user, chat)) ?? [],
     forget: async (scope, how) => (d.forget !== undefined ? d.forget(scope, how?.plan === true) : { session: scope.session, refused: "none", earlier: [] }),
     compactStore: async (user, chat) => (d.compactStore !== undefined ? d.compactStore(user, chat) : { refused: "none" }),

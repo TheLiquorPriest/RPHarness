@@ -3753,6 +3753,14 @@ export class Standing implements StandingApi {
     return this.retirement ? this.retirement.admissions.use(user, chat, [], run) : run();
   }
 
+  /** Like views, make the persisted key known to pause even before its first stretch here. */
+  controlState(user: string, chat: string, key: string) {
+    this.retirement?.admissions.check(user, chat, key);
+    const state = this.#chat(user, chat);
+    state.known.add(key);
+    return this.#stateOf(user, chat, key, state.sessions.get(key));
+  }
+
   async #admittedViews(user: string, chat: string): Promise<StandingView[]> {
     if (this.#d.records === undefined) return [];
     const state = this.#chat(user, chat);

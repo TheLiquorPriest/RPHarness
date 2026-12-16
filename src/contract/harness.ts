@@ -513,6 +513,10 @@ export interface SessionsApi {
   copyStore(owner: { user: string; chat: string } | { user: string; session: string } | { user: string; chat?: string; session: string; earlier: true }, to: string): Promise<StoreCopy>;
   /** The chat's standing sessions, from their records, none read whole. */
   standing(user: string, chat: string): Promise<StandingView[]>;
+  /** Current Pi standing index, in creation order. Continue with next even if every visited row was a gap. */
+  standingPage(user: string, chat: string, request?: Pick<PageRequest, "limit" | "bytes" | "cursor" | "signal">): Promise<StandingPage>;
+  /** Revalidate one exact key. Absent or unavailable returns undefined. Neither read grants control. */
+  standingSummary(user: string, chat: string, key: string, signal?: AbortSignal): Promise<StandingSummary | undefined>;
   /**
    * The chat's earlier databases and what became of each (task 4.112): each root session an earlier
    * build kept in a database of its own, carried into the chat's database or not yet and why. A read;
@@ -721,6 +725,23 @@ export interface StretchView {
   ended?: number;
   /** Where it failed, whatever caused it: its cause, whole, as its record keeps it. */
   error?: string;
+}
+
+/** §5.3. Compare both opaque values and the current authorized selection before a press. */
+export interface StandingSummary {
+  key: string;
+  session: string;
+  state: StandingView["state"];
+  incarnation: string;
+  rev: string;
+}
+
+export interface StandingPage {
+  items: StandingSummary[];
+  /** Visited rows for which no safe summary could be read. */
+  gaps: number;
+  next?: string;
+  unavailable?: Unavailable;
 }
 
 /** A standing session of a chat (`SessionsApi.standing`). */

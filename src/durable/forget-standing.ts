@@ -4,7 +4,7 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
-  InboxDoc, ROOT_CONVERSATION_ID, type ConversationId, type SessionDocumentAddress,
+  InboxDoc, ROOT_CONVERSATION_ID, type ConversationId, type SessionDocumentAddress, type Cursor, type DocumentRecord,
   type Storage, type SubmissionId, type Tx,
 } from "@earendil-works/pi-durable";
 import { family } from "../harness/controls/identity";
@@ -27,15 +27,25 @@ function requireProof(ok: unknown, why: Refusal = "unresolved"): asserts ok {
   if (!ok) throw new StandingRefusal(why);
 }
 
+/** A newly branched chat can inherit the same numeric document id. */
+export function standingIncarnation(user: string, chat: string | undefined, record: DocumentRecord) {
+  return createHash("sha256").update(JSON.stringify([user, chat, record.key, record.id, record.createdAt])).digest("hex");
+}
+
 /** Bind to the existing seat's Pi Storage. No new connection and no write surface. */
 export function standingReader(storage: Pick<Storage, "findDocument" | "scanDocuments" | "scanSubmissions">) {
   const scope = { kind: "session" } as const;
   return {
     async incarnation(seat: Seat, user: string, key: string) {
       const record = await storage.findDocument({ scope, kind: INDEX.definition.kind, key }, "current", seat.own);
-      if (!record) return undefined;
-      // A newly branched chat can inherit the same numeric document id.
-      return createHash("sha256").update(JSON.stringify([user, seat.chat, key, record.id, record.createdAt])).digest("hex");
+      if (!record || record.key !== key) return undefined;
+      return standingIncarnation(user, seat.chat, record);
+    },
+    summary(context: Seat["own"], key: string) {
+      return storage.findDocument({ scope, kind: INDEX.definition.kind, key }, "current", context);
+    },
+    summaries(context: Seat["own"], limit: number, cursor?: Cursor) {
+      return storage.scanDocuments({ scope, kind: INDEX.definition.kind, at: "current" }, limit, cursor, context);
     },
     async cut(seat: Seat, key: string) {
       return !!await storage.findDocument({ scope, kind: "rph.standing-cutoff", key }, "current", seat.own);

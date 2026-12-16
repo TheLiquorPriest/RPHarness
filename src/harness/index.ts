@@ -74,6 +74,7 @@ import { switchRule, testRule } from "./ruletest";
 import { classifierCannotView, questionsCannot } from "./judge";
 import { DEFAULT_SETTINGS, formFor, isConnectionOwn, readModelSettings, readSettings, readSettingsOf, type Settings } from "./settings";
 import { DURABLE } from "./settings/durable";
+import { SESSIONS } from "./settings/sessions";
 import { unreadOf, unreadProblems } from "./settings/carried";
 import { comparing } from "./compare";
 import { definitionSkills } from "./skills";
@@ -87,6 +88,7 @@ import { codemodeNotOn } from "../files/folder";
 import { problemAt } from "../files/header";
 import { emitDeadTrace, flushTurnDead, UsageBook } from "./usage";
 import { StandingRecords, standingSession } from "../durable/standing";
+import { standingSummaries } from "../durable/standing-summary";
 import { Standing, standingAgentsOf, standingKeysOf } from "../standing/standing";
 import { carryTurnWindows, type EarlierTurnFolder, openWindows, ProcessWindows, type SharedWindows, windowReader } from "../windows";
 import { RunTrace } from "../loop";
@@ -997,6 +999,13 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
 
     sessions: shut(sessionsApi(sessionStore, {
       ...(deletion && { standingDeletion: deletion }),
+      ...(records && { summaries: standingSummaries(seats, standing, hub, owners.signal, async (user, chat) => {
+        // A cold host can have a Pi file before its scene folders are available.
+        const scope = { user, chat, session: "any" };
+        const settings = await readSettingsOf([SESSIONS], { layers: () => env.files.layers(scope) }, env.files, scope, env.log)
+          .catch(() => DEFAULT_SETTINGS);
+        return settings.sessions.page;
+      }) }),
       files: env.files,
       now: () => env.clock.now(),
       keepTurns: async (scope) => (await readSettings(loadGuidance(env.files, scope), env, scope)).compaction.keepTurns,

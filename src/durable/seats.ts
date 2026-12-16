@@ -146,7 +146,7 @@ export interface HeldSeat {
 
 interface Open {
   port?: DurablePort;
-  history?: { store: string; observer?: object };
+  history?: { store?: string; observer?: object; writer?: AbortController };
   fileId?: { dev: bigint; ino: bigint };
   identity: string;
   instance: symbol;
@@ -762,6 +762,32 @@ export class Seats {
     if (!port || port.readOnly || this.#closing || signal?.aborted || !current()) throw new Error("unavailable");
     const file = realFile(await placeOf(port, owner), false);
     if (expectedFile !== undefined && file !== expectedFile) throw new SeatHeld(file);
+    return this.#holdReader(port, owner, file, store, current, signal);
+  }
+
+  /** §5.3. Like a copy, inspect only the host's existing file. Opening a
+   * writer here would enumerate legacy roots and start restart recovery. */
+  async holdStandingRead(owner: SeatOwner & { chat: string }, signal?: AbortSignal) {
+    const port = this.#port;
+    if (!port || this.#closing || this.#begun) throw new Error("unavailable");
+    const file = realFile(await placeOf(port, owner), false);
+    signal?.throwIfAborted();
+    const stamp = statSync(file, { bigint: true, throwIfNoEntry: false });
+    if (!stamp) {
+      await this.missingStandingSource?.(owner.user, owner.chat);
+      return;
+    }
+    const current = () => {
+      const now = statSync(file, { bigint: true, throwIfNoEntry: false });
+      return !this.#begun && now?.dev === stamp.dev && now.ino === stamp.ino && now.birthtimeNs === stamp.birthtimeNs;
+    };
+    const held = await this.#holdReader(port, owner, file, undefined, current, signal);
+    const writer = OPEN.get(file)?.history?.writer?.signal;
+    return { held, current, writer, source: [stamp.dev, stamp.ino, stamp.birthtimeNs].map(String) };
+  }
+
+  async #holdReader(port: DurablePort, owner: SeatOwner, file: string, store: string | undefined,
+    current: () => boolean, signal?: AbortSignal): Promise<HeldSeat> {
     while (CLOSING.has(file)) {
       await closingOf(file);
       signal?.throwIfAborted();
@@ -779,17 +805,19 @@ export class Seats {
     if (!valid || mismatch || sampled && !observer || this.#closing || signal?.aborted) throw new SeatHeld(file);
     let open = OPEN.get(file);
     if (open) {
-      const sameOpening = open.writes ? open.ready : open.history?.store === store && open.history.observer === observer;
+      const sameOpening = open.history ? open.history.store === store && open.history.observer === observer && !open.history.writer?.signal.aborted
+        : open.ready && (open.writes || store === undefined && port.readOnly);
       if (!sameOpening || open.port !== port || open.identity !== identity || open.activity !== this.activity ||
           open.storageCause || (open.fileId && !matches(open.fileId))) throw new SeatHeld(file);
     } else {
       const reader: Open = {
-        port, identity, fileId, history: { store, observer }, instance: Symbol(), activity: this.activity,
+        port, identity, fileId, history: store === undefined ? { writer: new AbortController() } : { store, observer },
+        instance: Symbol(), activity: this.activity,
         ready: false, writes: false, holds: 0, work: 0, timer: undefined, closed: Promise.withResolvers<void>(),
         chat: owner.chat !== undefined, user: owner.user,
         // Publish the observation before touching SQLite, as for a writer.
         seat: Promise.resolve().then(() => {
-          if (this.#closing || signal?.aborted || !current() || !matches(statSync(file, { bigint: true }))) throw new SeatHeld(file);
+          if (this.#closing || (store !== undefined && signal?.aborted) || !current() || !matches(statSync(file, { bigint: true }))) throw new SeatHeld(file);
           return this.#pastReaders(file, owner, true, this.latest, () => this.#inspect(file, owner));
         }),
       };
@@ -797,6 +825,7 @@ export class Seats {
       OPEN.set(file, reader);
       reader.seat.catch(() => {
         if (OPEN.get(file) === reader) OPEN.delete(file);
+        reader.closed.resolve();
         if (this.#mine.get(file) === reader.instance) this.#mine.delete(file);
         if (this.#closing) this.#wake();
       });
@@ -1344,6 +1373,14 @@ export class Seats {
     const tokens = owner.chat !== undefined || owner.session !== "" ? await this.tokensOf?.(owner.user) : undefined;
     while (!OPEN.has(file) && CLOSING.has(file)) await closingOf(file);
     let open = OPEN.get(file);
+    // An idle Board read may be the first opener. A writer arriving during
+    // that inspection must not wait on host lookups. End those waits before
+    // waiting for the inspection to release SQLite, as for a cold copy.
+    while (open?.history?.writer && open.port === port && open.identity === seatKey(owner)) {
+      open.history.writer.abort();
+      await open.closed.promise;
+      open = OPEN.get(file);
+    }
     existing?.(file);
     if (open && (open.history || open.identity !== seatKey(owner) || open.activity !== this.activity || readOnly === open.writes ||
         existing && (!open.ready || open.port !== port || open.storageCause))) throw new SeatHeld(file);

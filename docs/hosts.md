@@ -578,6 +578,29 @@ What the harness gives for them:
   caused it (a turn, a job, the owner's words), carries its cause whole in `error` (`StretchView.error`,
   `StandingView.last.error`), as its record keeps it: the words a page shows for why it failed.
   `sessions.list` shows each with `kind: "standing"` and its `key`.
+- For a control picker, call `harness.sessions.standingPage(user, chat, { limit, bytes, cursor, signal })`.
+  The request and each field are optional. Set a positive row limit for the visible slice
+  (default `sessions.page`, using its shipped default if configuration cannot be read)
+  and optionally a positive byte budget for the serialized items.
+  The page visits up to that many current Pi standing documents in creation order, with
+  one lookahead for continuation. It returns `{ items, gaps, next?, unavailable? }`. Follow
+  `next` as `cursor` even after an empty page. It binds this harness, user, chat, database
+  and initial upper document id. Later creations appear on a fresh read. Retirements are
+  skipped and state is live on each page. `gaps` counts unreadable or individually oversized
+  rows. An unavailable page or a stale cursor gives no evidence of an empty chat.
+  A cold read inspects the existing chat database without starting recovery or carrying old
+  files. Earlier records in its standing index participate. Catalog entries without a Pi
+  index cannot supply a control until normal opening or carry establishes the record.
+- Each `StandingSummary` gives `{ key, session, state, incarnation, rev }`. Use the exact
+  key even when two keys share a normalized session id. The incarnation identifies one
+  creation of the Pi index in this user and chat. The opaque revision also covers the
+  harness lifetime, physical file, index revision, conversation binding, entry and submission
+  tips, Pi inbox and live revisions, current standing state and local session pause changes.
+  Re-read `harness.sessions.standingSummary(user, chat, key, signal?)` at the press. It returns
+  one summary or `undefined` for absent or unavailable evidence. Both reads reject on abort.
+  Compare incarnation and revision, check current runs, and verify the caller, path and
+  generation again before acting. These reads confer no authority. Paired controls still
+  require the host's own authenticated command and hold restoration.
 - `JobView.key`: the session a job's agent ran as, where its definition stands; such a job is that
   session's stretch, its report the stretch's last words.
 - `RunView.sessions`: the sessions whose stretches count to a run, at work now (`SessionAtWork`: the

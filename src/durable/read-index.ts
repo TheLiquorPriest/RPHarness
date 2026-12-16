@@ -134,17 +134,17 @@ export async function updateTree(tx: Tx, name: string, changes: Map<string, stri
 
 // Even authenticated cursors can cross a visibility boundary. Keep the cut,
 // positions and answer proofs confidential as well as bound to the query.
-function secret(host: ReadHost) {
+function secret(host: Pick<ReadHost, "signingKey">) {
   return createHash("sha256").update("rph.read.v1").update(host.signingKey).digest();
 }
-function seal(host: ReadHost, query: string, value: unknown): string {
+export function seal(host: Pick<ReadHost, "signingKey">, query: string, value: unknown): string {
   const iv = randomBytes(12);
   const cipher = createCipheriv("aes-256-gcm", secret(host), iv);
   cipher.setAAD(Buffer.from(query));
   const data = Buffer.concat([cipher.update(JSON.stringify(value)), cipher.final()]);
   return Buffer.concat([iv, cipher.getAuthTag(), data]).toString("base64url");
 }
-function unpack<T>(host: ReadHost, query: string, token: string): T | undefined {
+export function unpack<T>(host: Pick<ReadHost, "signingKey">, query: string, token: string): T | undefined {
   const raw = Buffer.from(token, "base64url");
   if (raw.length <= 28 || raw.toString("base64url") !== token) return;
   try {

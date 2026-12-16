@@ -112,6 +112,7 @@ import type { PromptPart } from "../files/api";
 import type { Joins, KeptAt, KeptDocs, LoopClock } from "../loop/types";
 import { activeTasks, helperOf, Rearm, reconcileGeneration, reconcileListen, reconcileReporter, reporterInput, type Recovery, type RecoveryKey, type RecoveryResult } from "./recovery";
 import { StandingRefusal, standingReader, type StandingReader } from "./forget-standing";
+import { standingMetadata } from "./standing-summary";
 import type { SeatActivity } from "./activity";
 import type { KeptWindow } from "../loop/window";
 
@@ -740,6 +741,7 @@ export class Seat {
     return inspectPending(this.#storage, request);
   }
   readonly standingReader: StandingReader;
+  readonly standingMetadata: ReturnType<typeof standingMetadata>;
   #closing = false;
   /** Completed tool-round results whose `afterTools` hook ran before a `SeatWork` started in this process (e.g. a non-idempotent tool cut off at open). */
   readonly #missedAfterTools = new Map<ConversationId, EntryRecord[]>();
@@ -751,6 +753,7 @@ export class Seat {
     this.reader = this.#harness ?? { snapshot: this.#session.snapshot.bind(this.#session) };
     this.#storage = storage;
     this.standingReader = standingReader(storage);
+    this.standingMetadata = standingMetadata(db);
     this.telemetry = telemetry;
     this.#registry = registry;
     this.#report = report;

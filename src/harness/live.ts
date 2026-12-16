@@ -150,12 +150,30 @@ export class LiveHub implements LiveApi {
     if (store !== undefined) this.holds.loadWith((user) => this.#load(store, user));
   }
 
+  // A page must not list the user's holds. Read just these legacy addresses
+  // and never reapply a saved pause over a concurrent release. Paired holds
+  // come from the existing authorized publication, never this store.
+  readonly #sessionChanges = new Map<string, string>();
+
+  async savedSessionHold(user: string, chat: string, key: string) {
+    const path = sessionHoldKey(chat, key);
+    if (!this.#store || this.#sessionChanges.has(JSON.stringify([user, path]))) return false;
+    return (await this.#store.get({ user }, path)) !== undefined;
+  }
+
+  sessionRevision(user: string, chat: string, key: string, saved: boolean) {
+    const change = this.#sessionChanges.get(JSON.stringify([user, sessionHoldKey(chat, key)]));
+    if (saved && !change) this.holds.holdSession(user, chat, key);
+    return change;
+  }
+
   /** The user's pauses the store kept, put back: each session he held, each job's run. */
   async #load(store: StorePort, user: string): Promise<void> {
     for (const key of await store.list({ user }, `${HOLDS}/`)) {
       const parts = key.slice(`${HOLDS}/`.length).split("/");
-      if (parts[0] === "session" && parts[1] !== undefined && parts[2] !== undefined) this.holds.holdSession(user, idOfSegment(parts[1]), idOfSegment(parts[2]));
-      else if (parts[0] === "run" && parts[1] !== undefined) this.holds.add(idOfSegment(parts[1]), "paused");
+      if (parts[0] === "session" && parts[1] !== undefined && parts[2] !== undefined) {
+        this.sessionRevision(user, idOfSegment(parts[1]), idOfSegment(parts[2]), true);
+      } else if (parts[0] === "run" && parts[1] !== undefined) this.holds.add(idOfSegment(parts[1]), "paused");
       else if (parts[0] === "turn" && parts[1] !== undefined && parts[2] !== undefined) this.holds.holdTurn(user, idOfSegment(parts[1]), idOfSegment(parts[2]));
       else if (parts[0] === "job-cause" && parts[1] !== undefined) this.holds.holdJobCause(user, idOfSegment(parts[1]));
     }
@@ -435,16 +453,22 @@ export class LiveHub implements LiveApi {
   /** Internal standing-session hold shared by `pauseSession` and the `session` tool. */
   async holdStanding(user: string, chat: string, key: string): Promise<boolean> {
     const paused = this.#live?.standing.pause(user, chat, key) ?? false;
-    if (paused) await this.#keep(user, sessionHoldKey(chat, key), true);
-    if (paused) await this.#live?.holdsChanged?.(user, { chat, standing: key });
+    if (paused) {
+      this.#sessionChanges.set(JSON.stringify([user, sessionHoldKey(chat, key)]), crypto.randomUUID());
+      await this.#keep(user, sessionHoldKey(chat, key), true);
+      await this.#live?.holdsChanged?.(user, { chat, standing: key });
+    }
     return paused;
   }
 
   /** Internal standing-session release shared by `letGoSession` and the `session` tool. */
   async releaseStanding(user: string, chat: string, key: string): Promise<boolean> {
     const freed = this.#live?.standing.letGo(user, chat, key) ?? false;
-    if (freed) await this.#keep(user, sessionHoldKey(chat, key), false);
-    if (freed) await this.#live?.holdsChanged?.(user, { chat, standing: key });
+    if (freed) {
+      this.#sessionChanges.set(JSON.stringify([user, sessionHoldKey(chat, key)]), crypto.randomUUID());
+      await this.#keep(user, sessionHoldKey(chat, key), false);
+      await this.#live?.holdsChanged?.(user, { chat, standing: key });
+    }
     return freed;
   }
 

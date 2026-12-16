@@ -2,6 +2,16 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 1.2.2.5.03 "Stock" (alpha), 16 Dec 2026
+
+**Added**
+
+- A host can show a page of standing sessions and check a single session again when you press a control. Opening the page no longer requires reading every session's history.
+
+**For a host**
+
+- Use `sessions.standingPage` with the page's row and byte budgets. Follow `next` even after an empty page. Use `sessions.standingSummary` with the exact key before acting and compare both `incarnation` and `rev` alongside your current access and run checks. The existing `sessions.standing` read, settings and shipped guidance are unchanged.
+
 ## 1.2.2.5.02 "Stock" (alpha), 16 Dec 2026
 
 **Mended**

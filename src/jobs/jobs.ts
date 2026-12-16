@@ -20,6 +20,8 @@
 // not ended, once its tokens reach it: its agents wait at their next call, in the session they have,
 // until he answers. Pi durable drains work submitted to it, but a job can still be reading the
 // host's files or pruning its store before there is any such work. Close waits for those starts too.
+// The host can read its queue while preparing a recovered job, before Pi has a task for it.
+import { AsyncLocalStorage } from "node:async_hooks";
 import { digest } from "../harness/authority";
 import { accounted } from "../durable/activity";
 import { revision, type JobLookup } from "./controls";
@@ -164,6 +166,7 @@ export class Jobs implements JobsApi, JobsWork {
   readonly #writes = new Map<string, { scope: JobView["scope"]; write: Promise<unknown> }>();
   /** For each user this process has acted for: settles once the jobs a restart found him under way are kept as interrupted or queued again. */
   readonly #recovered = new Map<string, { finding?: Promise<void>; unverified?: () => void }>();
+  readonly #recovering = new AsyncLocalStorage<ReadonlySet<string>>();
   /** The harness's close has begun: nothing a restart cut off is taken up. */
   #closed = false;
   /** Every job this process made before user recovery completed: none is one a restart cut off, whatever a search of the store reads of it. */
@@ -455,9 +458,15 @@ export class Jobs implements JobsApi, JobsWork {
 
   // ---------------------------------------------------------------- the Jobs page (`JobsApi`)
 
+  // A host read during preparation cannot wait for its own recovery. Other readers and
+  // all mutations still go through the user's recovery barrier.
+  #needsRecoveryForRead(user: string): boolean {
+    return !this.#recoveredDone.has(user) && !this.#recovering.getStore()?.has(user);
+  }
+
   async list(filter: { user: string } & JobQuery): Promise<JobPage> {
     const { user, ...query } = filter;
-    if (!this.#recoveredDone.has(user)) await this.#recovery(user);
+    if (this.#needsRecoveryForRead(user)) await this.#recovery(user);
     // A page depends on writes in its own scope, not another chat's stalled store.
     const pending: Promise<unknown>[] = [];
     for (const { scope, write } of this.#writes.values()) {
@@ -474,7 +483,7 @@ export class Jobs implements JobsApi, JobsWork {
   }
 
   async get(user: string, id: string): Promise<JobView | undefined> {
-    if (!this.#recoveredDone.has(user)) await this.#recovery(user);
+    if (this.#needsRecoveryForRead(user)) await this.#recovery(user);
     const live = this.#live.get(id);
     if (live !== undefined && live.view.scope.user === user) return snapshot(live.view);
     const pending = this.#writes.get(id);
@@ -485,7 +494,7 @@ export class Jobs implements JobsApi, JobsWork {
 
   /** The owner's two switches over all of the user's jobs. */
   async switches(user: string): Promise<JobSwitches> {
-    if (!this.#recoveredDone.has(user)) await this.#recovery(user);
+    if (this.#needsRecoveryForRead(user)) await this.#recovery(user);
     return { ...this.#switchesOf(user) };
   }
 
@@ -1297,14 +1306,18 @@ export class Jobs implements JobsApi, JobsWork {
     if (this.#closed) return Promise.resolve();
     const activity = this.#core.seats.activity;
     const release = activity?.begin(user, "uncheckpointed");
-    const finding = this.#recover(user).then(() => {
+    const active = new Set(this.#recovering.getStore()).add(user);
+    const finding = this.#recovering.run(active, () => this.#recover(user)).then(() => {
       known?.unverified?.();
       this.#recovered.delete(user);
     }, (error: unknown) => {
       // A failed search cannot certify an empty queue. Retry on the next jobs call only.
       this.#recovered.set(user, { unverified: known?.unverified ?? activity?.begin(user, "opening") });
       this.#core.env.log.error("The jobs a restart cut off could not be found.", { user, error: errorWords(error) });
-    }).finally(() => release?.());
+    }).finally(() => {
+      active.delete(user);
+      release?.();
+    });
     this.#recovered.set(user, { finding });
     return finding;
   }

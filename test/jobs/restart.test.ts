@@ -120,6 +120,36 @@ describe("a job cut off by a restart", () => {
 });
 
 describe("a job that was waiting", () => {
+  test("a queued job can read its own queue during preparation while outside readers wait for recovery", async () => {
+    const entered = gate();
+    const resume = gate();
+    const seen: unknown[] = [];
+    const s = (open = await stage({
+      files: { ".agents/keeper.md": KEEPER }, tools: { note: NOTE },
+      answers: [{ pieces: [{ text: "Counted seven." }] }],
+      events: (events) => ({ ...events, attachments: async ({ user }) => {
+        const jobs = s.harness.jobs;
+        seen.push((await jobs.list({ user })).jobs[0]?.id, (await jobs.get(user, "waiting"))?.state, await jobs.switches(user));
+        entered.open();
+        await resume.opened;
+        return [{ name: "given:queue", text: "One job." }];
+      } }),
+    }));
+    await s.env.store.jobs.set({ user: USER }, {
+      id: "waiting", agent: "keeper", brief: BRIEF, attach: ["given:queue"], state: "queued",
+      scope: { user: USER, chat: CHAT, session: "job-session" }, startedBy: "user", started: 100, usage: NONE,
+    });
+    const { jobs } = await s.restart(false);
+    const first = jobs.list({ user: USER });
+    await entered.opened;
+    const outside = jobs.get(USER, "waiting");
+    resume.open();
+    expect((await first).jobs[0]).toMatchObject({ id: "waiting", state: "running" });
+    expect((await outside)?.state).toBe("running");
+    expect(seen).toEqual(["waiting", "queued", { off: false, held: false }]);
+    await jobEnded(s, "done");
+  });
+
   test("a queued job found at a restart is queued again and runs when a place frees", async () => {
     const s = (open = await stage({ config: "jobs:\n  atOnce: 1\n", files: { ".agents/keeper.md": KEEPER }, tools: { note: NOTE }, answers: [] }));
     // Two jobs a process was holding for a place when it stopped: each with the start it was given.

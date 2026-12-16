@@ -2,6 +2,16 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 1.2.2.5.02 "Stock" (alpha), 16 Dec 2026
+
+**Mended**
+
+- A job can now read the queue while the host prepares it after a restart. Previously that read could wait forever for the same job to finish loading, leaving the Jobs page stuck.
+
+**For a host**
+
+- Pin this build to pick up the fix. Calls from outside recovery still wait for the queue to be restored. The host contract, settings and shipped guidance are unchanged.
+
 ## 1.2.2.5.01 "Stock" (alpha), 16 Dec 2026
 
 **Added**

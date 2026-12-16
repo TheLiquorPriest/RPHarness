@@ -4,12 +4,19 @@ What each published build of RPH added, changed and mended, newest first, in the
 
 ## 1.2.2.5.01 "Stock" (alpha), 16 Dec 2026
 
-**Changed**
+**Added**
 
-- RPH now runs on Pi 1.10.0. Outside tools keep their declared permissions and recovery policy. Pi’s ContextView supplies the history of a request, and evidence records which sources reached a recipient and how far delivery got.
-- Hosts can page talks, traces and shared windows and fetch long fields by range. On reopening a session, the harness reconciles waiting and running tasks with Pi’s records.
+- Hosts can page talks, run watches and shared windows and fetch long fields by range. Evidence records which sources reached a recipient and how far delivery got.
 - An assignment can contain smaller pieces of work, each with its own attempt and result. Artifacts keep earlier revisions. A workflow can require a particular revision, lock or approval before a phase, draft change or reply proceeds.
 - Agents can ask `@player` a question. The owner can answer a waiting call, retry a failed call or choose a connection, model and effort with `runOn`. When several agents are thinking, the next waiting stretch in the same lane goes first.
+
+**Changed**
+
+- RPH now runs on Pi 1.10.0. Outside tools keep their declared permissions and recovery policy. Pi’s `ContextView` supplies the history of a request. A host can display the exact running version and source revision with `buildIdentity`.
+
+**Mended**
+
+- On reopening a session, the harness reconciles waiting and running tasks with Pi’s records. An answer belongs to the question that was open when the player sent it.
 
 **For a host**
 

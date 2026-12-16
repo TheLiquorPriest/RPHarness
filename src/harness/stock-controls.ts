@@ -326,17 +326,18 @@ function mount(env: Environment, seats: () => Seats, models: ModelSource, closin
         const writer = () => ctx.current() && ctx.held === held && !held.seat.closing && !held.seat.readOnly;
         const current = () => writer() && ports.current(candidate, original);
         const { user, chat } = lease.scope;
-        const observer = authority?.seat?.({ user, chat, session: lease.scope.session });
+        const observe = authority?.seat;
+        const observer = observe?.call(authority, { user, chat, session: lease.scope.session });
         if (!observer || !current()) return;
         return {
           lease, members: original.members, writer, current,
           parked(run) {
             try { return observer.interrupted(run) === true; } catch { return false; }
           },
-          active(conversation, task) {
+          active(conversation) {
             const member = original.members[0];
             const pin = member && ctx.stop?.get(member.id);
-            return !!pin && observer.check({ kind: "generation", conversation, task }) === "owned" &&
+            return !!pin && authority?.seat === observe &&
               pin.actor === exact(member) && pin.actor.runner.conversation === conversation &&
               pin.actor.seat === held.seat && pin.actor.destination(lease) && pin.actor.approved(candidate) && pin.target.current();
           },

@@ -2726,6 +2726,15 @@ export class Seat {
     return this.#taken.has(conversation);
   }
 
+  // Called at the Stop reservation after the writer matched LiveDoc, the
+  // generation and its placed input. Only this opening can witness the key.
+  activeTalk(conversation: ConversationId, task: TaskId, input: SubmissionId, run: string, agent: AgentRef) {
+    const loop = this.#loops.get(conversation);
+    const active = () => !!loop && this.#owns(loop, input) && !this.#parks.has(conversation) &&
+      !this.#arms.has(conversation) && loop.stamp?.run === run && isDeepStrictEqual(loop.stamp.agent, agent);
+    return !!this.#recovery && active() && this.#authority({ kind: "generation", conversation, task }) === "owned" && active();
+  }
+
   /** All live (non-terminal) `rph.helper` tasks on this seat (optionally filtered to those owned by `conversation`). */
   async activeHelpers(conversation?: ConversationId, context: Context = this.own): Promise<{ taskId: TaskId; helperConversation: ConversationId; input: HelperReporterInput }[]> {
     const out: { taskId: TaskId; helperConversation: ConversationId; input: HelperReporterInput }[] = [];

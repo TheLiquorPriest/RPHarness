@@ -440,6 +440,11 @@ export interface CauseRun {
   signal: AbortSignal;
   /** The team a stretch this run runs stands in, made with the run's own means. */
   team?(key: SessionKey): StretchTeam;
+  /** A named writer runs a separate standing stretch for this exact placed request. */
+  writer?(key: SessionKey): {
+    item: string;
+    enter(data: SaidData, entry: EntryId, run: string, handle: string, start: () => Promise<SayAnswer>): Promise<SayAnswer>;
+  } | undefined;
   /** Only a placed lead wake with a live waiter can use this turn's enrollment. */
   lead?: { key: SessionKey; handle: string; enter<T>(run: () => Promise<T>): Promise<T>; team: StretchTeam };
   /** The session whose stretch this run runs as its own work, in `team`: a job whose agent stands. None: each stretch its words wake is run by a run of its own. */

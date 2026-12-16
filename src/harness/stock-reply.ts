@@ -1,8 +1,15 @@
 // One authenticated projection per turn. Every mutation joins the owning
 // session writer. A grant can describe its own operation, never a Pi object.
+import { AsyncLocalStorage } from "node:async_hooks";
+import type { CauseRun, DeliveryWriter, SayAnswer, StretchInput } from "../standing/api";
+import type { WriterFrame } from "../agents/player";
+import type { LoopToolCtx } from "../loop/types";
+import { saidDataOf } from "../durable/said";
+import { KEYS } from "../durable/seat";
+import { STRETCH } from "../durable/standing";
 import { InboxDoc, type ConversationId, type EntryId, type Tx } from "@earendil-works/pi-durable";
 import { createHash } from "node:crypto";
-import type { CarriedWindowsView, CarryRequest, CarryWindowsOptions, ContractFacet, ContractGrant as Grant, EffectIntent,
+import type { AgentRef, ProducerLeadSession, ReplyDelegation, CarriedWindowsView, CarryRequest, CarryWindowsOptions, ContractFacet, ContractGrant as Grant, EffectIntent,
   Environment, ImportWindow, Receipt, ReplyPermit, ReplyReleaseCandidate, ReplyRequest,
   Ref, ReleaseCut, ReleaseForm, ReplySink, Scope, ToolAdmission, TrustedChatScope } from "../contract";
 import { bounded, Budget, Documents, cut, key, partition, snapshot, type Read } from "../evidence/storage";
@@ -15,7 +22,7 @@ import { isCarryableTurnWindow, memberOf } from "../windows/kept";
 import { bytes, check, hash, same, Store, type Seat } from "../windows/storage";
 import { named, type Binding } from "./authority";
 import type { stockArtifacts } from "./stock-artifacts";
-import { verifyIncarnation, verifyLead } from "./stock-producer";
+import { custody, placedWriters, verifyIncarnation, verifyLead } from "./stock-producer";
 import type { StockEvidence } from "./stock-evidence";
 import type { stockWindows } from "./stock-windows";
 
@@ -33,11 +40,13 @@ type Links = Pick<StockEvidence, "record" | "effect"> & {
   stock: ReturnType<typeof stockArtifacts>;
   windows: ReturnType<typeof stockWindows>;
 };
+type Verify = (seat: Seat, tx: Tx) => Promise<void>;
 type Caller = Pick<ReplyRequest, "by" | "run" | "call" | "admission">;
 type Send = Caller & {
   text: string; names: string[]; final: boolean; form: ReleaseForm; joiner: string;
   file?: { path: string; hash: string };
   opened?: import("../contract").ProducerLeadSession;
+  standingWriter?: { key: string; incarnation: string; conversation: number; entry: number };
   lead: number; writer?: number; seat: Seat; sink: ReplySink; current(): boolean;
 };
 type Release = NonNullable<ReplyPermit["release"]>;
@@ -55,12 +64,17 @@ async function sessions(tx: Tx, roster: Release, input: Send, max: number) {
     (input.form !== "narrator-live" || !!roster.writer) &&
     (input.writer === undefined || !!roster.writer && roster.sessions.find(p => p.key === roster.writer)?.conversation === input.writer) &&
     new Set(roster.sessions.map(p => p.conversation)).size === roster.sessions.length);
+  const completed = input.standingWriter;
+  if (completed) check(roster.writer === completed.key && input.writer === completed.conversation &&
+    roster.sessions.find(p => p.key === completed.key)?.incarnation === completed.incarnation &&
+    (await tx.doc(KEYS, "standing:" + completed.key, 0)).id === completed.conversation, "stale");
   let left = max;
   for (const p of roster.sessions) {
     const id = p.conversation as ConversationId;
     const entry = await tx.latestEntryId(id);
     check(named(p.key) && named(p.incarnation) && Number.isSafeInteger(id) && id > 0 && entry && entry > 0 &&
       (await tx.entry(entry))?.conversationId === id);
+    if (completed?.conversation === id) check(entry === completed.entry, "stale");
     const { items } = await tx.doc(InboxDoc, id);
     check((left -= items.length) >= 0, "overloaded");
     positions.push({ ...p, entry, inbox: hash(items.map(i => i.id)) });
@@ -198,13 +212,13 @@ export function stockReply(env: Environment) {
     return result;
   }
   async function change(where: Scope, caller: Caller, kind: "make" | "write" | "edit",
-    name?: string, edit?: PartEdit, beats?: readonly string[]) {
+    name?: string, edit?: PartEdit, beats?: readonly string[], accepted?: { expected: Ref; current(): boolean; verify: Verify }) {
     const cache = slot(where);
     const apply = async (parent = () => true) => {
       const seen = cache.snapshot();
       const before = await refresh(where);
       const { t, value } = before;
-      check(kind === "make" || same(seen, value), "stale");
+      check((kind === "make" || same(seen, value)) && (!accepted || same(accepted.expected, value.window)), "stale");
       if (kind === "make" && value.window) {
         check(!value.pending && !value.done, "unavailable");
         return;
@@ -218,7 +232,7 @@ export function stockReply(env: Environment) {
         const request: ReplyRequest = { ...caller, action: kind, expected: value.window ?? null,
           order: value.next, digest: hash([action, beats]) };
         const { proof, allows } = permit(g, request);
-        const active = () => parent() && valid() && allows();
+        const active = () => parent() && valid() && allows() && (!accepted || accepted.current());
         check(!proof.release && active() && !value.pending && !value.done &&
           (kind !== "edit" || previous && edit && mend(previous.text, edit).ok), "forbidden");
         const commit = (verify?: (seat: Seat, tx: Tx) => Promise<void>) => a.seat.harness.commit(async tx => {
@@ -244,13 +258,202 @@ export function stockReply(env: Environment) {
           check(active(), "forbidden");
           return { receipt: result.receipt, next: await state(store) };
         }, a.seat.own);
-        return kind === "make" ? commit() : links.draft(g, previous ? "draft.edit" : "draft.accept", commit);
+        return accepted ? commit(accepted.verify) : kind === "make" ? commit() : links.draft(g, previous ? "draft.edit" : "draft.accept", commit);
       });
       check(!caller.admission || identify(where).g.permits(caller.admission, "disclosure"), "forbidden");
       cache.install(result.next);
       return result.receipt;
     };
     return track(where, () => kind === "write" ? asWriter(where, caller, apply) : apply());
+  }
+
+  // Keep the parent's dispatched call separate from the writer's own
+  // stretch. Re-enter each holder only around its own authenticated work.
+  async function delegate(where: Scope, ctx: LoopToolCtx, opened: ProducerLeadSession,
+    destination: { key: string; session: string; conversation: ConversationId },
+    actor: Pick<AgentRef, "definition" | "agentLane" | "tier">, part: string, beats?: readonly string[]) {
+    const { admission, pi, agent, run, callId, signal } = ctx;
+    const { key: name, conversation, session } = destination;
+    const { g, s, id } = identify(where);
+    const writer = links.facet.writer;
+    const capture = env.authority?.producer?.capture();
+    check(writer && capture && pi && admission && !admission.parent && !admission.intents.length && opened.standing &&
+      name !== agent.key && name === actor.definition && same(agent, g.agent) && run === g.run &&
+      same(s, admission.scope) && same(g.origin, admission.work) && pi.api.callId === callId &&
+      pi.api.conversationId === opened.standing.conversation && conversation !== pi.api.conversationId &&
+      admission.invocation === key(s, pi.api.conversationId, pi.api.taskId) && g.permits(admission, "admission"), "forbidden");
+    const valid = links.pin(g);
+    const current = () => !signal.aborted && valid() && writer === links.facet.writer && g.permits(admission, "effect");
+    check(!beats || beats.length <= g.limits.scan, "overloaded");
+    bounded([admission, part, beats], g.limits.documentBytes);
+    const initial = await refresh(where);
+    const expected = initial.value.window;
+    const incarnation = await record(where, async a => {
+      const at = await a.seat.standingReader.incarnation(a.seat, s.user, name);
+      await a.seat.harness.commit(tx => links.checkTool(a, tx, admission, "write_reply", callId), a.seat.own);
+      return at;
+    });
+    check(current() && expected && named(incarnation) && !initial.value.done && !initial.value.pending, "forbidden");
+    const item = hash([pi.api.taskId, callId, name]);
+    const request = "said:" + pi.api.taskId + ":" + callId + ":" + name;
+    let delivery: DeliveryWriter | undefined;
+    let placement: ReplyDelegation | undefined;
+    let caller: Caller | undefined;
+    let stamp: string | undefined;
+    let source: string | undefined;
+    let tip: number | undefined;
+    let attach: ((input: StretchInput) => void) | undefined;
+    let started: Promise<SayAnswer> | undefined;
+
+    async function verify(a: Active, tx: Tx, final?: { stretch: string; text: string }) {
+      check(delivery && placement && caller && current() && a.binding.current(), "forbidden");
+      await verifyLead(tx, s.turn!, opened);
+      await links.checkTool(a, tx, admission!, "write_reply", callId);
+      const input = await tx.submissionByRequest(conversation, request);
+      check(input?.type === "input" && input.entry === placement.entry &&
+        (await tx.doc(KEYS, "standing:" + name, 0)).id === conversation, "stale");
+      const entry = await tx.entry(input.entry);
+      check(entry?.conversationId === conversation && hash(saidDataOf(entry)) === source &&
+        await delivery.current(tx, name, conversation) && current(), "forbidden");
+      if (!final) {
+        check(input.status === "placed", "stale");
+        return;
+      }
+      const stretch = await tx.doc(STRETCH, final.stretch, {});
+      check(input.status === "done" && stretch.status === "done" && stretch.id === final.stretch &&
+        stretch.conversation === conversation && stretch.turn === s.turn && !stretch.givenBack &&
+        same(stretch.cause, { run, turn: s.turn }) && same(stretch.ran, { session: s.session, turn: s.turn, handle: caller.by.id }) &&
+        Array.isArray(stretch.took) && stretch.took.length <= g.limits.scan && stretch.took.includes(item) &&
+        stretch.words === final.text && stretch.last === await tx.latestEntryId(conversation) &&
+        input.answer <= stretch.last && (await tx.entry(input.answer))?.conversationId === conversation, "stale");
+      check(!tip || tip === stretch.last, "stale");
+      tip = stretch.last;
+      return { stretch: final.stretch, answer: input.answer, sha256: sha(final.text) };
+    }
+
+    async function entered<T>(a: Active, use: ReplyDelegation, work: (held: Active, live: () => boolean) => Promise<T>) {
+      const parent = AsyncLocalStorage.snapshot();
+      const live = () => parent(current) && a.binding.current() && delivery?.pinned(name) === true;
+      await verifyIncarnation(a.seat, s.user, opened);
+      check(caller && live() && await a.seat.standingReader.incarnation(a.seat, s.user, name) === incarnation, "stale");
+      bounded(use, g.limits.documentBytes);
+      let open = true;
+      let ran: Promise<T> | undefined;
+      try {
+        await writer!.call(links.facet, structuredClone(caller), async () => {
+          check(open && !ran && live(), "forbidden");
+          open = false;
+          ran = record(where, async (held, child, scope, allowed) => {
+            const identity = hash([custody(held.binding.lease), child.use, child.limits, child.entries, child.role]);
+            const proof = env.authority?.producer?.record();
+            check(held.seat === a.seat && identify(where).id === id && child.root === g.root &&
+              scope.grant.id !== s.grant.id && same(child.agent, caller!.by) && child.actor === caller!.by.id &&
+              child.run === caller!.run && same(child.basis, admission!.basis) &&
+              same(child.origin, { ...admission!.work, run: caller!.run, conversation: String(conversation) }) &&
+              proof?.session === session && proof.role === "stretch" && !proof.lead &&
+              (!stamp || stamp === identity) && live() && allowed(), "forbidden");
+            stamp = identity;
+            return work(held, () => live() && allowed());
+          });
+          return ran;
+        }, structuredClone(use));
+      } finally {
+        open = false;
+        if (ran) await ran;
+      }
+      check(ran && live(), "forbidden");
+      return ran;
+    }
+
+    const wake: NonNullable<ReturnType<NonNullable<CauseRun["writer"]>>> = {
+      item,
+      async enter(data, entry, childRun, handle, start) {
+        check(!started && delivery && data.id === item && data.to === name && data.session === s.session && data.turn === s.turn &&
+          data.cause?.run === run && same(data.from, { key: agent.key, agent }) && data.wake && data.waits &&
+          data.purpose === "part" && !data.window && childRun !== run && handle !== agent.id, "forbidden");
+        source = hash(data);
+        caller = { by: { ...actor, id: handle, key: name }, run: childRun, call: callId };
+        placement = { parent: admission, item, entry, session, incarnation, conversation, part, ...(beats && { beats: [...beats] }) };
+        return started = capture(() => record(where, async a => {
+          await a.seat.harness.commit(tx => verify(a, tx), a.seat.own);
+          const parent = AsyncLocalStorage.snapshot();
+          return entered(a, placement!, async (held, live) => {
+            let loop: StretchInput["loop"] | undefined;
+            attach = input => {
+              check(!loop && input.key === name && input.handle === handle && input.definition === actor.definition &&
+                input.session === session && input.loop.conversation === conversation && live(), "forbidden");
+              loop = input.loop;
+              placedWriters.set(loop, async (lease, seat) => {
+                if (seat !== held.seat || loop?.conversation !== conversation || !live() ||
+                  custody(lease) !== custody(held.binding.lease) || !same(lease.use, held.binding.lease.use) ||
+                  !same(lease.limits, held.binding.lease.limits)) return false;
+                await parent(() => seat.harness.commit(tx => verify(a, tx), seat.own));
+                return live();
+              });
+            };
+            try { return await start(); }
+            finally { attach = undefined; if (loop) placedWriters.delete(loop); }
+          });
+        }));
+      },
+    };
+    return {
+      wake,
+      async deliver<T>(template: WriterFrame["reply"]["template"], fields: import("../contract").JsonObject,
+        render: () => string, ready: () => Promise<boolean>, send: (text: string, frame: WriterFrame) => Promise<T>) {
+        check(current() && same(slot(where).snapshot(), initial.value), "stale");
+        bounded(fields, g.limits.documentBytes);
+        const text = render();
+        check(text.isWellFormed() && text.length <= g.limits.documentBytes &&
+          Buffer.byteLength(text) <= g.limits.documentBytes, "overloaded");
+        const reply = { admission: hash(admission), target: name, window: expected, template, fields: hash(fields), content: hash(text) };
+        return record(where, async (a, _, __, valid, db) => send(text, {
+          reply,
+          placed(value) {
+            check(value && !delivery && value.task === pi.api.taskId && value.id(name) === item && current(), "forbidden");
+            delivery = value;
+          },
+          ready,
+          async verify(tx, to) {
+            check(to === conversation && current() && valid(), "forbidden");
+            await verifyLead(tx, s.turn!, opened);
+            await links.checkTool(a, tx, admission, "write_reply", callId);
+            const snapshot = await state(db(tx));
+            check(same(snapshot.value, initial.value) && same(slot(where).snapshot(), initial.value) &&
+              (await tx.doc(KEYS, "standing:" + name, 0)).id === to && current() && valid(), "stale");
+          },
+        }));
+      },
+      attach(input: StretchInput) { check(attach, "forbidden"); attach(input); },
+      async accept(by: AgentRef, stretch: string, text: string) {
+        const done = await started;
+        check(done?.kind === "answered" && done.by === name && done.status === "done" && done.stretch === stretch &&
+          done.words === text && text.isWellFormed() && text.length <= g.limits.documentBytes && bytes(text) <= g.limits.documentBytes &&
+          caller && same(caller.by, by) && placement && stamp && current(), "forbidden");
+        await record(where, async a => {
+          const final = { stretch, text };
+          const completed = await a.seat.harness.commit(tx => verify(a, tx, final), a.seat.own);
+          check(completed && same((await refresh(where)).value.window, expected), "stale");
+          const parent = AsyncLocalStorage.snapshot();
+          const action = initial.value.parts.some(p => p.name === part) ? "draft.edit" : "draft.accept";
+          await links.draft(g, action, async guard => {
+            const inspect = AsyncLocalStorage.snapshot();
+            await parent(() => entered(a, { ...placement!, completed }, async (_, live) => {
+              await change(where, caller!, "write", part, { text }, beats, {
+                expected, current: live,
+                async verify(seat, tx) {
+                  check(seat === a.seat && same(completed, await parent(() => verify(a, tx, final))), "stale");
+                  await inspect(() => guard(seat, tx));
+                },
+              });
+            }));
+          });
+          check(current() && g.permits(admission, "disclosure"), "forbidden");
+        });
+        check(tip, "stale");
+        return { key: name, incarnation, conversation, entry: tip };
+      },
+    };
   }
 
   function release(where: Scope, input: Send) {
@@ -308,6 +511,8 @@ export function stockReply(env: Environment) {
             seq: String(order + 1) as Receipt["seq"], prior: [], changes: [part], resultRefs: [part] };
           async function checkpoint(mode: "prepare" | "before" | "complete") {
             if (input.opened) await verifyIncarnation(seat, s.user, input.opened);
+            const writer = input.standingWriter;
+            if (writer) check(await seat.standingReader.incarnation(seat, s.user, writer.key) === writer.incarnation, "stale");
             return seat.harness.commit(async tx => {
               if (input.opened) {
                 check(s.turn, "forbidden");
@@ -506,7 +711,7 @@ export function stockReply(env: Environment) {
   }
   return {
     connect(value: Links) { check(!links); links = value; },
-    draft: recordDraft, settled, track, refresh, change, release, carry,
+    draft: recordDraft, settled, track, refresh, change, delegate, release, carry,
     reply(where: Scope) { return slot(where).view; },
     detach(view: Slot["view"]) {
       const id = owners.get(view);

@@ -1,7 +1,7 @@
 // Independent owner observations over the public factory and real Pi writer.
 import { join } from "node:path";
 import { LEAD_FILE } from "../lead-file";
-import type { SpeechProducer } from "../../src/harness/stock-speech";
+import type { SpeechProducer } from "rp-harness/contract";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { normalizeContext } from "@earendil-works/pi-ai";
 import { expect, onTestFinished, spyOn, test } from "bun:test";

@@ -120,6 +120,11 @@ export type Destination = Pick<ReturnType<EvidenceProducer["proofs"]>, "confirms
   reconcile?: Tools["reconcile"];
 };
 
+// Only the loop opened for the exact placed item can use this temporary
+// writer grant. It cannot enroll another standing actor on the same seat.
+export const placedWriters = new WeakMap<import("../loop").WorkMaker,
+  (lease: AuthorityLease, seat: Seat) => Promise<boolean>>();
+
 export function stockProducer(env: Environment, closing: () => boolean,
   destination?: (...args: Parameters<EvidenceProducer["proofs"]>) => Destination, recorder?: TraceRecorder) {
   const authority = env.authority!;
@@ -201,6 +206,8 @@ export function stockProducer(env: Environment, closing: () => boolean,
       });
     },
     async owns({ lease, current }, caller, loop, seat) {
+      const placed = placedWriters.get(loop);
+      if (placed) return caller.role === "stretch" && caller.conversation === loop.conversation && current() && await placed(lease, seat) && current();
       const { use, run, scope, origin } = lease;
       if (use.kind !== "evidence" || use.action !== "record" || use.target.kind !== "talk" ||
         use.target.id !== scope.session || use.target.rev !== run || !origin.assignment || origin.talk !== scope.session ||

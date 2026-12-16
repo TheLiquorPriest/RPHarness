@@ -1,8 +1,9 @@
 // Real folder admission, Pi documents, evidence dispatch and window destinations.
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { AuthorityLease, FenceDecision, ProducerLeadSession, ReplyPermit, ReplyReleaseCandidate,
+import type { AuthorityLease, FenceDecision, ProducerLeadSession, ReplyDelegation, SpeechReply, ReplyPermit, ReplyReleaseCandidate,
   ReplyRequest, ReplySink, ToolCtx, TurnRequest } from "rp-harness/contract";
 import { createHarness } from "rp-harness";
+import { SHIPPED_GUIDANCE } from "rp-harness/helpers";
 import { scriptedModel, rigModels } from "rp-harness/testing/rig";
 import { mountContracts } from "../../src/harness/stock-contract-tools";
 import { createStockEvidence } from "../../src/harness/stock-evidence";
@@ -13,7 +14,7 @@ import { replyEdit, replyRelease, type ReplyWork } from "../../src/tools/reply";
 import { transact } from "../../src/windows/actions";
 import { expect, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defineDocFamily } from "@earendil-works/pi-durable";
@@ -605,8 +606,18 @@ for (const disk of [false, true]) test("conditional window release and recovery 
   }
 });
 
-for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite", "tools SQLite", "registration SQLite", "fresh SQLite", "refused SQLite", "candidate SQLite", "standing SQLite"]) test("protected reply tools and exact release carry on " + mode, async () => {
-  const standing = mode === "standing SQLite";
+for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite", "tools SQLite", "registration SQLite", "fresh SQLite", "refused SQLite", "candidate SQLite", "standing SQLite", "delegated SQLite"]) test("protected reply tools and exact release carry on " + mode, async () => {
+  const delegated = mode === "delegated SQLite";
+  const standing = delegated || mode === "standing SQLite";
+  const writers = new AsyncLocalStorage<AuthorityLease>();
+  const ask = { part: "p1", beats: ["b02", "b01"], brief: JSON.stringify({ tide: "ebb", depth: 3, mark: "Æ🌊" }) };
+  let verifiedDraft: Ref | undefined;
+  let assigned: ContractFacet["writer"];
+  let last: ReplyDelegation | undefined;
+  const placementOf = () => last;
+  let previous: { placement: ReplyDelegation; text: string; run: string } | undefined;
+  let written: string | undefined;
+  let writerPermits = 0;
   const toolsTurn = standing || mode === "tools SQLite" || mode === "fresh SQLite" || mode === "refused SQLite";
   const disk = mode !== "memory";
   const dir = await mkdtemp(join(tmpdir(), "placed-"));
@@ -655,7 +666,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
     target: { kind: "turn", space: "sea", id: where.turn, rev: run, digest: hash(where) } };
   const input = { ...where, root: session, space: "sea", principal: "author", generation: "first",
     grant: "reader", revision: "one", expires: Number.MAX_SAFE_INTEGER, checkpoint: "initial", origin: work,
-    agent: by, run, files: ["@global/TURN.md"], workflows: ["log"], rights: ["start", "reply.mend", "reply.release"].map(right => ({ right, state: "yes" as const })),
+    agent: by, run, files: ["@global/TURN.md"], workflows: ["log"], rights: ["start", "reply.mend", "reply.release", ...(delegated ? ["windows.reply"] : [])].map(right => ({ right, state: right === "windows.reply" ? "write" : "yes" })),
     access: record, producer: { role: "lead", session, withdrawn: [], parts: [], reads: [] } };
   const entry = (turn: string, name: string): Entry => ({
     target: { id: turn + "-" + name, name, membership: "members", access: "one", state: "active", life: "turn" },
@@ -693,7 +704,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
     const read = port.record.bind(port);
     port.record = () => {
       const value = read();
-      return value && { ...value, lead: opened, proofs: [...proofs.values()] };
+      return value && { ...value, lead: writers.getStore() ? undefined : opened, proofs: [...proofs.values()] };
     };
     port.effect = (u, fn) => use.run(u, fn);
     port.authorize = async (call, admission, proof) => {
@@ -706,6 +717,10 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
       } else if (planned.get(call.op) !== stamp || call.op !== admission.op || call.invocation !== admission.invocation ||
         call.parent !== admission.parent || !same(admission.scope, active.scope) || !same(admission.work, active.origin) ||
         !same(admission.basis, active.basis) || admission.approvals.length) return;
+      if (delegated && call.name === "write_reply" && call.tier === "read" && call.requiredRight === "windows.reply" && same(call.args, ask)) {
+        if (admission) operations.set(call.op, admission);
+        return { approvals: [], units: [] };
+      }
       if (standing && call.name === "workflow" && call.tier === "read" &&
         (same(call.args, { name: "log" }) || same(call.args, { phase: "play" }))) {
         if (admission) operations.set(call.op, admission);
@@ -774,7 +789,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
         await choose(admission, workflow);
       } }),
       current() {
-        const g = active;
+        const g = writers.getStore() ?? active;
         if (!g?.current() || !g.scope.turn) return;
         const { scope, store, root, origin, actor, agent, run, basis, checkpoint, limits } = g;
         return { scope, store, root, origin, actor, agent, run, basis, checkpoint: checkpointOf(g), limits, current: () => g.current(),
@@ -783,22 +798,38 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
           entries: ["reply", "outline"].map(n => entry(g.scope.turn!, n)),
           permits: a => same(operations.get(a.op), a),
           window: op => plans.has(op) ? { plan: plans.get(op)! } : undefined,
-          field: (_, r) => {
-            if ("kind" in r && readable) proofs.set(hash(r), r);
+          field: (t, r) => {
+            if ("kind" in r && readable) {
+              proofs.set(hash(r), r);
+              if (delegated && t.name === "reply" && r.kind === "window" && r.id === t.id && !r.part) verifiedDraft = r;
+            }
             return readable;
           }, writable: () => readable, visible: () => readable,
           reply(req, candidate) {
             if (switchUse) substituted = true;
             if (!readable) return;
             if (req.action !== "release") expect(arguments.length).toBe(1);
+            if (delegated && req.action === "write") {
+              if (!written || !last?.completed || !same(g.agent, req.by) || req.run !== g.run ||
+                req.digest !== hash([{ kind: "write", name: "reply", by: g.agent, part: ask.part, change: { text: written } }, ask.beats])) return;
+              writerPermits++;
+            }
+            if (delegated && req.action === "release" && (!last?.completed || !writerPermits ||
+              candidate?.form !== "narrator" || !same(candidate.names, [ask.part]) || !candidate.final ||
+              candidate.sha256 !== last.completed.sha256 || candidate.writer !== last.conversation ||
+              candidate.lead !== lead || !req.admission || req.call !== "publish" ||
+              !same(req.admission, operations.get(req.admission.op)))) return;
             const permit = { op: hash([g.scope, req]), sources: [], ...(req.action === "release" && { release: {
-              bindingRev, sessions: [{ key: position()?.key ?? "main", incarnation: wrongRoster ? "stale" : position()?.incarnation ?? "first", conversation: lead }],
+              bindingRev, sessions: [{ key: position()?.key ?? "main", incarnation: wrongRoster ? "stale" : position()?.incarnation ?? "first", conversation: lead },
+                ...last ? [{ key: writer.key, incarnation: last.incarnation, conversation: last.conversation }] : []],
+              ...(last && { writer: writer.key }),
               lead: position()?.key ?? "main", windows: opened ? ["reply"] : ["reply", "outline"] } }) };
             return !approve || approve(g, req, permit, candidate) ? permit : undefined;
           } };
       },
       enter: (u, fn) => use.run(u, fn),
-      async writer(caller, fn) {
+      async writer(caller, fn, placement) {
+        if (delegated && assigned) return assigned(caller, fn, placement);
         if (!same(caller.by, writer) || caller.run !== run) throw new Error("forbidden");
         const next = { ...input, grant: "writer", agent: writer, producer: { ...input.producer, role: "writer" } };
         return under(next, fn);
@@ -814,9 +845,19 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
     return { host, under };
   }
   await layFolderSeed(KIT_SEED, dir);
+  const layout = join(dir, "files", ".prompts", "reply-part.md");
+  const shipped = delegated ? await readFile(join(SHIPPED_GUIDANCE, ".prompts", "reply-part.md"), "utf8") : "";
   if (toolsTurn) {
     const keeper = KIT_SEED.files.find(f => f.path === ".agents/kit-keeper.md")!;
-    await writeFile(join(dir, "files", keeper.path), keeper.text.replace("skills:", standing ?
+    if (delegated) {
+      await mkdir(join(dir, "files", ".prompts"), { recursive: true });
+      await writeFile(layout, shipped);
+      const other = KIT_SEED.files.find(f => f.path === ".agents/narrator.md")!;
+      await writeFile(join(dir, "files", ".agents/" + writer.key + ".md"),
+        other.text.replace("name: narrator", "name: " + writer.key + "\nstanding: true"));
+    }
+    await writeFile(join(dir, "files", keeper.path), keeper.text.replace("skills:", delegated ?
+      "standing: true\nwriter: " + writer.key + "\ntools: [workflow, window_write, write_reply, reply_edit, reply_release]\nskills:" : standing ?
       "standing: true\ntools: [workflow, window_write, reply_edit, reply_release]\nskills:" : "tools: [window_write, reply_edit, reply_release]\nskills:"));
   }
   await writeFile(join(dir, "files", "config.yml"), "reply:\n  form: two-step\n");
@@ -839,10 +880,11 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
     const runs = new Set<string>();
     let parent: string | null = null;
     try {
-      for (const variant of standing ? ["first", "reopen", "pending", "withdraw", "stop", "drift", "branch", "file"] : candidates ? ["first", "reopen", "decline", "swap", "withdraw"] :
+      for (const variant of delegated ? ["first", "reopen", "substitute", "revoked", "replacement", "draft", "withhold", "changed", "plain"] : standing ? ["first", "reopen", "pending", "withdraw", "stop", "drift", "branch", "file"] : candidates ? ["first", "reopen", "decline", "swap", "withdraw"] :
         mode === "fresh SQLite" ? ["first", "reopen", "replace"] :
         ["absent", "missing", "request", "deny", "stale", "abort", "actor", "conversation", "incarnation",
           "replaced", "roster", "later", "dispatch"]) {
+        if (delegated && variant === "plain") await rm(layout);
         const { host, under } = await open();
         const authority = host.authority!;
         const port = authority.producer!;
@@ -853,7 +895,12 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
         complete = undefined;
         choose = undefined;
         bindingRev = "";
-        const good = mode === "fresh SQLite" || (standing || candidates) && (first || variant === "reopen");
+        last = undefined;
+        written = undefined;
+        writerPermits = 0;
+        verifiedDraft = undefined;
+        const withheld = delegated && ["changed", "withhold", "draft"].includes(variant);
+        const good = delegated && variant === "plain" || mode === "fresh SQLite" || (standing || candidates) && (first || variant === "reopen");
         const live = variant !== "replace";
         const late = variant === "dispatch" || variant === "later";
         const authorized = standing || good || wrongRoster || late || candidates;
@@ -925,14 +972,17 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
         const path = standing ? [chooseTool, play("before"), async () => {
           if (variant === "withdraw") current = false;
           if (variant === "stop") cancel.abort();
-          if (good || variant === "drift" || variant === "file") {
+          if (delegated || good || variant === "drift" || variant === "file") {
             if (!complete) throw new Error("unselected");
             await complete();
             if (variant === "file") await writeFile(file, workflowFile + "\n");
           }
           return variant === "pending" ? script[0]! : play("after");
         }] : [];
-        const model = scriptedModel([...path, ...(manual ? script : []), () => {
+        const writing = delegated ? [...variant === "draft" ? [script[0]!] : [],
+          { pieces: [{ call: "write_reply", args: ask, id: "delegate" }] },
+          () => ({ pieces: [{ text: randomBytes(8).toString("hex") }] }), ...script.slice(2)] : manual ? script : [];
+        const model = scriptedModel([...path, ...writing, () => {
           if (candidates) {
             expect(opened && active?.current() && !!bindingRev).toBe(true);
             expect(checked).toHaveLength(0);
@@ -958,19 +1008,98 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
         const lifetime = new AbortController();
         const events: string[] = [];
         const event = host.trace.event.bind(host.trace);
+        let returnedBy: Pick<ReplyRequest, "by" | "run" | "call"> | undefined;
         host.trace.event = record => {
+          if (delegated && returnedBy && record.run === returnedBy.run && same(record.agent, returnedBy.by) &&
+            record.event.kind === "call_ended") written = record.event.text;
           if (active?.run && active.run === record.run && same(active.agent, record.agent)) events.push(record.event.kind);
           event(record);
         };
+        let child: AuthorityLease | undefined;
         if (live) host.owner!.live = {
           activation: () => ({ lifetime: variant, signal: lifetime.signal }), head: () => undefined,
           actor(run, agent) {
+            if (delegated && last && child?.current() && child.run === run && same(child.agent, agent)) {
+              return { lease: child, member: { id: agent.id, kind: "stretch", run, agent, tag: at.turn, scope: at,
+                generation: child.scope.generation, incarnation: last.incarnation }, approved: () => false,
+                observe() { actors++; observed++; return () => { actors--; }; } };
+            }
             if (!actor?.current() || !opened || actor.run !== run || !same(agent, actor.agent)) return;
             return { lease: actor, member: { id: agent.id, kind: "lead", run, agent, tag: at.turn, scope: at,
               generation: actor.scope.generation, incarnation: position()!.incarnation }, approved: () => false,
               observe() { actors++; observed++; return () => { actors--; }; } };
           },
         };
+        let framed: string | undefined;
+        let review: SpeechReply | undefined;
+        let approvals = 0;
+        if (delegated) {
+          // The host can render its own approved fields before entering the tool.
+          // Nothing in select supplies template values or unapproved draft bytes.
+          const authorize = port.authorize.bind(port);
+          port.authorize = async (call, admission, proof) => {
+            const decision = await authorize(call, admission, proof);
+            if (decision && admission && call.name === "write_reply" && !review) {
+              const part = await h.parts.read(at, "prompt", "reply-part");
+              const fields = { brief: ask.brief, part: ask.part };
+              if (!verifiedDraft || (part ? !part.inForce || part.text !== shipped ||
+                Buffer.byteLength(part.text) > limits.documentBytes : variant !== "plain")) return;
+              const text = part ? (await h.parts.preview(at, "prompt", "reply-part", part.text, fields)).text?.trim() : ask.brief;
+              if (!text || Buffer.byteLength(text) > limits.documentBytes) return;
+              framed = text;
+              review = { target: writer.key, window: structuredClone(verifiedDraft), admission: hash(admission),
+                fields: hash(fields), content: hash(text),
+                template: part ? { path: part.path, level: part.level, hash: createHash("sha256").update(part.text).digest("hex") } : null };
+              if (variant === "changed") await writeFile(layout, shipped + "\n");
+            }
+            return decision;
+          };
+          port.speech = {
+            select({ run, agent, call, op }) {
+              const a = operations.get(op);
+              const g = actor;
+              if (!review || !a || review.admission !== hash(a) || !g?.current() || !g.agent || agent !== g.agent.id || call !== "delegate" || run !== g.run ||
+                !same(a.work, g.origin) || g.use.kind !== "evidence") return;
+              return { reply: review, scope: a.scope, member: { id: agent, kind: "lead", run, agent: g.agent, tag: at.turn, scope: at,
+                generation: g.scope.generation, incarnation: position()!.incarnation }, scan: limits.scan, what: "turn",
+                root: session, store: g.store, checkpoint: g.checkpoint, work: a.work, basis: a.basis, record: g.use.target,
+                current: () => current && g.current() && !(variant === "revoked" && !!written),
+                approve(m) {
+                  approvals++;
+                  return (variant !== "withhold" || approvals === 1) && !!framed && same(m, {
+                    target: writer.key, attachments: [], waits: true, content: hash(framed),
+                    input: hash({ text: framed, attach: [], wait: true, wake: true, urgent: false, purpose: "part" }) });
+                } };
+            },
+          };
+          assigned = async (caller, run, placement) => {
+            if (!placement || caller.by.key !== writer.key || caller.by.definition !== writer.key ||
+              caller.call !== "delegate" || !same(placement.parent, operations.get(placement.parent.op)) ||
+              !same(placement.beats, ask.beats) || placement.part !== ask.part || !actor?.current() ||
+              caller.run === actor.run || placement.conversation === lead || !placement.incarnation) throw Error("writer");
+            if (placement.completed) {
+              if (!written || !same({ ...last, completed: placement.completed }, placement) ||
+                !same(returnedBy, caller) || placement.completed.sha256 !== createHash("sha256")
+                  .update(variant === "substitute" ? "other" : written).digest("hex")) throw Error("candidate");
+            } else if (returnedBy) throw Error("duplicate");
+            returnedBy = caller;
+            last = placement;
+            const spec = { ...input, ...at, agent: caller.by, run: caller.run,
+              origin: { ...origin, run: caller.run, conversation: String(placement.conversation) },
+              rights: [{ right: "windows.reply", state: "write" }], grant: placement.completed && variant === "replacement" ? "different" : "writer-" + variant,
+              access: { ...record, target: { ...target, rev: caller.run } },
+              producer: { ...input.producer, session: placement.session, role: "stretch" } };
+            const ticket = await controller.enroll(spec);
+            return ticket.run(async () => {
+              const held = await authority.acquire();
+              if (!held) throw Error("writer");
+              try {
+                if (!placement.completed) child = await authority.acquire();
+                return await writers.run(held, run);
+              } finally { held.release(); }
+            });
+          };
+        }
         if (variant !== "missing") port.turn = async (turn, signal) => {
           offered++;
           const prior = active;
@@ -1037,7 +1166,9 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
                       if (!same(admission.work, work) || !same(source, workflow)) throw Error("forbidden");
                       if (!bindingRev) await select();
                     };
-                    return play();
+                    await play();
+                    if (delegated && variant === "reopen") throw new Error("lost");
+                    return;
                   }
                   const resolution = await call("resolve", [workflow], () => h.contracts!.resolve(s, workflow));
                   if (resolution.status !== "resolved") throw new Error(resolution.status);
@@ -1072,6 +1203,56 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
               continue;
             }
             expect(lead).not.toBe(opened!.conversation);
+            if (delegated) {
+              expect(actor?.current()).toBe(false);
+              expect(review, variant).toBeDefined();
+              expect(framed === ask.brief).toBe(variant === "plain");
+              if (withheld) {
+                const results = model.requests.at(-1)!.messages.filter(m => m.role === "toolResult");
+                if (variant === "draft") expect(results.at(-2)).toMatchObject({ toolName: "window_write", isError: false });
+                expect(results.at(-1)).toMatchObject({ toolName: "write_reply", isError: true });
+                if (variant === "withhold") expect(approvals).toBeGreaterThan(1);
+                else expect(approvals, variant).toBe(0);
+                expect(events).not.toContain("spoke");
+                expect(observed).toBe(1);
+                expect(child).toBeUndefined();
+                expect(written).toBeUndefined();
+                expect(sent).toEqual([]);
+                expect(result.released).toBe(false);
+                continue;
+              }
+              expect(approvals).toBeGreaterThan(1);
+              expect(child?.current()).toBe(false);
+              expect(observed).toBe(2);
+              expect(written).toBeDefined();
+              expect(!!writerPermits).toBe(good);
+              expect(!!placementOf()?.completed).toBe(good || variant === "replacement");
+              const response = model.requests[5]!.messages.filter(m => m.role === "toolResult").at(-1);
+              expect(response).toMatchObject({ toolName: "write_reply", isError: !good });
+              expect(sent).toEqual(good ? [written!] : []);
+              expect(result.released).toBe(good);
+              if (good) {
+                const p = placementOf()!;
+                expect(p.completed).toBeDefined();
+                expect(result.status).toBe("released");
+                expect(result.reply).toBe(written!);
+                expect(model.requests).toHaveLength(7);
+                expect(p.parent.work.conversation).toBe(String(lead));
+                expect(p.parent.scope.turn).toBe(at.turn);
+                if (previous) {
+                  expect(p.parent.op).not.toBe(previous.placement.parent.op);
+                  expect(p.parent.invocation).not.toBe(previous.placement.parent.invocation);
+                  expect(child!.run).not.toBe(previous.run);
+                  expect(p.session).toBe(previous.placement.session);
+                  expect(p.incarnation).toBe(previous.placement.incarnation);
+                  expect(p.conversation).toBe(previous.placement.conversation);
+                  expect(JSON.stringify(model.requests[4]!.messages)).toContain(previous.text);
+                }
+                previous = { placement: p, text: written!, run: returnedBy!.run };
+                if (variant !== "plain") sessions.push(opened!);
+              }
+              continue;
+            }
             expect(observed, variant).toBe(1);
             expect(actor?.current()).toBe(false);
             const outputs = (index: number) => model.requests[index]!.messages.filter(m => m.role === "toolResult");

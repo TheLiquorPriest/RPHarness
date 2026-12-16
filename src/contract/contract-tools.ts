@@ -105,6 +105,20 @@ export interface ReplyReleaseCandidate {
   readonly file?: Readonly<{ path: string; hash: string }>;
 }
 
+/** One writer's placed input under an independently admitted write_reply.
+ * The second entry compares the completed stretch before accepting its part. */
+export interface ReplyDelegation {
+  readonly parent: ToolAdmission;
+  readonly part: string;
+  readonly beats?: readonly string[];
+  readonly session: string;
+  readonly conversation: number;
+  readonly incarnation: string;
+  readonly item: string;
+  readonly entry: number;
+  readonly completed?: { readonly stretch: string; readonly answer: number; readonly sha256: string };
+}
+
 export interface ReplyPermit {
   op: Id;
   sources: Ref[];
@@ -146,6 +160,6 @@ export interface ContractFacet {
   /** An admitted choice may install a reviewed selection through ContractsApi.
    * The harness checks the resulting current binding independently. */
   choose?(admission: ToolAdmission, workflow: Ref): Promise<void>;
-  writer?<T>(caller: Pick<ReplyRequest, "by" | "run" | "call">, run: () => Promise<T>): Promise<T>;
+  writer?<T>(caller: Pick<ReplyRequest, "by" | "run" | "call">, run: () => Promise<T>, placement?: ReplyDelegation): Promise<T>;
   carry?<T>(side: "source" | "destination", request: CarryRequest, run: () => Promise<T>): Promise<T>;
 }

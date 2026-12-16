@@ -1,11 +1,17 @@
 // §5.recovery. The host owns the account lease and the physical enrollment.
 // Only the writer in Seats can witness its own Pi recovery checks. A cold
 // reader inspects existing checkpoints without opening or recovering a Seat.
+// Pi's openNodeSqliteStorage can create its target. For an exclusive birth
+// give its SqliteStorage the same Chord adapter over an existing-only open.
 import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute } from "node:path";
+import { constants, DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
+import { NodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 import type { Cursor, DocumentRecord, Storage } from "@earendil-works/pi-durable";
+import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { hash } from "../artifacts/declarations";
 import { reservations, type Reservation } from "../artifacts/store";
 import type { AuthorityPort, DurablePort, EffectIntent, HostUserScope, TrustedScope } from "../contract";
@@ -13,7 +19,8 @@ import type { Operation } from "../evidence/operations";
 import { effect, isRef, key, sequence } from "../evidence/storage";
 import type { Effect } from "../evidence/transaction";
 import { openSeatStore, type Seat } from "./seat";
-import { placeOf, writerAt } from "./seats";
+import { placeOf, reserveEmpty, writerAt } from "./seats";
+import { requireBunFloor } from "./sqlite";
 
 type Enrollment = {
   scope: HostUserScope;
@@ -46,11 +53,103 @@ function requireProof(ok: unknown): asserts ok {
   if (!ok) throw new Error("unavailable");
 }
 
-function placement(hold: WriterHold) {
+function placement(hold: Pick<WriterHold, "current">) {
   const current = hold.current();
   requireProof(current && Object.hasOwn(current, "chat") && typeof current.barred === "boolean");
   const { barred, ...enrollment } = current;
   return { barred, enrollment };
+}
+
+/** Initialize only the host's exclusive empty reservation. The host must
+ * still observe the closed file and verify its empty tail before issue. */
+export async function initializeWriter(port: DurablePort, hold: Pick<WriterHold, "current">, signal: AbortSignal): Promise<void> {
+  requireBunFloor();
+  signal.throwIfAborted();
+  const { current } = hold;
+  const { file: locate, earlier: previous, earlierSessions } = port;
+  const first = structuredClone(placement(hold));
+  const { scope, chat, session, store, writer, attempt, history, earlier, file } = first.enrollment;
+  const { user, host, principal, generation, grant } = scope;
+  requireProof(first.barred && !port.readOnly && earlier === false && Array.isArray(history) && !history.length &&
+    [host, user, principal, generation, session, store, writer, attempt, grant.space, grant.kind, grant.id, grant.rev, grant.digest].every(id) &&
+    (grant.part === undefined || id(grant.part)) && (chat === undefined || id(chat)) &&
+    typeof file.dev === "bigint" && typeof file.ino === "bigint");
+  const owner = { user, chat, session };
+  function held() {
+    signal.throwIfAborted();
+    requireProof(hold.current === current && isDeepStrictEqual(placement(hold), first) &&
+      hold.current === current && !port.readOnly && port.file === locate &&
+      port.earlierSessions === earlierSessions && port.earlier === previous);
+    signal.throwIfAborted();
+  }
+  const path = await placeOf(port, owner);
+  held();
+  requireProof(isAbsolute(path) && realpathSync.native(path) === path);
+  const release = reserveEmpty(path);
+  try {
+    const birth = lstatSync(path, { bigint: true });
+    function check(empty: boolean) {
+      held();
+      const now = lstatSync(path, { bigint: true });
+      requireProof(now.isFile() && now.nlink === 1n && now.dev === file.dev && now.ino === file.ino &&
+        now.birthtimeNs === birth.birthtimeNs && realpathSync.native(path) === path &&
+        (empty ? now.size === 0n && now.ctimeNs === birth.ctimeNs : now.size > 0n) &&
+        ["-wal", "-shm", "-journal"].every(ext => !lstatSync(path + ext, { throwIfNoEntry: false })));
+      return now.ctimeNs;
+    }
+    async function verify(empty: boolean, stamp: bigint) {
+      requireProof(check(empty) === stamp);
+      if (chat !== undefined) {
+        const roots = await port.earlierSessions({ user, chat });
+        requireProof(check(empty) === stamp && Array.isArray(roots) && !roots.length);
+      }
+      requireProof(await placeOf(port, owner) === path);
+      requireProof(check(empty) === stamp);
+    }
+    await verify(true, birth.ctimeNs);
+    check(true);
+    const closed = await initializeStorage(path, check);
+    await verify(false, closed);
+    requireProof(check(false) === closed);
+  } catch {
+    signal.throwIfAborted();
+    throw new Error("unavailable");
+  } finally { release(); }
+}
+
+async function initializeStorage(path: string, check: (empty: boolean) => bigint) {
+  const raw = new DatabaseSync(pathToFileURL(path).href + "?mode=rw", { timeout: 0 });
+  try {
+    // The first page is SQLite's incremental-vacuum header. Keep the
+    // unissued schema's rollback journal in memory and prevent spill. No
+    // SQLite sidecar may be supplied across an async boundary.
+    check(true);
+    raw.exec("PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=MEMORY; PRAGMA cache_spill=OFF; PRAGMA auto_vacuum=INCREMENTAL");
+    const header = check(false);
+    // Chord awaits Pi's migration callback before issuing COMMIT. Check
+    // inside SQLite at that boundary, always permitting rollback.
+    raw.setAuthorizer((action, kind) => {
+      if (action === constants.SQLITE_TRANSACTION && kind !== "ROLLBACK") {
+        try { requireProof(check(false) === header); }
+        catch { return constants.SQLITE_DENY; }
+      }
+      return constants.SQLITE_OK;
+    });
+    const storage = await SqliteStorage.open(new NodeSqliteDatabase(raw));
+    let stamp: bigint;
+    try {
+      check(false);
+      raw.setAuthorizer(null);
+      // Take the WAL lock as on a Seat's first open. Chord checkpoints
+      // and releases this same connection synchronously on idle close.
+      raw.exec("PRAGMA journal_mode=WAL; BEGIN EXCLUSIVE; COMMIT");
+      stamp = lstatSync(path, { bigint: true }).ctimeNs;
+    } finally { await storage.close(context); }
+    requireProof(check(false) === stamp);
+    return stamp;
+  } finally {
+    if (raw.isOpen) raw.close();
+  }
 }
 
 /** Host startup only. Install the same durable port on the harness. Keep

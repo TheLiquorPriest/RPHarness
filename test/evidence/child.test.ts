@@ -6,7 +6,10 @@ import { expect, onTestFinished, spyOn, test } from "bun:test";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import type { AssignmentChild, AssignmentMember, AuthorityLease, AuthorityUse, DeliveryOutbox, DeliveryPacket,
   Environment, Start, Ref, TrustedRunScope, WorkOrigin, WorkRef } from "../../src/contract";
-import { digest as textDigest, key } from "../../src/evidence/storage";
+import { Seats } from "../../src/durable/seats";
+import { DEFAULT_SETTINGS } from "../../src/harness/settings";
+import type { Operation } from "../../src/evidence/operations";
+import { Budget, delivery, digest as textDigest, effect, index, key, partition, snapshot } from "../../src/evidence/storage";
 import { createHarness } from "../../src";
 import { digest, same } from "../../src/harness/authority";
 import * as stock from "../../src/harness/stock-evidence";
@@ -33,19 +36,24 @@ type Pin = Pick<AuthorityLease, "scope" | "use" | "checkpoint" | "agent"> & { or
 const unused = (): never => { throw Error("unexpected"); };
 
 test("a kept Task and its sponsored placement replay only the original private deliveries", () => exercise());
+test("a later assignment retains the child's earlier tool result without adopting the operation", () => exercise("history"));
+test("a new placement cannot resend retained assignment fields without fresh proof", () => exercise("withheld"));
 test("two permitted revisions with the same digest cannot identify the original brief", () => exercise("ambiguous"));
 test("changing the independent material at the writer prevents a sponsored request", () => exercise("changed"));
 test("exhausting the aggregate writer scan rolls the entire sponsored request back", () => exercise("bounded"));
 
-test("the child writer refuses a substituted saved slot or parent task", () => {
+test("the child writer refuses a substituted slot, parent task, coverage row or retained tool input", () => {
   let active!: stock.StockEvidence;
   const factory = stock.createStockEvidence;
   const observer = spyOn(stock, "createStockEvidence").mockImplementation(deps => active = factory(deps));
   onTestFinished(() => { observer.mockRestore(); });
-  return exercise(undefined, () => active);
+  return exercise("history", () => active);
 });
 
-async function exercise(mode?: "ambiguous" | "changed" | "bounded", inspect?: () => stock.StockEvidence) {
+async function exercise(mode?: "ambiguous" | "changed" | "bounded" | "history" | "withheld", inspect?: () => stock.StockEvidence) {
+  const history = mode === "history" || mode === "withheld";
+  const todo = { items: [{ text: "Amber", done: false }] };
+  const parentReply = history ? 4 : 3;
   const hold = gate();
   let close: (() => Promise<void>) | undefined;
   onTestFinished(async () => { hold.open(); await close?.(); });
@@ -54,8 +62,11 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded", inspect?: ()
   const s = await stage({ durable: true, files: {
     ".agents/keeper.md": definition("keeper", "task"), ".agents/helper.md": definition("helper", "todo"),
   }, answers: [
-    { pieces: [{ call: "task", id: "t-1", args }] }, { pieces: [{ text: "Blue" }] },
+    { pieces: [{ call: "task", id: "t-1", args }] },
+    ...(history ? [{ pieces: [{ call: "todo", id: "c-1", args: todo }] }] : []),
+    { pieces: [{ text: "Blue" }] },
     { pieces: [{ hold }, { text: "Green" }] }, { pieces: [{ text: "Gold" }] },
+    ...(history ? [{ pieces: [{ text: "Rose" }] }] : []),
   ] });
   await s.harness.close();
   const supervisor: TrustedRunScope = { ...thread, host: s.env.id, principal: lead.id, generation: "stable",
@@ -66,13 +77,19 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded", inspect?: ()
   const storage = new AsyncLocalStorage<Pin>();
   const cursorKey = randomBytes(32);
   const basis = { scope: supervisor.path, sources: [assigned, attachment], reads: [], contracts: [] };
-  const issued = Promise.withResolvers<{ work: WorkRef; submission: string }>();
-  const settled = Promise.withResolvers<void>();
+  const extra = ref("Violet");
+  let current = basis;
+  const registration = () => ({ issued: Promise.withResolvers<{ work: WorkRef; submission: string }>(),
+    settled: Promise.withResolvers<void>() });
+  let active = registration();
+  const placements = new Set<number>();
+  const proof = () => placements.size < 2 || mode === "withheld" ? current.sources : [extra, assigned, attachment];
   let helper: Pin | undefined, member: AssignmentMember | undefined, parent: AssignmentMember | undefined;
+  let childOp: string | undefined;
   let operation: string | undefined, invocation: string | undefined;
   let later: { task: number; input: number } | undefined;
-  let first: number | undefined;
-  let approved = true, changeProof = false, reads = 0;
+  let first: number | undefined, follow: number | undefined;
+  let approved = true, changeProof = false, withdrawOnRead = false, reads = 0;
   const original = mode === "ambiguous" ? [brief, { ...brief, rev: "alias" }] : [brief];
   let outbox!: DeliveryOutbox;
   const published: string[] = [];
@@ -94,7 +111,8 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded", inspect?: ()
           const use = storage.getStore()?.use;
           if (use?.kind !== "evidence") return "owned";
           if (use.action === "record" && !later) first ??= q.task;
-          return !deny && (q.task === first || q.task === later?.task) ? "owned" : "unknown";
+          if (use.action === "record" && childOp && !later && q.task !== first) follow ??= q.task;
+          return !deny && (q.task === first || q.task === follow || placements.has(q.task)) ? "owned" : "unknown";
         },
         interrupted: () => false,
       } : undefined,
@@ -103,7 +121,8 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded", inspect?: ()
         if (!pin) return;
         let valid = true;
         return { ...pin, actor: pin.agent?.id ?? pin.scope.principal, run, store: "store", root: thread.session,
-          basis: pin.child ? { ...basis, scope: pin.scope.path, sources: original } : { ...basis, scope: pin.scope.path },
+          basis: { ...basis, scope: pin.scope.path,
+            sources: pin.child ? original : pin.agent?.id === lead.id ? basis.sources : current.sources },
           cursorKey, limits: mode === "bounded" ? { ...limits, scan: 192 } : limits, current: () => valid && !revoked, held: () => false, confirmed: () => false,
           release() { valid = false; } };
       },
@@ -115,9 +134,14 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded", inspect?: ()
         record() {
           const pin = storage.getStore();
           if (pin?.agent) return { role: pin.child?.role ?? "lead", session: pin.child?.session ?? thread.session,
-            parts: [], withdrawn: [], proofs: pin.child && later && approved ? [assigned, attachment] : [] };
+            parts: [], withdrawn: [], proofs: pin.child && later && approved ?
+              pin.use.kind === "evidence" && pin.use.action === "record" ? proof() : [assigned, attachment, extra] : [] };
         },
         async authorize(call, admission) {
+          if (history && helper && storage.getStore() === helper && !later && call.name === "todo" && same(call.args, todo)) {
+            childOp ??= call.op;
+            if (call.op === childOp) return { approvals: [], units: [] };
+          }
           if (storage.getStore() !== ticket || call.name !== "task" || !same(call.args, args)) return;
           operation ??= call.op;
           if (operation !== call.op) return;
@@ -125,6 +149,7 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded", inspect?: ()
           return { approvals: [], units: [] };
         },
         recover(op, index, callback) {
+          if (helper && childOp && op === childOp) return storage.run({ ...helper, use: { kind: "recover", op, index } }, callback);
           if (op !== operation) throw Error("op");
           return storage.run({ ...ticket, use: { kind: "recover", op, index } }, callback);
         },
@@ -136,7 +161,10 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded", inspect?: ()
     evidence: {
       connectOutbox(port) { outbox = port; },
       validate: async () => ({ status: "current" }),
-      resolve: async (_, refs) => ({ status: "resolved", sources: refs.map(material) }),
+      async resolve(_, refs) {
+        if (withdrawOnRead && refs.some(r => same(r, assigned))) approved = false;
+        return { status: "resolved", sources: refs.map(material) };
+      },
       async publish(subject, event) {
         if (!retained || !same(subject, helper!.scope) || !same(event, retained.event) ||
           !same(event.audience, [helper!.agent!.id])) throw Error("forbidden");
@@ -192,11 +220,12 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded", inspect?: ()
         async material(actor, refs) {
           const pin = storage.getStore();
           if (pin?.child && (pin !== helper || actor !== pin.agent?.id ||
-              !same(refs, later ? [brief, assigned, attachment] : [brief]))) return;
+              !same(refs, later ? [brief, ...proof()] : [brief]))) return;
           const changed = pin?.child && later && ++reads === 3 && mode === "changed";
           return refs.map(r => ({ name: "color", text: changed && same(r, assigned) ? "Amber" : content(r), source: material(r) }));
         },
         async producer(locator, callback) {
+          const { issued, settled } = active;
           const placed = await issued.promise;
           if (!member || locator.assignment !== placed.work.assignment || locator.store !== "store" ||
             locator.submission && locator.submission !== placed.submission) throw Error("attempt");
@@ -204,6 +233,7 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded", inspect?: ()
             if (!locator.generationTask || locator.conversation !== member.conversation ||
               locator.submission !== placed.submission || locator.action !== "admit") throw Error("placement");
             later = { task: locator.generationTask, input: locator.input };
+            placements.add(later.task);
           }
           const { event, action, checkpoint } = locator;
           const executor = action === "settle" || !!locator.input;
@@ -233,11 +263,11 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded", inspect?: ()
     const pin: Pin = { ...helper!, use: { kind: "evidence", action: "coverage", target }, ...changes };
     return storage.run(pin, () => outbox.pending(pin.scope));
   };
-  const coverage = (request?: string) => {
+  const coverage = (request?: string, cursor?: string) => {
     const recipient = helper!.agent!.id;
     const target = evidenceTarget({ scope: helper!.scope, actor: recipient }, "coverage", [origin(), recipient, request ?? null]);
     return storage.run({ ...helper!, use: { kind: "evidence", action: "coverage", target } },
-      () => h.evidence!.coverage(helper!.scope, { work: origin(), recipient, request }));
+      () => h.evidence!.coverage(helper!.scope, { work: origin(), recipient, request, cursor }));
   };
   const flush = (packet: DeliveryPacket) => {
     retained = packet;
@@ -246,7 +276,7 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded", inspect?: ()
     return storage.run({ ...helper!, use: { kind: "evidence", action: "publish", target } }, () => outbox.flush(helper!.scope));
   };
   const talk = storage.run(ticket, () => h.talk!(thread, "keeper", "Beacon", new WatchedSink()));
-  await Promise.race([s.model.received(3), talk]);
+  await Promise.race([s.model.received(parentReply), talk]);
   expect(member).toBeDefined();
   if (mode === "ambiguous") {
     const rows = await coverage();
@@ -307,17 +337,34 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded", inspect?: ()
     if (status === "request-visible") expect(stage.delivery.span).toMatchObject({ digest: brief.digest, part: "brief" });
     expect(await flush(stage)).toBe(1);
   }
+  const requests = [packet.delivery.request];
+  if (history) {
+    expect(childOp).toBeDefined();
+    for (const status of ["offered", "admitted", "request-visible"] as const) {
+      const next = (await pending())!;
+      if (status === "offered") requests.push(next.delivery.request);
+      expect(next.delivery).toMatchObject({ source: brief, status, request: requests[1] });
+      expect(next.task).toBe(follow!);
+      expect(next.input).toBe(packet.input);
+      expect(await flush(next)).toBe(1);
+    }
+  }
   expect(await pending()).toBeUndefined();
-  const start: Start = { op: "place", origin: root, basis, pieces: [
-    { ...ceiling, slot: 0, target: "helper-1", reportTo: lead.id, briefRef: assigned, material: [attachment] }
-  ] };
-  const result = await storage.run({ use: { kind: "work", action: "start", target: ref("helper-1") },
-    checkpoint: start.op, origin: root, scope: supervisor }, () => h.work!.start(supervisor, start));
-  if (!result.ok) throw Error(result.cause);
-  const input = result.pieces.items[0].current!;
-  issued.resolve({ work: { assignment: result.assignment, piece: input.piece, attempt: input.attempt, run,
-    conversation: String(member!.conversation), session: member!.scope.session }, submission: input.submission });
-  await settled.promise;
+  async function place(op: string, briefRef: Ref, ...material: Ref[]) {
+    current = { ...basis, sources: [briefRef, ...material] };
+    active = registration();
+    const start: Start = { op, origin: root, basis: current, pieces: [
+      { ...ceiling, slot: 0, target: "helper-1", reportTo: lead.id, briefRef, material }
+    ] };
+    const result = await storage.run({ use: { kind: "work", action: "start", target: ref("helper-1") },
+      checkpoint: start.op, origin: root, scope: supervisor }, () => h.work!.start(supervisor, start));
+    if (!result.ok) throw Error(result.cause);
+    const input = result.pieces.items[0].current!;
+    active.issued.resolve({ work: { assignment: result.assignment, piece: input.piece, attempt: input.attempt, run,
+      conversation: String(member!.conversation), session: member!.scope.session }, submission: input.submission });
+    await active.settled.promise;
+  }
+  await place("place", assigned, attachment);
   expect(captures).toBe(2);
   if (mode === "changed" || mode === "bounded") {
     expect(reads).toBe(3);
@@ -328,7 +375,7 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded", inspect?: ()
     await talk;
     return;
   }
-  const inbox = s.model.requests[3].messages.filter(m => m.role === "user").at(-1)?.content;
+  const inbox = s.model.requests[parentReply].messages.filter(m => m.role === "user").at(-1)?.content;
   if (typeof inbox !== "string") throw Error("inbox");
   expect(inbox).toContain(content(assigned));
   for (const status of ["offered", "admitted", "request-visible"] as const) {
@@ -357,6 +404,61 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded", inspect?: ()
   member = enrolled;
   await corrupt({ task: producer.child!.task + 1 });
   expect(await pending()).toEqual(placed);
+  if (inspect) {
+    await storage.run(producer, () => inspect().record(producer.scope, ref("child"), async ({ seat, service }) => {
+      await service.commit(producer.scope, async writer => {
+        for (const op of [childOp!, operation!]) {
+          await expect(writer.operation(op)).rejects.toThrow("forbidden");
+          await expect(writer.dispatch(op)).rejects.toThrow("forbidden");
+          await expect(writer.recovering(op)).rejects.toThrow("forbidden");
+        }
+      });
+      const group = key(partition(producer.scope, "store"), producer.scope.path,
+        producer.scope.generation, origin(), producer.agent!.id);
+      const id = key(key(group, placed.delivery.request), 6);
+      const saved = await seat.harness.commit(async tx => {
+        const doc = await tx.doc(index, id, null);
+        const value = doc.value;
+        doc.value = JSON.stringify({ ...JSON.parse(value), entry: "other" });
+        return value;
+      }, seat.own);
+      try { expect((await coverage(placed.delivery.request)).items).toEqual([]); }
+      finally { await seat.harness.commit(async tx => { (await tx.doc(index, id, null)).value = saved; }, seat.own); }
+      await seat.harness.commit(async tx => {
+        const op = await tx.doc(effect, key("store", "operation", childOp), null);
+        const row: Operation = JSON.parse(op.value);
+        const link = await tx.doc(effect, key("store", "tool-result", row.fact.conversation, row.fact.task), null);
+        const result = JSON.parse(link.value);
+        expect(result.input).toBe(packet.input);
+        link.value = JSON.stringify({ ...result, input: placed.input });
+      }, seat.own);
+    }));
+  }
+  if (history) {
+    withdrawOnRead = true;
+    await expect(pending()).rejects.toThrow("forbidden");
+    approved = true;
+    expect((await coverage(placed.delivery.request)).items).toEqual([]);
+    withdrawOnRead = false;
+    approved = true;
+  }
+  const previous = later!;
+  if (history) {
+    await place("second", extra);
+    expect(later!.task).not.toBe(previous.task);
+    expect(later!.input).not.toBe(previous.input);
+    if (mode === "withheld" || inspect) {
+      expect(reads).toBe(inspect ? 6 : 3);
+      expect(s.model.requests).toHaveLength(5);
+      expect(await pending()).toEqual(placed);
+      hold.open();
+      await talk;
+      return;
+    }
+    expect(s.model.requests).toHaveLength(6);
+    expect(reads).toBe(6);
+    expect(await pending()).toEqual(placed);
+  }
   lost = true;
   await expect(flush(placed)).rejects.toThrow("lost");
   hold.open();
@@ -364,6 +466,7 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded", inspect?: ()
   await h.close();
   h = open();
   lost = false;
+  await expect(pending({ checkpoint: ticket.checkpoint })).rejects.toThrow("forbidden");
   expect(await pending()).toEqual(placed);
   changeProof = true;
   await expect(flush(placed)).rejects.toThrow("forbidden");
@@ -384,7 +487,7 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded", inspect?: ()
   let entry: string | undefined;
   for (const status of ["admitted", "request-visible"] as const) {
     const next = (await pending())!;
-    expect(next).toMatchObject(later!);
+    expect(next).toMatchObject(previous);
     expect(next.delivery).toMatchObject({ status, request: placed.delivery.request, source: assigned });
     if (status === "request-visible") {
       entry = next.delivery.entry;
@@ -395,7 +498,7 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded", inspect?: ()
   }
   for (const status of ["offered", "admitted", "request-visible"] as const) {
     const next = (await pending())!;
-    expect(next).toMatchObject(later!);
+    expect(next).toMatchObject(previous);
     expect(next.delivery).toMatchObject({ status, request: placed.delivery.request, source: attachment });
     if (status === "request-visible") {
       expect(next.delivery.entry).toBe(entry!);
@@ -404,6 +507,60 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded", inspect?: ()
     }
     expect(await flush(next)).toBe(1);
   }
+  if (!history) {
+    expect(await pending()).toBeUndefined();
+    expect(s.model.requests).toHaveLength(parentReply + 1);
+    return;
+  }
+  requests.push(placed.delivery.request);
+  for (const source of [brief, extra, assigned, attachment]) {
+    for (const status of ["offered", "admitted", "request-visible"] as const) {
+      const next = (await pending())!;
+      if (requests.length === 3) requests.push(next.delivery.request);
+      expect(next).toMatchObject(later!);
+      expect(next.delivery).toMatchObject({ source, status, request: requests[3] });
+      if (status === "request-visible" && (source === assigned || source === attachment)) {
+        expect(next.delivery.entry).toBe(entry!);
+        expect(inbox.slice(next.delivery.span!.from, next.delivery.span!.to)).toBe(content(source));
+      }
+      expect(await flush(next)).toBe(1);
+    }
+  }
   expect(await pending()).toBeUndefined();
-  expect(s.model.requests).toHaveLength(4);
+  expect(new Set(requests).size).toBe(4);
+  const page = await coverage(requests[3]);
+  expect(page.next).toBeDefined();
+  const more = await coverage(requests[3], page.next);
+  expect(more.more).toBe(false);
+  expect([...page.items, ...more.items].filter(i => i.status === "request-visible").map(i => i.source))
+    .toEqual([brief, extra, assigned, attachment]);
+  expect((await coverage(requests[2], page.next)).unavailable).toBe("stale");
+  expect(s.model.requests).toHaveLength(6);
+  const results = (at: number) => s.model.requests[at].messages.filter(m => m.role === "toolResult");
+  expect(results(2)).toMatchObject([{ toolName: "todo", toolCallId: "c-1", isError: false }]);
+  expect(results(3)).toMatchObject([{ toolName: "task", toolCallId: "t-1", isError: false }]);
+  expect(results(4)).toMatchObject([{ toolName: "todo", toolCallId: "c-1", isError: false, content: results(2)[0].content }]);
+  expect(results(5)).toMatchObject([{ toolName: "todo", toolCallId: "c-1", isError: false, content: results(2)[0].content }]);
+  expect(s.model.requests[5].messages.filter(m => m.role === "user").map(m => m.content)).toContain(inbox);
+  await h.close();
+  close = undefined;
+  const seats = new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable);
+  const held = await seats.hold(thread, seats.latest);
+  try {
+    const read = snapshot(held.seat, new Budget({ scan: 8, bytes: 65536 }));
+    const rows = await Promise.all([operation, childOp].map(op => read<Operation>(effect, key("store", "operation", op))));
+    expect(rows.map(row => [row?.phase, row?.fact.tool])).toEqual([["closed", "task"], ["closed", "todo"]]);
+    const root = partition(producer.scope, "store");
+    const claims = await Promise.all(requests.map(request => {
+      const id = key(root, "request", producer.scope.path, producer.scope.generation, producer.origin, producer.agent!.id, request);
+      return read<{ task: number; placement: string; entries: number[]; results: { entry: number; op: string }[] }>(delivery, id);
+    }));
+    expect(claims.map(c => c!.task)).toEqual([first!, follow!, placed.task, later!.task]);
+    expect(new Set(claims.map(c => c!.placement)).size).toBe(4);
+    for (const claim of claims.slice(2)) expect(claim!.entries).toContain(claims[1]!.results[0]!.entry);
+    expect(claims.map(c => c!.results.map(r => r.op))).toEqual([[], [childOp!], [], []]);
+  } finally {
+    await held.letGo();
+    await seats.close(true);
+  }
 }

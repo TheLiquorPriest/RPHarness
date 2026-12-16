@@ -5,10 +5,10 @@ import type { ExecutorScope } from "../contract/executor";
 import type { AssignmentMember, AuthorityLease, Environment, Ref, SourceMaterial, ToolAdmission, TrustedScope } from "../contract";
 import type { ProducerCall, ProducerPart } from "../contract/producer";
 import { get, key as indexKey, source } from "../durable/read-index";
-import { attempts, decode, digest as workDigest } from "../work/records";
+import { attempts, decode, digest as workDigest, heads, locate, materials } from "../work/records";
 import { ownedInput } from "../work/pi";
 import { INPUT } from "../durable/view";
-import { inboxEntryOf, saidDataOf } from "../durable/said";
+import { inboxEntryOf, SAID, saidDataOf } from "../durable/said";
 import { inboxText, type InboxEntry } from "../standing/inbox";
 import type { RequestPart } from "../evidence/request";
 import { bounded, check, digest as textHash, effect, key, type Budget } from "../evidence/storage";
@@ -352,6 +352,7 @@ export function stockProducer(env: Environment, closing: () => boolean,
       // to this lease and this request, including each preflight reentry.
       type Field = { entry: EntryId; name: string; material: SourceMaterial; text: string; original: boolean };
       const mapped: Field[] = [];
+      const retained: { entry: EntryId; request: string; attempt?: ExecutorScope }[] = [];
       let pinned: ReturnType<NonNullable<typeof seat.workTeams>["sources"]>;
       const sourceCurrent = () => installed() && assignments?.material === material && port?.record === recordOf &&
         env.evidence === evidence && evidence?.resolve === resolve &&
@@ -371,6 +372,37 @@ export function stockProducer(env: Environment, closing: () => boolean,
         }
         const placed = pinned?.parts ?? [];
         const refs = [...(brief ? [brief] : []), ...placed.map(p => p.material.source)];
+        // A later placement can still project older inbox entries. Recover
+        // their ordered refs from the registered attempt, never from text.
+        const entries = new Map(view.entries.map(e => [e.id, e]));
+        const groups: { entry: EntryId; request: string; start: number; count: number; active?: boolean }[] = [];
+        if (pinned && placed.length) groups.push({ entry: placed[0].entry, request: pinned.request,
+          start: brief ? 1 : 0, count: placed.length, active: true });
+        const read = { seat, reads: limits.scan, bytes: limits.bytes, verify: [] };
+        for (const [at, entry] of view.entries.entries()) {
+          if (entry.kind !== SAID || entry.conversationId !== launch.conversation || placed[0]?.entry === entry.id ||
+              !view.contributions[at]?.length) continue;
+          bounded(entry.data, read.bytes);
+          read.bytes -= Buffer.byteLength(JSON.stringify(entry.data));
+          const data = saidDataOf(entry);
+          check(data, "unreadable");
+          const attempt = await attempts.read(read, data.id);
+          retained.push({ entry: entry.id, request: data.id, attempt });
+          if (!attempt) continue;
+          const { work, executor, submission, ...subject } = attempt;
+          check(prepared && installed() && data.to === prepared.key && sameScope(subject, prepared.scope) &&
+            executor === actor && submission === data.id && work.conversation === String(entry.conversationId) &&
+            work.session === record.session && work.job === lease.agent?.job && (work.run === undefined || work.run === lease.run), "forbidden");
+          const state = await heads.read(read, work.assignment);
+          check(state && state.source === lease.store && state.summary.assignment === work.assignment, "unreadable");
+          check((read.reads -= state.slots.length) >= 0, "overloaded");
+          const slot = locate(state, work.piece);
+          const attached = await materials.read(read, work.piece);
+          check(slot && attached && attached.length === data.attached.length && sourceCurrent(), "unreadable");
+          check(refs.length + attached.length + 1 <= limits.scan, "overloaded");
+          groups.push({ entry: entry.id, request: submission, start: refs.length, count: attached.length + 1 });
+          refs.push(slot.input.briefRef, ...attached);
+        }
         if (!refs.length) return [];
         check(refs.length <= limits.scan && sources.length <= limits.scan, "overloaded");
         const allowed = new Set([...basis.sources, ...record.proofs ?? []].map(ref => key(ref)));
@@ -417,34 +449,39 @@ export function stockProducer(env: Environment, closing: () => boolean,
             }
           }
         }
-        if (placed.length) {
-          const id = placed[0].entry;
-          const entry = view.entries.find(e => e.id === id);
+        for (const { entry: id, request, start, count, active } of groups) {
+          const entry = entries.get(id);
           const message = positions.get(id) ?? -1;
           const src = sources[message];
           const value = messages[message]?.content;
-          const items = body.slice(brief ? 1 : 0);
-          check(placed.every((p, i) => p.entry === id && same(p.material, items[i].source)), "stale");
+          const items = body.slice(start, start + count);
+          if (active) check(placed.every((p, i) => p.entry === id && same(p.material, items[i].source)), "stale");
+          let offsets: number[] = [];
           if (entry?.conversationId === launch.conversation && src && "entry" in src && src.message === entry.model?.[0] &&
               messages[message]?.role === "user" && typeof value === "string") {
-            bounded([entry.data, value], limits.bytes);
+            bounded([entry.data, value], read.bytes);
+            read.bytes -= Buffer.byteLength(value);
             const data = saidDataOf(entry);
-            check(data && data.id === pinned?.request && data.to === prepared?.key && data.text === items[0].text &&
+            check(data && data.id === request && data.to === prepared?.key && data.text === items[0].text &&
               same(data.attached, items.slice(1).map(({ text, name }) => ({ text, name }))), "stale");
-            const offsets = inboxOffsets(inbox, inboxEntryOf(data), value);
-            for (const [i, p] of placed.entries()) {
-              const index = i + (brief ? 1 : 0);
-              if (offsets[i] !== undefined && offsets[i] >= 0) add(id, p.name, index, offsets[i], false);
-              else result.push({ id: key(id, p.name), material: p.material });
+            offsets = inboxOffsets(inbox, inboxEntryOf(data), value);
+          }
+          for (const [i, item] of items.entries()) {
+            const name = active ? placed[i].name : i ? "material-" + i : "brief";
+            if (offsets[i] !== undefined && offsets[i] >= 0) add(id, name, start + i, offsets[i], false);
+            else {
+              // A retained field must match its original binding before reuse.
+              check(active, "unknown");
+              result.push({ id: key(id, name), material: item.source });
             }
-          } else for (const p of placed) result.push({ id: key(id, p.name), material: p.material });
+          }
         }
         return result;
       };
       async function bindFields(writer: EvidenceTransaction, conversation: ConversationId, task: unknown) {
         for (const field of mapped) {
           check(sourceCurrent() && (!field.original || task === field.text), "stale");
-          if (sponsor && field.original) {
+          if (sponsor && (field.original || field.entry !== pinned?.parts[0]?.entry)) {
             check(await writer.bound(conversation, field.entry, field.name, field.material), "stale");
           } else await writer.part(conversation, field.entry, field.name, field.material, field.text);
           check(sourceCurrent(), "stale");
@@ -514,6 +551,20 @@ export function stockProducer(env: Environment, closing: () => boolean,
             const pin = seat.workTeams?.sources(conversation, input, task);
             check(pin && pin.request === submission && same(pin.executor, attempt) && same(pin.notify, placed.notify) &&
               pin.parts.every(p => p.entry === placed.entry) && same(pin.custody, route.custody), "forbidden");
+            for (const { entry, request, attempt } of retained) {
+              budget.visit(3);
+              const previous = await tx.submissionByRequest(conversation, request);
+              const assigned = previous?.type === "input" && await ownedInput(tx, conversation, request, previous.id);
+              if (!attempt) {
+                check(!assigned, "unreadable");
+                continue;
+              }
+              check(assigned && previous.entry === entry && previous.conversationId === conversation, "stale");
+              budget.visit();
+              const prior = await tx.doc(attempts.token, workDigest([request]), null);
+              budget.consume(prior.data);
+              check(prior.data && same(decode(prior.data), attempt), "stale");
+            }
             await bindFields(writer, conversation, saved.task);
           }
           return key(custody(lease), route, saved.identity, task, input);

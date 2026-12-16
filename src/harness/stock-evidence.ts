@@ -110,6 +110,7 @@ export function createStockEvidence(deps: {
           return { seat, release() {}, async letGo() {}, close: async () => { throw new Error("forbidden"); } };
         },
         custody: producer.custody?.(lease),
+        recoveryOp: use.kind === "recover" ? use.op : undefined,
         prepareChild: proofs.prepareChild,
         placement: proofs.placement,
         child: lease.agent?.parent && env.evidence?.connectOutbox ? proofs.child : undefined,

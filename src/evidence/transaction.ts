@@ -1,6 +1,6 @@
 // §5.delivery, §5.revisions, §5.recovery. These writes join the Pi checkpoint or effect.
 // Pi orders commits. Source identity, negative reads and recipients belong to the host.
-import { LiveDoc, type ContextView, type ConversationId, type EntryId, type ToolTaskInput, type ToolTaskResult, type Tx } from "@earendil-works/pi-durable";
+import { LiveDoc, type ContextView, type ConversationId, type EntryId, type TaskId, type ToolTaskInput, type ToolTaskResult, type Tx } from "@earendil-works/pi-durable";
 import type { Basis, Delivery, DeliveryPacket, EffectIntent, EventAck, EvidenceEdge, Receipt, Ref, ReleaseCut, Sequence, SourceMaterial, SourceNote, TrustedScope } from "../contract/evidence";
 import { range } from "./reads";
 import type { RequestPart } from "./request";
@@ -14,12 +14,14 @@ export type StoredSource = { source: Ref; basis: Basis; dependencies: Ref[] };
 export type Effect = { intent: EffectIntent; target: Ref; receipt: Receipt };
 type Outcome = Omit<Receipt, "op" | "index" | "seq" | "attempt" | "state"> & { state: Exclude<Receipt["state"], "pending"> };
 type Observation = Omit<Delivery, "offeredSeq" | "placedSeq" | "visibleSeq" | "sentSeq" | "responseSeq" | "acknowledgedSeq">;
-type ResultLink = { invocation: string; op: string; fact: string; answer?: string };
+type ResultLink = { invocation: string; op: string; fact: string; input?: number; answer?: string };
 export type StoredNote = { item: SourceNote; seq: Sequence };
 export type Field = { total: number; chunk: number; digest: string };
 
-function resultLink({ admission, fact }: Operation): ResultLink {
-  return { invocation: admission.invocation, op: admission.op, fact: key(fact, admission.work) };
+function resultLink({ admission, fact }: Operation, input?: number, owner?: number): ResultLink {
+  const ids = { invocation: admission.invocation, op: admission.op };
+  return input === undefined ? { ...ids, fact: key(fact, admission.work) }
+    : { ...ids, input, fact: key(fact, admission.work, input, owner) };
 }
 
 export const refsOf = (basis: Basis): Ref[] => [
@@ -73,6 +75,8 @@ export async function requestGeneration(tx: Tx, conversation: ConversationId) {
 // Only a separately authenticated child can be both recipient and principal.
 // The returned guard belongs to this one packet and its held writer.
 export interface DeliveryHost extends EvidenceHost {
+  // Only an independently acquired recovery lease can settle a prior child task.
+  recoveryOp?: string;
   // Resolve the independent member outside Pi. The writer uses the
   // resulting registration only under this operation's held authority.
   prepareChild?(generation?: { conversation: ConversationId } & Awaited<ReturnType<typeof requestGeneration>>): Promise<string>;
@@ -96,7 +100,7 @@ export async function packetOf(read: Read, host: DeliveryHost, scope: TrustedSco
     transport: row.sentSeq, response: row.responseSeq, acknowledged: row.acknowledgedSeq }[row.status];
   check(sequence(mark) && mark !== "0" && BigInt(mark) < BigInt(event.seq) &&
     (row.status === "offered" || row.form !== "unknown"), "unknown");
-  const claim = await claimOf(read, host, scope, event.work, row);
+  const claim = await requestClaim(read, host, scope, event.work, row);
   const identity = await read<{ seal?: string }>(outbox, key(id, "identity"));
   const packet = { event, delivery: row, task: claim.task, input: claim.input };
   check(identity?.seal === seal(packet, claim.custody, claim.placement), "conflict");
@@ -110,7 +114,26 @@ export async function packetOf(read: Read, host: DeliveryHost, scope: TrustedSco
 
 type RequestClaim = { conversation: ConversationId; custody: string; task: number; input: number; placement?: string };
 
-export async function claimOf(read: Read, host: EvidenceHost, scope: TrustedScope, work: WorkRef, row: Delivery) {
+// A coverage index is only a locator. Check the exact child stage against
+// the same sealed event used for replay, including unknown observations.
+export async function claimOf(read: Read, host: DeliveryHost, scope: TrustedScope, work: WorkRef, row: Delivery) {
+  const claim = await requestClaim(read, host, scope, work, row);
+  if (host.child) {
+    const store = host.store(scope);
+    const group = key(partition(scope, store), scope.path, scope.generation, work, row.recipient);
+    const stage = key(key(group, row.request, row.id), row.status);
+    const id = key(store, "event", stage);
+    const event = await read<WorkEvent>(outbox, id);
+    const identity = await read<{ seal?: string }>(outbox, key(id, "identity"));
+    check(event && event.id === stage && event.sourceStore === store && event.kind === "delivery" &&
+      key(event.work) === key(work) && event.generation === scope.generation && key(event.scope) === key(scope.path) &&
+      key(await read(delivery, stage)) === key(row) &&
+      identity?.seal === seal({ event, delivery: row, task: claim.task, input: claim.input }, claim.custody, claim.placement), "unreadable");
+  }
+  return claim;
+}
+
+async function requestClaim(read: Read, host: EvidenceHost, scope: TrustedScope, work: WorkRef, row: Delivery) {
   const root = partition(scope, host.store(scope));
   const claim = await read<RequestClaim>(delivery,
     key(root, "request", scope.path, scope.generation, work, row.recipient, row.request));
@@ -377,6 +400,7 @@ export class EvidenceTransaction {
     // entries attributed by Pi to this producer's exact task. A synthetic,
     // edited or inherited contribution never inherits the result's proof.
     check(view.entries.length <= this.#scan, "overloaded");
+    const generation = await requestGeneration(this.#docs.tx, conversation);
     const results: { entry: number; op: string; digest: string }[] = [];
     for (const [at, entry] of view.entries.entries()) {
       const task = entry.byTaskId;
@@ -405,7 +429,7 @@ export class EvidenceTransaction {
       check(row && row.admission.invocation === item.invocation && row.fact.identity && row.fact.argsDigest &&
         row.fact.task === task && row.fact.call === message.toolCallId && row.fact.tool === message.toolName &&
         row.fact.conversation === conversation && !row.admission.parent && !row.fact.parent && row.fact.custody && row.admission.work.run &&
-        (!recorded || recorded.fact === resultLink(row).fact), "unreadable");
+        (!recorded || recorded.fact === resultLink(row, recorded.input, pi.owner).fact), "unreadable");
       if (recorded) check(recorded.answer === (row.answer ? key(row) : undefined), "unreadable");
       if (!row.answer) {
         // A carrier can settle from a parked child without supplying an
@@ -421,13 +445,18 @@ export class EvidenceTransaction {
       check(key(row.admission.work) === key(work), "forbidden");
       if (!row.answer) continue;
       check(recorded, "unreadable");
+      // Pi hands a submission to a new generation after each tool round.
+      // A kept child retains its custody across separate submissions too.
+      if (this.host.child || recorded.input !== undefined) {
+        check(recorded.input && Number.isSafeInteger(recorded.input) && recorded.input > 0, "unreadable");
+        if (recorded.input !== generation.input) continue;
+      }
       this.#docs.budget.consume(message.content);
       const digest = key(message.content);
       if (row.answer.visible === digest || row.answer.actual === key(message.content, message.isError))
         results.push({ entry: entry.id, op: item.op, digest });
     }
     const entries = view.entries.map(entry => entry.id);
-    const generation = await requestGeneration(this.#docs.tx, conversation);
     const placement = recipient === this.scope.principal
       ? await this.host.placement?.(this.#docs.tx, this.#docs.budget, conversation, generation, this) : undefined;
     check(await this.#docs.put(delivery, id, { conversation, custody, entries, results, placement, ...generation }), "uncertain");
@@ -566,10 +595,26 @@ export class EvidenceTransaction {
     return row;
   }
 
+  async #childRun({ fact }: Operation) {
+    this.#docs.budget.visit(2);
+    const pi = await this.#docs.tx.task(fact.task as TaskId);
+    const live = (await this.#docs.tx.doc(LiveDoc, fact.conversation)).run;
+    check(live?.inputs[0] && !live.afterRun && pi?.kind === "pi.tool" && pi.conversationId === fact.conversation &&
+      pi.state.status !== "terminal" && pi.owner === (fact.parent?.task ?? live.taskId), "forbidden");
+    return live;
+  }
+
+  async #link(row: Operation) {
+    if (!this.host.child) return resultLink(row);
+    const run = await this.#childRun(row);
+    return resultLink(row, run.inputs[0], run.taskId);
+  }
+
   async operation(op: string): Promise<Operation | undefined> {
     const row = await this.#recordedOperation(op);
     if (row) {
       check(!this.host.custody || this.host.custody === row.fact.custody, "forbidden");
+      if (this.host.child && this.host.recoveryOp !== op) await this.#childRun(row);
       // JSON omits the explicit chatless discriminator. Restore only from the authenticated scope.
       Object.assign(row.admission.scope, { chat: this.scope.chat });
     }
@@ -587,7 +632,7 @@ export class EvidenceTransaction {
       // while the producer still has the authenticated execute checkpoint.
       const id = key(this.#store, "tool-result", row.fact.conversation, row.fact.task);
       const previous = await this.#docs.read<ResultLink>(effect, id);
-      const link = resultLink(row);
+      const link = await this.#link(row);
       const next = { ...link, answer: key(closed) };
       check(key(previous) === key(link) || key(previous) === key(next), "unreadable");
       await this.#docs.put(effect, id, next, true);
@@ -617,7 +662,7 @@ export class EvidenceTransaction {
     }
     check(await this.#docs.put(effect, key(this.#store, "invocation", fact.conversation, fact.task), { invocation, op }));
     if (this.host.custody && !fact.parent) {
-      check(await this.#docs.put(effect, key(this.#store, "tool-result", fact.conversation, fact.task), resultLink(row)));
+      check(await this.#docs.put(effect, key(this.#store, "tool-result", fact.conversation, fact.task), await this.#link(row)));
     }
     check(await this.#docs.put(effect, key(this.#store, "operation", op), row));
     for (const [index, intent] of intents.entries()) {

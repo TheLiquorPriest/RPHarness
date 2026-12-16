@@ -114,6 +114,7 @@ export function createEvidence(host: DeliveryHost) {
           if (!await visible(scope, recipient, refs, read.budget) || !permitted()) return null;
           return item;
         }, high === undefined ? "unknown" : undefined);
+        if (custody.length) await host.prepareChild?.();
         return allowed() && custody.every(current => current()) &&
           result.items.every(delivery => valid(host, scope, { action: "delivery", delivery, work }))
           ? result : unavailable<Delivery>(scope, "forbidden");
@@ -263,6 +264,8 @@ export function createEvidence(host: DeliveryHost) {
         check(await visible(scope, recipient, refs, read.budget) && allowed(), "forbidden");
         const seen = new Set<string>();
         for (const ref of [scope.grant, ...refs]) check(await fresh(read, root(scope), host, scope, ref, seen), "stale");
+        // Visibility can yield while membership or supplemental proofs change.
+        if (verified?.current) await host.prepareChild?.();
         check(allowed(), "forbidden");
       }
       if (!publish) return { packet };

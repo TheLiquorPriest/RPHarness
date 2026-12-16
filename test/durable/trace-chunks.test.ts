@@ -308,7 +308,7 @@ test("scoped Pi pages pin the cut, seek past filtered gaps and retain independen
       writable: (issuer, current, proof) => allowed && issuer === scope && current === seat && (!proof || proof(issuer, current)),
       project: record => {
       const { event, ...common } = record;
-      if (event.kind === "run_started" || event.kind === "run_ended") return { scope, limits, record: { ...common, path, generation: "g", event } };
+      if (event.kind === "run_started" || event.kind === "run_ended" || event.kind === "paused") return { scope, limits, record: { ...common, path, generation: "g", event } };
     } });
     const active = talkReads(read, () => "active");
     const parked = talkReads(read, () => "parked");
@@ -318,6 +318,16 @@ test("scoped Pi pages pin the cut, seek past filtered gaps and retain independen
     recorder.record(start);
     await recorder.flush(owner);
     expect(await active.head(scope)).toMatchObject({ view: { run: execution }, stoppable: { run: execution, generation: "g" } });
+    const live = { ...target, run: execution };
+    const parent = { run: execution, agent: "a", call: "second-visit" };
+    const helper = { id: "b", definition: "reader", parent: "a" };
+    recorder.record({ ...trace(2).record, run: execution, agent: helper, parent });
+    await recorder.flush(owner);
+    const committed = await watches.tracePage(live, { fields: "none" });
+    expect(committed.high).toBe(2);
+    expect(committed.items[0]?.parent).toBeUndefined();
+    expect(committed.items[1]).toMatchObject({ seq: 2, agent: helper, parent });
+    expect(committed.items[1]?.detail).toBeUndefined();
     await seat.harness.commit(tx => parkRun(tx, scope, execution), seat.own);
     expect((await watches.runHeads(scope, execution, {})).items[0]?.state).toBe("parked");
     const resting = await parked.head(scope);

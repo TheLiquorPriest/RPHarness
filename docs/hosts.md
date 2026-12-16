@@ -845,6 +845,9 @@ positions. Avoid splitting surrogate pairs.
 Use the paired `record` and `stream` sinks once per item. Keep legacy subscriptions for
 older callers. Recover gaps with scoped `tracePage` and `streamRange`. Compare run scope,
 path epoch and generation before joining pieces, even when a resumed job keeps its run id.
+A committed `tracePage` summary can include `parent`, the run, agent and tool call that
+started this stint. It remains available with `fields: "none"`. An older index can lack
+that link. Keep the helper visible without guessing a call from the agent id.
 Track text and thinking offsets independently per agent, numeric call and attempt. Each
 present field requires its own offset. A late piece cannot reactivate a prior execution.
 

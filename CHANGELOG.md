@@ -2,6 +2,16 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 1.2.2.5.04 "Stock" (alpha), 16 Dec 2026
+
+**Mended**
+
+- A host can show which call started a helper, even when the same helper returns for another task. It can do this while the parent is still working.
+
+**For a host**
+
+- `watches.tracePage` includes the recorded parent run, agent and call in the optional `TraceSummary.parent` field. Older summaries may lack it. Settings and shipped guidance are unchanged.
+
 ## 1.2.2.5.03 "Stock" (alpha), 16 Dec 2026
 
 **Added**

@@ -102,6 +102,7 @@ export async function appendTraces(tx: Tx, records: readonly TraceInput[], signa
     const data = "call" in event && typeof event.call === "number" ? { call: event.call } : {};
     const summary = {
       run, seq, at, agent, attempt, ...data, lifecycle: lifecycle(event), detail, truncated,
+      ...(record.parent && { parent: record.parent }),
       ...(event.kind === "call_ended" ? { usage: event.usage, gist: preview(event.text, limits.preview) } : {}),
     };
     let row: TraceSummary;

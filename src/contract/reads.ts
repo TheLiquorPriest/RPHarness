@@ -3,7 +3,7 @@
 import type { AgentRef, Usage } from "./common";
 import type { Id, Ref, Revision, ScopeRef, Sequence, Span, TrustedRunScope } from "./evidence";
 import type { SharedWindowView, TalkView } from "./harness";
-import type { AgentStatus, StockTraceKind } from "./trace";
+import type { AgentStatus, StockTraceKind, StockTraceRecord } from "./trace";
 import type { HaltCause, RunStatus } from "./turn";
 
 export type Unavailable = "absent" | "unknown" | "unavailable" | "indexing" | "stale" | "expired" | "forbidden"
@@ -125,6 +125,8 @@ export type TraceSummary = {
   run: Id;
   seq: number;
   agent?: AgentRef;
+  /** Exact starting call for this stint when recorded. Older indexes may omit it. */
+  parent?: StockTraceRecord["parent"];
   at: number;
   call?: number;
   attempt?: number;

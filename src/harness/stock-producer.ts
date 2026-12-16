@@ -1,11 +1,12 @@
 // §5.revisions. Join a live authenticated producer to the specific Pi
 // generation, submission and (when present) tool checkpoint on its seat.
-import { LiveDoc, ResetEntry, type ConversationId, type EntryId, type TaskId, type ToolTaskCheckpoint, type ToolTaskInput, type Tx } from "@earendil-works/pi-durable";
+import { LiveDoc, NestedCallDoc, ResetEntry, type ConversationId, type EntryId, type TaskId, type ToolTaskCheckpoint, type ToolTaskInput, type Tx } from "@earendil-works/pi-durable";
 import type { ExecutorScope } from "../contract/executor";
 import type { AgentRef, AssignmentMember, AuthorityLease, Environment, Ref, SourceMaterial, ToolAdmission, TrustedScope } from "../contract";
 import type { ProducerCall, ProducerLeadSession, ProducerPart, ProducerTurn, ProducerTurnAdmission } from "../contract/producer";
 import type { TraceRecorder } from "../durable/trace";
 import { KEYS, type Seat } from "../durable/seat";
+import { FOUND_FAILED, FOUND_READ } from "../durable/work";
 import type { Seats, SeatSettings } from "../durable/seats";
 import { isStoredSessionDoc, SESSION_DOC, type PiSessionStore } from "../durable/session-record";
 import { charge, current as indexed, get, key as indexKey, source } from "../durable/read-index";
@@ -1001,12 +1002,26 @@ export function stockProducer(env: Environment, closing: () => boolean,
       const { lease } = binding;
       const { scope, limits } = lease;
       bounded([result.content, visible], limits.documentBytes);
+      // The carrier has no write intent of its own. Resolve the original
+      // child's operation, never another plan against the changed artifact.
+      const args = call.args;
+      const name = call.tool === "tool_use" && !result.error && args && typeof args === "object" &&
+        !Array.isArray(args) && typeof args.name === "string" ? args.name.trim() : undefined;
+      let found: { task: number; op: string } | undefined;
+      if (name && registration && name !== "window_write" && Object.hasOwn(registration.policy, name)) {
+        const owner = await service.recover(scope, admission.op, w => w.operation(admission.op));
+        check(owner?.parked && "task" in owner.parked && same(owner.admission, admission), "forbidden");
+        const task = owner.parked.task;
+        const op = await service.taskOperation(scope, owner.fact.conversation, task);
+        check(op && op !== admission.op, "forbidden");
+        found = { task, op };
+      }
       await service.commit(scope, async (w, tx) => {
         const row = await w.operation(admission.op);
         check(row?.phase === "closed" && row.fact.custody === custody(lease) && same(row.admission, admission) &&
           same(lease.agent, call.agent) && row.fact.tool === call.tool, "forbidden");
         const { fact } = row;
-        const { task } = await toolCheckpoint(tx, fact.conversation, fact.task as TaskId, fact.tool, fact.call, limits.scan, fact.parent);
+        const { task, checkpoint } = await toolCheckpoint(tx, fact.conversation, fact.task as TaskId, fact.tool, fact.call, limits.scan, fact.parent);
         check(task.memos?.["rph.effect.identity"] === fact.identity && task.memos?.["rph.effect.op"] === admission.op, "forbidden");
         await w.verify(admission.basis);
         await w.verify({ scope: scope.path, reads: [], contracts: [],
@@ -1016,6 +1031,42 @@ export function stockProducer(env: Environment, closing: () => boolean,
           const receipt = await w.recoveryReceipt(intent);
           if (receipt.state === "committed") await w.replayReceipt(intent);
           else check(result.error && ["refused", "conflict", "declined"].includes(receipt.state), "unresolved");
+        }
+        if (fact.tool === "tool_use" && registration && !result.error) check(same(checkpoint.arguments, args), "forbidden");
+        if (found) {
+          const { wake } = checkpoint;
+          check(!fact.parent && !admission.parent && fact.call === call.callId && fact.argsDigest === key(checkpoint.arguments) &&
+            !admission.intents.length && row.parked && "task" in row.parked &&
+            row.parked.task === found.task && wake?.reason === "tasks" && same(wake.ended, [found.task]) &&
+            admission.invocation === key(scope, fact.conversation, fact.task), "forbidden");
+          const link = await tx.doc(NestedCallDoc, task.id, "found", null);
+          const details = link.result?.details;
+          check(link.kind === "nested" && link.taskId === found.task && link.result?.taskId === found.task &&
+            details && typeof details === "object" && !Array.isArray(details) && details[FOUND_FAILED] === false &&
+            same(details[FOUND_READ], result.content), "forbidden");
+          const child = await w.operation(found.op);
+          const pi = await tx.task(found.task as TaskId);
+          const input = pi?.input as ToolTaskInput | undefined;
+          check(pi?.kind === "pi.tool" && pi.owner === fact.task && pi.conversationId === fact.conversation &&
+            pi.state.status === "terminal" && input?.kind === "nested" && input.key === "found" &&
+            input.parent === fact.task && input.parentCallId === fact.call &&
+            input.call.name === name && input.call.id === child?.fact.call, "forbidden");
+          check(child?.phase === "closed" && child.fact.custody === fact.custody && child.fact.task === found.task &&
+            child.fact.conversation === fact.conversation && child.fact.tool === name &&
+            same(child.fact.parent, { task: fact.task, call: fact.call, keyDigest: key("found") }) &&
+            child.admission.parent === admission.invocation && child.admission.invocation === key(scope, fact.conversation, found.task) &&
+            same(child.admission.work, admission.work) && same(child.admission.basis, admission.basis) &&
+            child.answer?.visible === key(result.content), "forbidden");
+          const [intent] = child.admission.intents;
+          const [target] = child.targets;
+          check(intent && child.admission.intents.length === 1 && intent.op === found.op && intent.index === 0 &&
+            target?.target.kind === "artifact-effect" && target.target.id === intent.target &&
+            intent.argsDigest === key(child.fact.identity, child.fact.argsDigest, target.target.digest,
+              target, key(child.admission.approvals)), "forbidden");
+          await w.verify({ scope: scope.path, reads: [], contracts: [],
+            sources: [scope.grant, ...child.admission.approvals, ...intent.consentRef ? [intent.consentRef] : []] });
+          await destination?.(binding, seat).inspect?.(tx, w, found.op);
+          await w.replayReceipt(intent);
         }
         await w.answer(row, { actual: key(result.content, result.error ?? false), visible: key(visible) });
       });

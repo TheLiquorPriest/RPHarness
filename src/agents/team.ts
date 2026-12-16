@@ -186,6 +186,7 @@ export interface TeamDeps {
     (callId: string, task: TaskId, checkpoint: JsonValue | undefined) => Promise<void>;
   /** Private actor and controls binding for the authenticated factory. */
   speech?: Speech;
+  playerSpeech?: Speech;
   children?: ReturnType<typeof workChildren>;
   jobOpening?<T>(agent: AgentRef, loop: WorkMaker, capture: () => T): Promise<T>;
   evidence?: import("../harness/stock-evidence").RunnerEvidence;
@@ -2892,7 +2893,8 @@ export class Team implements TeamWork {
 
   /** The player's private question service runs on this exact Pi tool task. */
   async player(ctx: LoopToolCtx): Promise<PlayerCaller | undefined> {
-    const { speech, guidance } = this.#d;
+    const { guidance } = this.#d;
+    const speech = this.#d.speech ?? this.#d.playerSpeech;
     if (!speech || !ctx.pi) return;
     const { api } = ctx.pi;
     const actor = await speech.actor(ctx);
@@ -4389,7 +4391,7 @@ export class Team implements TeamWork {
       release();
       this.#workReleases.delete(id);
     }
-    for (const [task, cp] of this.#questions) await this.#d.speech?.recover(task, cp, "ended");
+    for (const [task, cp] of this.#questions) await (this.#d.speech ?? this.#d.playerSpeech)?.recover(task, cp, "ended");
     this.#questions.clear();
     for (const leave of [...this.#parkedListens.values()]) leave();
     this.#parkedListens.clear();
@@ -4974,7 +4976,7 @@ export class Team implements TeamWork {
     const tasks = (await loops.parkedTasks?.(conversation)) ?? [];
     for (const task of tasks) {
       if (isPlayerCheckpoint(task.checkpoint)) {
-        const agent = await this.#d.speech?.recover(task.taskId, task.checkpoint);
+        const agent = await (this.#d.speech ?? this.#d.playerSpeech)?.recover(task.taskId, task.checkpoint);
         if (agent) {
           this.#questions.set(task.taskId, task.checkpoint);
           this.#parkAway(task.taskId, { agent, callId: task.callId, signal: new AbortController().signal }, "say");
@@ -5088,7 +5090,7 @@ export class Team implements TeamWork {
   async cancelParked(_callId: string, _tool: string, taskId: TaskId, checkpoint: JsonValue | undefined): Promise<void> {
     await this.#unparkAway(taskId, true);
     if (isPlayerCheckpoint(checkpoint)) {
-      await this.#d.speech?.recover(taskId, checkpoint, "stopped");
+      await (this.#d.speech ?? this.#d.playerSpeech)?.recover(taskId, checkpoint, "stopped");
       return;
     }
     if (!isParkedCheckpoint(checkpoint)) return;

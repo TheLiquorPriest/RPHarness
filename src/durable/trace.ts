@@ -401,7 +401,7 @@ export class TraceRecorder {
   control(input: Projection): void {
     const { scope, record, limits, writable } = input;
     if (this.#seats.readOnly || this.#closed || this.#seats.ended) throw new Error("trace-closed");
-    if (!input.jobTask || !writable || !matches(scope, record)) throw new Error("trace-authority");
+    if (!writable || (!input.jobTask && this.#writable !== writable) || !matches(scope, record)) throw new Error("trace-authority");
     const max = capacity(limits);
     const cost = max - charge(record, max);
     if (cost > max) throw new RangeError("trace-budget");

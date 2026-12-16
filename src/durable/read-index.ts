@@ -255,8 +255,8 @@ export class Read {
       if (budget.signal?.aborted) return fail("cancelled");
       if (!host.allowed(scope, held.seat, access, this.target) || this.reader !== key(scope, scope.generation, this.target)) return fail("forbidden");
       return size(answer) <= this.bytes ? answer : fail("overloaded");
-    } catch {
-      return fail(budget.signal?.aborted ? "cancelled" : "unavailable");
+    } catch (error) {
+      return fail(budget.signal?.aborted ? "cancelled" : error instanceof Error && error.message === "forbidden" ? "forbidden" : "unavailable");
     } finally {
       held?.release();
     }

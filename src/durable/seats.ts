@@ -1234,6 +1234,7 @@ export class Seats {
       const opening: Open = { identity: seatKey(owner), instance: Symbol(), activity: this.activity, seat: Promise.resolve(undefined as never), ready: false, holds: 0, work: 0, timer: undefined, closed: Promise.withResolvers<void>(), chat: owner.chat !== undefined, user: owner.user, writes: false };
       opening.seat = this.#open({
         memory: true,
+        user: owner.user,
         ...(owner.chat !== undefined ? { chat: owner.chat } : {}),
         telemetry: this.#telemetryOf(settings, undefined, false),
         ...this.#questionsOf(owner),

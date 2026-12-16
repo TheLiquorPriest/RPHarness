@@ -6,7 +6,7 @@ import { bind, bookAt, replace } from "./bindings";
 import { discloseAttestation, discloseBindings, discloseBook, disclosed, discloseReceipt, discloseStored } from "./disclosure";
 import { edit, validateRevision } from "./content";
 import { definitionIssue, fits, hash, type Registry } from "./declarations";
-import { access, accessHistory, artifactRef, attestations, authorized, bindings, catalog, type Context, current, type Existing, type Head, heads, history, listing, marks, ordinal, type Options,
+import { access, accessHistory, artifactRef, attestations, authorized, bindings, catalog, type Context, current, type Existing, type Head, heads, history, listing, marks, ordinal, type DataOptions as Options,
   membership, permitted, receipts, Refusal, requireThat, revisions, same, type Stored, visible } from "./store";
 
 type Operation = "create" | "revise" | "lock" | "amend" | "sign" | "share" | "bind";

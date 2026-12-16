@@ -10,7 +10,7 @@
 // restart cut off is found in the host's store.
 import { existsSync } from "node:fs";
 import { guardedLive } from "../loop/telemetry-guard";
-import type { Environment, GeneralRunView, HandedPart, Harness, HarnessOptions, JsonObject, JsonSchema, ReplySink, RunAs, RunScope, Scope, Usage, UserScope } from "../contract";
+import type { Environment, GeneralRunView, HandedPart, Harness, HarnessOptions, JsonObject, JsonSchema, RunAs, Scope, Usage, UserScope } from "../contract";
 import { jobSpentKey, type JobSpent, readJobSpent } from "../jobs/run";
 import { addUsage, costless, emptyUsage } from "../loop/budget";
 import { hookSettings, Hooks, type HookTrace, scopeJson } from "../external/hooks";
@@ -18,7 +18,13 @@ import { filterPermittedTools, listFacts, loadGuidance, PartFields, partsApi } f
 import { shareTreeWatches, treeScopeKey } from "../files/tree";
 import { GeneralRuns } from "./general-runs";
 import { accounted } from "../durable/activity";
-import { participating } from "./authority";
+import { checkAuthority } from "./authority";
+import { localControls, localHubs } from "./local-controls";
+import { localArtifacts } from "./local-artifacts";
+import { localEvidence } from "./local-evidence";
+import { localWork } from "./local-work";
+import { localWindows } from "./local-windows";
+import { localHost } from "./local-host";
 import { createStockEvidence } from "./stock-evidence";
 import { mountWorkTools } from "./stock-work-tools";
 import { workDestination } from "./stock-work-proof";
@@ -168,7 +174,8 @@ export function createTestHarness(env: Environment, options: TestHarnessOptions 
 function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   // Where the host gives each chat a place for its database, the Bun this runs on must free a database at its close (`BUN_FLOOR`): refused here, before anything of the harness is made and no database opened, so nothing is half done. A seat in memory is not held to it.
   if (given.durable !== undefined) requireBunFloor();
-  const paired = participating(given);
+  checkAuthority(given);
+  const paired = given.authority !== undefined;
   // The watches on the files guidance is loaded from, where the host gives a watch: what an agent's work reads of them before each request is read again only where a file changed. Every write through the files port is told to them as it answers (`Watches.writes`).
   const turns = new Map<string, Turn>();
   const watches = new Watches(given.files, given.log);
@@ -257,7 +264,11 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     ...(env.switches !== undefined ? { switches: env.switches } : {}),
   });
   // The owner's pause of a session, and of a job's run, is kept in the host's store past a restart.
-  const hub = createLiveHub(env, paired, () => seats, options.models ?? layer, () => closing, () => given.approvals === originalApprovals);
+  const local = paired ? undefined : localHost(env, () => seats, () => closing);
+  const localBooks = local && localArtifacts(local);
+  const localLive = local && localControls(local, () => seats, options.models ?? layer, () => closing, () => traceRecorder!);
+  if (localLive) localHubs.set(localLive.hub, localLive);
+  const hub = localLive?.hub ?? createLiveHub(env, paired, () => seats, options.models ?? layer, () => closing, () => given.approvals === originalApprovals);
   const controls = stockControls(hub);
   if (controls?.approvals) {
     pairedApprovals = controls.approvals.port;
@@ -280,8 +291,10 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     settings: async user => (await cachedDurableSettings({ user })).durable as unknown as SeatSettings,
   });
   const speech = mountStockSpeech(env, hub, () => seats, () => evidence, () => closing);
-  const seats: Seats = new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable, assignments?.open, {
-    speech: speech?.speech,
+  const details = local && localEvidence(local, () => talks.api);
+  const localAssignments = local && localLive && details && localWork(local, localLive, details);
+  const seats: Seats = new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable, assignments?.open ?? localAssignments?.open, {
+    speech: speech?.speech ?? localLive?.speech,
     activity: storageReads?.activity,
     models: (user) => (options.models ?? layer).models?.(user) ?? layer.models(user),
     ...(env.durable !== undefined ? { records: new RunRecords(env.store, env.log, env.durable) } : {}),
@@ -293,12 +306,14 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     refused: (owner) => closedError("database", owner.user, "database", { session: owner.session }),
   });
   const traceDeps = { seats, store: env.store, log: env.log };
-  traceRecorder = new TraceRecorder(storageReads ? { ...traceDeps, project: record => storageReads.project(record) ?? projectStop(record), writable: (scope, seat, proof) => proof?.(scope, seat) === true } : traceDeps);
+  traceRecorder = new TraceRecorder(storageReads ? { ...traceDeps, project: record => storageReads.project(record) ?? projectStop(record), writable: (scope, seat, proof) => proof?.(scope, seat) === true } : local ? {
+    ...traceDeps, project: local.project, writable: local.writer.writable,
+  } : traceDeps);
   storageReads?.attach(seats, traceRecorder);
   seats.onSeatOpened = (owner) => traceRecorder.notifySeatOpened(owner);
   seats.beforeClose = (seat, owner) => traceRecorder.flushOnSeat(seat, owner);
-  hub.recordWith((record) => traceRecorder.record(record));
-  const hostWatches = new HostWatches({ seats, trace: traceRecorder, hub, log: env.log, stock: storageReads });
+  hub.recordWith((record) => traceRecorder.record(record), local?.stream.bind(local, traceRecorder));
+  const hostWatches = new HostWatches({ seats, trace: traceRecorder, hub, log: env.log, stock: storageReads, reads: local?.reads });
   // A chat's earlier databases: those the host's port finds where they lie, and those its store names, each once.
   const durablePort = env.durable;
   seats.roots = async (user, chat) => [...new Set([...(await earlierRoots(env.store, user, chat)), ...(durablePort !== undefined ? await durablePort.earlierSessions({ user, chat }) : [])])].sort();
@@ -428,6 +443,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   const mounted = paired ? mountContracts(env, seats, () => closing, {
     line: s => standing.line(s), earlierTurns: s => earlierTurnsOf(s),
   }, replies) : undefined;
+  const contractTools = mounted?.mount ?? localBooks?.mount;
   const inProcess = mounted?.windows.process ?? new ProcessWindows();
   // Earlier turns on `where`'s line (newest first), for read-only fallback on carryable turn windows (`outline`, `play/*`, `sandbox`, `told`; never `reply`, 4.51).
   const earlierTurnsOf = async (where: Scope): Promise<EarlierTurnFolder[]> => {
@@ -600,13 +616,14 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     mounted?.connect(evidence);
     env.evidence?.connectOutbox?.(evidence.outbox);
   }
-  const jobs = new Jobs({ env, jobTrace: storageReads?.job.bind(storageReads), workTools, evidence, contractTools: mounted?.mount, controlProducer: producers?.producer, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios, recordGeneralRun, onTurnJobStarted: markTurnTagged, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) }, controls?.registerJobs.bind(controls));
-  const jobCore: JobCore = { env, workTools, evidence, contractTools: mounted?.mount, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, jobs, ratios, recordGeneralRun, onTurnJobStarted: markTurnTagged, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) };
+  const jobs = new Jobs({ env, jobTrace: storageReads?.job.bind(storageReads), workTools, evidence, contractTools, controlProducer: producers?.producer, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios, recordGeneralRun, onTurnJobStarted: markTurnTagged, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) }, controls?.registerJobs.bind(controls));
+  const jobCore: JobCore = { env, workTools, evidence, contractTools, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, jobs, ratios, recordGeneralRun, onTurnJobStarted: markTurnTagged, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) };
   // The owner's stops of the turns a close leaves: waited for before the seats close, and none counts after.
   const leftStops = new LeftStops();
-  const core: TurnCore = { env, workTools, turn: producers?.turn, replies, evidence, contractTools: mounted?.mount, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: new Sessions(), sessionStore, jobs, external, fields, seats, watches, standing, windows: inProcess, ratios, leftStops, recordGeneralRun };
-  // A talk with an agent keeps its thread in a database of its own, so there is one only where the host gives each root session a place for one.
-  const talks = env.durable !== undefined ? new Talks({ stock: storageReads, core: { env, evidence, contractTools: mounted?.mount, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, jobs, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios, recordGeneralRun }, seats, starting: (user) => layer.turnStarting(user) }) : undefined;
+  const core: TurnCore = { env, localBooks, workTools, turn: producers?.turn, replies, evidence, contractTools, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: new Sessions(), sessionStore, jobs, external, fields, seats, watches, standing, windows: inProcess, ratios, leftStops, recordGeneralRun };
+  // A talk uses the same Pi seat as its history. In-memory threads last for this harness.
+  const talks = new Talks({ stock: storageReads, index: local && { writer: local.writer, host: local.reads,
+    live: (s, run) => hub.running(s.user).some(v => v.run === run && v.scope.chat === s.chat && v.scope.session === s.session) ? "active" : "unknown" }, core: { env, evidence, contractTools, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, jobs, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios, recordGeneralRun }, seats, starting: (user) => layer.turnStarting(user) });
   /** The harness's close has begun: nothing new starts, and nothing more is written for the owner's word (`ApprovalsApi.answer`). */
   let closing = false;
   /** The error a closed harness answers with, in the words of the user's file (`.prompts/harness-closed.md`, `line` of it, filled with `fields`): its code and what it refused alone where that file says nothing or cannot be read. */
@@ -783,10 +800,10 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   // The registry as a run builds it for a scope, for the pages: RPH's own tools as a page lists them, and the host's. A scope of no chat is given no host tool.
   const registryOf = async (scope: Scope | UserScope) => {
     const guidance = loadGuidance(env.files, scope);
-    const [settings, texts] = await Promise.all([readSettings(guidance, env, scope), ownTexts(guidance, mounted?.mount, !!workTools)]);
+    const [settings, texts] = await Promise.all([readSettings(guidance, env, scope), ownTexts(guidance, contractTools, !!workTools)]);
     // Code mode is listed where the owner has switched it on for the user, as his runs are given it.
     const listedScripts = (await codemodeAllowed(env.switches, scope.user)) ? scripts : undefined;
-    const [ownTools, hostTools] = [listedTools(env, guidance, texts, settings, jobs, listedScripts, mounted?.mount, !!workTools), "chat" in scope ? await env.tools.all(scope) : []];
+    const [ownTools, hostTools] = [listedTools(env, guidance, texts, settings, jobs, listedScripts, contractTools, !!workTools), "chat" in scope ? await env.tools.all(scope) : []];
     return { guidance, settings, registry: new Registry(ownTools, hostTools, await external.tools(guidance, settings, () => undefined, [...ownTools, ...hostTools].map((tool) => tool.name))) };
   };
   // An agent's opening block as the one builder makes it for a run starting now, for the pages: its stack, for a lead (the agent given
@@ -817,14 +834,17 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   const declarationOf = (tool: { name: string; description: string; parameters: JsonSchema }) => ({ name: tool.name, description: tool.description, parameters: tool.parameters });
   const serverSignIn = external.signIn.bind(external);
   const signInChanges = ["start", "finish", "cancel", "out"] as const;
-  const stock = mounted?.stock;
+  const stock = mounted?.stock ?? localBooks;
+  const pages = local && details && localWindows(local, readWindow, details);
 
   return {
+    ...(details && { evidence: details.api }),
     ...(evidence && { evidence: {
       ...evidence.api,
       range: (s, ref, field, q) => mounted && (ref.kind === "window-part" || ref.kind === "window-speech")
         ? mounted.windows.range(s, ref, field, q) : evidence.api.range(s, ref, field, q),
     } }),
+    ...(localAssignments && { work: localAssignments.work }),
     ...(assignments && { work: assignments.work }),
     ...(stock && { artifacts: stock.artifacts, contracts: stock.contracts }),
     ...(storageReads ? { activity: storageReads.activity.snapshot } : {}),
@@ -853,17 +873,13 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
       async answer() { return { answered: false, why: closing ? "closed" : "unknown" }; },
     } : approvalsApi(seats, env.durable, () => closing),
     // A talk asked once the close has begun starts nothing: its caller is told the application stopped, as a talk the close left is.
-    ...(talks !== undefined
-      ? {
-          talk: async (scope: RunScope, agent: string, message: string, sink: ReplySink, signal?: AbortSignal, options?: Parameters<NonNullable<Harness["talk"]>>[5]) => {
-            if (closing) return sink.error({ code: "closed", agent });
-            await producers?.talk();
-            watches.invalidate(scope);
-            return talks.talk(scope, agent, message, sink, signal, options);
-          },
-          talks: shut(talks.api, "talks", { starts: ["close"] }),
-        }
-      : {}),
+    async talk(scope, agent, message, sink, signal, options) {
+      if (closing) return sink.error({ code: "closed", agent });
+      await producers?.talk();
+      watches.invalidate(scope);
+      return talks.talk(scope, agent, message, sink, signal, options);
+    },
+    talks: shut(talks.api, "talks", { starts: ["close"] }),
 
     async answer(req, sink, signal) {
       // A turn asked once the close has begun starts nothing: its caller is told the application stopped, as a turn the close left is.
@@ -1079,8 +1095,9 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     // A message to a standing session starts its work: none once the close has begun.
     live: (() => {
       const gated = shut(hub, "live", { starts: ["tell"] });
-      if (paired) return publicControls(gated);
-      return new Proxy(gated, {
+      const api = publicControls(gated);
+      if (paired) return api;
+      return new Proxy(api, {
         get: (target, key) => {
           if (key === "tell") {
             return (user: string, chat: string, ...rest: Parameters<typeof hub.tell> extends [string, string, ...infer R] ? R : never) => {
@@ -1096,6 +1113,7 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
     watches: shut(hostWatches, "watches", { starts: ["watchConversation", "watchLive", "watchTaskGraph", "watchTrace"] }),
     windows: {
       read: readWindow,
+      ...pages,
       ...(mounted && { head: mounted.windows.head, page: mounted.windows.page }),
       carry: async (from, to, options) => {
         if (closing) return refuse("windows.carry", from.user);
@@ -1268,14 +1286,15 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
 
     async close() {
       closing = true;
+      localLive?.close();
       assignments?.close();
       mounted?.windows.close();
-      if (stock) await stock.close(() => talks?.close());
+      if (mounted) await mounted.stock.close(() => talks?.close());
       // From now no seat is held for new work, and a step that opens a database answers once it is closed again.
       seats.begin();
       // Every job is left for the next start or stopped, as its own close says; every turn, talk and piece of a standing session at work is left where it stands, its run parked in its database for the next start to take up, as a restart leaves it, never stopped: its seat is closed under it, and its caller told so (`closed`). One the owner stopped stays stopped; one whose seat keeps nothing, or not yet at work, is stopped. No other begins.
       const standingClosing = standing.close();
-      await Promise.allSettled([standingClosing, jobs.close(), ...[...turns.values()].map((turn) => turn.leave()), stock ? undefined : talks?.close()]);
+      await Promise.allSettled([standingClosing, jobs.close(), ...[...turns.values()].map((turn) => turn.leave()), mounted ? undefined : talks?.close()]);
       // The close waits for each to its end, never for an answer.
       await Promise.allSettled([...answering, ...writing]);
       // And every run of the owner's words to a standing session, its pieces left already.

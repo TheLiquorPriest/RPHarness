@@ -4,6 +4,7 @@
 // helpers module (`rp-harness/helpers`).
 
 export type * from "./contract/index";
+export { localScope } from "./harness/local-host";
 export { createHarness, type CreateHarnessOptions } from "./harness/index";
 export { initializeWriter, observeWriter, type WriterHold } from "./durable/inventory";
 export { inspectEarlierTalk, reserveEarlierTalk, type EarlierTalkHold, type EarlierTalkCall } from "./durable/earlier-talk";

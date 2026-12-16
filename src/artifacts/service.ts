@@ -5,7 +5,7 @@ import { bookAt, inspect, resolve } from "./bindings";
 import { definitionAt as schema, discloseResolution } from "./disclosure";
 import { participants } from "./fences";
 import { readers } from "./reads";
-import { access, authorized, type Existing, type Options, requireThat, visible } from "./store";
+import { access, authorized, type Existing, type Options, type DataOptions, requireThat, visible } from "./store";
 import { mutate, rebind } from "./writes";
 
 export function createArtifactService(input: Options) {
@@ -17,6 +17,12 @@ export function createArtifactService(input: Options) {
     return input.withAuthority(s, mode, run);
   } };
   const commits = participants(options);
+  return { ...artifactApis(options, admission),
+    commits: { ...commits, close() { closed = true; commits.close(); } } };
+}
+
+/** A single Pi writer has no second host participant. */
+export function artifactApis(options: DataOptions, admission: () => void) {
   const { bindings, ...reads } = readers(options);
   function writers(existing?: Existing): Pick<ArtifactsApi, "create" | "revise" | "amend" | "share" | "bind" | "lock" | "sign"> &
     Pick<ContractsApi, "rebind"> {
@@ -67,6 +73,5 @@ export function createArtifactService(input: Options) {
     admission();
     return writers(existing);
   };
-  return { artifacts, contracts, effectiveWorkflows, definitionAt, inTransaction,
-    commits: { ...commits, close() { closed = true; commits.close(); } } };
+  return { artifacts, contracts, effectiveWorkflows, definitionAt, inTransaction };
 }

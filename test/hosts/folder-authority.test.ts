@@ -15,7 +15,7 @@ import type {
 import { type SeatSettings, Seats } from "../../src/durable/seats";
 import { digest, inventory, same, sameScope, withAuthority } from "../../src/harness/authority";
 import { artifactTarget } from "../../src/harness/authority-artifacts";
-import { createHarness } from "../../src/harness";
+import { createHarness, localScope } from "../../src";
 import { observeWriter } from "../../src/index";
 import { stockArtifacts } from "../../src/harness/stock-artifacts";
 import { createFolderHost, type FolderController, type FolderEnrollment, type FolderHost } from "../../src/hosts/folder";
@@ -970,7 +970,7 @@ function enrollment(input: FolderEnrollment, action: Extract<AuthorityUse, { kin
   return controller.enroll({ ...input, checkpoint, grant: hash([input.principal, input.revision, target, checkpoint]), access: { kind: "artifact", action, target } });
 }
 
-test("construction rejects partial participation and keeps a standalone host standalone", async () => {
+test("construction rejects partial participation and a standalone host resolves local workflows", async () => {
   const contracts = host.contracts;
   host.contracts = undefined;
   expect(() => createHarness(host)).toThrow("forbidden");
@@ -979,9 +979,17 @@ test("construction rejects partial participation and keeps a standalone host sta
   host = await createFolderHost({ dir, user });
   const plain = createHarness(host);
   try {
-    expect(plain.artifacts).toBeUndefined();
-    expect(plain.contracts).toBeUndefined();
-    expect(plain.definitions.effectiveWorkflows).toBeUndefined();
+    const scope = localScope(host.id, { user, chat, session });
+    const entries = await plain.definitions.effectiveWorkflows!({ ...scope, chat });
+    const source = entries.find(item => item.name === "kit-night-watch")!.resolution;
+    if (source.status !== "resolved") throw Error(source.status);
+    expect(await plain.contracts!.resolve(scope, source.source)).toEqual(source);
+    expect((await plain.artifacts!.list(scope, {})).items).toEqual([]);
+    expect(await plain.work!.list(scope, {})).toMatchObject({ items: [], more: false });
+    expect(await plain.evidence!.refresh(scope, [])).toMatchObject({ items: [], more: false });
+    expect(await plain.evidence!.coverage(scope, { recipient: scope.user,
+      work: { assignment: session, session, attempt: scope.generation } })).toMatchObject({ unavailable: "unknown" });
+    await expect(plain.contracts!.resolve({ ...scope, user: "other" }, source.source)).rejects.toThrow("forbidden");
   } finally { await plain.close(); }
 });
 

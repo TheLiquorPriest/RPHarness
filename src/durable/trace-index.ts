@@ -97,6 +97,7 @@ export async function appendTraces(tx: Tx, records: readonly TraceInput[], signa
     }
     const id = key(marker, rev);
     const detail: Ref = { space: scope.path.space, kind: "trace", id, rev, digest: rev };
+    if (scope.grant.kind === "local") await put(tx, key("trace-run", scope.grant, id), run);
     const truncated: { field: string; size: number; ref: Ref }[] = [];
     const data = "call" in event && typeof event.call === "number" ? { call: event.call } : {};
     const summary = {

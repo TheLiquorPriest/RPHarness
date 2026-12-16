@@ -13,7 +13,8 @@ import { evidenceTarget, stockProducer } from "../../src/harness/stock-producer"
 import type { AssignmentLocator, AssignmentMember, AuthorityLease, AuthorityLimits, AuthorityUse, DeliveryOutbox, DeliveryPacket, Start, WorkAction, WorkApi, WorkLimits } from "../../src/contract";
 import { Seats } from "../../src/durable/seats";
 import { createFacts, loadGuidance } from "../../src/files";
-import { createHarness } from "../../src/harness";
+import { createHarness, localScope } from "../../src";
+import { gate, request, stage } from "../harness/support";
 import { DEFAULT_SETTINGS } from "../../src/harness/settings";
 import { createFolderHost, type FolderController, type FolderEnrollment, type FolderGrant } from "../../src/hosts/folder";
 import { folderAssignments, workTarget } from "../../src/hosts/folder/authority-work";
@@ -501,12 +502,48 @@ test("revoked custody interrupts a parked dispatch without a runner or lost ackn
   expect(await f.app.recover(f.life, f.original)).toMatchObject({ op: f.start.op, state: "committed" });
 });
 
+test("a local assignment submits the scoped file to the active runner", async () => {
+  const hold = gate();
+  const s = await stage({ durable: true, files: { "Ledger.md": "Use the north door." },
+    answers: [{ pieces: [{ hold }, { text: "<reply>Ready.</reply>" }] }, { pieces: [{ text: "<reply>North.</reply>" }] }] });
+  const req = request("assignment", { lead: "lead" });
+  const done = s.turn(req);
+  try {
+    await s.model.received(1);
+    const scope = localScope(s.env.id, req.scope);
+    const { agent } = s.trace.of("call_started")[0]!;
+    const file = await s.env.files.read(req.scope, "@global/Ledger.md");
+    if (file.status !== "read") throw Error(file.status);
+    const briefRef = { space: scope.path.space, id: file.path, kind: "file", rev: file.hash, digest: file.hash };
+    const work = s.harness.work!;
+    const result = await work.start(scope, { op: "send", origin: { root: scope.grant },
+      basis: { scope: scope.path, sources: [briefRef], reads: [], contracts: [] },
+      pieces: [{ ...defaults, slot: 0, target: agent!.id, briefRef, material: [], reportTo: scope.principal }] });
+    if (!result.ok) throw Error(result.cause);
+    expect(result.pieces.items[0]?.state).toBe("queued");
+    let read = await work.read(scope, result.assignment);
+    for (let i = 0; i < 100 && "items" in read && read.items[0]?.state === "queued"; i++) {
+      await Bun.sleep(2);
+      read = await work.read(scope, result.assignment);
+    }
+    expect(read).toMatchObject({ items: [{ state: "running" }] });
+    const piece = result.pieces.items[0]!;
+    const history = await work.details(scope, { section: "attempts", assignment: result.assignment,
+      rev: result.rev, piece: piece.id, pieceRev: piece.rev }, {});
+    const { submission, ...attempt } = history.items[0]!;
+    const coverage = await s.harness.evidence!.coverage(scope, { work: attempt, recipient: agent!.id });
+    expect(coverage.items.map(row => row.status)).toEqual(["offered", "admitted"]);
+  } finally { hold.open(); await done; await s.close(); }
+});
+
 test("ordinary folder hosts keep their opener and closed work rejects the original grant", async () => {
   const dir = await mkdtemp(join(tmpdir(), "work-ordinary-"));
   try {
     const host = await createFolderHost({ dir, user });
     const harness = createHarness(host);
-    expect(harness.work).toBeUndefined();
+    const scope = localScope(host.id, root);
+    expect((await harness.work!.list(scope, {})).items).toEqual([]);
+    await expect(harness.work!.list({ ...scope, principal: "other" }, {})).rejects.toThrow("forbidden");
     await harness.close();
     await host.close();
   } finally { await rm(dir, { recursive: true, force: true }); }

@@ -31,7 +31,7 @@ function role(item: AssignmentMember, saved?: { [key: string]: unknown }) {
 export function mountStockWork(env: Environment, services: Mount) {
   const work = env.work;
   const port = work?.assignments;
-  if (port === undefined) return;
+  if (!env.authority || port === undefined) return;
   check(port && (port.child === undefined || typeof port.child === "function") &&
     (port.saved === undefined || typeof port.saved === "function" && !!port.child));
   check(port && [port.writer, port.producer, port.edge, port.invocation, port.request, port.member, port.material]

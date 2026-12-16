@@ -24,23 +24,22 @@ export function artifactTarget(space: string, generation: string, action: Action
     ...(role !== undefined && { part: role }) };
 }
 
-async function declarations(env: Environment, binding: Binding, registry: Registry) {
-  const { scope, basis, limits } = binding.lease;
+export async function declarations(env: Environment, { scope, basis, limits, origin }: Pick<Binding["lease"], "scope" | "limits"> & Partial<Pick<Binding["lease"], "basis" | "origin">>, registry: Registry) {
   const { space } = scope.path;
-  const files = basis.contracts.filter(r => r.kind === "workflow");
+  const files = basis?.contracts.filter(r => r.kind === "workflow");
   const overlay = await workflowOverlay(scope, {
     files: env.files, limits, workflowRef,
-    visible: f => files.some(r => r.id === f.name && r.digest === hash({ path: f.path, level: f.level, hash: r.rev })),
+    visible: f => !files || files.some(r => r.id === f.name && r.digest === hash({ path: f.path, level: f.level, hash: r.rev })),
   });
   const entries = overlay.workflows();
-  requireThat(entries.length === files.length && files.every(r => same(overlay.source(r.id), r)), "stale");
+  requireThat(!files || entries.length === files.length && files.every(r => same(overlay.source(r.id), r)), "stale");
   const definitions = new Map<string, Definition>();
   const catalog = new Map<string, { origin: Ref; definition: Definition }>();
   const library: Library = {
     lookup: (name, version) => catalog.get(name + "@" + version),
-    scope: name => name === "work" ? !("root" in binding.lease.origin) :
+    scope: name => name === "work" ? !origin || !("root" in origin) :
       (Object.hasOwn(scope.path, name) && named(scope.path[name as keyof typeof scope.path])) ||
-      basis.contracts.some(r => r.kind === "scope" && r.id === name && r.digest === hash([scope.path, name, r.rev])),
+      !!basis?.contracts.some(r => r.kind === "scope" && r.id === name && r.digest === hash([scope.path, name, r.rev])),
     predicate: field => registry.predicates.includes(field) && field.endsWith("Count") ? "number" : undefined,
   };
   // Collect only independently resolved declarations. Conflicting publishers
@@ -71,7 +70,7 @@ export async function artifactAuthority(env: Environment, binding: Binding, opti
   const { path, principal } = scope;
   const ordinary = () => use.kind !== "recover" && current();
   const registry = ordinary() ? await options.port.registry(scope) : undefined;
-  const files = registry && await declarations(env, binding, registry);
+  const files = registry && await declarations(env, lease, registry);
   const windows = hooks.windows?.(binding, options.hold);
   const proofs = [...basis.sources, ...basis.contracts, ...basis.reads.flatMap(p => [p.collection, p.query, p.visibility])];
   const evidence = new Set(proofs.map(r => hash(r)));
@@ -94,7 +93,7 @@ export async function artifactAuthority(env: Environment, binding: Binding, opti
     return (right === "bind" && action === "rebind") || (right === "lock" && action === "amend") ||
       (right === "write" && ["create", "revise", "amend"].includes(action ?? ""));
   }
-  const auth: Authority = {
+  const auth: Authority & Required<Pick<Authority, "held" | "confirmed" | "checkpoint">> = {
     workflow: name => ordinary() ? files?.overlay.workflow(name) : undefined,
     workflows: () => ordinary() && files ? files.overlay.workflows() : [],
     lookup: (name, version) => ordinary() ? files?.library.lookup(name, version) : undefined,

@@ -300,24 +300,29 @@ export function createStockWork(env: Environment, deps: StockWorkDeps) {
     });
   }
 
-  const work: WorkApi = {
-    start: (s, ...args) => withService(s, "start", b => b.service.work.start(s, ...args)),
-    read: (s, ...args) => withService(s, "read", b => b.service.work.read(s, ...args)),
-    list: (s, ...args) => withService(s, "list", b => b.service.work.list(s, ...args)),
-    details: (s, ...args) => withService(s, "details", b => b.service.work.details(s, ...args)),
-    events: (s, ...args) => withService(s, "events", b => b.service.work.events(s, ...args)),
-    check: (s, ...args) => withService(s, "check", b => b.service.work.check(s, ...args)),
-    result: (s, ...args) => withService(s, "result", b => b.service.work.result(s, ...args)),
-    subscribe: (s, ...args) => withService(s, "subscribe", b => b.service.work.subscribe(s, ...args)),
-    unsubscribe: (s, ...args) => withService(s, "unsubscribe", b => b.service.work.unsubscribe(s, ...args)),
-    join: (s, ...args) => withService(s, "join", b => b.service.work.join(s, ...args)),
-    detach: (s, ...args) => withService(s, "detach", b => b.service.work.detach(s, ...args)),
-    transfer: (s, ...args) => withService(s, "transfer", b => b.service.work.transfer(s, ...args)),
-    steer: (s, ...args) => withService(s, "steer", b => b.service.work.steer(s, ...args)),
-    answer: (s, ...args) => withService(s, "answer", b => b.service.work.answer(s, ...args)),
-    cancel: (s, ...args) => withService(s, "cancel", b => b.service.work.cancel(s, ...args)),
-    resume: (s, ...args) => withService(s, "resume", b => b.service.work.resume(s, ...args)),
-    retry: (s, ...args) => withService(s, "retry", b => b.service.work.retry(s, ...args))
-  };
+  const work = workApi((s, action, run) => withService(s, action, b => run(b.service.work)));
   return { work, open, ready, withService, recover, joined, refusal: (error: unknown) => error instanceof Refusal ? error.cause : undefined };
+}
+
+export function workApi(withService: <T>(s: TrustedScope, action: WorkAction, run: (api: WorkApi) => Promise<T>,
+  basis?: import("../contract").Basis) => Promise<T>): WorkApi {
+  return {
+    start: (s, ...args) => withService(s, "start", api => api.start(s, ...args), args[0].basis),
+    read: (s, ...args) => withService(s, "read", api => api.read(s, ...args)),
+    list: (s, ...args) => withService(s, "list", api => api.list(s, ...args)),
+    details: (s, ...args) => withService(s, "details", api => api.details(s, ...args)),
+    events: (s, ...args) => withService(s, "events", api => api.events(s, ...args)),
+    check: (s, ...args) => withService(s, "check", api => api.check(s, ...args)),
+    result: (s, ...args) => withService(s, "result", api => api.result(s, ...args)),
+    subscribe: (s, ...args) => withService(s, "subscribe", api => api.subscribe(s, ...args)),
+    unsubscribe: (s, ...args) => withService(s, "unsubscribe", api => api.unsubscribe(s, ...args)),
+    join: (s, ...args) => withService(s, "join", api => api.join(s, ...args)),
+    detach: (s, ...args) => withService(s, "detach", api => api.detach(s, ...args)),
+    transfer: (s, ...args) => withService(s, "transfer", api => api.transfer(s, ...args)),
+    steer: (s, ...args) => withService(s, "steer", api => api.steer(s, ...args)),
+    answer: (s, ...args) => withService(s, "answer", api => api.answer(s, ...args)),
+    cancel: (s, ...args) => withService(s, "cancel", api => api.cancel(s, ...args)),
+    resume: (s, ...args) => withService(s, "resume", api => api.resume(s, ...args)),
+    retry: (s, ...args) => withService(s, "retry", api => api.retry(s, ...args), args[1])
+  };
 }

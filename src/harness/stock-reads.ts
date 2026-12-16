@@ -57,7 +57,7 @@ function publicResult({ content, error, reports, marks, details, data, kept, not
   return { content, error, reports, marks, details, data, kept, notKept };
 }
 
-function eventOf(event: TraceRecord["event"]): StockTraceEvent {
+export function eventOf(event: TraceRecord["event"]): StockTraceEvent {
   switch (event.kind) {
     case "tool_started": return { ...event, invocation: null };
     case "tool_update": return { ...event, partial: publicResult(event.partial), invocation: null };
@@ -96,7 +96,7 @@ export class StockReads {
   #recorder!: TraceRecorder;
 
   static create(env: Environment, closing: () => boolean) {
-    if (env.authority || env.owner || env.evidence || env.work || env.contracts || env.trace.record || env.trace.stream)
+    if (env.authority)
       return new StockReads(env, closing);
   }
 

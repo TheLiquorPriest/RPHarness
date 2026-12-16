@@ -1026,7 +1026,10 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       texts: own,
       runOf,
       skillsGiven: (agent) => rules.skillsGiven(agent),
-      workflows: { traced: (agent, event) => trace.event(agent, undefined, event) },
+      workflows: {
+        admit: !env.authority ? core.contractTools?.workflow : undefined,
+        traced: (agent, event) => trace.event(agent, undefined, event),
+      },
       ids: () => core.ids(),
       gapHits: settings.gapHits,
       perCall: settings.perCall,

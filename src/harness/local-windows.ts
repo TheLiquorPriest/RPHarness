@@ -6,13 +6,19 @@ import { page, unavailable } from "../evidence/reads";
 import { digest } from "../evidence/storage";
 import type { localEvidence } from "./local-evidence";
 import type { LocalHost } from "./local-host";
+import type { windowPages } from "../windows/pages";
 
 type Cut = WindowHead & { counts: Record<WindowRow["section"], number> };
-export function localWindows(local: LocalHost, read: WindowsApi["read"], evidence: ReturnType<typeof localEvidence>):
+export function localWindows(local: LocalHost, read: WindowsApi["read"], evidence: ReturnType<typeof localEvidence>,
+  managed: ReturnType<typeof windowPages>):
   Required<Pick<WindowsApi, "head" | "page">> {
   const { limits, reads } = local;
   return {
     async head(s, name, q = {}) {
+      if (s.turn && s.chat && local.current(s) && name !== "reply" && !name.startsWith("reply/")) {
+        const head = await managed.head(s, name, q);
+        if (!("unavailable" in head) || head.unavailable !== "unknown") return head;
+      }
       return new Read(reads, s, q).run<Awaited<ReturnType<NonNullable<WindowsApi["head"]>>>>("summary",
         unavailable => ({ unavailable }), async seat => {
           if (!s.chat || q.cursor) return { unavailable: "forbidden" };
@@ -70,6 +76,7 @@ export function localWindows(local: LocalHost, read: WindowsApi["read"], evidenc
       return new Read(reads, s, q).run("summary", fail, async seat => {
         const root = key("window", s.grant, name, revision);
         const cut = await get<Cut>(seat, root);
+        if (!cut && s.turn && s.chat) return managed.page(s, name, revision, section, q);
         if (!cut || !Object.hasOwn(cut.counts, section) || q.at && q.at !== revision) return fail("stale");
         const { at, agent, seqs, fields, ...request } = q;
         if (seqs && seqs.length > limits.scan) return fail("overloaded");

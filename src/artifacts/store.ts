@@ -154,7 +154,8 @@ export class Context {
   private visits = 0;
   constructor(readonly options: DataOptions, readonly s: TrustedScope, readonly auth: Authority,
     readonly limits: Limits, readonly seat: HeldSeat["seat"], readonly tx?: Tx) {
-    this.namespace = hash([s.host, s.user, s.chat, s.path.space, s.path.branch]);
+    this.namespace = hash([s.host, s.user, s.chat, s.path.space, s.path.branch,
+      ...(s.grant.kind === "local" && s.path.turn ? [s.grant.digest] : [])]);
   }
   key(...parts: unknown[]) { return hash([this.namespace, ...parts]); }
 

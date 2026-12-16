@@ -101,7 +101,8 @@ export class Store {
     this.limits = options.limits(s);
     check(Object.values(this.limits).every(n => Number.isSafeInteger(n) && n > 0), "overloaded");
     this.remaining = this.limits.nodes;
-    this.namespace = hash([s.host, s.user, s.chat, s.path.space, s.path.branch]);
+    this.namespace = hash([s.host, s.user, s.chat, s.path.space, s.path.branch,
+      ...(s.grant.kind === "local" && s.path.turn ? [s.grant.digest] : [])]);
     this.live();
   }
 

@@ -835,10 +835,19 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   const serverSignIn = external.signIn.bind(external);
   const signInChanges = ["start", "finish", "cancel", "out"] as const;
   const stock = mounted?.stock ?? localBooks;
-  const pages = local && details && localWindows(local, readWindow, details);
+  const pages = local && details && localBooks && localWindows(local, readWindow, details, localBooks.pages);
 
   return {
-    ...(details && { evidence: details.api }),
+    ...(details && localBooks && { evidence: {
+      ...details.api,
+      async range(s, ref, field, q) {
+        if (local?.current(s) && s.turn && s.chat && ref.kind === "window-part" && ref.id !== "reply" && !ref.id.startsWith("reply/")) {
+          const result = await localBooks.pages.range(s, ref, field, q);
+          if (result.unavailable !== "unknown") return result;
+        }
+        return details.api.range(s, ref, field, q);
+      },
+    } }),
     ...(evidence && { evidence: {
       ...evidence.api,
       range: (s, ref, field, q) => mounted && (ref.kind === "window-part" || ref.kind === "window-speech")

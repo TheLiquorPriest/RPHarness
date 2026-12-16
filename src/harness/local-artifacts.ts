@@ -1,12 +1,18 @@
 // The local app owns one Pi seat and the effective files visible in its scope.
 // The artifact service still checks the document ACL, versions and every binding.
-import type { RunScope, TrustedRunScope, WorkRef } from "../contract";
+import type { JsonValue, Ref, RunScope, TrustedRunScope, WorkRef } from "../contract";
 import type { ContractMount } from "./stock-contract-tools";
 import { contractTools, type ContractToolsDeps } from "../tools/artifact";
 import { definitionRef, fits, hash, type Registry } from "../artifacts/declarations";
 import { artifactApis } from "../artifacts/service";
-import { type Authority, requireThat, same } from "../artifacts/store";
+import { type Authority, Refusal, requireThat, same } from "../artifacts/store";
+import { owns } from "../windows/authority";
+import { windowBridge } from "../windows/commit";
+import { isWindowName } from "../windows/kept";
+import { windowPages } from "../windows/pages";
+import type { Seat, WindowAuthority, WindowOptions } from "../windows/storage";
 import { diagnostic } from "../tools/artifact-results";
+import { workflowRef } from "../files/workflows";
 import { named, reference, validBasis } from "./authority";
 import { declarations } from "./authority-artifacts";
 import type { LocalHost } from "./local-host";
@@ -24,6 +30,55 @@ function origin(s: TrustedRunScope): WorkRef {
 export function localArtifacts(local: LocalHost) {
   const { env, limits, cursorKey, hold } = local;
   const writable = () => requireThat(!env.durable?.readOnly, "forbidden");
+  // This directory serves only the local owner's versioned artifact windows.
+  // The artifact writer validates the typed fields and owns the Pi transaction.
+  function directory(s: TrustedRunScope, visible: (ref: Ref) => boolean, seat?: Seat): WindowAuthority {
+    const current = () => local.current(s) && !seat?.closing;
+    const allows = () => current() && !!s.turn && !!s.chat;
+    return {
+      current, owns: tx => current() && owns(seat, tx), visible,
+      resolve(address) {
+        const name = "id" in address ? address.id : "name" in address ? address.name : address.artifact;
+        if (!allows() || !isWindowName(name) || name === "reply" || name.startsWith("reply/")) return;
+        return { id: name, name, artifact: name, state: "active", life: "turn",
+          membership: s.grant.digest, access: s.grant.rev };
+      },
+      initial: () => ({ members: [{ who: s.principal, as: "owner" }], children: [] }),
+      allows: (t, right) => allows() && t.membership === s.grant.digest &&
+        (right === "read" || !!seat && !seat.readOnly && ["create", "revise", "lock", "amend"].includes(right)),
+      references(_, __, value) {
+        const refs: Ref[] = [];
+        let remaining = limits.nodes;
+        function collect(item: JsonValue) {
+          requireThat(--remaining >= 0, "unresolved");
+          if (!item || typeof item !== "object") return;
+          if (reference(item as unknown as Ref, s.path.space)) refs.push(item as unknown as Ref);
+          else for (const child of Object.values(item)) collect(child);
+        }
+        collect(value);
+        return refs;
+      },
+      proof(t, content, proof) {
+        const { ref, digest, ...data } = proof;
+        const { role, by, artifact, definition } = data;
+        const grant = { space: s.path.space, kind: "role", id: t.id, part: role, rev: s.generation,
+          digest: hash([s.path, t.id, by, role, s.generation]) };
+        return allows() && by === s.principal && t.id === content.id && artifact.id === t.id &&
+          data.kind === "lock" && registry.roles.includes(role) && same(s.path, data.scope) &&
+          visible(definition) && ref.digest === digest && digest === hash([data, grant, "owner"]);
+      },
+      pin: () => false, pinOwner: () => { throw new Refusal("forbidden"); },
+    };
+  }
+  const windows: WindowOptions = {
+    hold, limits: () => limits, now: () => env.clock.now(), cursorKey,
+    async withAuthority(s, mode, run) {
+      requireThat(mode === "read" && local.current(s), "forbidden");
+      const { overlay, definitions } = await declarations(env, { scope: s, limits }, registry);
+      return run(directory(s, ref => reference(ref, s.path.space) && (same(s.grant, ref) ||
+        same(overlay.source(ref.id), ref) || definitions.has(hash(ref)))));
+    },
+  };
   const api = artifactApis({
     hold, cursorKey, limits: () => limits, now: () => env.clock.now(), releaseAction: "reply.release",
     port: { registry: async () => registry },
@@ -51,7 +106,7 @@ export function localArtifacts(local: LocalHost) {
           if (!local.current(s) || !reference(ref, path.space)) return false;
           if (same(s.grant, ref) || same(overlay.source(ref.id), ref) || definitions.has(hash(ref))) return true;
           if (ref.kind === "binding") return ref.id === hash(origin(s)) && ref.digest === hash([origin(s), ref.rev]);
-          return ids.has(ref.id) && (["artifact", "acl", "attestation"].includes(ref.kind) ||
+          return ids.has(ref.id) && (["artifact", "acl", "attestation", "window", "window-part"].includes(ref.kind) ||
             ref.kind === "part" && named(ref.part) && ref.digest === ref.rev);
         },
         basis: b => validBasis(s, b) && !b.reads.length && [...b.sources, ...b.contracts].every(auth.visible)
@@ -65,7 +120,12 @@ export function localArtifacts(local: LocalHost) {
         predicateValue: (w, u, a, p) => work(w) && ids.has(a.id) && p.kind === "predicate" &&
           p.space === path.space && p.id === u.when?.field && registry.predicates.includes(p.id),
       };
-      return run(auth);
+      if (!s.chat || !s.turn) return run(auth);
+      const held = await hold(s);
+      try {
+        auth.windows = windowBridge(windows, s, directory(s, auth.visible, held.seat), code => new Refusal(code));
+        return await run(auth);
+      } finally { held.release(); }
     },
   }, writable);
 
@@ -79,9 +139,31 @@ export function localArtifacts(local: LocalHost) {
   const mount: ContractMount = {
     async configured() { requireThat(named(env.id), "forbidden"); },
     window: tool => tool,
-    async workflow(ctx, entry, _, __, phase) {
-      if (!phase || !Object.hasOwn(entry.header, "contracts")) return;
-      return guard(ctx.scope, [entry.name], "phase." + phase);
+    async workflow(ctx, entry, _, choice, phase) {
+      if (!Object.hasOwn(entry.header, "contracts")) return;
+      if (choice) {
+        const scope = local.scope(ctx.scope);
+        const work = origin(scope);
+        const workflow = workflowRef(scope.path.space, entry);
+        const prior = await api.contracts.bindings(scope, work, { limit: 1 });
+        requireThat(!prior.unavailable && !ctx.signal.aborted, "unresolved");
+        if (prior.bindingRev === null) {
+          const resolved = await api.contracts.resolve(scope, workflow);
+          requireThat(resolved.status === "resolved" && resolved.effective.uses.length <= limits.scan, "unresolved");
+          const [first, ...others] = resolved.effective.uses;
+          // Match the ordinary tools' work basis. The immutable workflow and
+          // definition digest are checked separately on every bind and use.
+          const basis = { scope: scope.path, sources: [], contracts: [], reads: [] };
+          const base = { work, workflow, basis, comparison: workflow, contractDigest: resolved.digest };
+          const op = hash(["choose", scope, work, workflow]);
+          const bound = await api.contracts.rebind(scope, op, null, first
+            ? { ...base, state: "declared", requirements: [{ state: "pending", use: first.id },
+              ...others.map(({ id }) => ({ state: "pending" as const, use: id }))] }
+            : { ...base, state: "empty", proof: workflow });
+          requireThat(bound.ok, "unresolved");
+        } else requireThat(same(prior.items[0]?.workflow, workflow), "unresolved");
+      }
+      if (phase) return guard(ctx.scope, [entry.name], "phase." + phase);
     },
     tools(run) {
       return contractTools({
@@ -143,9 +225,8 @@ export function localArtifacts(local: LocalHost) {
     }
   }
   async function blocked(scope: RunScope, names: string[], action: string) {
-    if (!names.length) return;
     const check = await guard(scope, names, action);
     if (check) return JSON.stringify(diagnostic(check));
   }
-  return { ...api, mount, blocked };
+  return { ...api, mount, blocked, pages: windowPages(windows) };
 }

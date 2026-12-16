@@ -96,7 +96,8 @@ export function mountContracts(env: Environment, seats: Seats, closing: () => bo
   // A nested use can have its own checkpoint. It cannot silently replace
   // the enrolled owner, release frontier or directory pinned by its caller.
   function identity(g: Grant | AuthorityLease) {
-    return [g.scope, g.store, g.root, g.origin, g.actor, g.agent, g.run, g.basis, g.limits];
+    // A page reader has no running agent. JSON arrays need explicit empty slots.
+    return [g.scope, g.store, g.root, g.origin, g.actor, g.agent ?? null, g.run ?? null, g.basis, g.limits];
   }
   const stamp = (v: Grant | AuthorityLease) => hash([identity(v), v.use, v.checkpoint]);
   const transitions = new AsyncLocalStorage<readonly string[]>();

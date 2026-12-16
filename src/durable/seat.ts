@@ -4363,11 +4363,21 @@ export class Seat {
               const runKey = live?.run?.inputs[0];
               const task = api.taskId;
               const loop = this.#loops.get(conversation);
+              const placement = loop && this.#placements.get(loop);
+              const teams = this.workTeams;
+              const ownsPlacement = () => !!loop && runKey !== undefined && live?.run?.taskId === task &&
+                !hookContext.abortSignal?.aborted && this.workTeams === teams && this.#placements.get(loop) === placement &&
+                this.#owns(loop, runKey);
+              let admitted = true;
+              if (placement && teams && runKey !== undefined && !teams.pinned(conversation, placement, task)) {
+                admitted = await teams.advance(conversation, placement, runKey, task, ownsPlacement).catch(() => false);
+              }
               const guard = () => {
                 const taken = loop && runKey !== undefined && live?.run?.taskId === task && this.#owns(loop, runKey);
                 const rearm = new Rearm();
-                const allowed = taken && this.#permission({ task, conversation, kind: "generation" }, loop, runKey,
-                  rearm, () => this.#takeUp(loop, runKey, task, rearm));
+                const refused = placement && (!admitted || !ownsPlacement() || !teams?.pinned(conversation, placement, task));
+                const allowed = taken && (refused ? "unknown" : this.#permission({ task, conversation, kind: "generation" },
+                  loop, runKey, rearm, () => this.#takeUp(loop, runKey, task, rearm)));
                 if (allowed === "owned") return;
                 const signal = allowed === "held" ? HOLD : TAKEN_UP;
                 const gate = `${this.#openId}:${conversation}:${++this.#holds}`;

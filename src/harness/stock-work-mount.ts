@@ -1,6 +1,6 @@
 // §5.delegation. Mount once on the authenticated Pi writer. An authority
 // lookup is always local to a live lease, never selected by a submitted id.
-import { LiveDoc, type ConversationId, type SubmissionId, type TaskId, type Tx } from "@earendil-works/pi-durable";
+import { LiveDoc, type ConversationId, type GenerationResult, type SubmissionId, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import type { AssignmentLocator, AssignmentMember, Environment, TrustedRunScope } from "../contract";
 import type { ExecutorScope } from "../contract/executor";
 import { JOBS } from "../durable/jobs";
@@ -9,6 +9,7 @@ import { heardSequence } from "../durable/said";
 import { createEvidence } from "../evidence/service";
 import { loadGuidance } from "../files";
 import { connectFolderAssignments } from "../hosts/folder/authority-work";
+import type { Successor } from "../work/team";
 import { attempts, clocks, digest, domain, heads, locate, narrow, owners, packets, same, trusted } from "../work/records";
 import { Refusal } from "../work/waits";
 import { named, reference, sameScope, type Binding } from "./authority";
@@ -325,7 +326,8 @@ export function mountStockWork(env: Environment, services: Mount) {
     }, seat.own);
     if (!locator || !current() || !seat.workTeams?.attached(conversation)) return;
     let entered = false;
-    await local({ seat, writer }, () => port!.producer(structuredClone(locator), async (scope, use) => {
+    const producer = port!.producer;
+    await local({ seat, writer }, () => producer.call(port, structuredClone(locator), async (scope, use) => {
       check(!entered && use.kind === "work" && use.action === "admit" && same(use, port!.request()));
       entered = true;
       await stock.withService(scope, "admit", async op => {
@@ -364,29 +366,74 @@ export function mountStockWork(env: Environment, services: Mount) {
             if (!placed) return;
             const member = await seat.workTeams!.resolve(tx, item, placed.limits);
             check(member?.status === "ready" && member.active() && owned() && !seat.isTaken(conversation));
-            return { member, item, placed };
+            return { member, item, placed, turns: run.turns, first: run.first };
           }, seat.own);
           if (!accepted) return;
           const { member, item, placed } = accepted;
           const active = () => owned() && member.active() && item.expires > env.clock.now();
           check(active());
-          const revalidate = () => seat.harness.commit(async tx => {
-            const latest = await route(binding, lease.actor);
-            if (!latest || !same(item, latest) || !active()) return false;
+          const revalidate = (task = target.task, turns = accepted.turns, held = active, operation = op) => seat.harness.commit(async tx => {
+            if (!held()) return false;
+            const latest = await route(operation.binding, lease.actor);
+            if (!latest || !same(item, latest) || !held()) return false;
             const owner = await seat.workTeams!.resolve(tx, latest, placed.limits);
             const run = (await tx.doc(LiveDoc, conversation)).run;
-            const verified = await op.rejoin(tx, conversation, input, true);
-            const generation = await tx.task(target.task);
-            return !!(active() && owner?.status === "ready" && same(member.data, owner.data) &&
-              run?.taskId === target.task && run.inputs[0] === input && generation && !generation.abortRequested &&
-              same(placed, verified));
+            const generation = await tx.task(task);
+            if (!held() || owner?.team !== member.team || owner.status !== "ready" || !owner.active() ||
+              !same(member.data, owner.data) || run?.taskId !== task || run.turns !== turns || run.first !== accepted.first ||
+              run.inputs[0] !== input || generation?.kind !== "pi.generation" || generation.conversationId !== conversation ||
+              generation.abortRequested || (task !== target.task && generation.state.status !== "running")) return false;
+            const verified = await operation.rejoin(tx, conversation, input, true);
+            if (!held() || !operation.binding.current() || !same(placed, verified)) return false;
+            return task === target.task || same(item, await route(operation.binding, lease.actor)) && held();
           }, seat.own);
           const validate = async () => {
             if (!await revalidate() || !active()) return false;
             claim.admit();
             return true;
           };
-          const unpin = seat.workTeams!.pin(conversation, placed, target.task, active);
+
+          // A tool round keeps the reporter and submission but creates a new
+          // generation. Check Pi before asking the issuer to enter that task.
+          const owns = (task: TaskId) => active() && writers.get(seat) === writer && port!.producer === producer &&
+            (task === target.task || claim.recovery.check({ ...target, task }) === "owned");
+          const successor: Successor = async (previous, task, turns, held) => {
+            const matches = await seat.harness.commit(async tx => {
+              const run = (await tx.doc(LiveDoc, conversation)).run;
+              const generation = await tx.task(task);
+              if (!held() || run?.taskId !== task || run.turns !== turns || run.first !== accepted.first ||
+                run.inputs[0] !== input || generation?.kind !== "pi.generation" || generation.conversationId !== conversation ||
+                generation.abortRequested || generation.state.status !== "running") return false;
+              const prior = await tx.task(previous);
+              if (prior?.kind !== "pi.generation" || prior.conversationId !== conversation || prior.abortRequested ||
+                prior.state.status !== "terminal" || prior.state.outcome.status !== "completed") return false;
+              const result = prior.state.outcome.result as GenerationResult;
+              const entry = await tx.entry(result.entryId);
+              const answer = entry?.model?.[0];
+              return entry?.kind === "pi.assistant" && entry.byTaskId === previous && entry.conversationId === conversation &&
+                answer?.role === "assistant" && answer.content.length <= lease.limits.scan &&
+                answer.content.some(part => part.type === "toolCall");
+            }, seat.own);
+            if (!matches || !held()) return false;
+            let calls = 0, verified = false;
+            const next = { ...locator, generationTask: task };
+            await local({ seat, writer }, () => producer.call(port, structuredClone(next), async (subject, request) => {
+              check(++calls === 1 && held() && sameScope(lease.scope, subject) && request.kind === "work" &&
+                request.action === "admit" && request.target.id === lease.actor && same(request, port!.request()));
+              await stock.withService(subject, "admit", async fresh => {
+                const grant = fresh.binding.lease;
+                check(held() && fresh.seat === seat && grant.store === writer.store && grant.root === lease.root &&
+                  grant.checkpoint === locator.checkpoint && same(grant.limits, lease.limits) &&
+                  grant.actor === lease.actor && grant.run === lease.run && same(grant.agent, lease.agent) &&
+                  same(grant.origin, lease.origin) && same(grant.use, request) && same(grant.basis, lease.basis));
+                check(await revalidate(task, turns, held, fresh) && held());
+              });
+              verified = held();
+            }));
+            // A delayed or lost callback cannot detach the original claim.
+            return calls === 1 && verified && held() && await revalidate(task, turns, held) && calls === 1;
+          };
+          const unpin = seat.workTeams!.pin(conversation, placed, target.task, accepted.turns, owns, successor);
           try { await member.team.resume(item, member.data, placed, active, validate); }
           finally { unpin(); }
         } finally { claim.release(); }

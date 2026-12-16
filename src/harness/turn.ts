@@ -78,6 +78,7 @@ import { type Connection, lines, refusalFallback, type RunMeans, runMeans, runne
 import { type NamedText, partsOf, sentOf } from "./parts";
 import { assistantMessage, fitPrompt, type PictureFits, promptMessages, promptText, type RoleMark, roleMark, systemMessage, userMessage } from "./prompt";
 import { type PointedFile, placed, sentMessages } from "./requests";
+import { leadBriefings } from "../evidence/briefing";
 import { keepMemory, keptOpening, memoryAt, type Opening, type Sessions, unsaid } from "./sessions";
 import { callTerms, DEFAULT_SETTINGS, formFor, interruptFor, readSettings, type ReplyFormSetting, type Settings } from "./settings";
 import { turnHold } from "../jobs/hold";
@@ -2731,6 +2732,7 @@ export class Turn {
     const fixed: NonNullable<StretchInput["fixed"]> = {
       messages,
       openingFirst: true,
+      givenProof: this.#opened && leadBriefings.get(this.#opened)?.stretch(input.stretch.id, input.window.kept, this.#windows),
       ...(this.#roleMark !== undefined ? { mark: this.#roleMark } : {}),
       fit: (laid, model) => this.#fitPictures(laid, model),
       ...(this.#prompt !== undefined ? { prompt: this.#prompt } : {}),

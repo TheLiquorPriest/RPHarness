@@ -1,6 +1,6 @@
 // Real folder admission, Pi documents, evidence dispatch and window destinations.
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { AuthorityLease, FenceDecision, ProducerLeadSession, ReplyDelegation, SpeechReply, ReplyPermit, ReplyReleaseCandidate,
+import type { AuthorityLease, FenceDecision, ProducerBriefing, ProducerBriefingReceipt, ProducerLeadSession, ReplyDelegation, SpeechReply, ReplyPermit, ReplyReleaseCandidate,
   ReplyRequest, ReplySink, ToolCtx, TurnRequest } from "rp-harness/contract";
 import { createHarness } from "rp-harness";
 import { SHIPPED_GUIDANCE } from "rp-harness/helpers";
@@ -915,7 +915,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
     }
     await writeFile(join(dir, "files", keeper.path), keeper.text.replace("skills:", delegated ?
       "standing: true\nwriter: " + writer.key + "\ntools: [workflow, window_write, write_reply, reply_edit, reply_release]\nskills:" : standing ?
-      "standing: true\ntools: [workflow, tool_search, tool_use, window_write, reply_edit, reply_release]\nskills:" : "tools: [window_write, reply_edit, reply_release]\nskills:"));
+      (outline ? "given: [turn:start]\n" : "") + "standing: true\ntools: [workflow, tool_search, tool_use, window_write, reply_edit, reply_release]\nskills:" : "tools: [window_write, reply_edit, reply_release]\nskills:"));
   }
   await writeFile(join(dir, "files", "config.yml"), "reply:\n  form: two-step\n");
   const header = { version: 1, definitions: { page: { version: 1, storage: "window", parts: [{ key: "row", type: "text" }] } }, uses: [] };
@@ -942,7 +942,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
     const runs = new Set<string>();
     let parent: string | null = null;
     try {
-      for (const variant of outline ? ["first", "reopen", "denied", "lost-return", "withdrawn", "swapped", "receipt"] :
+      for (const variant of outline ? ["first", "reopen", "denied", "lost-return", "withdrawn", "swapped", "receipt", "changed-block", "user-copy"] :
         delegated ? ["first", "reopen", "substitute", "revoked", "replacement", "draft", "withhold", "changed", "plain"] : standing ? ["first", "reopen", "parent", "sibling", "pending", "withdraw", "stop", "drift", "branch", "file"] : candidates ? ["first", "reopen", "decline", "swap", "withdraw"] :
         mode === "fresh SQLite" ? ["first", "reopen", "replace"] :
         ["absent", "missing", "request", "deny", "stale", "abort", "actor", "conversation", "incarnation",
@@ -970,13 +970,44 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
         const authorized = standing || good || wrongRoster || late || candidates;
         const at = first ? where : { ...where, turn: "turn-" + variant };
         const files = scene.length && (outline || candidates || first || variant === "reopen") ? scene.map(name => "@global/" + name) : input.files;
-        const prompt = outline ? structuredClone(KIT_SEED.prompts[0]!.messages) : KIT_SEED.prompts[0]!.messages;
+        const prompt = structuredClone(KIT_SEED.prompts[0]!.messages);
+        let rendered = "";
+        const digest = (text: string) => createHash("sha256").update(text).digest("hex");
+        let issued: ProducerBriefing | undefined;
+        let observedBrief: ProducerBriefingReceipt | undefined;
+        let replaced = false;
         if (outline) {
-          prompt.at(-1)!.content = JSON.stringify(await Promise.all(files.map(async id => {
+          const refs = await Promise.all(files.map(async id => {
             const file = await host.files.read(at, id, { start: 1, end: 1 });
             if (file.status !== "read") throw Error(file.status);
             return { space: input.space, kind: "file", id, rev: file.hash, digest: file.hash };
-          })));
+          }));
+          issued = { origin: "given", name: "turn:start",
+            pointers: refs.map(source => ({ source, digest: digest(JSON.stringify(source)) })) };
+          const attach = host.events.attachments.bind(host.events);
+          host.events.attachments = async (scope, reader, wanted, moment) => {
+            const blocks = await attach(scope, reader, wanted, moment);
+            if (!wanted.some(item => item.ref === issued!.name && item.from === "definition" && !item.own)) return blocks;
+            if (!active?.current() || !same(reader, active.agent) || !moment.stretch || scope.turn !== at.turn ||
+              issued!.rendered || variant === "user-copy") return blocks;
+            rendered = JSON.stringify([at.turn, ...refs]);
+            let from = JSON.stringify([at.turn]).length;
+            const spans = refs.map(source => {
+              const span = { from, to: from + JSON.stringify(source).length };
+              from = span.to + 1;
+              return span;
+            });
+            issued!.rendered = { digest: digest(rendered), spans };
+            return [...blocks, { name: issued!.name, text: rendered }];
+          };
+          // Only the adversarial turn carries a copy in the player's message.
+          if (variant === "user-copy") prompt.at(-1)!.content = JSON.stringify([at.turn, ...refs]);
+          const read = port.record.bind(port);
+          port.record = () => {
+            const value = read();
+            return value?.lead ? { ...value, briefing: replaced ?
+              { ...issued!, rendered: { ...issued!.rendered!, digest: digest("[]") } } : issued } : value;
+          };
         }
         await host.givePrompt(at, { messages: prompt }, standing ? parent : null);
         const origin = { assignment: "ledger", session, attempt: variant };
@@ -1009,7 +1040,21 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
         let changed = false;
         const authorize = port.authorize.bind(port);
         port.authorize = async (call, admission, proof) => {
+          if (issued) {
+            const receipt = proof?.briefing;
+            if (!receipt || !active?.current() || !same(receipt.scope, active.scope) || !same(receipt.lead, opened) ||
+              !same(receipt.recipient, active.agent) || receipt.run !== active.run || receipt.role !== "stretch" ||
+              receipt.conversation !== lead || !receipt.stretch || receipt.origin !== "given" || receipt.name !== issued.name ||
+              receipt.messageRole !== "user" || receipt.block !== 0 || !same(receipt.rendered, issued.rendered) ||
+              !same(receipt.pointers, issued.pointers) || receipt.status !== "request-visible" ||
+              (observedBrief && !same(receipt, observedBrief))) return;
+            observedBrief ??= structuredClone(receipt);
+          }
           const decision = await authorize(call, admission, proof);
+          if (proof?.briefing) {
+            proof.briefing.name = "other";
+            if (variant === "changed-block" && call.name === "artifact_create" && !admission) replaced = true;
+          }
           if (outline && expectedWrite && (call.name === expectedWrite.name || call.name === "tool_use")) {
             authorizations.push(call.name);
             if (call.name === "tool_use" && admission && carriers.has(call.op)) {
@@ -1089,11 +1134,17 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
           const book = resultOf(request, "use");
           expect(book.bindingRev).toBe(bindingRev);
           expect(book.items[0]).toMatchObject({ state: "pending", workflow: resolved.workflow, use: { id: "plan" } });
-          const content = request.messages.filter(m => m.role === "user").map(m => typeof m.content === "string" ? m.content :
-            m.content.map(p => p.type === "text" ? p.text : "").join("")).findLast(text => text.includes('[{"space"'));
-          const start = content?.indexOf('[{"space"') ?? -1;
-          if (!content || start < 0) return finish();
-          const received = JSON.parse(content.slice(start, content.indexOf("]", start) + 1));
+          const receipt = observedBrief!;
+          const message = request.messages[receipt.message];
+          if (message?.role !== "user" || typeof message.content === "string" || message.content[0]?.type !== "text") return finish();
+          const content = message.content[0].text.slice(receipt.from, receipt.from + rendered.length);
+          expect(digest(content)).toBe(receipt.rendered.digest);
+          const received = receipt.pointers.map((p, i) => {
+            const { from, to } = receipt.rendered.spans[i]!;
+            const value = content.slice(from, to);
+            expect(digest(value)).toBe(p.digest);
+            return JSON.parse(value);
+          });
           expect(received).toEqual(active!.basis.sources);
           const [place, teller, who] = received;
           if (!place || !teller || !who) throw Error("missing");
@@ -1366,6 +1417,14 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
           if (stalePlay) await expect(stalePlay()).rejects.toThrow();
           if (standing) {
             expect(position()?.key, variant).toBe(by.key);
+            if (variant === "user-copy" || variant === "changed-block") {
+              expect(replaced).toBe(variant === "changed-block");
+              expect(!!observedBrief).toBe(replaced);
+              expect(model.requests).toHaveLength(replaced ? 5 : 0);
+              expect(commits).toHaveLength(0);
+              expect(result.released).toBe(false);
+              continue;
+            }
             if (variant === "branch") {
               expect(result.released).toBe(false);
               expect(model.requests).toHaveLength(0);
@@ -1428,6 +1487,13 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
             const outputs = (index: number) => model.requests[index]!.messages.filter(m => m.role === "toolResult");
             expect(outputs(1).at(-1)).toMatchObject({ toolName: "workflow", isError: false });
             if (outline) {
+              expect(prompt).toEqual(KIT_SEED.prompts[0]!.messages);
+              expect(observedBrief).toMatchObject({ form: "pointer", transport: "unknown", response: "unknown",
+                scope: { turn: at.turn }, lead: opened!, pointers: issued!.pointers });
+              expect(observedBrief!.entry).toBeGreaterThan(0);
+              expect(observedBrief!.contribution).toBeGreaterThanOrEqual(0);
+              expect(model.requests[0]!.messages[observedBrief!.message]?.role).toBe("user");
+              expect(JSON.stringify(found)).not.toContain(observedBrief!.request);
               const sequence = (name: string) => ["tool_use", "tool_use", name, name, "tool_use"];
               expect(authorizations, variant).toEqual([...sequence("artifact_create"), ...good ? sequence("artifact_lock") : []]);
               expect(commits.map(c => c.action)).toEqual(good ? ["create", "lock"] : ["create"]);

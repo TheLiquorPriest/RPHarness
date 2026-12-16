@@ -96,9 +96,47 @@ export interface ProducerTurnAdmission {
   release(): void;
 }
 
+/** Supply the ordered reference and UTF-8 SHA-256 pairs at lead admission.
+ * Set rendered once during the corresponding definition attachment callback.
+ * Its digest covers the returned block, its half-open UTF-16 spans locate
+ * the exact pointer representations within it, in issuance order. */
+export interface ProducerBriefing {
+  origin: "given";
+  name: string;
+  pointers: readonly { source: Ref; digest: string }[];
+  rendered?: { digest: string; spans: readonly Span[] };
+}
+
+/** Compare only inside the current authorization. The first request's
+ * given item starts at from in the user message. A response says nothing
+ * about comprehension. Unknown wire stages include scripted requests. */
+export interface ProducerBriefingReceipt extends ProducerBriefing {
+  rendered: NonNullable<ProducerBriefing["rendered"]>;
+  scope: TrustedRunScope;
+  lead: ProducerLeadSession;
+  recipient: AgentRef;
+  role: "stretch";
+  stretch: string;
+  run: string;
+  conversation: number;
+  request: string;
+  call: number;
+  entry: number;
+  contribution: number;
+  message: number;
+  messageRole: "user";
+  block: 0;
+  from: number;
+  form: "pointer";
+  status: "request-visible";
+  transport: "unknown" | "transport";
+  response: "unknown" | "response";
+}
+
 export interface ProducerRecord {
   /** Required for a lead admitted by turn. */
   lead?: ProducerLeadSession;
+  briefing?: ProducerBriefing;
   session: string;
   role: AgentOperation;
   withdrawn: readonly string[];
@@ -206,7 +244,9 @@ export interface ProducerPort {
   /** Resolve against the current actor, effective action and exact destination.
    * Repeated immediately before dispatch, with the original admission.
    * The private Pi digests are comparisons only and confer no authority. */
-  authorize(call: ProducerCall, admission?: ToolAdmission, proof?: { identity: string; argsDigest: string; call?: string }): Promise<ProducerPlan | undefined>;
+  authorize(call: ProducerCall, admission?: ToolAdmission, proof?: {
+    identity: string; argsDigest: string; call?: string; briefing?: ProducerBriefingReceipt;
+  }): Promise<ProducerPlan | undefined>;
   recover<T>(op: string, index: number, run: () => Promise<T>): Promise<T>;
   effect?<T>(use: Effect, run: () => Promise<T>): Promise<T>;
   prepare?(): Promise<{ prepared: true; fence: Fence; checks: Check[] } | { prepared: false; checks: Check[] }>;

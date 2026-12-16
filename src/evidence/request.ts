@@ -8,6 +8,7 @@ import { checkView, sentOf } from "../durable/edits";
 import type { projectRequest } from "../durable/context";
 import type { createEvidence } from "./service";
 import type { ResultHistory } from "./transaction";
+import type { BriefingAttempt } from "./briefing";
 import { bounded, check, digest, key } from "./storage";
 
 export interface RequestPart {
@@ -39,14 +40,15 @@ export interface RequestPlan {
   basis: Basis;
   parts: readonly RequestPart[];
   history?: ResultHistory;
+  briefing?: BriefingAttempt;
 }
 
 export interface WireEvidence {
   check(body?: unknown): Promise<void>;
-  payload(value: unknown): Promise<void>;
+  payload(value: unknown, api?: string): Promise<void>;
   transport(value: unknown): Promise<void>;
-  response(): Promise<void>;
-  repeat(): Promise<WireEvidence>;
+  response(status?: number): Promise<void>;
+  repeat(warm?: boolean): Promise<WireEvidence>;
 }
 
 export type BeginRequest = (input: { loop?: import("../loop/types").AgentWork; call: number; messages: readonly Message[]; fallback: boolean }) =>
@@ -141,6 +143,8 @@ export function requestHooks(service: ReturnType<typeof createEvidence>, scope: 
     }
 
     async function begin(request: string): Promise<WireEvidence> {
+      const briefing = request === plan.request ? plan.briefing : undefined;
+      let stamp: string | undefined;
       let serialized: string | undefined;
       let checked = false;
       let dispatched = false;
@@ -150,7 +154,7 @@ export function requestHooks(service: ReturnType<typeof createEvidence>, scope: 
         await live(service => service.commit(scope, async (writer) => {
           if (status === "request-visible") {
             await writer.verify(basis);
-            await writer.claim(work, request, recipient, plan.conversation, projected.view, plan.history);
+            stamp = await writer.claim(work, request, recipient, plan.conversation, projected.view, plan.history, briefing?.claim());
           }
           for (const [i, binding] of parts.entries()) {
             const { material, position } = binding;
@@ -188,21 +192,24 @@ export function requestHooks(service: ReturnType<typeof createEvidence>, scope: 
         throw error;
       }
       required(new Set(anchors.flatMap((value, i) => value === undefined ? [] : [i])));
+      if (briefing) briefing.stamp = stamp;
       return {
         async check(body) {
           await guard(true);
           check(!checked && !dispatched, "uncertain");
+          if (briefing) check(typeof body === "string" && body === serialized, "unknown");
           sent = typeof body === "string" && body === serialized ? prepared : new Set();
           required(sent);
           checked = true;
         },
-        async payload(value) {
+        async payload(value, api) {
           await guard();
           check(!checked && !dispatched && serialized === undefined, "uncertain");
-          if (parts.length) {
+          if (parts.length || briefing) {
             bounded(value, bytes);
             serialized = JSON.stringify(value);
             check(typeof serialized === "string" && serialized.length <= bytes && Buffer.byteLength(serialized) <= bytes, "overloaded");
+            briefing?.payload(api, JSON.parse(serialized));
           }
           prepared = new Set(parts.flatMap((binding, i) => {
             const position = binding.position;
@@ -218,10 +225,21 @@ export function requestHooks(service: ReturnType<typeof createEvidence>, scope: 
           dispatched = true;
           if (typeof body !== "string" || body !== serialized) sent = new Set();
           await record("transport", sent);
+          if (briefing) {
+            check(typeof body === "string" && serialized === body, "uncertain");
+            briefing.transport();
+          }
           required(sent);
         },
-        response: () => record("response", dispatched ? sent : new Set()),
-        repeat: async () => { await guard(); return begin(crypto.randomUUID()); },
+        async response(status) {
+          await record("response", dispatched ? sent : new Set());
+          briefing?.response(status);
+        },
+        repeat: async warm => {
+          check(!briefing || warm, "uncertain");
+          await guard();
+          return begin(crypto.randomUUID());
+        },
       };
     }
     return begin(plan.request);

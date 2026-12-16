@@ -16,6 +16,7 @@ import { INPUT } from "../durable/view";
 import { inboxEntryOf, SAID, saidDataOf } from "../durable/said";
 import { inboxText, type InboxEntry } from "../standing/inbox";
 import type { RequestPart } from "../evidence/request";
+import { LeadBriefing, leadBriefings } from "../evidence/briefing";
 import { bounded, check, digest as textHash, Documents, effect, key, type Budget, type Read } from "../evidence/storage";
 import type { Operation } from "../evidence/operations";
 import type { EvidenceTransaction } from "../evidence/transaction";
@@ -148,10 +149,14 @@ export function stockProducer(env: Environment, closing: () => boolean,
   const material = assignments?.material;
   const recordOf = port?.record;
   const evidence = env.evidence;
-  const resolve = evidence?.resolve;
+  const resolveSources = evidence?.resolve;
   const observe = authority.seat;
   const outbox = env.evidence?.connectOutbox;
   const ready = () => !closing() && env.authority === authority && authority.producer === port;
+  const briefingOf = (lease: AuthorityLease) => {
+    const lead = lease.run && leads.get(lease.run);
+    return lead && lead.agent === lease.actor ? leadBriefings.get(lead.session) : undefined;
+  };
   const enrolled = (lease: AuthorityLease, session?: ProducerLeadSession) => {
     const lead = lease.run && leads.get(lease.run);
     if (!lead || lead.agent !== lease.actor) return !session;
@@ -165,6 +170,11 @@ export function stockProducer(env: Environment, closing: () => boolean,
       record.parts.length <= lease.limits.scan && record.withdrawn.length <= lease.limits.scan, "forbidden");
     bounded(record, lease.limits.bytes);
     check(opening ? same(record.lead, opening) : enrolled(lease, record.lead), "forbidden");
+    if (!opening) {
+      const briefing = briefingOf(lease);
+      check(briefing ? record.briefing && same(record.briefing, briefing.expected) &&
+        briefing.current(record.withdrawn) : record.briefing === undefined, "stale");
+    }
     check(!record.proofs || record.proofs.length <= lease.limits.scan &&
       record.proofs.every(ref => reference(ref, lease.scope.path.space)), "forbidden");
     return record;
@@ -285,13 +295,21 @@ export function stockProducer(env: Environment, closing: () => boolean,
         await service.taskOperation(lease.scope, row.fact.conversation, row.fact.task) === op, "forbidden");
     },
     withdrawn: binding => request(binding.lease).withdrawn,
+    async edit({ binding }, input) {
+      const briefing = briefingOf(binding.lease);
+      check(briefing && binding.current(), "forbidden");
+      await briefing.replace(input);
+      check(binding.current() && briefing === briefingOf(binding.lease), "stale");
+      request(binding.lease);
+    },
     async request(binding, caller, point, projection) {
       const { lease } = binding;
       const parts = request(lease).parts.filter(p => p.call === point.call && p.fallback === point.fallback);
       for (const p of parts) {
         check(named(p.id) && projection.messages[p.position.message]?.role === p.role, "unknown");
       }
-      return { request: key(custody(lease), caller.conversation, point, crypto.randomUUID()), parts: parts.map(mapping) };
+      return { request: key(custody(lease), caller.conversation, point, crypto.randomUUID()), parts: parts.map(mapping),
+        briefing: briefingOf(lease) };
     },
     target(scope, action) {
       return active(async lease => {
@@ -329,7 +347,9 @@ export function stockProducer(env: Environment, closing: () => boolean,
       const visible = (ref: Ref) => grants.has(key(ref)) || use.kind === "effect" && local?.approved?.(ref) === true;
       // Stock evidence surrounds allows and current with the operation's
       // binding. Only the independent producer enrollment remains there.
-      const registered = () => ready() && enrolled(lease, record?.lead);
+      const registered = () => ready() && enrolled(lease, record?.lead) && (!record?.briefing ||
+        port?.record === recordOf && env.evidence === evidence && evidence?.resolve === resolveSources &&
+        same(request(lease).briefing, record.briefing));
       const live = () => binding.current() && registered();
       const installed = () => live() && env.work === workPort && workPort?.assignments === assignments &&
         assignments?.member === member && authority.seat === observe && env.evidence?.connectOutbox === outbox;
@@ -544,7 +564,7 @@ export function stockProducer(env: Environment, closing: () => boolean,
       const retained: { entry: EntryId; request: string; attempt?: ExecutorScope }[] = [];
       let pinned: ReturnType<NonNullable<typeof seat.workTeams>["sources"]>;
       const sourceCurrent = () => installed() && assignments?.material === material && port?.record === recordOf &&
-        env.evidence === evidence && evidence?.resolve === resolve &&
+        env.evidence === evidence && evidence?.resolve === resolveSources &&
         (!sponsor || !!pinned && seat.workTeams?.sources(sponsor.conversation, sponsor.input, sponsor.task) === pinned);
       const assignmentParts: NonNullable<ReturnType<EvidenceProducer["proofs"]>["assignmentParts"]> = async (projection, inbox) => {
         if (!launch?.kept || !outbox || !record || actor !== scope.principal) return [];
@@ -927,21 +947,39 @@ export function stockProducer(env: Environment, closing: () => boolean,
         const { identity, argsDigest } = fact;
         const task = !fact.parent && fact.tool === "task" && call.tool.from === "rph" && !!enroll;
         const taskCurrent = () => !task || env.work === workPort && workPort?.assignments === assignments && assignments?.child === enroll;
-        const verify = () => seat.harness.commit(async tx => {
-          const { task, checkpoint } = await toolCheckpoint(tx, fact.conversation, fact.task, fact.tool, fact.call, limits.scan, fact.parent);
-          check(task.memos?.["rph.effect.op"] === op && task.memos?.["rph.effect.identity"] === identity &&
-            same(checkpoint.arguments, call.args), "forbidden");
-          if (admitted) {
-            const row = await execution.service.transaction(scope, tx).operation(op);
-            check(row?.phase === admitted.phase && same(row.admission, admitted.admission) && same(row.fact, fact), "forbidden");
+        const briefing = briefingOf(lease);
+        const verify = async () => {
+          if (briefing) {
+            check(evidence && resolveSources && env.evidence === evidence && evidence.resolve === resolveSources, "stale");
+            const current = await evidence.resolve(scope, structuredClone(basis.sources), lease.actor);
+            bounded(current, limits.bytes);
+            check(current.status === "resolved" && binding.current(), "stale");
+            briefing.checkSources(current.sources);
           }
-          check(binding.current() && ready() && same(actual().fact, fact), "forbidden");
-        }, seat.own);
-        await verify();
+          return seat.harness.commit(async tx => {
+            const { task, checkpoint } = await toolCheckpoint(tx, fact.conversation, fact.task, fact.tool, fact.call, limits.scan, fact.parent);
+            check(task.memos?.["rph.effect.op"] === op && task.memos?.["rph.effect.identity"] === identity &&
+              same(checkpoint.arguments, call.args), "forbidden");
+            const writer = execution.service.transaction(scope, tx);
+            if (admitted) {
+              const row = await writer.operation(op);
+              check(row?.phase === admitted.phase && same(row.admission, admitted.admission) && same(row.fact, fact), "forbidden");
+            }
+            const observed = briefing && await writer.briefing(work, fact, briefing);
+            if (briefing) {
+              check(port.record === recordOf && briefing === briefingOf(lease), "stale");
+              request(lease);
+            }
+            check(binding.current() && ready() && same(actual().fact, fact), "forbidden");
+            return observed;
+          }, seat.own);
+        };
+        const checked = await verify();
         check(binding.current() && ready() && taskCurrent(), "forbidden");
+        if (briefing && checked) briefing.comparison().latest.assistant = checked.assistant;
         // The host gets a detached comparison, never a handle to the recorded fact.
         const plan = await port.authorize(input(call, op, observed), admitted && structuredClone(admitted.admission),
-          { identity, argsDigest, ...(task && { call: fact.call }) });
+          { identity, argsDigest, ...(task && { call: fact.call }), ...(checked && { briefing: structuredClone(checked.receipt) }) });
         check(plan && binding.current() && ready() && taskCurrent(), "forbidden");
         bounded(plan, limits.bytes);
         check(plan.units.length <= limits.scan && plan.approvals.length <= limits.scan &&
@@ -949,7 +987,8 @@ export function stockProducer(env: Environment, closing: () => boolean,
             named(u.action) && reference(u.target, scope.path.space) && (!u.consentRef || reference(u.consentRef, scope.path.space)) &&
             (!u.bindingRev || typeof u.local === "boolean")), "forbidden");
         const saved = structuredClone(plan);
-        await verify();
+        const final = await verify();
+        check(checked ? final && same(checked, final) : !final, "stale");
         check(binding.current() && ready() && taskCurrent(), "forbidden");
         return { plan: saved, identity, argsDigest };
       };
@@ -1183,6 +1222,17 @@ export function stockProducer(env: Environment, closing: () => boolean,
                   check(!(await seat.harness.snapshot(LiveDoc, actual, seat.own))?.run && valid(), "forbidden");
                   claim.admit();
                 }
+                if (held.briefing) {
+                  check(standing && held.role === "stretch" && port?.record === recordOf, "forbidden");
+                  leadBriefings.set(opened, new LeadBriefing(held.briefing, opened, lease, held.withdrawn, () => {
+                    check(valid() && matches() && custody(lease) === expected && port?.record === recordOf &&
+                      leads.get(run)?.session === opened, "stale");
+                    const value = request(lease, opened);
+                    check(value.role === "stretch" && value.session === standing.session &&
+                      same(value.withdrawn, held.withdrawn), "stale");
+                    return value.briefing;
+                  }));
+                }
                 leads.set(run, { agent: agent.id, session: opened,
                   owns: ({ admission, fact }) => valid() && fact.custody === expected && sameScope(admission.scope, lease.scope) &&
                     same(admission.work, work) && same(admission.basis, lease.basis),
@@ -1193,6 +1243,7 @@ export function stockProducer(env: Environment, closing: () => boolean,
                 });
                 return await play(opened);
               } finally {
+                leadBriefings.delete(opened);
                 leads.delete(run);
                 claim?.release();
                 if (recorder && !seat.closing) await recorder.flushOnSeat(seat, req.scope);

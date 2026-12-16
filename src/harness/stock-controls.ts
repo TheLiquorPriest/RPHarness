@@ -314,6 +314,10 @@ function mount(env: Environment, seats: () => Seats, models: ModelSource, closin
   };
   return {
     hub, hooks: connected, approvals,
+    jobActor(trace: RunTrace, runner: Setup["runner"]) {
+      const actor = actors.get(key(trace.run, runner.agent.id));
+      if (actor?.runner === runner && actor.member.kind === "job" && actor.current()) return actor;
+    },
     registerTalk(lookup: TalkLookup) {
       this.attach({ stopTalk: talkStops(seats(), lookup, candidate => {
         const ctx = calls.getStore();

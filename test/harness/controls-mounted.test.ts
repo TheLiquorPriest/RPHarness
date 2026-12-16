@@ -14,6 +14,8 @@ import { Team } from "../../src/agents/team";
 import { EvidenceTransaction } from "../../src/evidence/transaction";
 import { Seat } from "../../src/durable/seat";
 import { JOBS } from "../../src/durable/jobs";
+import { jobSpentKey, type JobSpent } from "../../src/jobs/run";
+import { readUse } from "../../src/harness/stock-reads";
 import type { UsageBook } from "../../src/harness/usage";
 import { TraceRecorder } from "../../src/durable/trace";
 import { Activity } from "../../src/durable/activity";
@@ -63,7 +65,7 @@ async function mounted(answers: Answer[], enabled = true, confirm = false, files
   const listed = rigModels([first, second]);
   const approvals = new Map<string, string>();
   const state = {
-    account: user, unavailable: false, allowed: true, commandActor: undefined as string | undefined, active: new AbortController(), generation: "one", leases: 0, actors: 0, presses: 0,
+    history: undefined as string | undefined, account: user, unavailable: false, allowed: true, commandActor: undefined as string | undefined, active: new AbortController(), generation: "one", leases: 0, actors: 0, presses: 0,
     observed: undefined as LiveObservation | undefined, read: undefined as (() => Promise<string | undefined>) | undefined,
     member: undefined as LiveSelection | undefined, use: undefined as AuthorityUse | undefined, lost: false,
     expires: undefined as number | undefined, revoked: false, incarnation: "first", confirmed: true, confirmations: 0,
@@ -112,8 +114,8 @@ async function mounted(answers: Answer[], enabled = true, confirm = false, files
     let released = false;
     state.leases++;
     return {
-      scope: use.kind === "command" ? owner(use.op) : scope,
-      root: session, store: "book", actor: (!producer && state.commandActor) || member?.agent.id || lead.id, checkpoint: "cut", agent: member?.agent, run: member?.run,
+      scope: use.kind === "command" ? owner(use.op) : state.history ? { ...scope, generation } : scope,
+      root: session, store: "book", actor: (!producer && state.commandActor) || member?.agent.id || lead.id, checkpoint: "cut", agent: member?.agent, run: member?.run ?? state.history,
       origin: { assignment: speech ? "task" : "work", attempt: "assignment", run: member?.run ?? lead.job, session,
         job: member?.agent.job ?? (!member && use.kind === "command" && use.action === "cancelJob" ? lead.job : undefined),
         conversation: !member || member.agent.job ? conversation : "2" }, basis, use,
@@ -605,6 +607,212 @@ test("a failed job search stays unverified until retry and a failed switch write
   } finally { await h.close(); }
 });
 
+async function storedFailure(x: Awaited<ReturnType<typeof mounted>>, run: string) {
+  const row = await x.env.store.get({ user: x.scope.user }, jobSpentKey(run)) as unknown as JobSpent;
+  return row?.failedCall;
+}
+
+const failedAnswer: Answer = { pieces: [{ text: "hidden-answer" }], end: { error: "400: hidden-provider-body" } };
+
+test("failed job evidence survives the enrolled writer and SQLite reopen", async () => {
+  const x = await mounted([failedAnswer]);
+  const { h, state, s, envTrace } = x;
+  const job = await x.start().finally(() => h.close());
+  expect(job?.state).toBe("failed");
+  expect(state.actors).toBe(0);
+  expect(state.leases).toBe(0);
+  expect(s.trace.of("call_ended")).toHaveLength(1);
+  expect(envTrace.map(r => r.event.kind)).toEqual(["run_started", "call_started", "call_ended", "call_failed", "agent_ended"]);
+  expect(JSON.stringify(envTrace)).not.toContain("hidden-");
+  const run = job!.id;
+  const generation = x.scope.generation;
+  const member = state.member!;
+  state.member = undefined;
+  state.history = run;
+  state.generation = "later";
+  const scope = { ...x.scope, generation: state.generation };
+  const reopened = x.open();
+  try {
+    const failure = (await storedFailure(x, run))!;
+    expect(failure).toMatchObject({ run, generation, member: member.id, agent: member.agent.id, call: 1,
+      attempt: 1, error: "invalid", path: scope.path });
+    expect(envTrace.every(r => r.revision === failure.execution)).toBe(true);
+    expect(job!.target).toEqual({ job: run, run, generation, rev: digest(failure) });
+    expect(await reopened.jobs!.get(scope.user, run)).toMatchObject({ state: "failed", target: job!.target! });
+    state.use = readUse(scope.path.space, "run-heads", run, scope.generation);
+    const heads = await reopened.watches.runHeads!(scope, run, { limit: 1 });
+    expect(heads.items).toMatchObject([{ run, generation, state: "ended", high: failure.terminal.seq, rev: failure.terminal.rev }]);
+    const read = (seq: number, agent = failure.agent, selected = generation) => {
+      state.use = readUse(scope.path.space, "trace-page", run, selected);
+      return reopened.watches.tracePage!({ scope, run, generation: selected },
+        { after: seq - 1, at: seq, limit: 1, fields: "summary", agent, seqs: [seq] });
+    };
+    for (const [kind, mark] of [["call_ended", failure.ended], ["call_failed", failure.failed]] as const) {
+      const page = await read(mark.seq);
+      expect(page.gaps).toEqual([]);
+      expect(page.items).toMatchObject([{ kind, run, seq: mark.seq, agent: member.agent, call: failure.call,
+        attempt: failure.attempt, detail: { rev: mark.rev, digest: mark.rev } }]);
+      expect(JSON.stringify(page)).not.toContain("hidden-");
+    }
+    expect((await read(failure.ended.seq, "other")).items).toEqual([]);
+    const current = scope.path;
+    const changed = { ...scope, path: { ...current, attempt: "superseded" } };
+    const wrong = await reopened.watches.tracePage!({ scope: changed, run, generation }, { limit: 1 });
+    expect(wrong.items).toEqual([]);
+    expect((await read(failure.ended.seq, failure.agent, scope.generation)).items).toEqual([]);
+    state.allowed = false;
+    expect((await read(failure.ended.seq)).unavailable).toBe("forbidden");
+    expect(state.leases).toBe(0);
+  } finally { await reopened.close(); }
+});
+
+test("failed job evidence is replaced on a second execution of the same job after reopening", async () => {
+  const x = await mounted([failedAnswer, { pieces: [], end: { error: "401: hidden-second" } }]);
+  const { scope, state, s } = x;
+  const job = await x.start().finally(() => x.h.close());
+  const run = job!.id;
+  const first = (await storedFailure(x, run))!;
+  expect(first.error).toBe("invalid");
+  const next = x.open();
+  try {
+    const result = await x.observedSeat(() => next.jobs!.resume(scope.user, run));
+    expect(result).toMatchObject({ id: run, state: "running" });
+    await s.trace.seen(r => r.event.kind === "job" && r.event.job.state === "failed" && r.event.job.target?.rev !== job!.target!.rev);
+    const latest = await next.jobs!.get(scope.user, run);
+    const second = (await storedFailure(x, run))!;
+    expect(second.execution).not.toBe(first.execution);
+    expect(second.error).toBe("key");
+    expect(second.ended.seq).toBeGreaterThan(first.terminal.seq);
+    expect(latest!.target!.rev).toBe(digest(second));
+    state.use = readUse(scope.path.space, "run-heads", run, scope.generation);
+    const heads = await next.watches.runHeads!(scope, run, { limit: 1 });
+    expect(heads.items).toMatchObject([{ state: "ended", high: second.terminal.seq, rev: second.terminal.rev }]);
+    expect(heads.items[0]!.rev).not.toBe(first.terminal.rev);
+    state.use = readUse(scope.path.space, "trace-page", run, second.generation);
+    const page = await next.watches.tracePage!({ run, scope, generation: second.generation },
+      { after: second.failed.seq - 1, at: second.failed.seq, limit: 1 });
+    expect(page.items).toMatchObject([{ kind: "call_failed", call: second.call, detail: { rev: second.failed.rev } }]);
+    expect(state.leases).toBe(0);
+  } finally { await next.close(); }
+});
+
+test("a resumed job without enrollment cannot inherit its earlier failed job evidence", async () => {
+  const x = await mounted([failedAnswer, failedAnswer]);
+  const job = await x.start().finally(() => x.h.close());
+  expect(job?.target?.rev).toBe(digest(await storedFailure(x, job!.id)));
+  x.env.owner = { ...x.env.owner!, live: undefined };
+  const next = x.open();
+  try {
+    const result = await x.observedSeat(() => next.jobs!.resume(x.scope.user, job!.id));
+    expect(result).toMatchObject({ id: job!.id, state: "running" });
+    expect(result).not.toHaveProperty("target");
+    await x.s.trace.seen(r => r.event.kind === "job" && r.event.job.state === "failed" && !r.event.job.target);
+    expect(await storedFailure(x, job!.id)).toBeUndefined();
+    expect(x.envTrace.filter(r => r.event.kind === "call_failed")).toHaveLength(1);
+  } finally { await next.close(); }
+});
+
+test("an actor on a different assignment cannot publish failed job evidence", async () => {
+  const x = await mounted([failedAnswer]);
+  const live = x.env.owner!.live!;
+  const actor = live.actor.bind(live);
+  const changed = spyOn(live, "actor").mockImplementation((run, agent) => {
+    const enrolled = actor(run, agent);
+    if (!enrolled || "root" in enrolled.lease.origin) return enrolled;
+    const origin = { ...enrolled.lease.origin, assignment: "replacement" };
+    return { ...enrolled, lease: { ...enrolled.lease, origin } };
+  });
+  try {
+    const job = await x.start();
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect(job?.state).toBe("failed");
+    expect(x.envTrace).toEqual([]);
+    expect(await storedFailure(x, job!.id)).toBeUndefined();
+    expect(x.state.leases).toBe(0);
+  } finally { changed.mockRestore(); await x.h.close(); }
+});
+
+test("a missing trace commit cannot confirm failed job evidence", async () => {
+  const x = await mounted([failedAnswer]);
+  const original = TraceRecorder.prototype.record;
+  const drop = spyOn(TraceRecorder.prototype, "record").mockImplementation(function (this: TraceRecorder, record) {
+    if (record.event.kind !== "call_failed") original.call(this, record);
+  });
+  try {
+    const job = await x.start();
+    expect(job?.state).toBe("failed");
+    expect(x.envTrace.filter(r => r.event.kind === "call_failed")).toHaveLength(1);
+    expect(await storedFailure(x, job!.id)).toBeUndefined();
+    expect(x.state.leases).toBe(0);
+  } finally { drop.mockRestore(); await x.h.close(); }
+});
+
+test("a replaced activation cannot seal failed job evidence after a call starts", async () => {
+  const held = gate();
+  const x = await mounted([{ pieces: [{ hold: held }], end: { error: "400: hidden-provider-body" } }]);
+  const { state, h, s } = x;
+  try {
+    const done = x.start();
+    await s.trace.seen(r => r.event.kind === "call_started");
+    await x.first.received(1);
+    expect(x.envTrace.map(r => r.event.kind)).toEqual(["run_started", "call_started"]);
+    state.active.abort();
+    state.active = new AbortController();
+    held.open();
+    const job = await done;
+    expect(job?.state).toBe("failed");
+    expect(await storedFailure(x, job!.id)).toBeUndefined();
+    expect(x.envTrace.map(r => r.event.kind)).toEqual(["run_started", "call_started"]);
+    expect(state.leases).toBe(0);
+  } finally { held.open(); await h.close(); }
+});
+
+test("a missing terminal spend write cannot confirm failed job evidence", async () => {
+  const x = await mounted([failedAnswer]);
+  const { env, h } = x;
+  const store = env.store.set.bind(env.store);
+  let rejected: JobSpent["failedCall"];
+  env.store.set = async (at, key, value) => {
+    if (key.startsWith("jobs/spent/") && (value as unknown as JobSpent)?.failedCall) {
+      rejected = (value as unknown as JobSpent).failedCall;
+      throw new Error("unavailable");
+    }
+    return store(at, key, value);
+  };
+  try {
+    const job = await x.start();
+    expect(job?.state).toBe("failed");
+    expect(rejected).toBeDefined();
+    expect(job!.target!.rev).not.toBe(digest(rejected));
+    expect(await storedFailure(x, job!.id)).toBeUndefined();
+  } finally { await h.close(); }
+});
+
+test("failed job evidence selects the failed retry and excludes the earlier cut", async () => {
+  const x = await mounted([{ pieces: [], end: "cut" }, failedAnswer]);
+  const { h, s, state } = x;
+  try {
+    const done = x.start();
+    await s.trace.seen(r => r.event.kind === "call_failed");
+    await s.clock.idle();
+    const { run, agent } = state.member!;
+    const retry = x.press("again", { kind: "retry", run, agent: agent.id }, await state.read!());
+    expect((await retry.send()).value).toBe("now");
+    state.use = undefined;
+    const job = await done;
+    expect(job?.state).toBe("failed");
+    const ends = x.envTrace.filter(r => r.event.kind === "call_ended");
+    const failed = x.envTrace.filter(r => r.event.kind === "call_failed");
+    expect(ends).toHaveLength(2);
+    expect(failed).toHaveLength(2);
+    const proof = (await storedFailure(x, run))!;
+    expect(proof).toMatchObject({ run, execution: ends[1]!.revision, error: "invalid",
+      ended: { seq: ends[1]!.seq }, failed: { seq: failed[1]!.seq }, attempt: ends[1]!.attempt });
+    expect(job!.target!.rev).toBe(digest(proof));
+    expect(state.leases).toBe(0);
+  } finally { await h.close(); }
+});
+
 test("a mounted owner's exact retry uses the newly approved stream once and the receipt survives reopen", async () => {
   const x = await mounted([{ pieces: [], end: "cut" }]);
   const { h, s, state } = x;
@@ -638,8 +846,18 @@ test("a mounted owner's exact retry uses the newly approved stream once and the 
     expect((await done)?.state).toBe("done");
     expect(x.first.requests).toHaveLength(1);
     expect(x.second.requests).toHaveLength(1);
-    expect(x.envTrace.map(r => r.event.kind)).toEqual(["tried_again", "runs_on"]);
-    const sequence = [...s.trace.records.filter(r => r.run === run), ...x.envTrace].map(r => r.seq).sort((a,b) => a-b);
+    expect(await storedFailure(x, run)).toBeUndefined();
+    const calls = x.envTrace.filter(r => r.event.kind === "call_started");
+    expect(calls).toHaveLength(2);
+    expect(x.envTrace.filter(r => r.revision).map(r => r.event.kind)).toEqual([
+      "run_started", "call_started", "call_ended", "call_failed", "call_started", "call_ended", "agent_ended",
+    ]);
+    expect(calls[0]!.revision).toBeDefined();
+    expect(calls[1]!.revision).toBe(calls[0]!.revision);
+    expect(x.envTrace.filter(r => r.event.kind === "call_ended")).toHaveLength(2);
+    const controls = x.envTrace.filter(r => !r.revision);
+    expect(controls.map(r => r.event.kind)).toEqual(["tried_again", "runs_on"]);
+    const sequence = [...s.trace.records.filter(r => r.run === run), ...controls].map(r => r.seq).sort((a,b) => a-b);
     expect(sequence).toEqual(sequence.map((_, i) => i + 1));
     expect(state.actors).toBe(0);
     expect(state.leases).toBe(0);
@@ -786,7 +1004,7 @@ test("losing the mandate after Run On returns prevents the deferred request", as
     await done;
     expect(x.first.requests).toHaveLength(1);
     expect(x.second.requests).toHaveLength(0);
-    expect(x.envTrace).toHaveLength(0);
+    expect(x.envTrace.map(r => r.event.kind)).toEqual(["run_started", "call_started", "call_ended", "agent_ended"]);
     expect(await change.read()).toBeUndefined();
     state.lost = false;
     expect((await change.read())?.state).toBe("refused");

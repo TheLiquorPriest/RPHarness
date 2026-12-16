@@ -6,6 +6,10 @@ import type {
   RunScope, StockTraceEvent, StreamPiece, Target, ToolResult, TracePort, TraceRecord,
   TrustedRunScope, TrustedScope, Unavailable,
 } from "../contract";
+import type { Actor } from "./controls/actor";
+import type { JobPin } from "../jobs/controls";
+import type { RunTrace } from "../loop/trace";
+import { jobTrace } from "../jobs/trace";
 import { Activity } from "../durable/activity";
 import { capacity, charge, current, get, key, put, source, type ReadHost, type ReadLimits } from "../durable/read-index";
 import type { Seat } from "../durable/seat";
@@ -117,6 +121,11 @@ export class StockReads {
 
   async close() {
     this.activity.close();
+  }
+
+  job(trace: RunTrace, actor: Actor, pin: JobPin) {
+    return jobTrace(this.env, trace, actor, pin, limitsOf(actor.lease), this.#recorder,
+      (record, proof) => this.#projected.set(record, proof));
   }
 
   // The hub passes the very same event synchronously to the host and recorder.

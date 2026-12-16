@@ -7,7 +7,9 @@
 // started (the owner's own, as his "Map again") holds the chat's newest kept prompt instead.
 import { accounted } from "../durable/activity";
 import { jobPin } from "./controls";
-import { beginControls, endControls } from "../harness/stock-controls";
+import { digest } from "../harness/authority";
+import type { FailedCall, JobTrace } from "./trace";
+import { beginControls, endControls, stockControls } from "../harness/stock-controls";
 import type { SubmissionId } from "@earendil-works/pi-durable";
 import type { Watches } from "../harness/watches";
 import type { Message } from "@earendil-works/pi-ai";
@@ -80,6 +82,7 @@ const REPLY_TOOLS = ["write_reply", "reply_edit", "reply_release"] as const;
 
 /** What every job's run shares: the harness's. */
 export interface JobCore {
+  jobTrace?: import("../harness/stock-reads").StockReads["job"];
   evidence?: StockEvidence;
   workTools?: StockWorkTools;
   contractTools?: import("../harness/stock-contract-tools").ContractMount;
@@ -279,6 +282,7 @@ export interface JobHearing {
  * A job under way that a restart cut off counts on from it, and its record is put right from it.
  */
 export interface JobSpent {
+  failedCall?: FailedCall;
   usage: Usage;
   counted: Usage;
   through: CallsThrough;
@@ -365,8 +369,10 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     delta(delta) { if (delta.agent === firstAt.id) env.trace.delta(delta); },
     flush: () => env.trace.flush(),
   } : env.trace;
+  let publication: JobTrace | undefined;
+  const tee = core.hub.tee(sink, scope, () => settings.liveBacklog);
   const trace = new RunTrace(
-    core.hub.tee(sink, scope, () => settings.liveBacklog),
+    core.jobTrace ? { ...tee, event: record => tee.event(publication?.project(record) ?? record) } : tee,
     scope,
     ask.id,
     env.clock,
@@ -546,15 +552,24 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   const through: Record<string, number> = { ...(ask.goOn?.through ?? {}) };
   let keeping = false;
   let spentWrite: Promise<unknown> = Promise.resolve();
+  const writeSpent = (failedCall?: FailedCall) => {
+    const kept: JobSpent = { usage: { ...ownSpent }, counted: { ...bounds.used }, through: { ...through }, ...(failedCall && { failedCall }) };
+    const save = () => env.store.set({ user: scope.user }, jobSpentKey(ask.id), kept as unknown as JsonObject);
+    spentWrite = spentWrite.then(() => accounted(core.seats.activity, scope.user, "pendingWrites", !failedCall ? save : async () => {
+      if (!publication?.accepts(kept)) return;
+      const rev = digest(failedCall);
+      await save();
+      if (control && publication.current()) control.failureRev = rev;
+    })).catch((error: unknown) => env.log.error("A job's record of its spend could not be kept.", { job: ask.id, error: error instanceof Error ? error.message : String(error) }));
+    tell(spentWrite);
+    return spentWrite;
+  };
   const keepSpent = (): void => {
     if (!keepsSpent || keeping) return;
     keeping = true;
     queueMicrotask(() => {
       keeping = false;
-      const kept: JobSpent = { usage: { ...ownSpent }, counted: { ...bounds.used }, through: { ...through } };
-      spentWrite = spentWrite.then(() => accounted(core.seats.activity, scope.user, "pendingWrites", () =>
-        env.store.set({ user: scope.user }, jobSpentKey(ask.id), kept as unknown as JsonObject))).catch((error: unknown) => env.log.error("A job's record of its spend could not be kept.", { job: ask.id, error: error instanceof Error ? error.message : String(error) }));
-      tell(spentWrite);
+      writeSpent();
     });
   };
   const madeUp = async (calls: readonly RunCall[]): Promise<RunCall[]> => {
@@ -1179,8 +1194,17 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       try {
         const enrolled = beginControls(core.hub, trace, what, first?.runner);
         if (enrolled) await enrolled;
+        if (enrolled && first && control && core.jobTrace && keepsSpent) {
+          const actor = stockControls(core.hub)?.jobActor(trace, first.runner);
+          if (actor) publication = await core.jobTrace(trace, actor, control);
+        }
         core.usage.begin(ask.id);
-        return await execute(signal, hearing, startedAt);
+        const end = await execute(signal, hearing, startedAt);
+        if (publication) {
+          const failure = await publication.finish(end.outcome);
+          if (failure) await writeSpent(failure);
+        }
+        return end;
       } finally {
         try { await seated?.end(); }
         finally { await retire(unregister); }

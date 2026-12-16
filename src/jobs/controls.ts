@@ -1,7 +1,7 @@
 // §5.1. A job's Pi task owns its first conversation even while queued.
 // The existing Jobs reducer publishes its transition through the ordered
 // job writer. Only that exact stored transition can confirm a pending press.
-import type { TaskId } from "@earendil-works/pi-durable";
+import type { TaskId, Tx } from "@earendil-works/pi-durable";
 import type {
   AgentRef, AuthorityLease, Environment, JobsApi, JobState, JobTarget, JobView, LiveCommand, OwnerCandidate, RunScope, TrustedScope,
 } from "../contract";
@@ -14,15 +14,24 @@ import { digest } from "../harness/controls/identity";
 import type { Action, ControlPorts } from "../harness/controls/ports";
 
 type Command = Extract<LiveCommand, { kind: "answerJob" | "cancelJob" }>;
-type Pin = { current(): boolean; seat: Seat; task: number; conversation: number; generation: string; custody: string };
+export type JobPin = {
+  current(): boolean;
+  seat: Seat;
+  task: number;
+  conversation: number;
+  generation: string;
+  custody: string;
+  evidence: string;
+  failureRev?: string;
+};
 export type JobLookup = (id: string) => {
-  pin: Pin;
+  pin: JobPin;
   view: JobView;
   current(): boolean;
   apply(command: Command, event: string): Promise<void>;
 } | undefined;
 
-function custody(lease: AuthorityLease) {
+export function custody(lease: AuthorityLease) {
   const { scope, store, root, actor, checkpoint, origin, basis } = lease;
   const { intent: _, ...producer } = scope as typeof scope & { intent?: unknown };
   return digest([producer, store, root, actor, checkpoint, origin, basis]);
@@ -41,7 +50,7 @@ function lifetime(env: Environment, scope: TrustedScope, id: string) {
 /** The queued target is issued from the original producer, before the
  * first runner starts. A job id or a stored view alone cannot enroll it. */
 export async function jobPin(env: Environment, producer: EvidenceProducer, seats: Seats, settings: SeatSettings,
-  seated: SeatedJob, scope: RunScope, agent: AgentRef, id: string) {
+  seated: SeatedJob, scope: RunScope, agent: AgentRef, id: string): Promise<JobPin | undefined> {
   const { seat, loop } = seated;
   const conversation = loop.conversation;
   if (!env.owner?.live || !conversation || !seated.kept || !producer.capture) return;
@@ -60,14 +69,24 @@ export async function jobPin(env: Environment, producer: EvidenceProducer, seats
       if (held.seat !== seat || !current() || !active()) return;
       const entry = await seat.harness.snapshot(JOBS, id, seat.own);
       if (entry?.conversation !== conversation || !current() || !active()) return;
-      return { current: active, seat, task: entry.task, conversation, generation: actual.generation, custody: custody(lease) };
+      return { current: active, seat, task: entry.task, conversation, generation: actual.generation,
+        custody: custody(lease), evidence: digest(lease.use) };
     })));
 }
 
-export function revision(view: JobView, pin: Pin, event?: string): JobView {
+export async function jobTask(tx: Tx, pin: JobPin, id: string) {
+  const job = await tx.doc(JOBS, id, { task: 0, conversation: 0 });
+  if (job.task !== pin.task || job.conversation !== pin.conversation) return false;
+  const task = await tx.task(job.task as TaskId);
+  return !!task && task.kind === "rph.job" && same(task.input, { job: id }) && !task.abortRequested &&
+    task.state.status !== "terminal" && task.state.status !== "completing";
+}
+
+export function revision(view: JobView, pin: JobPin, event?: string): JobView {
   const { state, asks, id } = view;
   const run = state === "queued" || state === "held" || (state === "cancelled" && view.target?.run === null) ? null : id;
-  const rev = event ?? digest([pin.custody, pin.task, state, crypto.randomUUID()]);
+  const failure = state === "failed" && pin.failureRev && pin.current() ? pin.failureRev : undefined;
+  const rev = event ?? failure ?? digest([pin.custody, pin.task, state, crypto.randomUUID()]);
   const target = { job: id, generation: pin.generation, rev, run };
   if (state !== "asking" || !asks) return { ...view, target };
   const question = crypto.randomUUID();
@@ -94,11 +113,7 @@ export function jobActions(env: Environment, locate: JobLookup,
       (target.run === null ? !["queued", "held"].includes(live.view.state) : !["running", "asking"].includes(live.view.state))) return deny;
     const held = () => env.store.jobs === store && owner.ready() && live.pin.current() && live.current() && current();
     if (!held()) return deny;
-    const job = await tx.doc(JOBS, target.job, { task: 0, conversation: 0 });
-    if (job.task !== live.pin.task || job.conversation !== live.pin.conversation) return deny;
-    const task = await tx.task(job.task as TaskId);
-    if (!task || task.kind !== "rph.job" || !same(task.input, { job: target.job }) || task.abortRequested ||
-      task.state.status === "terminal" || task.state.status === "completing" || !held()) return deny;
+    if (!await jobTask(tx, live.pin, target.job) || !held()) return deny;
     const event = crypto.randomUUID();
     stage(held, async () => {
       if (!held()) return;

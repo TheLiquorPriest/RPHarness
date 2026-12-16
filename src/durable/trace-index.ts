@@ -47,7 +47,25 @@ export async function appendStream(tx: Tx, scope: TrustedRunScope, piece: Stream
 }
 
 interface Head extends RunHead { pos: string; talk?: boolean; terminal?: number; start?: number }
-export interface TraceInput { scope: TrustedRunScope; record: StockTraceRecord; limits: ReadLimits }
+export interface TraceInput {
+  scope: TrustedRunScope;
+  record: StockTraceRecord;
+  limits: ReadLimits;
+  jobTask?: (tx: Tx) => Promise<boolean>;
+}
+
+export async function jobHigh(tx: Tx, target: Target) {
+  return (await current<Head>(tx, key(traceKey(target), "head")))?.high ?? 0;
+}
+
+export async function jobRecorded(tx: Tx, target: Target, marks: readonly { seq: number; rev: string }[]) {
+  const name = traceKey(target);
+  const head = await current<Head>(tx, key(name, "head"));
+  const last = marks.at(-1);
+  if (!last || head?.state !== "ended" || head.high !== last.seq || head.rev !== last.rev) return false;
+  for (const { seq, rev } of marks) if (await current<string>(tx, key(name, seq)) !== rev) return false;
+  return true;
+}
 
 export async function appendTraces(tx: Tx, records: readonly TraceInput[], signal?: AbortSignal): Promise<void> {
   const trees = new Map<string, Map<string, string>>();
@@ -58,9 +76,10 @@ export async function appendTraces(tx: Tx, records: readonly TraceInput[], signa
   };
   let used = 0;
   let max = Infinity;
-  for (const { scope, record, limits } of records) {
+  for (const { scope, record, limits, jobTask } of records) {
     max = Math.min(max, capacity(limits));
     if (records.length > limits.scan) throw new RangeError("trace-budget");
+    if (jobTask && !await jobTask(tx)) throw new Error("trace-authority");
     const left = charge(record, max - used, signal);
     if (left < 0) throw new RangeError("trace-budget");
     used = max - left;
@@ -100,7 +119,8 @@ export async function appendTraces(tx: Tx, records: readonly TraceInput[], signa
     if (event.kind === "call_ended") {
       fields.text = event.text;
       if (event.thinking !== undefined) fields.thinking = event.thinking;
-      if (agent && attempt !== undefined) {
+      // A job summary does not establish a text or thinking stream.
+      if (!jobTask && agent && attempt !== undefined) {
         for (const field of ["text", "thinking"] as const) {
           const text = event[field];
           if (text !== undefined) await writeField(tx, key(name, agent.id, event.call, attempt, field), text, limits.chunk, 0, true, signal);
@@ -126,8 +146,9 @@ export async function appendTraces(tx: Tx, records: readonly TraceInput[], signa
     if (event.kind === "run_started" || (event.kind === "resumed" && "run" in event)) {
       head.talk = event.run === "talk";
       head.start = seq;
+      if (jobTask) delete head.terminal;
       if (!head.terminal) head.state = "active";
-    } else if (event.kind === "run_ended") {
+    } else if (event.kind === "run_ended" || (jobTask && event.kind === "agent_ended")) {
       head.terminal = seq;
       head.state = "ended";
     }

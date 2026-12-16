@@ -1,9 +1,11 @@
 // §5.delivery, §5.revisions, §5.recovery. These writes join the Pi checkpoint or effect.
 // Pi orders commits. Source identity, negative reads and recipients belong to the host.
-import { LiveDoc, type CommitObservation, type Session, type ContextView, type ConversationId, type EntryId, type TaskId, type ToolTaskInput, type ToolTaskResult, type Tx } from "@earendil-works/pi-durable";
+import { LiveDoc, type CommitObservation, type Session, type ContextView, type ConversationId, type EntryId, type GenerationResult, type TaskId, type ToolTaskInput, type ToolTaskResult, type Tx } from "@earendil-works/pi-durable";
 import type { Basis, Delivery, DeliveryPacket, EffectIntent, EventAck, EvidenceEdge, Receipt, Ref, ReleaseCut, Sequence, SourceMaterial, SourceNote, TrustedScope } from "../contract/evidence";
 import { range } from "./reads";
 import type { RequestPart } from "./request";
+import type { BriefingAttempt, LeadBriefing } from "./briefing";
+import { stampOf } from "../durable/spent";
 import { checkView, replaceAtView, type LaidRequest } from "../durable/edits";
 import type { Fence } from "../contract/contracts";
 import { matchFence, matchReceipt, type Operation } from "./operations";
@@ -61,7 +63,7 @@ export async function fresh(read: Read, root: string, host: EvidenceHost, scope:
   return true;
 }
 
-export async function requestGeneration(tx: Tx, conversation: ConversationId) {
+export async function requestGeneration(tx: Tx, conversation: ConversationId, wake?: number) {
   const live = (await tx.doc(LiveDoc, conversation)).run;
   const first = live?.inputs[0];
   check(live && !live.afterRun && first !== undefined, "unknown");
@@ -70,6 +72,7 @@ export async function requestGeneration(tx: Tx, conversation: ConversationId) {
   check(task?.kind === "pi.generation" && task.conversationId === conversation && !task.abortRequested &&
     task.state.status !== "terminal" && task.state.status !== "completing" &&
     input?.conversationId === conversation && input.status === "placed", "forbidden");
+  if (wake !== undefined) check(input.type === "input" && input.entry === wake, "stale");
   return { task: live.taskId, input: first };
 }
 
@@ -135,7 +138,8 @@ export async function claimOf(read: Read, host: DeliveryHost, scope: TrustedScop
   return claim;
 }
 
-async function requestClaim(read: Read, host: EvidenceHost, scope: TrustedScope, work: WorkRef, row: Delivery) {
+async function requestClaim(read: Read, host: EvidenceHost, scope: TrustedScope, work: WorkRef,
+  row: Pick<Delivery, "recipient" | "request" | "conversation">) {
   const root = partition(scope, host.store(scope));
   const claim = await read<RequestClaim>(delivery,
     key(root, "request", scope.path, scope.generation, work, row.recipient, row.request));
@@ -508,13 +512,15 @@ export class EvidenceTransaction {
     return seq;
   }
 
-  async claim(work: WorkRef, request: string, recipient: string, conversation: ConversationId, view: ContextView, history?: ResultHistory) {
+  async claim(work: WorkRef, request: string, recipient: string, conversation: ConversationId, view: ContextView,
+    history?: ResultHistory, briefing?: ReturnType<BriefingAttempt["claim"]>) {
     this.#record({ work, request, recipient, conversation });
     check(!!request && !!recipient);
     await checkView(this.#docs.tx, conversation, view);
     const id = key(this.#root, "request", this.scope.path, this.scope.generation, work, recipient, request);
     const custody = this.host.custody;
     if (!custody) {
+      check(!briefing, "forbidden");
       check(await this.#docs.put(delivery, id, conversation), "uncertain");
       return;
     }
@@ -522,7 +528,7 @@ export class EvidenceTransaction {
     // entries attributed by Pi to this producer's exact task. A synthetic,
     // edited or inherited contribution never inherits the result's proof.
     check(view.entries.length <= this.#scan, "overloaded");
-    const generation = await requestGeneration(this.#docs.tx, conversation);
+    const generation = await requestGeneration(this.#docs.tx, conversation, briefing?.entry);
     const results: Contribution[] = [];
     const owner = key(this.#store, this.scope, custody, work, recipient, conversation, generation.input, !!this.host.child);
     const prior = await history?.previous(this.#docs, owner, generation.task);
@@ -630,10 +636,53 @@ export class EvidenceTransaction {
       const first = await this.#docs.read<string>(index, address);
       if (!first) await this.#docs.put(index, address, id);
     }
-    const claim = { conversation, custody, entries, results, placement, subject, turns, ...generation };
+    const claim = { conversation, custody, entries, results, placement, subject, turns, ...generation, ...(briefing && { briefing }) };
     check(await this.#docs.put(delivery, id, claim), "uncertain");
-    history?.remember(this.#docs.tx, { owner, request: id, stamp: key(claim), tasks, documents, limit: this.#scan, budget: this.#docs.budget });
+    const stamp = history || briefing ? key(claim) : undefined;
+    if (history && stamp) history.remember(this.#docs.tx, { owner, request: id, stamp, tasks, documents, limit: this.#scan, budget: this.#docs.budget });
     this.#claim = { id, conversation, placement, ...generation };
+    return stamp;
+  }
+
+  // A visible request alone is insufficient. Match the generation's actual
+  // tool-calling answer, including the carrier for a discovered child.
+  async briefing(work: WorkRef, fact: Operation["fact"], lead: LeadBriefing) {
+    this.#record(work);
+    const { first, latest } = lead.comparison();
+    const { conversation } = fact;
+    const tx = this.#docs.tx;
+    const generation = await requestGeneration(tx, conversation, latest.visible.entry);
+    const task = await tx.task((fact.parent?.task ?? fact.task) as TaskId);
+    const input = task?.input as ToolTaskInput | undefined;
+    check(task?.owner === generation.task && task.conversationId === conversation && input?.kind === "model" &&
+      input.callId === (fact.parent?.call ?? fact.call), "forbidden");
+    const entry = await tx.entry(input.assistant);
+    const answer = entry?.model?.[0];
+    check(entry?.kind === "pi.assistant" && entry.conversationId === conversation && entry.byTaskId === generation.task &&
+      (latest.assistant === undefined || latest.assistant === entry.id) &&
+      answer?.role === "assistant" && answer.stopReason === "toolUse", "forbidden");
+    const stamp = stampOf(answer);
+    const { recipient, run, call, role } = latest.visible;
+    check(stamp?.call === call && stamp.agent.id === recipient.id && stamp.agent.definition === recipient.definition &&
+      stamp.run === run && stamp.operation === role, "stale");
+    for (const attempt of new Set([first, latest])) {
+      const visible = attempt.visible;
+      const claim = await requestClaim(this.#docs.read, this.host, this.scope, work,
+        { recipient: recipient.id, request: visible.request, conversation: String(conversation) });
+      check(claim.input === generation.input && key(claim) === attempt.stamp, "stale");
+      if (attempt === latest) {
+        check(claim.task === generation.task, "stale");
+        continue;
+      }
+      // Pi hands the same placed input to a new generation after tools.
+      // Only the original task can attest its already checked answer.
+      const prior = await tx.task(claim.task as TaskId);
+      check(first.assistant && prior?.kind === "pi.generation" && !prior.abortRequested &&
+        prior.conversationId === conversation && prior.state.status === "terminal" &&
+        prior.state.outcome.status === "completed" &&
+        (prior.state.outcome.result as GenerationResult).entryId === first.assistant, "stale");
+    }
+    return { receipt: first.receipt(), assistant: entry.id };
   }
 
   // A later stage must still be produced by the original Pi task. Cache the

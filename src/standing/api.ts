@@ -366,6 +366,7 @@ export interface StretchInput {
    * has written nothing yet. The definition's `prompt:*` items are not handed besides.
    */
   fixed?: {
+    givenProof?: import("../agents/attachments").GivenProof;
     messages: readonly PromptMessage[];
     mark?: RoleMark;
     fit?: PictureFit;

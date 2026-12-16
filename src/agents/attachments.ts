@@ -92,7 +92,16 @@ export interface Hands {
   holds(tool: string): boolean;
 }
 
+/** One private comparison, tied to the lead's current stretch. */
+export interface GivenProof {
+  name: string;
+  before(reader: AgentRef): void;
+  rendered(block: ContextBlock): void;
+  placed(message: import("@earendil-works/pi-ai").Message, from: number): void;
+}
+
 export interface AttachDeps {
+  givenProof?: GivenProof;
   /** Cancellation for direct and prompt lore lookups. */
   signal?: AbortSignal;
   env: Pick<Environment, "files" | "chat" | "lore" | "events" | "log">;
@@ -387,6 +396,13 @@ export async function attach(deps: AttachDeps, reader: AgentRef, wanted: readonl
   const found = await Promise.all(list.map((item, at) => (kinds[at] !== undefined ? Promise.resolve<Own>({ own: true, text: undefined }) : own(item))));
   if (lore) checkLoreAbort(deps.signal);
   const refs: AttachmentRef[] = list.map((item, at) => ({ ref: marksOff(item.ref), from: item.from, own: found[at]?.own ?? false }));
+  const proof = deps.givenProof;
+  if (proof) {
+    const asked = wanted.filter(item => marksOff(item.ref) === proof.name);
+    if (asked.length !== 1 || asked[0]?.ref !== proof.name || asked[0].from !== "definition" ||
+      kindOf(proof.name).kind !== "host" || !refs.some(r => r.ref === proof.name && !r.own)) throw new Error("forbidden");
+    proof.before(reader);
+  }
   // The host is told where the call's names come from an agent that plays a character, so that it gives only what that character may hold.
   const moment: AttachMoment = deps.hands !== undefined && list.some((item) => item.from === "delegate") ? { ...deps.moment, handedBy: deps.hands.plays } : deps.moment;
   let hosted: ContextBlock[] = [];
@@ -396,6 +412,11 @@ export async function attach(deps: AttachDeps, reader: AgentRef, wanted: readonl
     } catch (error) {
       env.log.error("The host could not be told what an agent is given, or give its part of it.", { agent: reader.id, error: error instanceof Error ? error.message : String(error) });
     }
+  }
+  if (proof) {
+    const matches = hosted.filter(block => block.name === proof.name);
+    if (matches.length !== 1 || !matches[0]) throw new Error("unknown");
+    proof.rendered(matches[0]);
   }
   const given: Given = { blocks: [], missing: [], withheld: [] };
   for (const [at, item] of list.entries()) {

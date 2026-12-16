@@ -10,6 +10,7 @@ import type { Seats, SeatSettings } from "../durable/seats";
 import { playerSpeaker } from "../agents/say";
 import { SeatWork } from "../durable/work";
 import { projectRequest } from "../durable/context";
+import type { LeadBriefing } from "../evidence/briefing";
 import type { RunnerOptions } from "../loop/runner";
 import type { WorkMaker } from "../loop/types";
 import { readerInput, type ReaderSelection } from "../evidence/reader";
@@ -70,7 +71,7 @@ export interface EvidenceProducer {
   owns?(binding: Binding, caller: Caller, loop: WorkMaker, seat: Seat): boolean | Promise<boolean>;
   withdrawn(binding: Binding, caller: Caller): readonly string[];
   request(binding: Binding, caller: Caller, request: Request, projection: Projection): Promise<{
-    request: string; parts: readonly RequestPart[];
+    request: string; parts: readonly RequestPart[]; briefing?: LeadBriefing;
   }>;
   // Targets of queries are independently authenticated by the host.
   target(scope: TrustedScope, action: "coverage" | "refresh" | "publish"): Ref | Promise<Ref>;
@@ -363,9 +364,10 @@ export function createStockEvidence(deps: {
             }
             const excluded = key(withdrawn);
             const resolved = key(evidence.sources);
+            const briefing = plan.briefing?.project(binding.lease, plan.request, input, now.work, projection, evidence.sources);
             history?.attach(seat.harness);
             return requestHooks(service, scope, async () => ({
-              history, conversation, projection, request: plan.request, recipient: actor, basis: { ...basis, sources: refs }, work: origin, parts,
+              history, briefing, conversation, projection, request: plan.request, recipient: actor, basis: { ...basis, sources: refs }, work: origin, parts,
             }), run => enter(stage, async a => {
               const latest = producer.withdrawn(a.binding, caller);
               bounded(latest, a.binding.lease.limits.bytes);

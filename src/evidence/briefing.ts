@@ -1,0 +1,243 @@
+// A comparison for one live standing stretch. The durable fact is its
+// request claim. No pointer, tool result or later prompt can enroll a lead.
+import type { Message } from "@earendil-works/pi-ai";
+import type { EntryId } from "@earendil-works/pi-durable";
+import type { AuthorityLease, ProducerBriefing, ProducerBriefingReceipt, ProducerLeadSession, SourceMaterial } from "../contract";
+import type { GivenProof } from "../agents/attachments";
+import type { KeptThing, KeptWindow } from "../loop/window";
+import type { RequestSpan } from "../loop/types";
+import type { Windows } from "../harness/window";
+import type { projectRequest } from "../durable/context";
+import { WINDOW } from "../durable/edits";
+import { saidDataOf } from "../durable/said";
+import type { BeginRequest } from "./request";
+import { bounded, check, digest, key } from "./storage";
+
+export const leadBriefings = new WeakMap<ProducerLeadSession, LeadBriefing>();
+
+export class LeadBriefing {
+  readonly expected: ProducerBriefing;
+  #frame?: { digest: string; from: number; stretch: string; message: WeakRef<Message> };
+  #begun = false;
+  #earlier?: { at: NonNullable<KeptThing["at"]>; line(): Promise<string> };
+  readonly #agent: string;
+  readonly #grant: string;
+  readonly #bytes: number;
+  #first?: BriefingAttempt;
+  #latest?: BriefingAttempt;
+  #materials?: string;
+  readonly #withdrawn: string;
+
+  constructor(expected: ProducerBriefing, private readonly lead: ProducerLeadSession, lease: AuthorityLease, withdrawn: readonly string[],
+    private readonly read: () => ProducerBriefing | undefined) {
+    this.#agent = key(lease.agent);
+    this.#grant = key(lease.scope, lease.run);
+    this.#bytes = lease.limits.bytes;
+    const { pointers } = expected;
+    check(lead.standing && typeof expected.name === "string" && expected.name.trim() &&
+      Array.isArray(pointers) && pointers.length && pointers.length <= lease.limits.scan, "forbidden");
+    const allowed = new Map(lease.basis.sources.map(r => [key(r), r]));
+    const seen = new Set<string>();
+    this.expected = { origin: "given", name: expected.name, pointers: pointers.map(pointer => {
+      const id = key(pointer.source);
+      const source = allowed.get(id);
+      check(source && allowed.delete(id) && !seen.has(pointer.digest) && pointer.digest !== source.digest, "forbidden");
+      seen.add(pointer.digest);
+      return { source: structuredClone(source), digest: pointer.digest };
+    }) };
+    check(key(this.expected) === key(expected), "forbidden");
+    this.#withdrawn = key(withdrawn);
+  }
+
+  current(withdrawn: readonly string[]) {
+    return key(withdrawn) === this.#withdrawn;
+  }
+
+  checkSources(materials: readonly SourceMaterial[]) {
+    check(this.#materials === key(materials), "stale");
+  }
+
+  stretch(stretch: string | undefined, kept: KeptWindow | undefined, windows: Windows | undefined): GivenProof {
+    check(stretch && !this.#begun, "stale");
+    this.#begun = true;
+    const { name, pointers } = this.expected;
+    const prior = kept?.things.filter(item => item.name === "given:" + name) ?? [];
+    const old = prior[0];
+    if (old) {
+      check(windows && prior.length === 1 && old.kind === "given" && old.state === "carried" && !old.source &&
+        !old.unreadable && !old.adds && old.piece?.name === name && old.piece.part === "given" &&
+        old.at && old.at.hash === old.hash, "unknown");
+      const fields = { name: old.name, tokens: old.tokens };
+      this.#earlier = { at: { ...old.at }, line: async () => (await windows.words()).lines("replaced", fields) ?? "" };
+    }
+    let length = 0;
+    return {
+      name,
+      before: reader => {
+        check(key(reader) === this.#agent && key(this.read()) === key(this.expected) && !this.expected.rendered, "stale");
+      },
+      rendered: block => {
+        const issued = this.read();
+        const rendered = issued?.rendered;
+        const { text } = block;
+        bounded(text, this.#bytes);
+        check(!block.adds && !this.expected.rendered && rendered && key({ ...issued, rendered: undefined }) === key(this.expected) &&
+          block.name === name && text.isWellFormed() && text.trimEnd() === text && text.trim() &&
+          rendered.digest === digest(text) && rendered.spans.length === pointers.length, "stale");
+        let end = 0;
+        for (const [i, pointer] of pointers.entries()) {
+          const { from, to } = rendered.spans[i]!;
+          check(Number.isSafeInteger(from) && Number.isSafeInteger(to) && from >= end && to > from && to <= text.length);
+          const part = text.slice(from, to);
+          check(part.isWellFormed() && digest(part) === pointer.digest, "stale");
+          end = to;
+        }
+        length = text.length;
+        this.expected.rendered = { digest: rendered.digest, spans: rendered.spans.map(({ from, to }) => ({ from, to })) };
+        check(key(issued) === key(this.expected), "stale");
+      },
+      placed: (message, from) => {
+        check(!this.#frame && message.role === "user" && typeof message.content !== "string" &&
+          message.content.length === 1 && message.content[0]?.type === "text", "unknown");
+        const text = message.content[0].text;
+        bounded(text, this.#bytes);
+        check(digest(text.slice(from, from + length)) === this.expected.rendered?.digest, "unknown");
+        this.#frame = { digest: digest(text), from, stretch, message: new WeakRef(message) };
+      },
+    };
+  }
+
+  // A new given item supersedes the previous stretch's copy. Permit only
+  // the exact existing window line in that one saved range, before call 1.
+  async replace({ messages, spans, to }: { messages: readonly Message[]; spans: readonly RequestSpan[]; to: number }) {
+    const prior = this.#earlier;
+    const current = this.#frame?.message.deref();
+    const span = spans[0];
+    check(prior && current && !this.#first && spans.length === 1 && span && span.from >= to &&
+      span.to === span.from + 1 && span.messages.length === 1 && messages.indexOf(current) >= span.to, "forbidden");
+    const before = messages[span.from];
+    const after = span.messages[0];
+    check(before?.role === "user" && typeof before.content !== "string" && before.content.length === 1 &&
+      before.content[0]?.type === "text" && after?.role === "user", "forbidden");
+    bounded([before, after], this.#bytes);
+    const { start, end, message, hash } = prior.at;
+    const text = before.content[0].text;
+    check(Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 0 && end > start && end <= text.length &&
+      digest(text) === message && digest(text.slice(start, end)) === hash && hash !== this.expected.rendered?.digest, "stale");
+    const changed = text.slice(0, start) + await prior.line() + text.slice(end);
+    check(key(after) === key({ ...before, content: [{ ...before.content[0], text: changed }] }), "forbidden");
+    this.#earlier = undefined;
+  }
+
+  project(lease: AuthorityLease, request: string, input: Parameters<BeginRequest>[0], work: readonly Message[],
+    projection: ReturnType<typeof projectRequest>, materials: readonly SourceMaterial[]) {
+    const { agent, scope, run, limits } = lease;
+    const { view } = projection;
+    const frame = this.#frame;
+    const conversation = this.lead.standing?.conversation;
+    check(frame && !this.#earlier && conversation && agent && run && scope.turn && !input.fallback &&
+      (!this.#latest || this.#latest.assistant && input.call > this.#latest.visible.call), "stale");
+    check(work.length <= limits.scan && input.messages.length <= limits.scan && view.entries.length <= limits.scan, "overloaded");
+    const block = frame.message.deref();
+    const { rendered } = this.expected;
+    check(block && rendered && key(agent) === this.#agent && key(scope, run) === this.#grant && work.includes(block) && block.role === "user" &&
+      typeof block.content !== "string" && block.content.length === 1 && block.content[0]?.type === "text", "unknown");
+    bounded(block.content, limits.bytes);
+    const message = input.messages.indexOf(block);
+    const src = projection.sources[message];
+    check(message >= 0 && message < projection.history && input.messages.lastIndexOf(block) === message &&
+      digest(block.content[0].text) === frame.digest && src && "entry" in src && !src.entries &&
+      src.message === projection.messages[message] && src.message.role === "user" &&
+      key(src.message.content) === key(block.content), "stale");
+    const at = view.entries.findIndex(e => e.id === src.entry);
+    const held = view.contributions[at];
+    const entry = view.entries[at];
+    // The standing gate lays its work as a window edit on the owner's
+    // wake. The raw inbox entry alone never proves a host contribution.
+    check(entry?.conversationId === conversation && held && held.length <= limits.scan, "unknown");
+    const wake = saidDataOf(entry);
+    check(wake?.wake && "owner" in wake.from && wake.from.owner === true && wake.to === agent.key &&
+      wake.session === scope.session && wake.turn === scope.turn && wake.cause?.run === run &&
+      wake.cause.turn === scope.turn && !wake.cause.job, "stale");
+    const contribution = held.indexOf(src.message);
+    check(contribution >= 0 && held.lastIndexOf(src.message) === contribution, "unknown");
+    let edit: EntryId | undefined;
+    let left = limits.scan;
+    for (const row of view.entries) {
+      for (const change of row.edits ?? []) {
+        check(--left >= 0, "overloaded");
+        if (change.target !== src.entry) continue;
+        check(!edit && row.conversationId === conversation && row.kind === WINDOW &&
+          change.action === "replace" && change.messages[contribution] === src.message, "stale");
+        edit = row.id;
+      }
+    }
+    check(edit && (!this.#first || this.#first.edit === edit), "stale");
+    const refs = new Set(materials.filter(m => m.mode === "reference").map(m => key(m.source)));
+    check(this.expected.pointers.every(p => refs.has(key(p.source))), "unknown");
+    this.#materials ??= key(materials);
+    const first = this.#first?.visible;
+    this.checkSources(materials);
+    check(!first || first.entry === src.entry && first.contribution === contribution && first.message === message, "stale");
+    const visible: ProducerBriefingReceipt = structuredClone({ ...this.expected, scope, lead: this.lead, recipient: agent,
+      rendered, run, role: "stretch", stretch: frame.stretch, conversation, request, call: input.call,
+      message, messageRole: "user", block: 0, entry: src.entry, contribution,
+      from: frame.from, form: "pointer", status: "request-visible", transport: "unknown", response: "unknown" });
+    const attempt = new BriefingAttempt(visible, edit, frame.digest, input.messages.length);
+    this.#latest = attempt;
+    this.#first ??= attempt;
+    return attempt;
+  }
+
+  comparison() {
+    const first = this.#first;
+    const latest = this.#latest;
+    check(first && latest && first.ready() && latest.ready(), "unknown");
+    return { first, latest };
+  }
+}
+
+export class BriefingAttempt {
+  stamp?: string;
+  assistant?: EntryId;
+  #payload = false;
+  #transport = false;
+  #response = false;
+
+  constructor(readonly visible: ProducerBriefingReceipt, readonly edit: EntryId, private readonly frame: string, private readonly count: number) {}
+
+  claim() {
+    return { ...this.visible, edit: this.edit, messageDigest: this.frame };
+  }
+
+  // Only the unmodified user text part at the exact projected slot in a
+  // chat-completions payload is supported. Folding and role changes fail.
+  payload(api: string | undefined, value: unknown) {
+    const messages = (value as { messages?: unknown } | null)?.messages;
+    check(!this.#payload && api === "openai-completions" && Array.isArray(messages) && messages.length === this.count, "unknown");
+    const matches = messages.filter(part => part?.role === "user" && Array.isArray(part.content) &&
+      part.content.length === 1 && part.content[0]?.type === "text" &&
+      typeof part.content[0].text === "string" && digest(part.content[0].text) === this.frame);
+    check(matches.length === 1 && matches[0] === messages[this.visible.message], "unknown");
+    this.#payload = true;
+  }
+
+  transport() {
+    check(this.#payload && !this.#transport, "uncertain");
+    this.#transport = true;
+  }
+
+  response(status?: number) {
+    check(this.#transport && !this.#response && status !== undefined && status >= 200 && status < 300, "uncertain");
+    this.#response = true;
+  }
+
+  ready() {
+    return this.stamp && (!this.#payload || this.#response);
+  }
+
+  receipt(): ProducerBriefingReceipt {
+    return structuredClone({ ...this.visible, transport: this.#transport ? "transport" : "unknown",
+      response: this.#response ? "response" : "unknown" });
+  }
+}

@@ -1967,7 +1967,7 @@ export class Team implements TeamWork {
     const callers = origin.agent === undefined ? undefined : d.windows?.of({ id: origin.agent });
     // What it is given at hand stays a line in its window until it brings it back, where it holds `window` and has a window to hold it in; else it is given whole.
     const holds = tools.some((tool) => tool.name === "window") && (stand !== undefined ? d.stretchWindows !== undefined : d.windows !== undefined);
-    const given = await attach({ signal, env: d.env, scope: d.trace.scope, lines: own.lines, most: d.perCall(), moment, ...(slice !== undefined ? { slice } : {}), ...(holds && slices !== undefined ? { slices } : {}), ...(holds ? { atHand: true as const } : {}), ...this.#draft(), ...this.#sharedText(), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(origin.hands !== undefined ? { hands: origin.hands } : {}) }, ref, wanted.list);
+    const given = await attach({ givenProof: fixed?.givenProof, signal, env: d.env, scope: d.trace.scope, lines: own.lines, most: d.perCall(), moment, ...(slice !== undefined ? { slice } : {}), ...(holds && slices !== undefined ? { slices } : {}), ...(holds ? { atHand: true as const } : {}), ...this.#draft(), ...this.#sharedText(), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(origin.hands !== undefined ? { hands: origin.hands } : {}) }, ref, wanted.list);
     // A stretch is handed what its session's work on its line does not hold already with the same text: an item it holds as it stands now is not laid again; one whose text changed is laid as it stands, and its window puts it in the place of the copy before it.
     // What the work holds is each item its window kept, as it kept it, over what its record says each stretch was handed, by the thing of the window each is.
     const holding: HandedItems | undefined = stand === undefined ? undefined : { ...(stand.held ?? {}), ...heldBy(stand.window.kept) };
@@ -2296,10 +2296,24 @@ export class Team implements TeamWork {
       const combined = joined([closedNotice, handedStr, formattedInbox]);
       const message = madeAs({ role: "user", content: [{ type: "text", text: combined.trimEnd() }], timestamp: d.trace.clock.now() } as Message, "brief");
       const allWindowItems = [...blocks, ...inboxDoored];
-      if (agentWindow === undefined || allWindowItems.length === 0) return { message, ...(shownClosedScenes !== undefined ? { shownClosedScenes } : {}) };
-      const homes: PlacedHome[] = [];
-      agentWindow.place(homes, givenThings(message, allWindowItems, homes, "brief"));
-      return { message: await agentWindow.lay(message), ...(shownClosedScenes !== undefined ? { shownClosedScenes } : {}) };
+      let laid = message;
+      if (agentWindow !== undefined && allWindowItems.length > 0) {
+        const homes: PlacedHome[] = [];
+        agentWindow.place(homes, givenThings(message, allWindowItems, homes, "brief"));
+        laid = await agentWindow.lay(message);
+      }
+      const proof = fixed?.givenProof;
+      if (proof) {
+        // Follow the fresh item through the same join that placed it. A
+        // previously held copy, door line or identical inbox text cannot count.
+        const at = fresh?.findIndex(({ block }) => block.name === proof.name) ?? -1;
+        const item = blocks[at];
+        if (!item || item !== handedTexts[at] || item.atHand || laid !== message ||
+          handedStr !== brief || brief !== joined(attachments.map(a => a.text))) throw new Error("unknown");
+        const prefix = joined([closedNotice, ...attachments.slice(0, at).map(a => a.text)]);
+        proof.placed(laid, prefix ? prefix.length + 2 : 0);
+      }
+      return { message: laid, ...(shownClosedScenes !== undefined ? { shownClosedScenes } : {}) };
     };
     return { ref, runner, given: [...promptSent.map((item) => item.name), ...attachments.map((block) => block.name)], missing: given.missing, reports, sent: [...openedSent, ...promptSent, ...sentOf(asLaid, chosen, ratio())], found, limits: model.limits, again, texts: new Map(given.blocks.map((block) => [block.name, block.text])), holds: holds && agentWindow !== undefined, door: { gate, ratio }, session, ...(sized ? { laidAt } : {}), model: model.model, ...(limits?.messages !== undefined ? { most: limits.messages } : {}), ...(anchor !== undefined ? { anchor } : {}), ...(reporterTaskId !== undefined ? { reporterTaskId } : {}), ...(allowedPaths !== undefined ? { allowedPaths } : {}), ...(singleShotReader ? { singleShot: true as const } : {}), placeHolder, ...handed, ...(stand !== undefined ? { input } : {}), ...(compactAtClose !== undefined ? { compactAtClose } : {}) };
   }

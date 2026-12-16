@@ -1049,7 +1049,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       ...(deferred !== undefined ? { deferred } : {}),
       signal: ended,
       onResponse: responseHook(wire, deps.now, async (response, model) => {
-        try { await evidence?.response(); }
+        try { await evidence?.response(response.status); }
         catch (error) { wire.evidence = "uncertain"; wire.discard?.(); throw error; }
         finally { delete wire.discard; }
         await ask.carried.onResponse?.(response, model);
@@ -1081,7 +1081,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
         if (evidence) {
           try {
             if (prepared) evidence = await evidence.repeat();
-            await evidence.payload(going);
+            await evidence.payload(going, sent.api);
             if (Object.hasOwn(NO_FETCH, model.api)) await evidence.check();
             prepared = true;
           } catch (error) { wire.evidence = "blocked"; throw error; }
@@ -1118,7 +1118,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
           let used: number | undefined;
           try {
             // The one-token cap stands even where the call itself asked for no room and its cap was taken out.
-            const warmEvidence = await ask.evidence?.repeat();
+            const warmEvidence = await ask.evidence?.repeat(true);
             const warmWire: Wire = {};
             const answer = await deps.request(sentTo, { messages }, {
               ...transport(reading, warmWire, () => undefined, () => warmEvidence),

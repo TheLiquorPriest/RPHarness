@@ -13,7 +13,7 @@ import { type Binding, named, same, sameScope, withAuthority } from "./authority
 import { artifactAuthority, type ArtifactHooks, artifactTarget } from "./authority-artifacts";
 
 type Service = ReturnType<typeof createArtifactService>;
-type View = Awaited<ReturnType<typeof artifactAuthority>> & { service: Service; binding: Binding; peer: ContractFences };
+type View = Awaited<ReturnType<typeof artifactAuthority>> & { options: Options; service: Service; binding: Binding; peer: ContractFences };
 type Match = (use: AuthorityUse) => boolean;
 
 function original(op: string, index: number): Match {
@@ -80,7 +80,7 @@ export function stockArtifacts(env: Environment, seats: Seats, hooks: ArtifactHo
       const service = createArtifactService(options);
       try {
         assertScope(s);
-        const result = await run({ service, binding, peer, ...view });
+        const result = await run({ options, service, binding, peer, ...view });
         if (use.kind !== "recover") requireThat((await env.evidence?.validate(s, lease.basis))?.status === "current", "forbidden");
         assertScope(s);
         return result;

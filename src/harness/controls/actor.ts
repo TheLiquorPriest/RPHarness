@@ -34,7 +34,7 @@ export type Setup = {
     current(): boolean;
     validate(): Promise<boolean>;
   };
-  turn?: { current(selected: ReadonlySet<AgentRunner>): boolean; stop(): void };
+  turn?: { incarnation?: string; current(selected: ReadonlySet<AgentRunner>): boolean; stop(): void };
 };
 export interface Enrollment { add(setup: Setup): Promise<void>; end(): Promise<void> }
 export interface Producer {
@@ -132,7 +132,7 @@ export async function enroll(o: Options): Promise<Actor> {
       scope.generation === member.generation && member.run === run && lease.run === run && same(member.scope, trace.scope) &&
       same(lease.agent, agent) && same(member.agent, agent) && [member.id, lease.actor, lease.root, lease.store, lease.checkpoint].every(named) &&
       (member.kind === "helper" || member.kind === what || (member.kind === "lead" && (what === "turn" || what === "stretch"))) &&
-      (!o.setup.turn || member.kind === "lead") &&
+      (!o.setup.turn || member.kind === "lead" && (!o.setup.turn.incarnation || member.incarnation === o.setup.turn.incarnation)) &&
       (member.tag === undefined || member.tag === scope.turn) && (!agent.job || member.job === agent.job) &&
       (what !== "turn" || member.tag === scope.turn) && (what !== "job" || member.job === run));
     if (child) check(member.kind === "helper" && child.run === run && same(child.agent, agent) &&

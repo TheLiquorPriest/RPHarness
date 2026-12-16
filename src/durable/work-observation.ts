@@ -42,11 +42,9 @@ export function coldWork(path: string, owner: Writer, query: WriterWork) {
   } finally { db.close(); }
 }
 
-function compare(db: DatabaseSync, owner: Writer, query: Comparison, gate?: string) {
-  const { store, scope, chat, session } = owner;
-  const budget = new Budget({ scan: 128, bytes: 512 * 1024 });
-  // Limits include the supplied comparison and every base, delta and row.
-  budget.consume(query);
+// Exact, budgeted Pi lookups shared by the two physical comparisons. Neither
+// opens a Session or runs the storage adapter's schema initialization.
+export function comparisonRows(db: DatabaseSync, budget: Budget) {
   function one(sql: string, ...values: (string | number)[]) {
     budget.visit();
     const row = db.prepare(sql).get(...values);
@@ -55,7 +53,7 @@ function compare(db: DatabaseSync, owner: Writer, query: Comparison, gate?: stri
   }
   check(db.isOpen && !db.isTransaction &&
     one("SELECT version FROM durable_schema WHERE singleton = 1").version === CURRENT_SQLITE_SCHEMA_VERSION);
-  function row<T extends { id: number }>(table: "tasks" | "submissions" | "entries", id: number) {
+  function row<T extends { id: number }>(table: "tasks" | "submissions" | "entries" | "conversations", id: number) {
     check(positive(id));
     const data = one(`SELECT CASE WHEN length(CAST(record AS BLOB)) <= ? THEN record END AS value FROM ${table} WHERE id = ?`,
       budget.maximum, id);
@@ -87,6 +85,15 @@ function compare(db: DatabaseSync, owner: Writer, query: Comparison, gate?: stri
       seq = delta.seq;
     }
   }
+  return { row, doc };
+}
+
+function compare(db: DatabaseSync, owner: Writer, query: Comparison, gate?: string) {
+  const { store, scope, chat, session } = owner;
+  const budget = new Budget({ scan: 128, bytes: 512 * 1024 });
+  // Limits include the supplied comparison and every base, delta and row.
+  budget.consume(query);
+  const { row, doc } = comparisonRows(db, budget);
   function work<T>(kind: string, ...args: unknown[]) {
     return decode<T>(doc<{ data: string }>("rph.work-" + kind, 0, digest(args)).data);
   }

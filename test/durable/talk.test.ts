@@ -7,9 +7,12 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { rigModels } from "../../src/testing/rig";
 import { anthropicStream, anthropicTurn } from "../model/support";
 import { randomBytes } from "node:crypto";
-import { stat } from "node:fs/promises";
+import { copyFile, rename, stat } from "node:fs/promises";
+import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { observeWriter } from "../../src/durable/inventory";
+import { compareEarlierTalk } from "../../src/durable/earlier-talk";
+import { rootKey } from "../../src/durable/sessions";
 import { Seat } from "../../src/durable/seat";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { lastCut } from "../../src/sessions/forget";
@@ -47,6 +50,87 @@ afterEach(async () => {
 
 const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [todo]\n---\nFixture keeper: you answer the user about the lighthouse.\n";
 const THREAD: RunScope = { user: USER, chat: CHAT, session: "talk-1" };
+
+for (const chat of [CHAT, undefined]) test(`earlier talk comparison requires the closed thread and its independent run links (${chat ?? "chatless"})`, async () => {
+  const s = open = await stage({ durable: true, files: { ".agents/keeper.md": KEEPER },
+    answers: [{ pieces: [{ text: "A" }] }, { pieces: [{ text: "B" }] }] });
+  const { user, session } = THREAD;
+  const scope = { user, session, ...(chat ? { chat } : {}) };
+  const { store, durable } = s.env;
+  const path = await durable!.file(chat ? { user, chat } : { user, session });
+  const old = join(s.dir, "earlier.sqlite");
+  const sample = async () => {
+    const { dev, ino, ctimeNs, mtimeNs, size } = await stat(path, { bigint: true });
+    return { dev, ino, ctimeNs, mtimeNs, size };
+  };
+  const select = async () => {
+    const { dev, ino } = await sample();
+    return { user, session, chat, file: { dev, ino }, limits: { scan: 192, bytes: 524288 } };
+  };
+  const compare = (selection: Awaited<ReturnType<typeof select>>, signal = new AbortController().signal) =>
+    compareEarlierTalk(s.env, { current: () => selection }, signal);
+  await s.harness.talk!(scope, "keeper", "one", new WatchedSink());
+  expect(await compare(await select())).toBe("unavailable");
+  await s.harness.close();
+  expect(await compare(await select())).toBe("consistent");
+  await copyFile(path, old);
+  await s.restart(true);
+  await s.harness.talk!(scope, "keeper", "two", new WatchedSink());
+  await s.harness.close();
+  const before = await sample();
+  const selected = await select();
+  const opened = spyOn(Seat, "open");
+  const tasks = spyOn(SqliteStorage.prototype, "scanTasks");
+  const commits = spyOn(SqliteStorage.prototype, "commit");
+  try {
+    expect(await compare(selected)).toBe("consistent");
+    expect(await compare({ ...selected, user: "other" })).toBe("unavailable");
+    expect(await compare({ ...selected, session: "other" })).toBe("unavailable");
+    expect(await compare({ ...selected, limits: { ...selected.limits, scan: 4 } })).toBe("unavailable");
+    expect(await compare({ ...selected, limits: { ...selected.limits, bytes: 64 } })).toBe("unavailable");
+    expect(await compare(selected, AbortSignal.abort())).toBe("unavailable");
+    const read = store.get;
+    let current = true;
+    store.get = async (owner, key) => {
+      const value = await read(owner, key);
+      if (key.startsWith("usage/runs/")) current = false;
+      return value;
+    };
+    try {
+      expect(await compareEarlierTalk(s.env, { current: () => current ? selected : undefined }, new AbortController().signal)).toBe("unavailable");
+      expect(current).toBe(false);
+    } finally { store.get = read; }
+    const root = rootKey(chat, session);
+    await store.set({ user }, root, "other");
+    expect(await compare(selected)).toBe("unavailable");
+    await store.set({ user }, root, session);
+    const runs = await store.list({ user }, "usage/runs/");
+    expect(runs).toHaveLength(2);
+    const usage = await read({ user }, runs[0]!);
+    await store.delete({ user }, runs[0]!);
+    expect(await compare(selected)).toBe("unavailable");
+    await store.set({ user }, runs[0]!, usage!);
+    expect(await compare(selected)).toBe("consistent");
+    expect(await sample()).toEqual(before);
+    for (const suffix of ["-wal", "-shm", "-journal"]) expect(await Bun.file(path + suffix).exists()).toBe(false);
+    // Remove just the run-to-conversation join. The conversation key,
+    // placement, host keys, turns, submissions and answers still agree.
+    const db = new DatabaseSync(path);
+    try {
+      expect(db.prepare("DELETE FROM documents WHERE kind = 'rph.trace-run'").run().changes).toBe(2);
+    } finally { db.close(); }
+    expect(await compare(selected)).toBe("unavailable");
+    // Even a freshly sampled location cannot make the previous cut agree
+    // with the host's record of the second exchange.
+    await rename(path, join(s.dir, "latest.sqlite"));
+    await rename(old, path);
+    expect(await compare(selected)).toBe("unavailable");
+    expect(await compare(await select())).toBe("unavailable");
+    expect(opened).not.toHaveBeenCalled();
+    expect(tasks).not.toHaveBeenCalled();
+    expect(commits).not.toHaveBeenCalled();
+  } finally { opened.mockRestore(); tasks.mockRestore(); commits.mockRestore(); }
+});
 
 test("a talk runs the agent in its thread: its answer streams to the sink, a message while it works joins its work, and the next message goes on from the thread, after a restart too", async () => {
   let s: Stage;

@@ -40,7 +40,7 @@ import { openWindows } from "../../src/windows/open";
 import { hash, heads as windowHeads, same, type Head, type Seat } from "../../src/windows/storage";
 import { layFolderSeed } from "../hosts/folder-kit";
 import { FakeClock, TraceRecorder } from "../loop/support";
-import { bodyOf, chatStream, chunk, eventStream, rig as modelRig } from "../model/support";
+import { anthropicStream, anthropicTurn, bodyOf, chatStream, chunk, eventStream, rig as modelRig } from "../model/support";
 import { RunTrace } from "../../src/loop";
 import { lineOf } from "./support";
 
@@ -608,9 +608,15 @@ for (const disk of [false, true]) test("conditional window release and recovery 
   }
 });
 
-for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite", "tools SQLite", "registration SQLite", "fresh SQLite", "refused SQLite", "candidate SQLite", "standing SQLite", "delegated SQLite", "outline SQLite", "given SDK SQLite", "omitted SDK SQLite"]) test("protected reply tools and exact release carry on " + mode, async () => {
-  const omit = mode === "omitted SDK SQLite";
-  const sdk = omit || mode === "given SDK SQLite";
+for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite", "tools SQLite", "registration SQLite", "fresh SQLite", "refused SQLite", "candidate SQLite", "standing SQLite", "delegated SQLite", "outline SQLite",
+  "given SDK SQLite", "omitted SDK SQLite", "given Responses SDK SQLite", "omitted Responses SDK SQLite",
+  "given Anthropic SDK SQLite", "omitted Anthropic SDK SQLite"]) test("protected reply tools and exact release carry on " + mode, async () => {
+  const sdk = mode.endsWith("SDK SQLite");
+  const omit = mode.startsWith("omitted ");
+  const responses = mode.includes("Responses");
+  const anthropic = mode.includes("Anthropic");
+  const api = responses ? "openai-responses" : anthropic ? "anthropic-messages" : "openai-completions";
+  const field = responses ? "input" : "messages";
   const outline = sdk || mode === "outline SQLite";
   const delegated = mode === "delegated SQLite";
   const standing = outline || delegated || mode === "standing SQLite";
@@ -1383,18 +1389,36 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
         // Real Pi serializer and tool parser. Only the transport peer is offline.
         let omitted = false;
         const wire = sdk ? modelRig({ script(sent, index) {
-          const messages = bodyOf(sent).messages;
+          const messages = bodyOf(sent)[field];
           if (!Array.isArray(messages)) throw Error("messages");
           stages.push("fetch");
-          if (index > 0 && messages.at(-1)?.role === "tool") stages.push(messages.at(-1).tool_call_id);
+          const last = messages.at(-1);
+          if (index > 0) {
+            if (anthropic && last?.role === "user" && last.content[0]?.type === "tool_result") stages.push(last.content[0].tool_use_id);
+            if (responses && last?.type === "function_call_output") stages.push(last.call_id);
+            if (last?.role === "tool") stages.push(last.tool_call_id);
+          }
           const tool = index === 0 ? chooseTool.pieces[0] : index === 1 ? discover[0]?.pieces[0] : undefined;
+          if (anthropic) return eventStream(anthropicStream(anthropicTurn(tool ?
+            { tool: { id: tool.id, name: tool.call, input: tool.args } } : { text: "Amber" })));
+          if (responses) {
+            const item = tool ? { type: "function_call", id: "fc_" + tool.id, call_id: tool.id, name: tool.call,
+              arguments: JSON.stringify(tool.args) } :
+              { type: "message", id: "msg_1", role: "assistant", content: [{ type: "output_text", text: "Amber" }] };
+            return eventStream(anthropicStream([
+              { type: "response.output_item.done", output_index: 0, item: { ...item, status: "completed" } },
+              { type: "response.completed", response: { id: "resp_" + index, object: "response", status: "completed",
+                output: [item], usage: { input_tokens: 10, output_tokens: 3, total_tokens: 13 } } },
+            ]));
+          }
           return eventStream(chatStream(tool ? [
             chunk({ role: "assistant", tool_calls: [{ index: 0, id: tool.id, type: "function",
               function: { name: tool.call, arguments: JSON.stringify(tool.args) } }] }), chunk({}, "tool_calls"),
           ] : [chunk({ role: "assistant", content: "Amber" }), chunk({}, "stop")]));
         } }) : undefined;
-        const connection = await wire?.layer.api.save(user, { provider: "openai-compatible", auth: "none",
-          name: "Fixture", baseUrl: "https://fixture.invalid/v1", api: "openai-completions", model: "served-model" });
+        const connection = await wire?.layer.api.save(user, { provider: anthropic ? "anthropic-compatible" : "openai-compatible",
+          auth: "none", name: "Fixture", baseUrl: "https://fixture.invalid/v1", api,
+          model: anthropic ? "claude-sonnet-4-5" : "served-model" });
         const h = createHarness(host, { models: {
           agentModel: async () => {
             if (!wire || !connection) return model.agentModel("off");
@@ -1404,11 +1428,10 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
               onPayload(payload, sent) {
                 stages.push(sent.api);
                 if (omit) {
-                  const rows = (payload as { messages: { role: string; content: { text: string }[] }[] }).messages;
-                  const part = rows.find(row => row.role === "user" && Array.isArray(row.content) &&
-                    row.content[0]?.text.includes(rendered))?.content[0];
+                  const rows = (payload as Record<string, { role?: string; content?: { text: string }[] }[]>)[field]!;
+                  const part = rows[anthropic ? 0 : 1]?.content?.[0];
                   const span = issued!.rendered!.spans[1]!;
-                  if (part) {
+                  if (part?.text?.includes(rendered)) {
                     part.text = part.text.replace(rendered, rendered.slice(0, span.from) + rendered.slice(span.to));
                     omitted = true;
                   }
@@ -1460,10 +1483,10 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
           if (standing) {
             expect(position()?.key, variant).toBe(by.key);
             if (wire) {
-              expect(stages).toEqual(omit ? ["openai-completions"] : [
-                "openai-completions", "fetch", "response:200", "workflow:plan", "workflow:dispatch",
-                "openai-completions", "fetch", "choose", "response:200", "tool_search:plan", "tool_search:dispatch",
-                "openai-completions", "fetch", "find", "response:200",
+              expect(stages).toEqual(omit ? [api] : [
+                api, "fetch", "response:200", "workflow:plan", "workflow:dispatch",
+                api, "fetch", "choose", "response:200", "tool_search:plan", "tool_search:dispatch",
+                api, "fetch", "find", "response:200",
               ]);
               expect(omitted).toBe(omit);
               expect(wire.sent.length).toBe(omit ? 0 : 3);
@@ -1473,12 +1496,13 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
               if (!omit) {
                 expect(bindingRev).not.toBe("");
                 expect(observedBrief).toMatchObject({ status: "request-visible", transport: "transport", response: "response",
-                  pointers: issued!.pointers, rendered: issued!.rendered, role: "stretch", messageRole: "user" });
+                  pointers: issued!.pointers, rendered: issued!.rendered, role: "stretch", message: 1, block: 0, messageRole: "user" });
                 const receipt = observedBrief!;
                 for (const sent of wire.sent) {
-                  const messages = bodyOf(sent).messages;
-                  const part = Array.isArray(messages) && messages[receipt.message];
+                  const messages = bodyOf(sent)[field];
+                  const part = Array.isArray(messages) && messages[receipt.message - (anthropic ? 1 : 0)];
                   expect(part?.role).toBe(receipt.messageRole);
+                  expect(part.content[receipt.block].type).toBe(responses ? "input_text" : "text");
                   const text = part.content[receipt.block].text;
                   expect(digest(text.slice(receipt.from, receipt.from + rendered.length))).toBe(receipt.rendered.digest);
                   for (const [i, span] of receipt.rendered.spans.entries()) {

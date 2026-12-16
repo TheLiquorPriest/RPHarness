@@ -2,7 +2,7 @@
 // supplies destination facts. A tool argument can select only within that grant.
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { ReplyOwner } from "./stock-reply";
-import type { TaskId, Tx } from "@earendil-works/pi-durable";
+import { LiveDoc, NestedCallDoc, type TaskId, type Tx, type ToolTaskCheckpoint, type ToolTaskInput } from "@earendil-works/pi-durable";
 import type { AuthorityLease, AuthorityUse, Check, ContractGrant as Grant, EffectIntent, Environment, JsonValue, Receipt, Ref,
   ToolAdmission, TrustedChatScope, TrustedRunScope, TrustedScope } from "../contract";
 import { definitionRef, fits, hash } from "../artifacts/declarations";
@@ -14,7 +14,7 @@ import { Context, receipts, requireThat } from "../artifacts/store";
 import type { Seats } from "../durable/seats";
 import { Budget, bounded, effect, key, snapshot } from "../evidence/storage";
 import type { Operation } from "../evidence/operations";
-import type { EvidenceTransaction } from "../evidence/transaction";
+import { type EvidenceTransaction, requestGeneration } from "../evidence/transaction";
 import { CONTRACT_TOOLS, contractTools, type ContractCall, type ContractToolsDeps } from "../tools/artifact";
 import type { OwnTool } from "../tools/kit";
 import { owns } from "../windows/authority";
@@ -331,16 +331,58 @@ export function mountContracts(env: Environment, seats: Seats, closing: () => bo
       "forbidden");
     const { fact } = row;
     const point = await toolCheckpoint(tx, fact.conversation, fact.task as TaskId, fact.tool, fact.call, lease.limits.scan, fact.parent);
+    // Pi runs a discovered tool as its own task. Only the caller-facing
+    // context uses the parked tool_use call id, never the child's admission.
+    const found = call && fact.parent?.keyDigest === key("found") ? fact.parent : undefined;
+    if (found) {
+      const input = point.task.input as ToolTaskInput;
+      const api = a.seat.current()?.api;
+      requireThat(input.kind === "nested" && input.key === "found" && input.call.name === fact.tool &&
+        point.task.owner === input.parent && !a.seat.closing && api?.taskId === fact.task &&
+        api.conversationId === fact.conversation && api.callId === fact.call && api.parent?.taskId === input.parent &&
+        api.parent.callId === input.parentCallId && api.parent.key === input.key &&
+        admission.parent === key(lease.scope, fact.conversation, input.parent), "forbidden");
+      const carrier = await tx.task(input.parent);
+      const op = carrier?.memos?.["rph.effect.op"];
+      const generation = await requestGeneration(tx, fact.conversation);
+      requireThat(carrier?.kind === "pi.tool" && !carrier.abortRequested && carrier.owner === generation.task &&
+        carrier.conversationId === fact.conversation && typeof op === "string" && op !== admission.op &&
+        carrier.state.status === "waiting" && carrier.state.on.length === 1 && carrier.state.on[0] === fact.task, "forbidden");
+      const model = carrier.input as ToolTaskInput;
+      const cp = carrier.state.checkpoint as ToolTaskCheckpoint;
+      const owner = await w.operation(op);
+      requireThat(model.kind === "model" && !model.unoffered && model.callId === input.parentCallId &&
+        cp.phase === "parked" && cp.replay === "safe" && (cp.tool ?? "tool_use") === "tool_use" &&
+        typeof cp.arguments.name === "string" && cp.arguments.name.trim() === fact.tool, "forbidden");
+      // The carrier retains the original arguments. Its nested Pi input is
+      // the schema-checked form, before the child's own execution hooks.
+      requireThat(fact.argsDigest === key(point.checkpoint.arguments, input.call.arguments) &&
+        owner?.phase === "dispatched" && owner.fact.tool === "tool_use" && !owner.fact.parent &&
+        owner.fact.call === input.parentCallId && owner.fact.task === input.parent && owner.fact.conversation === fact.conversation &&
+        owner.fact.identity === carrier.memos?.["rph.effect.identity"] && owner.fact.custody === fact.custody &&
+        owner.fact.argsDigest === key(cp.arguments) && owner.admission.invocation === admission.parent &&
+        !owner.admission.parent && same(owner.admission.work, admission.work) && same(owner.admission.basis, admission.basis) &&
+        owner.parked && "task" in owner.parked && owner.parked.task === fact.task, "forbidden");
+      const live = await tx.doc(LiveDoc, fact.conversation);
+      requireThat(live.tools && live.tools.length <= lease.limits.scan, "unresolved");
+      const slot = live.tools.find(t => t.taskId === input.parent);
+      const child = live.nestedTools?.find(t => t.taskId === fact.task);
+      const link = await tx.doc(NestedCallDoc, input.parent, input.key, null);
+      requireThat(slot?.status === "waiting" && slot.callId === input.parentCallId && slot.name === "tool_use" &&
+        !slot.unoffered && child?.parentTaskId === input.parent && child.parentCallId === input.parentCallId &&
+        child.name === fact.tool && same(child.arguments, point.checkpoint.arguments) &&
+        link.kind === "nested" && link.taskId === fact.task && link.result === undefined, "forbidden");
+    }
     if (fact.tool === "reply_edit" || fact.tool === "reply_release")
       requireThat(key(point.checkpoint.arguments) === fact.argsDigest, "forbidden");
     requireThat(point.task.memos?.["rph.effect.identity"] === fact.identity &&
       point.task.memos?.["rph.effect.op"] === admission.op && (!call || !call.signal.aborted &&
-      fact.call === call.callId && fact.tool === call.tool && same(point.checkpoint.arguments, call.args) &&
+      (found ? found.call : fact.call) === call.callId && fact.tool === call.tool && same(point.checkpoint.arguments, call.args) &&
       same(lease.agent, call.agent) && lease.run === call.run), "forbidden");
     await w.verify(admission.basis);
     await w.verify({ scope: lease.scope.path, reads: [], contracts: [], sources: [lease.scope.grant, ...admission.approvals,
       ...admission.intents.flatMap(i => i.consentRef ? [i.consentRef] : [])] });
-    requireThat(a.binding.current(), "forbidden");
+    requireThat(a.binding.current() && (!found || !a.seat.closing && a.seat.current()?.api.taskId === fact.task), "forbidden");
     return row;
   }
 

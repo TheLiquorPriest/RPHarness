@@ -80,8 +80,11 @@ export function windowAuthority(binding: Binding, facts: WindowFacts, open: () =
       if (!current()) return;
       return ("name" in a ? names.get(a.name) : "id" in a ? ids.get(a.id) : artifacts.get(a.artifact))?.target;
     },
-    matches(t, section) {
-      return section.count === directory(t).members.length && membership.get(t.id) === section.digest;
+    read(t, field, section) {
+      // allowed checks the live grant and exact target. Membership is
+      // local to that directory. Only the field callback can change it.
+      return allowed(t, "read") && (!section || section.count === ids.get(t.id)!.members.length &&
+        membership.get(t.id) === section.digest) && (!field || facts.field(t, field) && current());
     },
     initial(t) {
       const { members, children } = directory(t);

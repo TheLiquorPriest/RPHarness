@@ -23,7 +23,8 @@ export interface WindowAuthority {
   references(target: Target, key: string, value: JsonValue): Ref[];
   // Revalidate the producer's attestation against the role, definition and exact artifact.
   proof(target: Target, content: Ref, proof: Attestation, parts: Ref[]): boolean;
-  matches?(target: Target, members: Index): boolean;
+  // Check the live directory, optional head membership and field together.
+  read?(target: Target, field?: WindowRow | Ref, members?: Index): boolean;
   pin(target: Target, ref: Ref, fence: string, held: boolean): boolean;
   pinOwner(fence: string): string;
   owns(tx: Tx): boolean;
@@ -117,7 +118,12 @@ export class Store {
     check(t.state === "active", t.state === "retired" ? "removed" : "unknown");
     return { ...t };
   }
-  require(t: Target, right: Right, field?: WindowRow | Ref) {
+  require(t: Target, right: Right, field?: WindowRow | Ref, members?: Index) {
+    if (right === "read" && this.auth.read) {
+      check(!this.signal?.aborted, "cancelled");
+      check(this.auth.read(t, field, members), "forbidden");
+      return;
+    }
     this.live();
     check(this.auth.allows(t, right, field), "forbidden");
   }
@@ -137,6 +143,23 @@ export class Store {
     doc.value = copyJson(value, { omitUndefinedProperties: true });
     this.live();
   }
+  // Acquire the immutable chunk once. Charge the same read and, if new,
+  // write visits. Recheck the writer after acquisition and after mutation.
+  async chunk(digest: string, size: number, index: number, encoded: string) {
+    this.live();
+    check(this.tx, "forbidden");
+    check(--this.remaining >= 0, "overloaded");
+    const doc = await this.tx.doc(chunks, hash([this.namespace, digest, size, index]), null);
+    this.live();
+    if (doc.value !== null) {
+      check(doc.value === encoded, "unreadable");
+      return;
+    }
+    check(this.auth.owns(this.tx), "forbidden");
+    check(--this.remaining >= 0 && bytes(encoded) <= this.limits.documentBytes, "overloaded");
+    doc.value = encoded;
+    this.live();
+  }
   async head(t: Target) {
     this.require(t, "read");
     const h = await this.get(heads, t.id);
@@ -144,9 +167,8 @@ export class Store {
     if (h) {
       check(h.cut.ref.digest === cutDigest(this.namespace, h.cut), "unreadable");
       check(h.cut.ref.id === t.id && h.cut.name === t.name && h.cut.life === t.life && h.cut.artifact === t.artifact);
-      check(h.cut.membership === t.membership);
-      check(!this.auth.matches || this.auth.matches(t, h.cut.sections.members), "forbidden");
-      this.require(t, "read", h.cut.ref);
+      check(h.cut.membership === t.membership && h.cut.sections.members);
+      this.require(t, "read", h.cut.ref, h.cut.sections.members);
     }
     return h;
   }
@@ -181,10 +203,29 @@ export class Store {
   async slice(b: Body, from: number, to: number, extend = false) {
     check(Number.isSafeInteger(from) && Number.isSafeInteger(to) && from >= 0 && from <= to && to <= b.length);
     check(to - from <= this.limits.documentBytes, "overloaded");
+    check(Number.isSafeInteger(b.chunk) && b.chunk > 0, "unreadable");
+    const first = Math.floor(from / b.chunk);
+    const endChunk = Math.ceil(to / b.chunk);
     let text = "";
-    for (let i = Math.floor(from / b.chunk); i * b.chunk < to; i++) {
-      const raw = await this.get(chunks, b.ref.digest, b.chunk, i);
-      check(raw, "unreadable");
+    for (let i = first; i < endChunk;) {
+      // Pi tracks distinct document acquisitions in this one transaction.
+      // Read a bounded group of one body's chunks between live checks.
+      // Separate snapshots still need independent observations.
+      const count = this.tx ? Math.min(endChunk - i, this.limits.rows) : 1;
+      if (count === 1) {
+        append(await this.get(chunks, b.ref.digest, b.chunk, i), i);
+        i++;
+        continue;
+      }
+      this.live();
+      check((this.remaining -= count) >= 0, "overloaded");
+      const docs = await Promise.all(Array.from({ length: count }, (_, n) =>
+        this.tx!.doc(chunks, hash([this.namespace, b.ref.digest, b.chunk, i + n]), null)));
+      this.live();
+      for (const doc of docs) append(doc.value, i++);
+    }
+    function append(raw: JsonValue | undefined, i: number) {
+      check(typeof raw === "string" && raw, "unreadable");
       const chunk = Buffer.from(raw, "base64").toString("utf16le");
       const end = Math.min(b.chunk, to - i * b.chunk);
       const extra = extend && to === (i + 1) * b.chunk && chunk.length > b.chunk;

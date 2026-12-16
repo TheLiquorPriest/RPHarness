@@ -18,7 +18,7 @@ import type { Tx } from "@earendil-works/pi-durable";
 import { Seats } from "../../src/durable/seats";
 import { DEFAULT_SETTINGS } from "../../src/harness/settings";
 import { bench, scope as base } from "../files/support";
-import { access, bytes, hash, type Target, type WindowAuthority, WindowError } from "../../src/windows/storage";
+import { access, bytes, chunks, hash, type Target, type WindowAuthority, WindowError } from "../../src/windows/storage";
 import { sharedWindows } from "../../src/windows/shared";
 import { windowBridge } from "../../src/windows/commit";
 import { commitWindow, type Command, type WindowWriter } from "../../src/windows/actions";
@@ -561,6 +561,19 @@ test("the real content, lock and pin join one Pi writer and survive SQLite reope
   expect(bridge.identified(window, "other")).toBe(false);
   expect(await bridge.current(window)).toBe(true);
   expect(await bridge.current({ ...window, digest: "other" })).toBe(false);
+  // A changed middle chunk must fail the complete part comparison in
+  // the same transaction. Rolling back restores the original value.
+  await expect(write(async tx => {
+    const { host, user, chat, path } = trusted;
+    const namespace = hash([host, user, chat, path.space, path.branch]);
+    const { chunk } = f.options.limits(trusted);
+    const middle = await tx.doc(chunks, hash([namespace, parts[0]!.digest, chunk, 1]), null);
+    expect(typeof middle.value).toBe("string");
+    middle.value = Buffer.from("abcd", "utf16le").toString("base64");
+    expect(await bridge.valid(window, parts, undefined, tx)).toBe(false);
+    throw new Error("rollback");
+  })).rejects.toThrow("rollback");
+  expect(await bridge.valid(window, parts, undefined)).toBe(true);
   const withdrawing = windowBridge({ ...f.options, async hold(s) {
     const held = await f.options.hold(s);
     return { ...held, release() { held.release(); f.state.current = false; } };

@@ -677,6 +677,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
   let lose = false;
   let substituted = false;
   let switchUse = false;
+  let replaceOnField = false;
   let original: import("../../src/contract").Receipt | undefined;
   const decisions = new Map<string, FenceDecision>();
   const proofs = new Map<string, Ref>();
@@ -851,6 +852,8 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
           field: (t, r) => {
             // Only the draft head supplements the producer record. The
             // outline's changing parts belong to the artifact destination.
+            if (replaceOnField && t.name === "reply" && approvedEffect &&
+              decisions.get(approvedEffect.op)?.state === "committed") substituted = true;
             if ("kind" in r && readable && !t.artifact) {
               proofs.set(hash(r), r);
               if (delegated && t.name === "reply" && r.kind === "window" && r.id === t.id && !r.part) verifiedDraft = r;
@@ -952,7 +955,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
     let parent: string | null = null;
     try {
       for (const variant of sdk ? ["first"] : outline ? ["first", "reopen", "denied", "lost-return", "withdrawn", "swapped", "receipt", "changed-block", "withdrawn-block", "user-copy"] :
-        delegated ? ["first", "reopen", "substitute", "revoked", "replacement", "draft", "withhold", "changed", "plain"] : standing ? ["first", "reopen", "parent", "sibling", "pending", "withdraw", "stop", "drift", "branch", "file"] : candidates ? ["first", "reopen", "decline", "swap", "withdraw"] :
+        delegated ? ["first", "reopen", "substitute", "revoked", "replacement", "draft", "withhold", "changed", "plain"] : standing ? ["first", "reopen", "parent", "sibling", "pending", "withdraw", "stop", "drift", "branch", "file"] : candidates ? ["first", "reopen", "decline", "swap", "withdraw", "field"] :
         mode === "fresh SQLite" ? ["first", "reopen", "replace"] :
         ["absent", "missing", "request", "deny", "stale", "abort", "actor", "conversation", "incarnation",
           "replaced", "roster", "later", "dispatch"]) {
@@ -1094,6 +1097,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
         let expected: Ref | undefined;
         let withdrawn = false;
         approvedEffect = undefined;
+        replaceOnField = variant === "field";
         if (candidates) approve = (grant, request, permit, candidate) => {
           if (request.action !== "release") return !candidate;
           const head = request.expected;
@@ -1733,7 +1737,8 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
               lead: opened!.conversation, sha256: createHash("sha256").update(generated!).digest("hex") });
             expect(withdrawn).toBe(variant === "withdraw");
             if (!good) expect(sent).toEqual([]);
-            expect(!!approvedEffect).toBe(good || withdrawn);
+            expect(substituted).toBe(replaceOnField);
+            expect(!!approvedEffect).toBe(good || withdrawn || replaceOnField);
           }
           if (good) {
             const reply = generated ?? (manual ? "amber" : "Amber");
@@ -1793,7 +1798,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
         expect(sessions).toHaveLength(2);
         expect(sessions[1]!.conversation).toBe(sessions[0]!.conversation);
         expect(sessions[1]!.incarnation).toBe(sessions[0]!.incarnation);
-        expect(decisions.size).toBe(3);
+        expect(decisions.size).toBe(4);
       }
       if (mode === "fresh SQLite") {
         expect(runs.size).toBe(3);

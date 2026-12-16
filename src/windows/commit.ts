@@ -5,7 +5,7 @@ import type { Tx } from "@earendil-works/pi-durable";
 import type { Attestation, JsonValue, PartChange, Ref, TrustedScope, WindowRow } from "../contract";
 import type { WindowMember } from "./api";
 import { isWindowName, REPLY } from "./kept";
-import { bodies, check, chunks, cutDigest, cuts, encode, hash, heads, rows, same, seals, Store, WindowError,
+import { bodies, check, cutDigest, cuts, encode, hash, heads, rows, same, seals, Store, WindowError,
   type Body, type Cut, type Head, type Row, type Seat, type Target, type WindowAuthority, type WindowOptions } from "./storage";
 
 const revision = () => crypto.randomUUID();
@@ -69,9 +69,7 @@ async function body(db: Store, cut: Cut, value: JsonValue, sources: Ref[], row: 
     const end = (i + 1) * chunk;
     const extra = /[\uD800-\uDBFF]/.test(raw[end - 1] ?? "") ? 1 : 0;
     const encoded = Buffer.from(raw.slice(i * chunk, end + extra), "utf16le").toString("base64");
-    const prior = await db.get(chunks, ref.digest, chunk, i);
-    if (prior === undefined) await db.put(chunks, encoded, ref.digest, chunk, i);
-    else check(prior === encoded, "unreadable");
+    await db.chunk(ref.digest, chunk, i, encoded);
   }
   await db.put(bodies, { ref, text, length: raw.length, chunk, sources, row, n: cut.n }, ref.id, ref.rev);
   await append(db, cut, row);

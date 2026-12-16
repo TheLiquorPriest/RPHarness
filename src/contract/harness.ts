@@ -1727,6 +1727,8 @@ export type TalkEntry = { id: string; at: number } & (
 );
 
 export interface TalksApi {
+  /** One owner-authorized history batch outside the read path. Resume while indexing. */
+  backfill?(scope: TrustedRunScope, signal?: AbortSignal): Promise<"ready" | Unavailable>;
   /** Authenticated owner press against the observed head. Leave any reply running. */
   closeThread?(scope: OwnerScope & TrustedRunScope, control: Control, target: TalkCloseTarget): Promise<CommandReceipt>;
   /** Recover under the same authenticated intent, without selecting a new head. */

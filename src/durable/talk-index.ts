@@ -20,11 +20,14 @@ function catalog(scope: TrustedScope) {
 interface Member {
   agent: string;
   conversation?: ConversationId;
+  refreshInbox?: true;
   state: "ready" | "indexing" | "unknown" | "overloaded";
   answered?: number;
 }
 
 interface ThreadState {
+  order?: "entry";
+  historyOwner?: string;
   head: TalkHead;
   writer?: string;
   closing?: string;
@@ -33,6 +36,16 @@ interface ThreadState {
   activeAgent?: string;
   ended?: string;
   members: Member[];
+}
+
+// Pi allocates entry IDs across the store. A shared fork prefix can
+// appear in several members, whose recorded order breaks that tie.
+export function talkPosition(entry: number, member: number, part: number) {
+  return "0" + position(entry) + position(member) + position(part);
+}
+
+function entries(name: string) {
+  return key(name, "entry-order");
 }
 
 export async function threadHead(seat: Seat, scope: TrustedRunScope) {
@@ -93,7 +106,7 @@ async function save(tx: Tx, scope: TrustedRunScope, state: ThreadState, edits = 
     : members.some(m => m.state !== "ready") ? "indexing" : "ready";
   const cut = cutOf(state);
   if (edits.size || !old || digest(cutOf(old)) !== digest(cut)) {
-    await updateTree(tx, key(name, "entries"), edits, cut);
+    await updateTree(tx, entries(name), edits, cut);
     head.workRev = digest([head.workRev, cut, [...edits]]);
   }
   if (old && digest(old) === digest(state)) return;
@@ -108,7 +121,8 @@ async function save(tx: Tx, scope: TrustedRunScope, state: ThreadState, edits = 
 // The record owns the order of conversations. An unvisited member prevents
 // an incomplete catch-up from advertising a ready thread.
 export async function beginTalk(tx: Tx, scope: TrustedRunScope, view: TalkView, limits: ReadLimits, run?: string,
-  agents: readonly string[] = [view.agent], active = view.agent, arrival?: { writer: string; sessions: PiSessionStore }) {
+  agents: readonly string[] = [view.agent], active = view.agent, arrival?: { writer: string; sessions: PiSessionStore; existing: boolean },
+  historyOwner?: string) {
   if (!trusted(scope) || !identifier(scope.session) || scope.session !== view.session || scope.chat !== view.chat) throw new Error("talk-scope");
   const max = capacity(limits);
   if (charge([view, agents], max) < 0) throw new RangeError("talk-budget");
@@ -122,9 +136,32 @@ export async function beginTalk(tx: Tx, scope: TrustedRunScope, view: TalkView, 
       generation: scope.generation, activitySeq: "0", rev, workRev: rev, indexState: "preparing" },
   };
   if (!state.seq) await writeField(tx, key(name, detail.id, rev, "text"), first, limits.chunk);
+  const owner = historyOwner ?? arrival?.writer;
+  if (owner && state.historyOwner && state.historyOwner !== owner) throw new Error("talk-writer");
+  if (historyOwner) {
+    if (state.writer && state.writer !== historyOwner) throw new Error("talk-writer");
+    state.historyOwner = historyOwner;
+  }
   if (!state.members || !agents.includes(active) || state.members.some((m, i) => agents[i] !== m.agent) ||
       !agents.every(identifier) || new Set(agents).size !== agents.length) throw new Error("talk-members");
   for (const agent of agents.slice(state.members.length)) state.members.push({ agent, state: "indexing" });
+  // A live send can append to an older thread, but may not drain its
+  // backlog. Leave the changed member for the next idle owner batch.
+  const follow = !arrival?.existing || state.order === "entry" && state.head.indexState === "ready";
+  if (!follow) {
+    const member = state.members.find(m => m.agent === active)!;
+    member.state = "indexing";
+    member.refreshInbox = true;
+  }
+  if (!state.order) {
+    // Rebuild a prior clock-ordered projection on a new tree. Its mutable
+    // tail, inbox slots and cursor incarnation cannot advance this order.
+    state.order = "entry";
+    for (const member of state.members) {
+      member.state = "indexing";
+      delete member.answered;
+    }
+  }
   // Only admission of the next message can reopen. A finishing reply
   // refreshes metadata from the host record, which has no owner authority.
   let publish: (() => void) | undefined;
@@ -149,7 +186,7 @@ export async function beginTalk(tx: Tx, scope: TrustedRunScope, view: TalkView, 
     delete state.head.stoppable;
   }
   await save(tx, scope, state);
-  return publish;
+  return { publish, follow };
 }
 
 export async function closeIndexedTalk(tx: Tx, scope: TrustedRunScope, writer: string, target: TalkCloseTarget,
@@ -220,6 +257,38 @@ export interface TalkWriter {
 type Project = (entries: readonly EntryRecord[], agent: string, named: boolean, going: boolean) => TalkEntry[];
 interface Row { pos: string; summary: TalkEntrySummary }
 interface Tail { after?: number; part?: number; legacy?: boolean; queued: number; offset: number }
+interface Given { id: string; taken?: boolean; passed?: boolean }
+
+// The owner selects a single existing thread. The host record supplies
+// its members, never a live run, command writer or permission to send.
+export async function backfillTalk(seat: Seat, scope: TrustedRunScope, owner: string, view: TalkView,
+  agents: string[], writer: TalkWriter, project: Project, conversationKey: (agent: string) => string, signal?: AbortSignal) {
+  const check = () => {
+    signal?.throwIfAborted();
+    if (!writer.writable(scope, seat)) throw new Error("talk-authority");
+  };
+  const state = await get<ThreadState>(seat, thread(scope));
+  check();
+  if (state && (state.head.generation !== scope.generation || state.head.view.opened !== view.opened ||
+      state.head.first?.detail.rev !== digest(view.first) || state.writer && state.writer !== owner ||
+      state.historyOwner && state.historyOwner !== owner)) throw new Error("talk-origin");
+  const start = !state?.order;
+  const member = start ? agents[0] : state.members.find(m => m.state !== "ready")?.agent;
+  if (!start && digest(state.members.map(m => m.agent)) !== digest(agents)) throw new Error("talk-members");
+  if (!member) return state?.head;
+  const conversation = await seat.find(conversationKey(member), seat.own);
+  check();
+  if (conversation === undefined) return;
+  if (start) await seat.harness.commit(async tx => {
+    check();
+    await beginTalk(tx, scope, view, writer.limits(scope), undefined, agents, view.agent, undefined, owner);
+    check();
+  }, seat.own);
+  check();
+  await new TalkIndex(seat, scope, conversation, member, writer, project).batch(signal, true);
+  check();
+  return threadHead(seat, scope);
+}
 
 export class TalkIndex {
   constructor(readonly seat: Seat, readonly scope: TrustedRunScope, readonly conversation: ConversationId,
@@ -227,10 +296,11 @@ export class TalkIndex {
 
   #dirtyInbox = true;
 
-  async batch(signal?: AbortSignal): Promise<boolean> {
+  async batch(signal?: AbortSignal, resume = false): Promise<boolean> {
     const { seat, conversation, scope, writer, agent } = this;
     const name = thread(scope);
     const origin = key(name, conversation);
+    const projection = key(entries(name), conversation);
     const limits = writer.limits(scope);
     const max = capacity(limits);
     let remaining = max;
@@ -243,16 +313,17 @@ export class TalkIndex {
     return seat.harness.commit(async tx => {
       check();
       const state = await current<ThreadState>(tx, name);
-      if (!state || !trusted(scope)) throw new Error("talk-head");
+      if (state?.order !== "entry" || !trusted(scope)) throw new Error("talk-head");
       const ordinal = state.members.findIndex(member => member.agent === agent);
       const member = state.members[ordinal];
       if (!member || (member.conversation !== undefined && member.conversation !== conversation) ||
           state.members.some(m => m !== member && m.conversation === conversation)) throw new Error("talk-member");
       member.conversation = conversation;
-      const tailId = key(origin, "tail");
+      const tailId = key(projection, "tail");
       const tail: Tail = await current<Tail>(tx, tailId) ?? { queued: 0, offset: 0 };
       const prior = digest(tail);
-      if (this.#dirtyInbox) {
+      if (member.refreshInbox || !resume && this.#dirtyInbox) {
+        delete member.refreshInbox;
         tail.offset = 0;
         this.#dirtyInbox = false;
       }
@@ -268,7 +339,7 @@ export class TalkIndex {
         }
         const id = key(name, summary.id, rev);
         await put(tx, id, summary);
-        await put(tx, key(origin, summary.id), row);
+        await put(tx, key(projection, summary.id), row);
         edits.set(pos, id);
       };
       const add = async (entry: TalkEntry, pos: string, assistant?: number, queued = false, run?: string, interrupted = false) => {
@@ -285,7 +356,7 @@ export class TalkIndex {
           const invocation = writer.invocation?.(scope, conversation, assistant, entry.call) ?? null;
           const summary: TalkEntrySummary = { ...base, role: "tool", agent: entry.agent, call: entry.call, tool: entry.tool,
             invocation, result: null, state: "pending", placement: "placed" };
-          const link = key(origin, assistant, entry.call);
+          const link = key(projection, assistant, entry.call);
           const old = await current<string>(tx, link);
           await put(tx, link, old !== undefined && old !== entry.id ? "" : entry.id);
           await store({ pos, summary }, { arguments: line });
@@ -334,7 +405,6 @@ export class TalkIndex {
           pending = true;
           return true;
         };
-        if (entry.kind === QUEUED || entry.kind === VIEW) tail.legacy = true;
         if (entry.kind === "pi.tool-result") {
           const answer = resultOf(entry);
           const task = entry.byTaskId !== undefined ? await tx.task(entry.byTaskId) : undefined;
@@ -342,8 +412,8 @@ export class TalkIndex {
           if (!answer || task?.kind !== "pi.tool" || task.conversationId !== entry.conversationId ||
               input?.kind !== "model" || input.assistant === undefined || input.callId !== answer.toolCallId) continue;
           check();
-          const id = await current<string>(tx, key(origin, input.assistant, input.callId));
-          const row = id ? await current<Row>(tx, key(origin, id)) : undefined;
+          const id = await current<string>(tx, key(projection, input.assistant, input.callId));
+          const row = id ? await current<Row>(tx, key(projection, id)) : undefined;
           if (!row || row.summary.role !== "tool" || row.summary.tool !== answer.toolName || row.summary.result !== null) continue;
           row.summary.invocation ??= writer.invocation?.(scope, conversation, input.assistant, input.callId) ?? null;
           const summary = row.summary;
@@ -359,28 +429,71 @@ export class TalkIndex {
           await store(row, { answer: text });
           continue;
         }
-        if (entry.kind === PASSED) {
-          const editsOf = entry.edits ?? [];
-          for (let i = offset; i < editsOf.length; i++) {
+        if (entry.kind === QUEUED) {
+          const data = entry.data;
+          const id = data && typeof data === "object" && !Array.isArray(data) && data["id"];
+          const [part] = this.project([entry], agent, true, true);
+          if (!identifier(id) || part?.kind !== "user" || await current<Given>(tx, key(projection, "given", id))) {
+            tail.legacy = true;
+            continue;
+          }
+          await put(tx, key(projection, "given", id), { id: part.id });
+          await add(part, talkPosition(entry.id, ordinal, 0));
+          continue;
+        }
+        if (entry.kind === PASSED || entry.kind === VIEW) {
+          const data = entry.data;
+          const placed = entry.kind === VIEW;
+          const ids = data && typeof data === "object" && !Array.isArray(data) ? data[placed ? "placed" : "ids"] : undefined;
+          const given = Array.isArray(ids) ? ids : [];
+          if (ids !== undefined && !Array.isArray(ids) || given.length && !placed &&
+              (!data || typeof data !== "object" || Array.isArray(data) ||
+                typeof data["size"] !== "number" || typeof data["room"] !== "number")) {
+            tail.legacy = true;
+            continue;
+          }
+          const editsOf = placed ? [] : entry.edits ?? [];
+          for (let i = offset; i < given.length + editsOf.length; i++) {
             if (exhausted(i)) break;
-            const edit = editsOf[i]!;
             check();
-            const row = await current<Row>(tx, key(origin, agent + ":" + edit.target + ".0"));
-            if (row?.summary.role !== "user") continue;
-            row.summary.state = "failed";
-            row.summary.placement = "tooLarge";
-            const id = key(name, row.summary.id, row.summary.revision, "passed");
+            let row: Row | undefined;
+            if (i < given.length) {
+              if (!identifier(given[i])) { tail.legacy = true; continue; }
+              const address = key(projection, "given", given[i]);
+              const link = await current<Given>(tx, address);
+              if (!link) { tail.legacy = true; continue; }
+              if (link.taken || link.passed) continue;
+              row = await current<Row>(tx, key(projection, link.id));
+              if (row?.summary.role !== "user") { tail.legacy = true; continue; }
+              // A cumulative view may name the input again. Move its
+              // original ID once, where the first view took it.
+              if (placed) {
+                edits.set(row.pos, null);
+                row.pos = talkPosition(entry.id, ordinal, i);
+                link.taken = true;
+              } else link.passed = true;
+              await put(tx, address, link);
+            } else {
+              const edit = editsOf[i - given.length]!;
+              row = await current<Row>(tx, key(projection, agent + ":" + edit.target + ".0"));
+              if (row?.summary.role !== "user") continue;
+            }
+            if (!placed) {
+              row.summary.state = "failed";
+              row.summary.placement = "tooLarge";
+            }
+            const id = key(name, row.summary.id, row.summary.revision, placed ? "placed" : "passed");
+            await put(tx, key(projection, row.summary.id), row);
             await put(tx, id, row.summary);
             edits.set(row.pos, id);
           }
           continue;
         }
-        if (entry.kind === QUEUED || entry.kind === VIEW) continue;
         const parts = this.project([entry], agent, true, true);
         for (let i = offset; i < parts.length; i++) {
           if (exhausted(i)) break;
           const part = parts[i]!;
-          const pos = "0" + position(part.at) + position(ordinal) + position(entry.id) + position(Number(part.id.slice(part.id.lastIndexOf(".") + 1)));
+          const pos = talkPosition(entry.id, ordinal, Number(part.id.slice(part.id.lastIndexOf(".") + 1)));
           const message = entry.model?.[0];
           await add(part, pos, entry.id, false, message?.role === "assistant" ? stampOf(message)?.run : undefined,
             message?.role === "assistant" && message.stopReason === "aborted");
@@ -405,7 +518,7 @@ export class TalkIndex {
           visited++;
           stop++;
           remaining = left;
-          const slot = key(origin, "inbox", i);
+          const slot = key(projection, "inbox", i);
           const old = await current<number | null>(tx, slot);
           const next = !item || item.mode === "write" || item.entry?.kind === "rph.said" ? null : item.id;
           if (next === old) continue;
@@ -488,7 +601,10 @@ export function talkReads(host: ReadHost, live: (scope: TrustedRunScope, run: st
       return new Read(host, scope, budget).run<TalkHead | { unavailable: import("../contract").Unavailable }>("summary", unavailable => ({ unavailable }), async seat => {
         if (!identifier(scope.session)) return { unavailable: "forbidden" };
         const state = await get<ThreadState>(seat, thread(scope));
-        return state ? present(scope, state.head) : { unavailable: "unknown" };
+        if (!state) return { unavailable: "unknown" };
+        const head = present(scope, state.head);
+        if (!state.order) head.indexState = "indexing";
+        return head;
       });
     },
     heads(user, where, request) {
@@ -499,12 +615,12 @@ export function talkReads(host: ReadHost, live: (scope: TrustedRunScope, run: st
       });
     },
     async page(scope, request) {
-      const page = await new Read(host, scope, request).page<TalkEntrySummary>(key(thread(scope), "entries"), request, {
+      const page = await new Read(host, scope, request).page<TalkEntrySummary>(entries(thread(scope)), request, {
         reverse: newest,
         invalid: !identifier(scope.session) ? "forbidden" : undefined,
         empty: async seat => {
           const state = await get<ThreadState>(seat, thread(scope));
-          return state ? cutOf(state).incomplete ?? "unknown" : "unknown";
+          return state && !state.order ? "indexing" : state ? cutOf(state).incomplete ?? "unknown" : "unknown";
         },
         select(row, pos, cut) {
           if (request.agent !== undefined && (row.role === "user" || row.agent.id !== request.agent)) return;
@@ -517,7 +633,7 @@ export function talkReads(host: ReadHost, live: (scope: TrustedRunScope, run: st
           }
           if (copy.role === "user" && copy.placement !== "tooLarge" && copy.placement !== "queued") {
             const ordinal = Number(pos.slice(17, 33));
-            const entry = Number(pos.slice(33, 49));
+            const entry = Number(pos.slice(1, 17));
             const answered = cut?.answers?.[ordinal];
             if (answered === undefined) copy.state = copy.placement = "unknown";
             else if (answered !== null && entry < answered) copy.state = "completed";

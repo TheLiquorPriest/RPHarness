@@ -30,7 +30,7 @@ import { createSqliteTelemetry } from "@earendil-works/chord/telemetry-sqlite";
 import { openTelemetryStore } from "@earendil-works/chord/telemetry-sqlite/node";
 import { InMemoryTelemetryContext, type TelemetryContext, type TelemetryStore } from "@earendil-works/pi-telemetry";
 import { FileSink, guardedFile, guardedLive } from "../loop/telemetry-guard";
-import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { Models } from "@earendil-works/pi-ai";
 import type { ImageProcessor } from "@earendil-works/pi-durable/tools";
@@ -687,13 +687,14 @@ export class Seats {
    * else in memory. A hold that fails is known for one (`failedOpen`), with the database's path where
    * it was found.
    */
-  async hold(owner: SeatOwner, settings: SeatSettings, holdFor: HoldFor = "step", signal?: AbortSignal): Promise<HeldSeat> {
+  async hold(owner: SeatOwner, settings: SeatSettings, holdFor: HoldFor = "step", signal?: AbortSignal,
+    existing?: (file: string) => void): Promise<HeldSeat> {
     // Once the harness is closing no seat is held for new work, and once it has closed no database is opened at all.
     if (this.#ended || (this.#begun && holdFor === "work")) throw this.#refused !== undefined ? await this.#refused(owner) : new Error("The harness is closed.");
     const finish = this.activity?.begin(owner.user, "opening");
     if (this.#port === undefined) return this.memory(owner, settings).finally(finish);
     let held: HeldSeat;
-    const holding = this.#holding(this.#port, owner, settings, holdFor).then((hold) => {
+    const holding = this.#holding(this.#port, owner, settings, holdFor, existing).then((hold) => {
       const attached = hold.seat.activity;
       if (this.activity && (attached?.ledger !== this.activity || attached.user !== owner.user)) {
         this.activity.uncertain(owner.user);
@@ -721,13 +722,44 @@ export class Seats {
     });
   }
 
+  // A history producer may write through the normal guarded Seat only
+  // after the installed observer has admitted this existing Pi store.
+  async historyWriter(owner: SeatOwner, store: string, current: () => boolean, signal?: AbortSignal) {
+    const port = this.#port;
+    if (!port || port.readOnly || !current()) throw new Error("forbidden");
+    const path = realFile(await placeOf(port, owner), false);
+    const first = lstatSync(path, { bigint: true });
+    const check = (file = path) => {
+      signal?.throwIfAborted();
+      const now = lstatSync(path, { bigint: true });
+      if (file !== path || !now.isFile() || now.nlink !== 1n || !now.size || now.dev !== first.dev || now.ino !== first.ino ||
+          now.birthtimeNs !== first.birthtimeNs || this.#closing || !current()) throw new Error("forbidden");
+    };
+    check();
+    const prior = await this.holdHistory(owner, store, current, signal, path);
+    if (!prior.seat.readOnly) return { held: prior, check };
+    await prior.letGo();
+    check();
+    // Keep the owner's authority until an in-flight open has settled,
+    // including when cancellation races the inspection's close.
+    const held = await this.hold(owner, this.latest, "step", undefined, check);
+    try {
+      check();
+      return { held, check };
+    } catch (error) {
+      await held.letGo();
+      throw error;
+    }
+  }
+
   /** A bounded Stock read may share its own writer, or inspect an existing
    * database without activating it. Only the observer sampled synchronously
    * by the grant can attest the latter, including while the reader closes. */
-  async holdHistory(owner: SeatOwner, store: string, current: () => boolean, signal?: AbortSignal): Promise<HeldSeat> {
+  async holdHistory(owner: SeatOwner, store: string, current: () => boolean, signal?: AbortSignal, expectedFile?: string): Promise<HeldSeat> {
     const port = this.#port;
     if (!port || port.readOnly || this.#closing || signal?.aborted || !current()) throw new Error("unavailable");
     const file = realFile(await placeOf(port, owner), false);
+    if (expectedFile !== undefined && file !== expectedFile) throw new SeatHeld(file);
     while (CLOSING.has(file)) {
       await closingOf(file);
       signal?.throwIfAborted();
@@ -1288,12 +1320,14 @@ export class Seats {
     };
   }
 
-  async #holding(port: DurablePort, owner: SeatOwner, given: SeatSettings, holdFor: HoldFor = "step"): Promise<HeldSeat> {
+  async #holding(port: DurablePort, owner: SeatOwner, given: SeatSettings, holdFor: HoldFor = "step",
+    existing?: (file: string) => void): Promise<HeldSeat> {
     // The user's own settings, read each time: the first open of a process takes them as every later one does, whoever holds it.
     const settings = (await this.settingsOf?.(owner.user)) ?? given;
     this.latest = settings;
     const readOnly = port.readOnly === true;
-    const file = realFile(await placeOf(port, owner), !readOnly);
+    const file = realFile(await placeOf(port, owner), !readOnly && !existing);
+    existing?.(file);
     this.#files.set(seatKey(owner), file);
 
     // Checked again after each wait, and the seat made at once after the last check, so no copy or close begins between.
@@ -1307,16 +1341,22 @@ export class Seats {
     const tokens = owner.chat !== undefined || owner.session !== "" ? await this.tokensOf?.(owner.user) : undefined;
     while (!OPEN.has(file) && CLOSING.has(file)) await closingOf(file);
     let open = OPEN.get(file);
-    if (open && (open.history || open.identity !== seatKey(owner) || open.activity !== this.activity || readOnly === open.writes)) throw new SeatHeld(file);
+    existing?.(file);
+    if (open && (open.history || open.identity !== seatKey(owner) || open.activity !== this.activity || readOnly === open.writes ||
+        existing && (!open.ready || open.port !== port || open.storageCause))) throw new SeatHeld(file);
     this.#owners.set(file, owner);
     if (open === undefined) {
       const opening: Open = { port, identity: seatKey(owner), instance: Symbol(), activity: this.activity, seat: Promise.resolve(undefined as never), ready: false, holds: 0, work: 0, timer: undefined, closed: Promise.withResolvers<void>(), chat: owner.chat !== undefined, user: owner.user, writes: !readOnly };
+      // The history grant samples this open before guarded() binds Pi
+      // recovery. Publish its checked physical identity with the opening.
+      if (existing) opening.fileId = lstatSync(file, { bigint: true });
+      const checkedFile = () => { existing?.(file); return file; };
       const roots = owner.chat !== undefined && !readOnly ? this.roots : undefined;
       const pageBytes = owner.chat !== undefined ? settings.pageBytes : settings.ownPageBytes;
       // A branched chat's database, the first time it is opened, begins as a copy of its nearest ancestor's, where it has no earlier build's of its own to carry.
-      const begun = owner.chat !== undefined && !readOnly && !isFile(file) ? this.#branch(port, file, { ...owner, chat: owner.chat }, settings) : Promise.resolve();
+      const begun = owner.chat !== undefined && !readOnly && !existing && !isFile(file) ? this.#branch(port, file, { ...owner, chat: owner.chat }, settings) : Promise.resolve();
       const opened = begun.then(() => this.#pastReaders(file, owner, readOnly, settings, () => this.#open({
-        file,
+        file: checkedFile(),
         ...(owner.chat !== undefined ? { chat: owner.chat } : {}),
         telemetry: this.#telemetryOf(settings, file, readOnly),
         ...this.#questionsOf(owner),

@@ -20,7 +20,8 @@ import { EvidenceTransaction } from "../../src/evidence/transaction";
 import { createStockEvidence } from "../../src/harness/stock-evidence";
 import { evidenceTarget, stockProducer } from "../../src/harness/stock-producer";
 import { artifactTarget } from "../../src/harness/authority-artifacts";
-import { readUse, talkUse } from "../../src/harness/stock-reads";
+import { readUse, talkIndexUse, talkUse } from "../../src/harness/stock-reads";
+import { chatSegment, keySegment } from "../../src/keys";
 import { createHarness } from "../../src/harness";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { artifactUnit } from "../../src/harness/stock-contract-tools";
@@ -103,6 +104,7 @@ test("a talk runs the agent in its thread: its answer streams to the sink, a mes
   expect(s.trace.of("resumed").filter((r) => "run" in r.event && r.event.run === "talk")).toEqual([]);
 
   const viewAtClose = (await s.harness.talks!.get(THREAD))!;
+  const ordinary = await s.harness.talks!.read(THREAD);
   await s.harness.close();
   const seats = new Seats(s.env.durable, s.env.log, DEFAULT_SETTINGS.durable);
   const scope = { ...THREAD, host: "fixture", principal: USER, generation: "g", path: { space: "fixture", branch: "b", epoch: "e" },
@@ -132,6 +134,7 @@ test("a talk runs the agent in its thread: its answer streams to the sink, a mes
       entries.push(...page.items);
       cursor = page.next;
     } while (cursor);
+    expect(entries.map(entry => entry.id)).toEqual(ordinary.entries.map(entry => "keeper:" + entry.id));
     const tool = entries.find(entry => entry.role === "tool")!;
     expect(tool).toMatchObject({ state: "completed", role: "tool", tool: "todo", invocation: "proof" });
     expect(tool.result).not.toBeNull();
@@ -161,7 +164,7 @@ test("bounded talk replay tracks each conversation independently and leaves a st
     const b = await seat.conversation("talk:talk-1:b", seat.own);
     const run = { run: "r", generation: "g", high: 1, rev: "1" };
     const answer = fauxAssistantMessage([fauxThinking("inner"), fauxToolCall("todo", {}, { id: "first" }),
-      fauxToolCall("todo", {}, { id: "second" })], { timestamp: 5 });
+      fauxToolCall("todo", {}, { id: "second" })], { timestamp: 1 });
     stamp(answer, 5, { run: "r", agent: { id: "b", definition: "b" }, call: 1, connection: "c", model: "m" });
     await seat.harness.commit(async tx => {
       await beginTalk(tx, scope, view, limits, "r", ["a", "b"], "b");
@@ -218,6 +221,21 @@ test("bounded talk replay tracks each conversation independently and leaves a st
     await seat.harness.commit(async tx => { await tx.appendEntry(a, { kind: "rph.view", data: { placed: ["old"] } }); }, seat.own);
     await first.follow()();
     expect((await reads.page(scope, {})).unavailable).toBe("unknown");
+    // Both members see the same Pi entry through the fork. Visit the
+    // second member first and split the shared position across pages.
+    const forked = { ...scope, session: "forked" };
+    const shared = await seat.conversation("talk:forked:a", seat.own);
+    const input = await seat.harness.commit(tx => tx.appendEntry(shared,
+      { kind: "rph.input", model: [{ role: "user", content: "one", timestamp: 3 }] }), seat.own);
+    const branch = await seat.harness.commit(async tx => {
+      await beginTalk(tx, forked, { ...view, session: forked.session }, limits, undefined, ["a", "b"]);
+      return tx.forkConversation(shared, input.id, { ownership: { kind: "ownerless" } });
+    }, seat.own);
+    await new TalkIndex(seat, forked, branch.id, "b", writer, talkEntries).follow()();
+    await new TalkIndex(seat, forked, shared, "a", writer, talkEntries).follow()();
+    const tie = await reads.page(forked, { limit: 1 });
+    expect(tie.items[0]?.id).toBe("a:" + input.id + ".0");
+    expect((await reads.page(forked, { limit: 1, cursor: tie.next })).items[0]?.id).toBe("b:" + input.id + ".0");
   } finally {
     held.release();
     await seats.close();
@@ -309,6 +327,189 @@ function threadAccess(fixture: Awaited<ReturnType<typeof protectedTalk>>, chat: 
   };
   return { where, input, shelf, catalog, withCatalog };
 }
+
+for (const chat of [CHAT, undefined]) test(`an owner rebuilds old ${chat ? "chat" : "chatless"} history in placement order across restarts`, async () => {
+  const f = await protectedTalk([]);
+  const { s, generation, space } = f;
+  const { where, input, shelf, withCatalog } = threadAccess(f, chat);
+  const { user, session } = where;
+  const observers = new Map<string, Awaited<ReturnType<typeof observeWriter>>>();
+  try {
+    await s.env.store.update({ user }, `talks/${chatSegment(chat)}/${keySegment(session)}`, () => ({
+      agent: "keeper", agents: ["keeper", "second"], opened: 1, last: 90, state: "open", first: "one",
+    }));
+    const seats = new Seats(s.env.durable, s.env.log, DEFAULT_SETTINGS.durable);
+    try {
+      if (!chat) await (await seats.hold({ user, session: shelf }, seats.latest)).letGo();
+      const held = await seats.hold(where, seats.latest);
+      try {
+        const { seat } = held;
+        const prefix = chat ? "talk:" + session + ":" : "talk:";
+        const a = await seat.conversation(prefix + "keeper", seat.own);
+        const b = await seat.conversation(prefix + "second", seat.own);
+        await seat.harness.commit(async tx => {
+          await tx.appendEntry(a, { kind: "rph.input", model: [{ role: "user", content: "one", timestamp: 90 }] });
+          await tx.appendEntry(a, { kind: "rph.queued", data: { id: "q", as: "steer",
+            message: { role: "user", content: "two", timestamp: 90 } } });
+          await tx.appendEntry(a, { kind: "pi.assistant", model: [fauxAssistantMessage("A", { timestamp: 1 })] });
+          await tx.appendEntry(b, { kind: "rph.input", model: [{ role: "user", content: "three", timestamp: 90 }] });
+          await tx.appendEntry(a, { kind: "rph.view", data: { placed: ["q"] } });
+          await tx.appendEntry(b, { kind: "pi.assistant", model: [fauxAssistantMessage("B", { timestamp: 1 })] });
+          for (let i = 0; i < 64; i++) await tx.appendEntry(a, { kind: "rph.view", data: { placed: ["q"] } });
+          await tx.appendEntry(a, { kind: "pi.assistant", model: [fauxAssistantMessage("C", { timestamp: 2 })] });
+          await tx.appendEntry(a, { kind: "rph.queued", data: { id: "p", as: "message",
+            message: { role: "user", content: "four", timestamp: 80 } } });
+          await tx.appendEntry(a, { kind: "rph.passed", data: { ids: ["p"], size: 10, room: 1 } });
+        }, seat.own);
+        await seat.give(b, { role: "user", content: "five", timestamp: 3 }, seat.own);
+      } finally { await held.letGo(); }
+    } finally { await seats.close(); }
+    const ordinary = await s.harness.talks!.read(where);
+    const order = ["one", "A", "three", "two", "B", "C", "four", "five"];
+    expect(ordinary.entries.map(row => row.kind !== "tool" && row.text)).toEqual(order);
+    let h = await f.reopen(owner => observers.get(owner.session)?.writer);
+    const enroll = () => f.enroll(input("build", talkIndexUse(space, session, generation)));
+    let owner = await enroll();
+    const disk = f.active.durable!;
+    for (const ticket of chat ? [owner] : [owner, await threadAccess(f, chat).catalog()]) {
+      const { scope, store } = ticket;
+      const file = await disk.file(chat ? { user, chat } : { user, session: scope.session });
+      const { dev, ino } = await stat(file, { bigint: true });
+      const enrollment = { scope, store, chat, session: scope.session, file: { dev, ino }, writer: "original", history: [], barred: true };
+      observers.set(scope.session, await observeWriter(disk, { current: () => enrollment, original: () => undefined },
+        new AbortController().signal));
+    }
+    const port = f.active.authority!;
+    const acquire = port.acquire.bind(port);
+    port.acquire = async () => {
+      const lease = await acquire();
+      if (!lease) return;
+      const observed = observers.get(lease.scope.session)!;
+      return { ...lease, current: () => observed.writer.current()?.store === lease.store && lease.current() };
+    };
+    const batch = (signal?: AbortSignal) => withCatalog(() => owner.run(scope => h.talks!.backfill!(scope, signal)));
+    const read = () => f.enroll(input("page", readUse(space, "talk-page", session, generation)));
+    let page = await read();
+    const fetch = (cursor?: string) => page.run(scope => h.talks!.page!(scope, { limit: 2, cursor }));
+    const tasks = spyOn(SqliteStorage.prototype, "scanTasks");
+    const rows = spyOn(SqliteStorage.prototype, "scanEntries");
+    const writes = spyOn(SqliteStorage.prototype, "commit");
+    try {
+      expect(await page.run(scope => h.talks!.backfill!(scope))).toBe("forbidden");
+      if (!chat) expect(await owner.run(scope => h.talks!.backfill!(scope))).toBe("forbidden");
+      expect(await batch(AbortSignal.abort())).toBe("cancelled");
+      expect(await fetch()).toMatchObject({ unavailable: "unknown", items: [] });
+      expect([tasks.mock.calls.length, rows.mock.calls.length, writes.mock.calls.length]).toEqual([0, 0, 0]);
+      expect(await batch()).toBe("indexing");
+      expect(rows.mock.calls.length).toBe(64);
+      expect(await fetch()).toMatchObject({ unavailable: "indexing", items: [] });
+      observers.get(session)!.close();
+      expect(await batch()).toBe("forbidden");
+    } finally { tasks.mockRestore(); rows.mockRestore(); writes.mockRestore(); }
+    h = await f.reopen();
+    owner = await enroll();
+    if (chat) {
+      const other = await f.enroll({ ...input("other-owner", talkIndexUse(space, session, generation)), principal: "other" });
+      expect(await other.run(scope => h.talks!.backfill!(scope))).toBe("unavailable");
+    }
+    expect(await batch()).toBe("indexing");
+    expect(await batch()).toBe("ready");
+    const head = await f.enroll(input("head", readUse(space, "talk-head", session, generation)));
+    const status = await head.run(scope => h.talks!.head!(scope));
+    expect(status).toMatchObject({ indexState: "ready" });
+    expect(status).not.toHaveProperty("latestRun");
+    expect(status).not.toHaveProperty("stoppable");
+    page = await read();
+    const end = await fetch();
+    expect(end.items).toMatchObject([{ placement: "tooLarge" }, { placement: "queued" }]);
+    expect(end.next).toBeDefined();
+    expect((await fetch(end.next + "x")).unavailable).toBe("stale");
+    const otherPage = await f.enroll(input("other-page", readUse(space, "talk-page", session, generation)));
+    expect((await otherPage.run(scope => h.talks!.page!(scope, { limit: 2, cursor: end.next }))).unavailable).toBe("stale");
+    h = await f.reopen();
+    page = await read();
+    let cursor = end.next;
+    const all = [...end.items];
+    for (let i = 0; i < 3; i++) {
+      const more = await fetch(cursor);
+      expect(more.items).toHaveLength(2);
+      all.unshift(...more.items);
+      cursor = more.next;
+    }
+    expect(cursor).toBeUndefined();
+    expect(all.map(row => row.id)).toEqual(ordinary.entries.map(row => row.id));
+    expect(all.map(row => row.excerpt)).toEqual(order);
+    expect(all[3]).toMatchObject({ placement: "steer", state: "completed" });
+    expect(s.model.requests).toHaveLength(0);
+  } finally {
+    for (const observer of observers.values()) observer.close();
+    await f.close();
+  }
+});
+
+test("a stored thread record cannot create a history store or adopt unrelated content", async () => {
+  const f = await protectedTalk([]);
+  const { session, user } = THREAD;
+  try {
+    const h = await f.reopen();
+    const file = await f.active.durable!.file({ user, chat: CHAT });
+    const owner = await f.enroll(f.input("build", talkIndexUse(f.space, session, f.generation)));
+    const batch = () => owner.run(scope => h.talks!.backfill!(scope));
+    expect(await batch()).toBe("unknown");
+    await f.active.store.update({ user }, `talks/${chatSegment(CHAT)}/${keySegment(session)}`, () => ({
+      agent: "keeper", agents: ["keeper"], opened: 1, last: 2, state: "open", first: "one",
+    }));
+    expect(await batch()).toBe("unavailable");
+    expect(await Bun.file(file).exists()).toBe(false);
+    await Bun.write(file, "other");
+    expect(await batch()).toBe("unavailable");
+    expect(await Bun.file(file).text()).toBe("other");
+    expect(f.s.model.requests).toHaveLength(0);
+  } finally { await f.close(); }
+});
+
+test("a signed continuation of an unindexed talk leaves catch-up to its owner and keeps older pages at their cut", async () => {
+  const f = await protectedTalk(["A", "B", "C"].map(text => ({ pieces: [{ text }] })));
+  const { session } = THREAD;
+  const { space, generation } = f;
+  const { input, where } = threadAccess(f, CHAT);
+  try {
+    await f.s.harness.talk!(where, "keeper", "one", new WatchedSink());
+    const old = await f.s.harness.talks!.read(where);
+    const h = await f.reopen();
+    const send = async (run: string, message: string) => {
+      const ticket = await f.sender({ ...input(run, talkUse(space, session, run, "keeper", message)), run,
+        agent: { id: "keeper-1", definition: "keeper" }, rights: [{ right: "start", state: "yes" }] });
+      await ticket.run(() => h.talk!(where, "keeper", message, new WatchedSink()));
+    };
+    await send("next", "two");
+    const page = await f.enroll(input("page", readUse(space, "talk-page", session, generation)));
+    const read = (cursor?: string) => page.run(scope => h.talks!.page!(scope, { limit: 2, cursor }));
+    expect(await read()).toMatchObject({ items: [], unavailable: "indexing" });
+    const build = await f.enroll(input("build", talkIndexUse(space, session, generation)));
+    const cancel = new AbortController();
+    const original = SqliteStorage.prototype.scanEntries;
+    const spy = spyOn(SqliteStorage.prototype, "scanEntries").mockImplementation(async function (this: SqliteStorage, ...args) {
+      const result = await original.apply(this, args);
+      cancel.abort();
+      return result;
+    });
+    try {
+      expect(await build.run(scope => h.talks!.backfill!(scope, cancel.signal))).toBe("cancelled");
+    } finally { spy.mockRestore(); }
+    expect(await read()).toMatchObject({ items: [], unavailable: "indexing" });
+    expect(await build.run(scope => h.talks!.backfill!(scope))).toBe("ready");
+    const recent = await read();
+    expect(recent.items.map(row => row.excerpt)).toEqual(["two", "B"]);
+    expect(recent.next).toBeDefined();
+    await send("last", "three");
+    expect((await read()).items.map(row => row.excerpt)).toEqual(["three", "C"]);
+    const prior = await read(recent.next);
+    expect(prior.asOf).toBe(recent.asOf);
+    expect(prior.items.map(row => row.id)).toEqual(old.entries.map(row => "keeper:" + row.id));
+    expect(prior.items.map(row => row.excerpt)).toEqual(["one", "A"]);
+  } finally { await f.close(); }
+});
 
 for (const chat of [CHAT, undefined]) test(`an enrolled ${chat ? "chat" : "chatless"} Close owns one head and leaves its reply running`, async () => {
   const wait = gate();

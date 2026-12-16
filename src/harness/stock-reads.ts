@@ -3,7 +3,7 @@
 import { LiveDoc, type ConversationId } from "@earendil-works/pi-durable";
 import type {
   AgentRef, AuthorityLease, AuthorityUse, Environment, Page, RangeRequest, ReadBudget, ReadRange, Ref,
-  RunScope, StockTraceEvent, StreamPiece, Target, ToolResult, TracePort, TraceRecord,
+  RunScope, StockTraceEvent, StreamPiece, TalkHead, Target, ToolResult, TracePort, TraceRecord,
   TrustedRunScope, TrustedScope, Unavailable,
 } from "../contract";
 import type { Actor } from "./controls/actor";
@@ -30,6 +30,11 @@ export function readUse(space: string, kind: Kind, id: string, rev: string, fiel
 export function talkUse(space: string, session: string, run: string, agent: string, message: string, purpose?: string): Extract<AuthorityUse, { kind: "evidence" }> {
   return { kind: "evidence", action: "record", target: { space, kind: "talk", id: session, rev: run,
     digest: digest([session, run, agent, message, purpose ?? null]) } };
+}
+
+export function talkIndexUse(space: string, session: string, generation: string): Extract<AuthorityUse, { kind: "evidence" }> {
+  return { kind: "evidence", action: "record", target: { kind: "talk-index", space, id: session, rev: generation,
+    digest: digest(["talk-index", session, generation]) } };
 }
 
 function unavailablePage(scope: TrustedScope, unavailable: Unavailable, generation = scope.generation): Page<never, never> {
@@ -82,6 +87,8 @@ export interface TalkProducer {
   flush(): Promise<void>;
 }
 
+type HistoryProjection = (seat: Seat, owner: string, writer: TalkWriter) => Promise<TalkHead | undefined>;
+
 export class StockReads {
   readonly activity: Activity;
   readonly #projected = new WeakMap<TraceRecord, Projection>();
@@ -122,6 +129,80 @@ export class StockReads {
 
   async close() {
     this.activity.close();
+  }
+
+  async backfill(scope: TrustedRunScope, signal: AbortSignal | undefined,
+    select: (limits: ReadLimits) => Promise<HistoryProjection | undefined>): Promise<"ready" | Unavailable> {
+    if (signal?.aborted) return "cancelled";
+    if (this.closing()) return "unavailable";
+    const finish = this.activity.begin(scope.user, "pendingWrites");
+    try {
+      const use = talkIndexUse(scope.path.space, scope.session, scope.generation);
+      return await withAuthority(this.env, scope, use, async binding => {
+        const { lease } = binding;
+        const { user, chat, session, principal } = lease.scope;
+        const { catalog } = lease;
+        requireCurrent(lease.agent === undefined && lease.run === undefined && lease.scope.turn === undefined && lease.actor === principal &&
+          lease.root === session && (chat !== undefined || catalog));
+        const limits = limitsOf(lease);
+        const { durable, store } = this.env;
+        const file = durable?.file;
+        const valid = () => !this.closing() && !signal?.aborted && binding.current() &&
+          this.env.store === store && !!file && this.env.durable?.file === file;
+        const guard = this.#seats.standingAdmissions;
+        const end = chat !== undefined && guard ? guard.enter(user, chat, []) : undefined;
+        try {
+          if (chat !== undefined) guard?.checkCopy(user, chat);
+          const project = await select(limits);
+          requireCurrent(valid());
+          if (!project) return "unknown";
+          const local = await this.#seats.historyWriter({ user, chat, session }, lease.store, valid, signal);
+          const { seat } = local.held;
+          try {
+            const check = () => {
+              local.check();
+              requireCurrent(!seat.closing && !seat.readOnly && seat.kept);
+            };
+            check();
+            const head = await project(seat, talkOwner(lease), {
+              scope: () => lease.scope, limits: () => limits,
+              writable(selected, held) {
+                check();
+                return held === seat && sameScope(selected, lease.scope);
+              },
+            });
+            check();
+            if (!head) return "unknown";
+            if (catalog) {
+              const mirror = await this.#seats.historyWriter({ user, chat, session: catalog.root }, catalog.store, valid, signal);
+              try {
+                const other = mirror.held.seat;
+                requireCurrent(other !== seat && !other.readOnly && !other.closing && other.kept);
+                await other.harness.commit(async tx => {
+                  check();
+                  mirror.check();
+                  await mirrorHead(tx, catalog.scope, catalog.store, key(lease.store, source(scope)), head);
+                  check();
+                  mirror.check();
+                }, other.own);
+                mirror.check();
+              } finally {
+                await mirror.held.letGo();
+                mirror.check();
+              }
+            }
+            check();
+            return head.indexState === "preparing" ? "indexing" : head.indexState;
+          } finally {
+            await local.held.letGo();
+            local.check();
+          }
+        } finally { end?.(); }
+      });
+    } catch (error) {
+      return signal?.aborted ? "cancelled" : error instanceof RangeError ? "overloaded" :
+        error instanceof Error && error.message === "forbidden" ? "forbidden" : "unavailable";
+    } finally { finish(); }
   }
 
   job(trace: RunTrace, actor: Actor, pin: JobPin) {

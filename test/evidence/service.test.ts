@@ -198,6 +198,35 @@ test("SQLite reopen after lost publish ack rejoins exactly one intake and return
   }
 });
 
+test("a three-source request keeps every unknown stage and rolls back an exhausted writer", async () => {
+  const { seat, close } = await memorySeat();
+  const { service, host } = fixture(seat);
+  try {
+    const conversation = await seat.conversation("reader", seat.own);
+    const view = await (await seat.harness.conversation(conversation, seat.own))!.context(seat.own);
+    const sources = ["place", "teller", "person"].map(id => ref(id, id));
+    const parts = (refs: Ref[]) => refs.map(source => ({ id: source.id, material: {
+      source, size: source.id.length, unit: "utf16" as const, mode: "reference" as const,
+    } }));
+    const query = { work, recipient: "reader", request: "scene" };
+    const begin = (refs: Ref[]) => requestHooks(service, actor, async () => ({
+      ...query, conversation, projection: projectRequest(view, options), parts: parts(refs),
+      basis: { ...basis, sources: refs, contracts: [ref("workflow")] },
+    }));
+    const input = { messages: view.messages, call: 1, fallback: false };
+    const limits = host.limits(actor);
+    host.limits = () => ({ ...limits, scan: 100 });
+    await expect(begin([...sources, ref("dawn"), ref("dusk")])(input)).rejects.toThrow("overloaded");
+    expect(await service.commit(actor, w => w.high())).toBe("0");
+    expect((await service.api.coverage(actor, query)).items).toEqual([]);
+    await begin(sources)(input);
+    const rows = (await service.api.coverage(actor, query)).items;
+    expect(rows.map(r => [r.source.id, r.status, r.offeredSeq, r.visibleSeq])).toEqual(
+      sources.flatMap((s, i) => ["offered", "unknown"].map(status => [s.id, status, String(4 * i + 1), undefined])));
+    expect(await service.commit(actor, w => w.high())).toBe("12");
+  } finally { await close(); }
+});
+
 test("the Pi request, transformed payload and transport have distinct coverage for each attempt and recipient", async () => {
   const { seat, close } = await memorySeat();
   const { service, host, holds } = fixture(seat);

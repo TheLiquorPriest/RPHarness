@@ -642,6 +642,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
   let choose: ContractFacet["choose"];
   let complete: (() => Promise<void>) | undefined;
   const candidates = mode === "candidate SQLite";
+  const scene = candidates || mode === "standing SQLite" ? ["Place.md", "Teller.md", "Person.md"] : [];
   let approve: ((g: AuthorityLease, request: ReplyRequest, permit: ReplyPermit, candidate?: ReplyReleaseCandidate) => boolean) | undefined;
   let approvedEffect: EffectIntent | undefined;
   let wrongRoster = false;
@@ -687,7 +688,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
     artifact_lock: write, artifact_amend: write, artifact_sign: write, artifact_share: write, artifact_bind: write, contract_rebind: write } };
   async function open() {
     const host = await createFolderHost({ user, dir, durable: true, clock: new FakeClock(),
-      authority: { key: secret, connect(c) { controller = c; }, limits: () => limits,
+      authority: { key: secret, connect(c) { controller = c; }, limits: () => candidates ? { ...limits, scan: 100 } : limits,
         registry: () => ({ rev: "one", actions: standing ? ["reply.release", "phase.play", "draft.accept", "draft.edit"] : ["reply.release"],
           roles: standing ? ["editor"] : [], predicates: [] }),
         async hold() { return { current: () => true, release() {} }; },
@@ -858,6 +859,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
     return { host, under };
   }
   await layFolderSeed(KIT_SEED, dir);
+  for (const name of scene) await writeFile(join(dir, "files", name), name);
   const layout = join(dir, "files", ".prompts", "reply-part.md");
   const shipped = delegated ? await readFile(join(SHIPPED_GUIDANCE, ".prompts", "reply-part.md"), "utf8") : "";
   if (toolsTurn) {
@@ -930,7 +932,10 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
         parent = at.turn;
         const target = { ...record.target, id: at.turn, rev: input.generation,
           digest: hash([variant === "request" ? { ...req, carry: "all" } : req]) };
-        const initial = { ...input, ...at, agent: undefined, run: undefined, rights: [], origin,
+        // Use the three registered files for both successful stretches.
+        // Later fault injections keep their original one-file assignment.
+        const files = scene.length && (candidates || first || variant === "reopen") ? scene.map(name => "@global/" + name) : input.files;
+        const initial = { ...input, ...at, files, agent: undefined, run: undefined, rights: [], origin,
           grant: "prior-" + variant, access: { ...record, target } };
         const cancel = new AbortController();
         let current = true;
@@ -1151,7 +1156,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
               lead = (actual.standing ?? actual).conversation;
               opened = variant === "incarnation" ? { ...actual, incarnation: "old" } : actual;
               const work = { ...origin, run: turn.run, conversation: String(lead + Number(variant === "conversation")) };
-              const spec = { ...input, ...at, agent: variant === "actor" ? by : turn.agent, run: turn.run, origin: work,
+              const spec = { ...input, ...at, files, agent: variant === "actor" ? by : turn.agent, run: turn.run, origin: work,
                 grant: "lead-" + variant, access: { ...record, target: { ...target, rev: turn.run } } };
               if (actual.standing) spec.producer = { ...spec.producer, role: "stretch", session: actual.standing.session };
               const pending = await controller.enroll(spec);
@@ -1161,6 +1166,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
                 if (authorized) {
                   if (live) actor = await authority.acquire();
                   const basis = active!.basis;
+                  if (scene.length) expect(basis.sources.map(r => r.id)).toEqual(files);
                   const workflow = basis.contracts[0]!;
                   const call = <T>(action: "resolve" | "rebind" | "create" | "bind" | "revise", args: unknown[], fn: () => Promise<T>) =>
                     use.run({ kind: "artifact", action, target: { space: s.path.space, kind: "artifact-call", id: action,

@@ -154,6 +154,7 @@ export class EvidenceTransaction {
   readonly #branch: string;
   readonly #scan: number;
   #claim?: Omit<RequestClaim, "custody"> & { id: string };
+  #latest?: { id: string; draft: Awaited<ReturnType<Documents["draft"]>> };
 
   constructor(private host: DeliveryHost, private scope: TrustedScope, tx: Tx) {
     this.#docs = new Documents(tx, new Budget(host.limits(scope)));
@@ -179,10 +180,12 @@ export class EvidenceTransaction {
 
   async #next(): Promise<Sequence> {
     const id = key("sequence", this.#store);
-    const high = await this.#docs.read<Sequence>(index, id) ?? "0";
+    const counter = await this.#docs.counter(id);
+    const stored = counter.read<Sequence>();
+    const high = stored === undefined ? "0" : stored;
     check(sequence(high), "unreadable");
     const seq = String(BigInt(high) + 1n) as Sequence;
-    await this.#docs.put(index, id, seq, true);
+    counter.put(seq, true);
     return seq;
   }
 
@@ -496,10 +499,15 @@ export class EvidenceTransaction {
     const group = key(this.#root, this.scope.path, this.scope.generation, work, item.recipient);
     const id = key(group, item.request, item.id);
     const stage = key(id, item.status);
-    const old = await this.#docs.read<Delivery>(delivery, stage);
+    const stageDraft = await this.#docs.draft(delivery, stage);
+    const old = stageDraft.read<Delivery>();
     await this.#docs.put(delivery, key(stage, "identity"), item);
     if (old) return old;
-    const prior = await this.#docs.read<Delivery>(delivery, id);
+    // Consecutive stages for a part share its rolling draft. Read it
+    // anew for each transition and keep each stage immutable above.
+    if (this.#latest?.id !== id) this.#latest = { id, draft: await this.#docs.draft(delivery, id) };
+    const latest = this.#latest.draft;
+    const prior = latest.read<Delivery>();
     if (!prior) check(item.status === "offered");
     else {
       check(key(prior.source, prior.conversation, prior.mode, prior.requiredBy, prior.recoveryRef) ===
@@ -523,8 +531,8 @@ export class EvidenceTransaction {
       if (prior?.[field]) row[field] = prior[field];
       if (item.status === status && !(status === "transport" && item.form === "unknown")) row[field] = seq;
     }
-    await this.#docs.put(delivery, stage, row);
-    await this.#docs.put(delivery, id, row, true);
+    stageDraft.put(row);
+    latest.put(row, true);
     await this.#docs.append(group, row);
     await this.#docs.append(key(group, item.request), row);
     await this.enqueue({ id: stage, work, kind: "delivery", rev: item.source.rev, audience: [item.recipient], causeId: item.id, payloadRef: item.source }, row);
@@ -537,12 +545,13 @@ export class EvidenceTransaction {
     check(input.id && input.work.assignment && input.work.attempt && input.rev && input.audience.length &&
       (!input.payloadRef || isRef(input.payloadRef, path.space)));
     const id = key(this.#store, "event", input.id);
-    const previous = await this.#docs.read<WorkEvent>(outbox, id);
+    const stored = await this.#docs.draft(outbox, id);
+    const previous = stored.read<WorkEvent>();
     const event: WorkEvent = previous ?? { ...input, scope: path, generation, sourceStore: this.#store, seq: await this.#next(), at: this.host.now() };
     const seal = row && this.host.custody ? await this.#seal(event, row, this.host.custody) : undefined;
     await this.#docs.put(outbox, key(id, "identity"), { input, generation, path, root: this.#root, seal });
     if (previous) return previous;
-    await this.#docs.put(outbox, id, event);
+    stored.put(event);
     await this.#docs.put(outbox, key(this.#store, "event", event.id, "root"), this.#root);
     await this.#docs.append(key(this.#root, path, generation, "pending"), event);
     return event;

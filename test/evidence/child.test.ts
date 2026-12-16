@@ -535,7 +535,10 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded" | "history" |
     }
     await active.settled.promise;
   }
-  await place("place", assigned, attachment);
+  // Exercise the same aggregate limit with distinct attachments. The
+  // original brief and one attachment now fit with room to spare.
+  const attachments = mode === "bounded" ? [attachment, extra, ref("Cyan"), ref("Rose")] : [attachment];
+  await place("place", assigned, ...attachments);
   expect(captures).toBe(2);
   if (fault) {
     expect(settlements).toHaveLength(1);

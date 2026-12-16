@@ -165,8 +165,14 @@ export function snapshot(seat: Seat, budget: Budget): Read {
   }, { budget });
 }
 
+type Draft = {
+  read<T>(): T | undefined;
+  put(value: unknown, replace?: boolean): boolean;
+};
+
 export class Documents {
   readonly read: Read;
+  readonly #counters = new Map<string, Promise<Draft>>();
   constructor(readonly tx: Tx, readonly budget: Budget) {
     this.read = Object.assign(async (token: Family, id: string) => {
       budget.visit();
@@ -175,30 +181,47 @@ export class Documents {
     }, { budget });
   }
 
-  async put(token: Family, id: string, value: unknown, replace = false): Promise<boolean> {
-    this.budget.visit();
+  async draft(token: Family, id: string): Promise<Draft> {
+    const { budget } = this;
+    budget.visit();
     const row = await this.tx.doc(token, id, null);
-    bounded(value, this.budget.maximum);
-    const data = canonical(value);
-    check(Buffer.byteLength(data) <= this.budget.maximum, "overloaded");
-    if (row.value === data) return false;
-    check(replace || !row.value);
-    row.value = data;
-    return true;
+    return {
+      read: () => budget.decode(row.value),
+      put(value, replace = false) {
+        bounded(value, budget.maximum);
+        const data = canonical(value);
+        check(Buffer.byteLength(data) <= budget.maximum, "overloaded");
+        if (row.value === data) return false;
+        check(replace || !row.value);
+        row.value = data;
+        return true;
+      },
+    };
+  }
+
+  async put(token: Family, id: string, value: unknown, replace = false): Promise<boolean> {
+    return (await this.draft(token, id)).put(value, replace);
+  }
+
+  // Only hold the live Pi counter draft for this writer. Every increment
+  // reads its current value and still charges the bytes it decodes.
+  counter(id: string) {
+    let draft = this.#counters.get(id);
+    if (!draft) {
+      draft = this.draft(index, id);
+      this.#counters.set(id, draft);
+    }
+    return draft;
   }
 
   async append<T>(list: string, item: T): Promise<number> {
-    // Keep the counter draft in this transaction. Reopening it to advance
-    // the same list costs a second lookup for every delivery projection.
-    this.budget.visit();
-    const counter = await this.tx.doc(index, list, null);
-    const prior = counter.value === "" ? 0 : this.budget.decode(counter.value);
+    const counter = await this.counter(list);
+    const stored = counter.read<number>();
+    const prior = stored === undefined ? 0 : stored;
     check(Number.isSafeInteger(prior) && prior >= 0 && prior < Number.MAX_SAFE_INTEGER, "unreadable");
     const n = prior + 1;
-    const value = canonical(n);
-    check(value.length <= this.budget.maximum, "overloaded");
     await this.put(index, key(list, n), item);
-    counter.value = value;
+    counter.put(n, true);
     return n;
   }
 }

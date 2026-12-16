@@ -217,10 +217,27 @@ export async function matchesTalkStop(tx: Tx, scope: TrustedRunScope, target: Ex
     state?.latest?.run === target.run && state.latest.generation === target.generation;
 }
 
-export async function noteRun(tx: Tx, scope: TrustedRunScope, run: RunHead) {
+// A placed request can precede the recorder's first batch. It advances
+// only this thread's active target, never the trace or a member's progress.
+type TalkStart = {
+  run: string; generation: string; state: "active";
+  writer: string; agent: string; conversation: ConversationId;
+};
+
+export async function noteRun(tx: Tx, scope: TrustedRunScope, run: RunHead | TalkStart) {
   const state = await current<ThreadState>(tx, thread(scope));
-  if (!state || state.latest?.run !== run.run || state.latest.generation !== run.generation) return;
+  if (!state || state.latest?.run !== run.run || state.latest.generation !== run.generation) {
+    if ("writer" in run) throw new Error("talk-head");
+    return;
+  }
   const { head } = state;
+  if ("writer" in run) {
+    const member = state.members.find(m => m.agent === run.agent);
+    if (state.writer !== run.writer || state.activeAgent !== run.agent || !member ||
+        (member.conversation !== undefined && member.conversation !== run.conversation) ||
+        state.ended === run.run || head.latestRun !== run.run || head.generation !== run.generation ||
+        head.view.session !== scope.session || head.view.chat !== scope.chat) throw new Error("talk-head");
+  }
   if (run.state === "unknown" || run.state === "preparing") return;
   if (state.ended === run.run || (head.stoppable &&
       ((run.state === "active" && head.view.run === run.run) || (run.state === "parked" && !head.view.run)))) return;

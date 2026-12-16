@@ -21,7 +21,7 @@
 // session's lines: the work holds the thinking, each call's arguments whole and how each message
 // given at work joined it, which the lines do not.
 import type { CarryProgress, AgentRef, Harness, JsonObject, JsonValue, ReplySink, RunScope, StorePort, TalkEntry, TalksApi, TalkView, Usage, UserScope } from "../contract";
-import { backfillTalk, beginTalk, TalkIndex, talkPosition, talkReads, type TalkWriter } from "../durable/talk-index";
+import { backfillTalk, beginTalk, noteRun, TalkIndex, talkPosition, talkReads, type TalkWriter } from "../durable/talk-index";
 import { parkRun } from "../durable/trace-index";
 import { capacity, charge, position, source, type ReadHost } from "../durable/read-index";
 import { stockControls } from "./stock-controls";
@@ -541,6 +541,18 @@ export class Talks {
     const id = producer?.run ?? core.ids();
     const loop = await seat.loop(conversation, {
       fresh: false,
+      readyTalk: producer && (async tx => {
+        const check = () => {
+          if (this.#threads.get(threadKey(scope)) !== thread || thread.left || thread.stop.signal.aborted ||
+              thread.run !== id || thread.begun !== id || thread.conversation !== conversation ||
+              producer.seat() !== seat) throw new Error("talk-authority");
+          producer.check();
+        };
+        check();
+        await noteRun(tx, producer.scope, { run: id, generation: producer.scope.generation, state: "active",
+          writer: producer.owner, agent, conversation });
+        check();
+      }),
       resumedTalk(previousRun) {
         trace.event(lead, undefined, { kind: "resumed", run: "talk", after: "restart", agents: [lead.id], previousRun });
       },

@@ -674,6 +674,8 @@ export class Seat {
   /** The conversations whose run parked at its gate in this open and was not taken up since; and who waits for a park. */
   readonly #parks = new Set<ConversationId>();
   readonly #parked = new Map<ConversationId, PromiseWithResolvers<void>>();
+  /** First request publication belongs to this loop, never its conversation's next occupant. */
+  readonly #talkStarts = new WeakMap<SeatWork, (tx: Tx) => Promise<void>>();
   /** What each loop's run is, as the work that made it says once it begins. */
   readonly #abouts = new WeakMap<SeatWork, () => RunAbout | undefined>();
   /** Settles once the open has ended what nothing can take up. */
@@ -1263,7 +1265,7 @@ export class Seat {
    * leave it to be taken up (a turn's, a piece's, a talk's, a job's first agent's); kept, so a host
    * is shown it while it waits.
    */
-  async loop(conversation: ConversationId, start: { fresh: true; view?: Message[]; carry?: boolean } | { fresh: false; placement?: import("../work/team").Placement; resumedTalk?: (previousRun: string) => void }, context: Context, about?: () => RunAbout | undefined, inbox?: PromptPart): Promise<WorkMaker> {
+  async loop(conversation: ConversationId, start: { fresh: true; view?: Message[]; carry?: boolean } | { fresh: false; placement?: import("../work/team").Placement; readyTalk?: (tx: Tx) => Promise<void>; resumedTalk?: (previousRun: string) => void }, context: Context, about?: () => RunAbout | undefined, inbox?: PromptPart): Promise<WorkMaker> {
     const placement = !start.fresh ? start.placement : undefined;
     if (this.workTeams) await this.workTeams.require(conversation, placement);
     let view: Message[];
@@ -1322,6 +1324,7 @@ export class Seat {
       this.#made.delete(conversation);
       this.#begins.set(loop, begin);
       if (about !== undefined) this.#abouts.set(loop, about);
+      if (!start.fresh && start.readyTalk) this.#talkStarts.set(loop, start.readyTalk);
       const ready = this.#prepare(loop);
       // Its run awaits it and fails with what it failed with; a loop no run took (its work stopped before it began, its seat closed under it) leaves it to nobody.
       ready.catch(() => undefined);
@@ -4467,6 +4470,7 @@ export class Seat {
                 try {
                   await gate.settled();
                   const before = await api.snapshot(AgentDoc, conversation, hookContext);
+                  const ready = this.#talkStarts.get(loop);
                   const cut = await this.harness.commit(async tx => {
                     const cut = await gate.prepare(tx, pin, current);
                     if (cut.on) {
@@ -4474,9 +4478,21 @@ export class Seat {
                       await configure(tx, conversation, { model: { provider: model.provider, modelId: model.id },
                         thinkingLevel, compaction: loop.compactionPolicy(model) });
                     }
+                    // prepare matched this task and placed input against Pi. Publish
+                    // the first cancellable Talk on that same writer, before dispatch.
+                    if (ready) {
+                      const about = await tx.doc(ABOUT, String(conversation), {}) as unknown as RunAbout;
+                      const status = (await tx.task(task))?.state.status;
+                      const scope = loop.stamp?.scope;
+                      if (status !== "running" || about.what !== "talk" || !scope || about.scope.user !== scope.user ||
+                          about.scope.chat !== scope.chat || about.scope.session !== scope.session || about.scope.turn !== scope.turn ||
+                          !this.activeTalk(conversation, task, runKey, about.run, about.agent)) throw new Error("request_lost");
+                      await ready(tx);
+                    }
                     if (!current() || !cut.current()) throw new Error("request_lost");
                     return cut;
                   }, hookContext);
+                  if (ready) this.#talkStarts.delete(loop);
                   const parked = guard();
                   if (parked) return parked;
                   // Pi resolves the agent once per phase, before invoking its

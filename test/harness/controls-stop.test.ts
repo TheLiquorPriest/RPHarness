@@ -8,6 +8,7 @@ import type {
   OwnerScope, StockTraceRecord, TrustedRunScope,
 } from "../../src/contract";
 import { Seat } from "../../src/durable/seat";
+import { TraceRecorder } from "../../src/durable/trace";
 import { Seats } from "../../src/durable/seats";
 import { createHarness } from "../../src/harness";
 import { digest } from "../../src/harness/authority";
@@ -347,6 +348,18 @@ for (const parked of [false, true]) test(`the original ${parked ? "parked" : "ac
       },
     } : undefined;
   }
+  // Deliver the recorder's prefix with the terminal event. The live Stop
+  // must work even when the run_started projection has not reached Pi.
+  const record = TraceRecorder.prototype.record;
+  const prefix: (() => void)[] = [];
+  const delayed = !parked && spyOn(TraceRecorder.prototype, "record").mockImplementation(function (this: TraceRecorder, row) {
+    if (row.run === run && row.event.kind !== "run_ended") {
+      prefix.push(() => record.call(this, row));
+      return;
+    }
+    for (const publish of prefix.splice(0)) publish();
+    record.call(this, row);
+  });
   let h = open();
   try {
     const talking = x.talk(h);
@@ -361,10 +374,22 @@ for (const parked of [false, true]) test(`the original ${parked ? "parked" : "ac
     }
     const before = await head(h);
     expect(before).toMatchObject({ stoppable: { run, generation: x.scope.generation } });
+    if (delayed) {
+      expect(prefix.length).toBeGreaterThan(0);
+      expect(before).toMatchObject({ view: { run } });
+    }
     if (!("rev" in before)) throw new Error("missing-head");
     expect(await h.talks!.stop(x.root)).toBe(false);
     expect((await press("other", before.rev, "other").send(h.live)).receipt.state).toBe("refused");
     expect((await press("stale", before.rev + "x").send(h.live)).receipt.state).toBe("refused");
+    if (delayed) {
+      const replaced = press("replaced", before.rev);
+      state.observed = { ...state.observed!, members: [{ ...x.member, id: "replacement" }] };
+      expect((await replaced.send(h.live)).receipt.state).toBe("refused");
+      state.allowed = false;
+      expect((await press("withdrawn", before.rev).send(h.live)).receipt.state).toBe("refused");
+      state.allowed = true;
+    }
     expect(trace.some(r => r.event.kind === "run_ended")).toBe(false);
     const held = press("held", before.rev);
     let effects = 0;
@@ -381,6 +406,7 @@ for (const parked of [false, true]) test(`the original ${parked ? "parked" : "ac
     if (physical) expect(physical.writer.check(last!)).toBe("unknown");
     expect(result.receipt.state).toBe("effective");
     await talking;
+    expect(prefix).toHaveLength(0);
     expect(trace.filter(r => r.event.kind === "run_ended")).toMatchObject([{ event: { outcome: { status: "stopped" } } }]);
     expect(await head(h)).not.toHaveProperty("stoppable");
     await h.close();
@@ -390,6 +416,7 @@ for (const parked of [false, true]) test(`the original ${parked ? "parked" : "ac
     expect(await head(h)).not.toHaveProperty("stoppable");
     expect(trace.filter(r => r.event.kind === "run_ended")).toHaveLength(1);
     const after = await x.history(h);
+    expect(after.items.filter(row => row.kind === "run_started")).toHaveLength(1);
     expect(after.items.filter(row => row.kind === "run_ended")).toHaveLength(1);
     expect(after.items.at(-1)?.seq).toBe(trace.at(-1)?.seq);
     const stopped = await head(h);
@@ -399,7 +426,13 @@ for (const parked of [false, true]) test(`the original ${parked ? "parked" : "ac
     expect((await x.close("after-stop", stopped.rev).send(h)).state).toBe("effective");
     expect(await stop.read(h.live)).toEqual(result.receipt);
     expect(x.s.model.requests).toHaveLength(1);
-  } finally { hold.open(); await h.close(); physical?.close(); }
+  } finally {
+    if (delayed) delayed.mockRestore();
+    for (const publish of prefix.splice(0)) publish();
+    hold.open();
+    await h.close();
+    physical?.close();
+  }
   expect(state.leases).toBe(0);
 });
 

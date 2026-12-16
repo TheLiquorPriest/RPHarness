@@ -2384,6 +2384,16 @@ export class Standing implements StandingApi {
       item.session === pick.session && item.cause?.run === pick.cause?.run.ids.run)) {
       return admitted.enter(() => this.#runStretch(chat, session, pick, piRun, admitted));
     }
+    const writer = pick.cause?.run.writer?.(session.key);
+    if (writer && piRun) {
+      const at = piRun.data.findIndex(item => item.id === writer.item);
+      if (at >= 0) {
+        const run = this.#d.ids();
+        const handle = this.#d.ids();
+        return writer.enter(piRun.data[at]!, piRun.entryIds[at]!, run, handle,
+          () => this.#runStretch(chat, session, pick, piRun, undefined, { run, handle }));
+      }
+    }
     return this.#runStretch(chat, session, pick, piRun);
   }
 
@@ -2393,6 +2403,7 @@ export class Standing implements StandingApi {
     pick: { turn: string; session: string; cause?: CauseState },
     piRun?: { runKey: SubmissionId; items: InboxItem[]; entryIds: EntryId[]; data: SaidData[]; resume: boolean },
     lead?: CauseRun["lead"],
+    writer?: { run: string; handle: string },
   ): Promise<SayAnswer> {
     const record = await session.record;
     // Tagged with the turn its waking words were said under, whoever woke it and whenever it begins.
@@ -2414,14 +2425,14 @@ export class Standing implements StandingApi {
     const where: Scope & { turn: string } = { user: chat.user, chat: chat.chat, session: pick.session, turn };
     const whereScope: Scope = scopeOf(chat.user, chat.chat, pick.session, turn);
     // The id of the run of its own it is run by, taken once where it has one (not where a job runs it).
-    let runId: string | undefined;
+    let runId: string | undefined = writer?.run;
     const ownId = (): string => (runId ??= this.#d.ids());
     // The cause the words its agents say carry: the one whose words woke it, else its own, whose run is the stretch's own run and which stands whether or not that run can be made.
     const cause = wakerCause ?? this.#ownCause(ownId(), where);
     // Its agent's handle in the run that runs it, taken before its record is begun, which says where that run keeps its agent's files and as whom (`StretchRecord.ran`): what a forget of the session names them by.
     const nth = (cause.nth.get(session.key) ?? 0) + 1;
     cause.nth.set(session.key, nth);
-    const handle = lead?.handle ?? (nth > 1 ? `${safeKey(session.key)}-${nth}` : safeKey(session.key));
+    const handle = lead?.handle ?? writer?.handle ?? (nth > 1 ? `${safeKey(session.key)}-${nth}` : safeKey(session.key));
     const ranAt: { session: string; turn?: string } = job !== undefined ? wakerCause!.run.scope : whereScope;
     // What its run is, once its agent is made, for what a host is shown of it should a restart leave it to be taken up: a run of its own's, or the job's whose agent stands, which goes on with it; without it, the open ends the run as one no work of this build began.
     let about: (() => RunAbout | undefined) | undefined;
@@ -2763,7 +2774,7 @@ export class Standing implements StandingApi {
       const beforeFirst = stretch.work === undefined || givenBack;
       if (piRun !== undefined && !piRun.resume && beforeFirst && stretch.left !== true && record.giveBackSaid !== undefined) {
         // Give back placed `rph.said` entries to Pi's inbox (waking once on first pre-start failure, else passive).
-        const retryable = !lead && finalStatus === "failed" && !givenBack && !stretch.stopped && !this.#closed;
+        const retryable = !lead && !writer && finalStatus === "failed" && !givenBack && !stretch.stopped && !this.#closed;
         const retried = new Set<string>();
         const reItems = piRun.data.map((data) => {
           const waking = wakings.get(data.id);

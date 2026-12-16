@@ -224,8 +224,11 @@ interface TurnWriter {
   live: boolean;
 }
 
+type Delegation = Awaited<ReturnType<import("./stock-reply").ReplyOwner["delegate"]>>;
+
 /** The writer that stands (RPH 4.1): the session of the definition the lead's `writer:` names, where that definition says `standing: true`; one serves the chat, and each `write_reply` is words said to it. */
 interface StandingWriter {
+  accepted?: Awaited<ReturnType<Delegation["accept"]>>;
   key: SessionKey;
   definition: AgentDefinition;
   /** How a call to it is laid out, as read when the turn first called it. */
@@ -233,7 +236,7 @@ interface StandingWriter {
   /** It was given the draft as it stands this turn: from then on, what was changed in it since. */
   shown: boolean;
   /** The call it writes for, while it does: whether it goes live, the part and beats it writes for, where its stretch's text goes, and that stretch's agent and live reply once made. */
-  writing?: { live: boolean; part: string; beats?: string[]; channel: SwitchedReply; ref?: AgentRef; shown?: MessageReply };
+  writing?: { delegate?: Delegation; live: boolean; part: string; beats?: string[]; channel: SwitchedReply; ref?: AgentRef; shown?: MessageReply };
   /** The agent of its last stretch this turn: the warm read between its `write_reply` calls is of that one's request alone. */
   stretch?: string;
   /** Its session with the model layer, which its stretches kept warm leave this turn to end (`MadeStretch.warmAfter`). */
@@ -1526,6 +1529,7 @@ export class Turn {
     this.#cause = standing.cause({ ids: { run: this.run, turn: scope.turn }, scope, trace: this.#trace, signal: this.#halt.signal, tags: true,
       ...(actor && capture && {
         places: teamDeps.chatPlaces,
+        writer: key => this.#standingWriter?.key === key ? this.#standingWriter.writing?.delegate?.wake : undefined,
         lead: { key: actor.key, handle: this.#lead.id, enter: capture, team: {
           make: async input => {
             if (!this.#admission?.current() || input.session !== actor.session || input.loop.conversation !== actor.conversation ||
@@ -2700,6 +2704,7 @@ export class Turn {
     const writer = this.#standingWriter;
     const writing = writer?.key === key ? writer.writing : undefined;
     if (writer === undefined || writing === undefined) return undefined;
+    writing.delegate?.attach(input);
     return { input: { ...input, ...this.#writerLaid(writer, input, writing) }, made: (ref) => this.#writerMade(writer, writing, ref) };
   }
 
@@ -3338,6 +3343,7 @@ export class Turn {
       let fresh: AgentDefinition | undefined;
       if (kept !== undefined) ref = kept.ref;
       else if (this.#standingWriter !== undefined) {
+        if (this.#c.replies && this.#opened?.standing) return answer(words("writer_busy", { writer: this.#standingWriter.definition.name }), true);
         // Concurrent secondary session for a standing writer definition when partsAtOnce > 1.
         fresh = this.#standingWriter.definition;
         ref = { id: this.#c.ids(), definition: fresh.name, parent: ctx.agent.id, ...laneOf(fresh) };
@@ -3353,6 +3359,7 @@ export class Turn {
         }
         // A writer that stands is the chat's session (RPH 4.1), where the host keeps standing sessions: each call is words said to it.
         const routed = usePrimary && definition.standing === true ? await this.#c.standing.route(this.scope, writer, undefined, ctx.agent) : undefined;
+        if (definition.standing && this.#c.replies && this.#opened?.standing && !routed) throw new Error("forbidden");
         if (routed !== undefined) {
           const layout = template(await guidance.part(REPLY_PART));
           this.#standingWriter ??= { key: routed.key, definition, layout, shown: false };
@@ -3525,13 +3532,20 @@ export class Turn {
     const written = writer.shown ? [] : (draft?.parts().map((one) => ({ name: one.name, text: one.text })) ?? []);
     const brief = partBrief(writer.layout, { brief: call.brief, ...(call.part !== undefined ? { part: call.part, again: draft?.part(part) !== undefined } : {}), changed: writer.shown ? changed : [], written });
     if (ctx.signal.aborted || this.#stopped) return { content: [] };
-    writer.shown = true;
     const hadBefore = draft?.part(part) !== undefined;
     const beforeRev = draft?.revision(part) ?? 0;
     const writing: NonNullable<StandingWriter["writing"]> = { live: call.live, part, ...(call.beats !== undefined ? { beats: call.beats } : {}), channel: new SwitchedReply(new SilentReply()) };
+    if (this.#c.replies && this.#opened?.standing) {
+      if (!draft || call.live || !this.#admission?.current() || writer.key === this.#lead.key) throw new Error("forbidden");
+      const destination = await this.#c.standing.openLead(this.scope, writer.key);
+      writing.delegate = await this.#c.replies.delegate(this.scope, ctx, this.#opened, destination,
+        { definition: name, ...laneOf(writer.definition) }, part, call.beats);
+      if (writer.writing || ctx.signal.aborted || this.#stopped) throw new Error("forbidden");
+    }
+    writer.shown = true;
     writer.writing = writing;
     if (!call.live) this.#say("writing");
-    const said = await team.writeTo(writer.key, { text: brief, attach: call.attach, purpose: "part" }, ctx).finally(() => {
+    const said = await team.writeTo(writer.key, { text: brief, attach: call.attach, purpose: "part" }, ctx, writing.delegate?.placed).finally(() => {
       writer.writing = undefined;
     });
     const back = said.answer;
@@ -3543,10 +3557,15 @@ export class Turn {
     const wroteViaWindow = afterPart !== undefined && afterPart.text.trim() !== "" && (draft?.revision(part) ?? 0) > beforeRev;
     if (back.status !== "done" || (!wroteViaWindow && back.words.trim() === "")) return answer(words("not_written", failed), true);
     // Its stretch's agent wrote it; words taken into a stretch already at work were written by the session's.
+    if (writing.delegate && (!writing.ref || wroteViaWindow || back.by !== writer.key)) throw new Error("forbidden");
     const by: AgentRef = writing.ref ?? { id: writer.key, definition: name, key: writer.key, ...laneOf(writer.definition) };
     const parent: ParentCall = { agent: ctx.agent.id, run: this.run, call: ctx.callId };
     const prose = wroteViaWindow ? afterPart.text : back.words;
-    const stood = wroteViaWindow ? this.#adoptPart(part, by, parent, hadBefore, call.beats) : await this.#keepPart(part, back.words, by, parent, call.beats);
+    const { delegate } = writing;
+    const stood = wroteViaWindow ? this.#adoptPart(part, by, parent, hadBefore, call.beats) :
+      await this.#keepPart(part, back.words, by, parent, call.beats, delegate && (async () => {
+        writer.accepted = await delegate.accept(by, back.stretch, back.words);
+      }));
     const head = words("part_written", { writer: name, agent: by.id, part, order: stood.order, count: stood.count, ...(stood.file !== undefined ? { file: stood.file } : {}), ...(stood.again ? { again: true } : {}) });
     return { content: [{ type: "text", text: joined([head ?? "", prose, ...said.reports]) }] };
   }
@@ -3805,12 +3824,13 @@ export class Turn {
    * again in its place; the trace told; and the call's answer, which holds the part whole, named
    * `reply:<part>` in the caller's window.
    */
-  async #keepPart(name: string, text: string, by: AgentRef, parent: ParentCall, beats?: readonly string[]): Promise<{ order: number; count: number; file?: string; again: boolean }> {
+  async #keepPart(name: string, text: string, by: AgentRef, parent: ParentCall, beats?: readonly string[], accept?: () => Promise<void>): Promise<{ order: number; count: number; file?: string; again: boolean }> {
     const draft = this.#draft;
     if (draft === undefined) return { order: 0, count: 0, again: false };
     const had = draft.part(name);
     const owner = this.#c.replies;
-    if (owner) await owner.change(this.scope, { by, run: this.run, call: parent.call }, "write", name, { text }, beats);
+    if (accept) await accept();
+    else if (owner) await owner.change(this.scope, { by, run: this.run, call: parent.call }, "write", name, { text }, beats);
     const { part, again } = owner ? { part: draft.part(name)!, again: !!had } : draft.write(name, text, by, undefined, beats);
     const file = draft.file(part);
     this.#trace.event(by, this.#parents.get(by.id), { kind: "reply_part", part: name, order: part.order, op: again ? "rewritten" : "written", by, callId: parent.call, length: text.length, ...(file !== undefined ? { file } : {}) });
@@ -4008,7 +4028,8 @@ export class Turn {
     const seat = this.#seat?.seat;
     if (!lead || !seat || ctx && !ctx.admission || !this.#desk.claim(form)) throw new Error("forbidden");
     this.#placement = await owner.release(this.scope, { text, file, form, names, final, by, run: ctx?.run ?? this.run, call: ctx?.callId, admission: ctx?.admission,
-      seat, lead, opened: this.#opened, writer: this.#writer?.conversation(), sink: this.#sink, joiner: "\n".repeat(this.#settings.partsJoin + 1),
+      seat, lead, opened: this.#opened, standingWriter: this.#standingWriter?.accepted,
+      writer: this.#standingWriter?.accepted?.conversation ?? this.#writer?.conversation(), sink: this.#sink, joiner: "\n".repeat(this.#settings.partsJoin + 1),
       current: () => (!this.#admission || this.#admission.current()) && !this.#stopped && !this.#left && !this.#halt.signal.aborted && !this.#desk.released && current() });
     this.#accepted.push(this.#placement.accepted);
   }

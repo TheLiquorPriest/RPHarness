@@ -358,7 +358,11 @@ export function stockProducer(env: Environment, closing: () => boolean,
         if (generation) {
           sponsor = generation;
           const { task, conversation } = generation;
-          generationOwned = () => owner?.check({ kind: "generation", task, conversation }) === "owned";
+          const witness = owner;
+          const compare = witness?.work;
+          generationOwned = () => !!witness && witness === owner && witness.work === compare && (compare
+            ? compare.call(witness, { kind: "task", key: { kind: "generation", task, conversation } }) === "live"
+            : witness.check({ kind: "generation", task, conversation }) === "owned");
           check(generationOwned(), "forbidden");
         }
         return supervisorRecord ? key(prepared, supervisorRecord) : key(prepared);
@@ -700,7 +704,7 @@ export function stockProducer(env: Environment, closing: () => boolean,
           }
           return placementKey(route, saved.identity, task, input, proof);
         },
-        async child(origin, delivery, { conversation, task, input, placement }, read, tx) {
+        async child(origin, delivery, { conversation, task, input, placement, event }, read, tx) {
           const { budget } = read;
           // A child has three separate identities: the sponsoring run, its
           // saved executor route and its own independently issued producer.
@@ -712,7 +716,14 @@ export function stockProducer(env: Environment, closing: () => boolean,
             work.conversation === delivery.conversation && work.conversation === String(conversation), "forbidden");
           if (!tx) await prepareChild();
           const held = owner;
-          const owned = () => installed() && held?.check({ kind: "generation", conversation, task }) === "owned";
+          const compare = held?.work;
+          const owned = () => {
+            if (!installed() || !held || held.work !== compare) return false;
+            if (!compare) return held.check({ kind: "generation", conversation, task }) === "owned";
+            if (!event) return false;
+            const status = compare.call(held, structuredClone({ kind: "delivery", scope, packet: { event, delivery, task, input } }));
+            return status === "completed" || status === "live";
+          };
           check(owned(), "forbidden");
           const route = enrollment(budget, conversation);
           const { parent, supervisor, scope: executor, expires } = route;

@@ -21,6 +21,7 @@ export type Service = ReturnType<typeof createWork>;
 export interface Member {
   actor: string;
   role?: string;
+  registration?: string;
   run?: string;
   job?: string;
   scope: TrustedRunScope;
@@ -74,9 +75,9 @@ interface Link {
 }
 
 const links = family<Link>("admission");
-const custody = family<Pick<Member, "conversation" | "custody" | "scope" | "actor" | "node" | "peer" | "key" | "expires" | "owed" | "role">>("placement");
-const pinned = ({ conversation, custody, scope, actor, node, peer, key, expires, owed, role }: Member) =>
-  ({ conversation, custody, scope, actor, node, peer, key, expires, owed, ...(role && { role }) });
+const custody = family<Pick<Member, "conversation" | "custody" | "scope" | "actor" | "node" | "peer" | "key" | "expires" | "owed" | "role" | "registration">>("placement");
+const pinned = ({ conversation, custody, scope, actor, node, peer, key, expires, owed, role, registration }: Member) =>
+  ({ conversation, custody, scope, actor, node, peer, key, expires, owed, ...(role && { role }), ...(registration && { registration }) });
 
 function matches(binding: Binding, member: Member | undefined, actor: string, now: number): member is Member {
   return !!member && binding.current() && member.actor === actor && trusted(member.scope) &&

@@ -6,7 +6,15 @@ import type { ActionId, ArtifactsApi, ContractsApi, Fence } from "./contracts";
 import type { OwnerCommand } from "./controls";
 import type { Basis, EffectIntent, EvidenceApi, Id, Receipt, Ref, TrustedRunScope } from "./evidence";
 import type { ActivitySnapshot, HostUserScope } from "./harness";
-import type { WorkAction, WorkOrigin } from "./work";
+import type { DeliveryPacket } from "./evidence";
+import type { AssignmentChild, AssignmentLocator, AssignmentMember, WorkAction, WorkOrigin, WorkRef } from "./work";
+
+/** Physical comparisons on one enrolled writer. The issuer retains all authority. */
+export type WriterWork =
+  | { kind: "task"; key: { kind: "generation" | "reporter"; task: number; conversation: number } }
+  | { kind: "launch"; child: AssignmentChild; task: number; input?: number }
+  | { kind: "placement"; locator: AssignmentLocator; member: AssignmentMember; work: WorkRef; previous?: AssignmentLocator }
+  | { kind: "delivery"; scope: TrustedRunScope; packet: DeliveryPacket };
 
 /** Resolved at the destination. Compare the target revision as well as the
  * effective action, including for a nested call or a deferred command. */
@@ -82,5 +90,6 @@ export interface AuthorityPort {
     check(key: { task: number; conversation: number; kind: "generation" | "reporter" | "listen" }): "owned" | "held" | "unknown";
     until?(key: { task: number; conversation: number; kind: "generation" | "reporter" | "listen" }): Promise<void> | undefined;
     interrupted(run: Id): boolean;
+    work?(query: WriterWork): "live" | "completed" | "unknown";
   } | undefined;
 }

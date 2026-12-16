@@ -8,7 +8,7 @@ import type { WorkBinding, WorkCall } from "../tools/work/binding";
 import { Seat, type SeatOptions } from "../durable/seat";
 import type { Seats, SeatSettings } from "../durable/seats";
 import { ownedInput, queueAdapter, rejoin, type QueueFacts, type Service } from "../work/pi";
-import { clocks, digest, domain, identity, memos, same, trusted, type Caller, type WorkHost } from "../work/records";
+import { clocks, digest, domain, identity, memos, phaseAction, same, trusted, type Caller, type WorkHost } from "../work/records";
 import { joined, workTask, type Phase } from "../work/runtime";
 import { WorkTeams } from "../work/team";
 import { createWork } from "../work/service";
@@ -104,17 +104,6 @@ export function base(scope: TrustedScope): TrustedScope {
   if (!("executor" in scope)) return scope;
   const { executor, submission, work, ...rest } = scope as ExecutorScope;
   return rest;
-}
-
-export function phaseAction(phase: Phase): WorkAction | "record" {
-  const { packet, reporting } = phase;
-  switch (packet?.type) {
-    case "dispatch": return reporting ? "settle" : "admit";
-    case "notice": return "deliver";
-    case "stop": case "expire": return "cancel";
-    case "record": return "record";
-    default: return "effect";
-  }
 }
 
 export function createStockWork(env: Environment, deps: StockWorkDeps) {

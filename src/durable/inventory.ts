@@ -14,13 +14,14 @@ import type { Cursor, DocumentRecord, Storage } from "@earendil-works/pi-durable
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { hash } from "../artifacts/declarations";
 import { reservations, type Reservation } from "../artifacts/store";
-import type { AuthorityPort, DurablePort, EffectIntent, HostUserScope, TrustedScope } from "../contract";
+import type { AssignmentLocator, AuthorityPort, DurablePort, EffectIntent, HostUserScope, TrustedScope, WriterWork } from "../contract";
 import type { Operation } from "../evidence/operations";
-import { effect, isRef, key, sequence } from "../evidence/storage";
+import { bounded, effect, isRef, key, sequence } from "../evidence/storage";
 import type { Effect } from "../evidence/transaction";
 import { openSeatStore, type Seat } from "./seat";
 import { placeOf, reserveEmpty, writerAt } from "./seats";
 import { requireBunFloor } from "./sqlite";
+import { coldWork, type Comparison } from "./work-observation";
 
 type Enrollment = {
   scope: HostUserScope;
@@ -196,6 +197,30 @@ export async function observeWriter(port: DurablePort, hold: WriterHold, signal:
   const opened = () => writerAt(port, real, owner, file, observerId);
   requireProof(sample()?.barred && opened());
   const identity = { ...owner, generation, store, writer, ...(attempt === undefined ? {} : { attempt }) };
+  let comparing = false, invocation: symbol | undefined;
+  function compare(query: Comparison) {
+    if (comparing || earlier || signal.aborted) return "unknown";
+    comparing = true;
+    try {
+      bounded(query, 512 * 1024);
+      const requested = structuredClone(query);
+      const before = sample();
+      const seat = before && opened();
+      if (!seat || before.barred || signal.aborted) return "unknown";
+      const state = seat.instance ? seat.compareWork?.(first, requested) :
+        requested.kind === "reporter" ? undefined : coldWork(real, first, requested);
+      if (!state || state === "unknown" || sample()?.barred !== false || signal.aborted || !isDeepStrictEqual(query, requested))
+        return "unknown";
+      const after = opened();
+      if (!after || after.instance !== seat.instance) return "unknown";
+      if (state !== "completed") {
+        if (!seat.instance || invocation && invocation !== seat.instance) return "unknown";
+        invocation = seat.instance;
+      }
+      return state;
+    } catch { return "unknown" as const; }
+    finally { comparing = false; }
+  }
   const observer = {
     current: () => sample() && opened() ? { ...identity } : undefined,
     check(task: Task): "owned" | "unknown" {
@@ -203,6 +228,14 @@ export async function observeWriter(port: DurablePort, hold: WriterHold, signal:
       const proof = seat?.proof?.key;
       return !earlier && seat?.instance && proof && index(proof.task) && index(proof.conversation) &&
         ["generation", "reporter", "listen"].includes(proof.kind) && isDeepStrictEqual(task, proof) ? "owned" : "unknown";
+    },
+    work(query: WriterWork): "live" | "completed" | "unknown" {
+      const result = compare(query);
+      return typeof result === "string" ? result : "unknown";
+    },
+    reporter(locator: AssignmentLocator): { kind: "reporter"; task: number; conversation: number } | undefined {
+      const result = compare({ kind: "reporter", locator });
+      return typeof result === "object" ? result : undefined;
     },
     interrupted(run: string) {
       const seat = sample() && opened();

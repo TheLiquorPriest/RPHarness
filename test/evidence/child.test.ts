@@ -2,6 +2,8 @@
 // derives both the original brief and the sponsored request positions.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
+import { mkdir, open as create, stat } from "node:fs/promises";
+import { dirname } from "node:path";
 import { expect, onTestFinished, spyOn, test } from "bun:test";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import type { AssignmentChild, AssignmentMember, AuthorityLease, AuthorityUse, DeliveryOutbox, DeliveryPacket,
@@ -11,7 +13,7 @@ import { Seats } from "../../src/durable/seats";
 import { DEFAULT_SETTINGS } from "../../src/harness/settings";
 import type { Operation } from "../../src/evidence/operations";
 import { Budget, delivery, digest as textDigest, effect, index, key, partition, snapshot } from "../../src/evidence/storage";
-import { createHarness } from "../../src";
+import { createHarness, initializeWriter, observeWriter, type WriterWork } from "../../src";
 import { digest, same } from "../../src/harness/authority";
 import * as stock from "../../src/harness/stock-evidence";
 import { evidenceTarget } from "../../src/harness/stock-producer";
@@ -147,11 +149,49 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded" | "history" |
     if (!helper?.origin.assignment) throw Error("origin");
     return helper.origin;
   };
+  const reporters = new Map<number, { kind: "reporter"; task: number; conversation: number }>();
+  const placementsSeen: Extract<WriterWork, { kind: "placement" }>[] = [];
+  let physical: Awaited<ReturnType<typeof observeWriter>> | undefined;
+  let replaced = false;
+  const connect = async (initialize: boolean) => {
+    if (!round || fault) return;
+    const port = s.env.durable!;
+    const file = await port.file({ user: USER, chat: CHAT });
+    if (initialize) {
+      await mkdir(dirname(file), { recursive: true });
+      await (await create(file, "wx", 0o600)).close();
+    }
+    const { dev, ino } = await stat(file, { bigint: true });
+    const { host, user, principal, generation, grant, session } = supervisor;
+    const signal = new AbortController().signal;
+    let barred = true;
+    const hold = { current: () => ({ scope: { host, user, principal, generation, grant }, chat: CHAT, session,
+      store: "store", writer: replaced ? "another" : "owner", attempt: "first", earlier: false, history: [], barred,
+      file: { dev, ino } }), original: () => undefined };
+    if (initialize) await initializeWriter(port, hold, signal);
+    physical = await observeWriter(port, hold, signal);
+    barred = false;
+  };
+  await connect(true);
+  onTestFinished(() => physical?.close());
   const env: Environment = {
     ...s.env, clock: machineClock,
     authority: {
       inventory: () => "ready",
-      seat: owner => same(owner, thread) ? {
+      seat: owner => same(owner, thread) ? physical ? {
+        check: physical.writer.check, interrupted: physical.writer.interrupted,
+        work(query) {
+          if (deny || revoked || !physical) return "unknown";
+          const state = physical.writer.work(query);
+          if (query.kind === "delivery" && state === "completed" && helper?.child && !later) {
+            const { task, input } = query.packet;
+            if (physical.writer.work({ kind: "launch", child: helper.child, task, input }) !== "completed") return "unknown";
+            first ??= task;
+            if (childOp && task !== first) follow ??= task;
+          }
+          return state;
+        },
+      } : {
         check(q) {
           if (q.task === unavailable || q.kind !== "generation") return "unknown";
           if (q.conversation !== helper?.child?.conversation) return "owned";
@@ -282,8 +322,29 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded" | "history" |
           const placed = await issued.promise;
           if (!member || locator.assignment !== placed.work.assignment || locator.store !== "store" ||
             locator.submission && locator.submission !== placed.submission) throw Error("attempt");
+          if (physical && !locator.input) {
+            const { writer } = physical;
+            const reporter = writer.reporter(locator);
+            if (!reporter || writer.work({ kind: "task", key: reporter }) !== "live" ||
+                writer.reporter({ ...locator, checkpoint: "substitution" }) || writer.check(reporter) !== "unknown") {
+              settled.reject(Error("reporter"));
+              throw Error("reporter");
+            }
+            reporters.set(locator.task, reporter);
+          }
           const successor = locator.input && locator.input === later?.input;
           if (locator.input) {
+            if (physical) {
+              const previous = successor ? placementsSeen.at(-1)!.locator : undefined;
+              const query = structuredClone({ kind: "placement" as const, locator, member, work: placed.work, previous });
+              const reporter = reporters.get(locator.task);
+              if (!reporter || physical.writer.work({ kind: "task", key: reporter }) !== "live" ||
+                  physical.writer.work(query) !== "live") {
+                settled.reject(Error("placement"));
+                throw Error("placement");
+              }
+              placementsSeen.push(query);
+            }
             if (!locator.generationTask || locator.conversation !== member.conversation ||
               locator.submission !== placed.submission || locator.action !== "admit") throw Error("placement");
             later = { task: locator.generationTask, input: locator.input };
@@ -553,6 +614,34 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded" | "history" |
   hold.open();
   await talk;
   await h.close();
+  if (physical) {
+    const { writer } = physical;
+    const delivery = { kind: "delivery" as const, scope: producer.scope, packet: placed };
+    expect(writer.work(delivery)).toBe("completed");
+    expect(writer.work({ ...delivery, scope: changedGrant(producer.scope) })).toBe("unknown");
+    expect(writer.work({ ...delivery, packet: { ...placed, event: { ...placed.event, seq: "1" } } })).toBe("unknown");
+    expect(writer.work({ ...delivery, packet: { ...placed, task: packet.task } })).toBe("unknown");
+    expect(writer.work({ ...delivery, packet: { ...placed, input: packet.input } })).toBe("unknown");
+    expect(writer.work({ ...delivery, packet: { ...placed, delivery: { ...placed.delivery, recipient: lead.id } } })).toBe("unknown");
+    expect(writer.work({ kind: "launch", child: { ...producer.child!, slot: 1 }, task: packet.task })).toBe("unknown");
+    expect(writer.work({ kind: "launch", child: producer.child!, task: packet.task, input: packet.input })).toBe("completed");
+    expect(placementsSeen).toHaveLength(3);
+    for (const query of placementsSeen) {
+      expect(writer.work(query)).toBe("completed");
+      const reporter = reporters.get(query.locator.task)!;
+      expect(writer.work({ kind: "task", key: reporter })).toBe("completed");
+      expect(writer.work({ kind: "task", key: { ...reporter, conversation: member!.conversation } })).toBe("unknown");
+      expect(writer.work({ ...query, previous: query.locator })).toBe("unknown");
+      expect(writer.work({ ...query, member: { ...query.member, custody: ref("replacement") } })).toBe("unknown");
+      expect(writer.work({ ...query, locator: { ...query.locator, generationTask: packet.task } })).toBe("unknown");
+    }
+    replaced = true;
+    expect(writer.work(delivery)).toBe("unknown");
+    replaced = false;
+    expect(writer.work(delivery)).toBe("unknown");
+    physical.close();
+    await connect(false);
+  }
   h = open();
   lost = false;
   await expect(pending({ checkpoint: ticket.checkpoint })).rejects.toThrow("forbidden");

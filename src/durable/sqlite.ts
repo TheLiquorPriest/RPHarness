@@ -52,7 +52,8 @@
 import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readSync, rmSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { NodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
+import type { NodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
+import { SeatDatabase } from "./work-observation";
 
 /** How a database is opened: SQLite's own pacing and safety, as the user's `durable` settings give them. */
 export interface SqliteOptions {
@@ -223,7 +224,7 @@ export function openSeatDatabase(path: string, options: SqliteOptions): NodeSqli
   // What is deleted is overwritten with zeros, not only unlinked, from the first delete on (a page let go as well as a row). Set here at every open, so no SQLite build's own default matters: a forget leaves no words of what it took in the file, nor what an earlier delete let go of.
   raw.exec("PRAGMA secure_delete = ON");
   raw.exec(`PRAGMA wal_autocheckpoint = ${options.checkpointPages ?? 0}`);
-  const db = new NodeSqliteDatabase(raw, readOnly ? "read-only" : "read-write");
+  const db = new SeatDatabase(raw, readOnly ? "read-only" : "read-write");
   if (readOnly) READERS.add(db);
   return db;
 }

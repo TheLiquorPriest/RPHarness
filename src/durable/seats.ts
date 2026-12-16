@@ -146,6 +146,7 @@ export interface HeldSeat {
 
 interface Open {
   port?: DurablePort;
+  history?: { store: string; observer?: object };
   fileId?: { dev: bigint; ino: bigint };
   identity: string;
   instance: symbol;
@@ -186,12 +187,17 @@ export type HoldFor = "work" | "step";
 /** Every seat of the process, by its database's real path. */
 const OPEN = new Map<string, Open>();
 /** The closes under way, and the copies made of a file no seat holds, by the same path: a seat opens again only once the last is done. */
-type Closing = Promise<void> & { copy?: Pick<Open, "port" | "identity" | "instance" | "fileId"> };
+type Closing = Promise<void> & { inspection?: Pick<Open, "port" | "identity" | "instance" | "fileId" | "history"> };
 const CLOSING = new Map<string, Closing>();
 
 // A writer check is synchronous. Only the guarded Pi call that supplied
 // this key can vouch for it, and only until that call returns.
-type Observation = { owner: SeatOwner; key?: import("./recovery").RecoveryKey; run?: string };
+type Observation = {
+  owner: SeatOwner;
+  key?: import("./recovery").RecoveryKey;
+  run?: string;
+  history?(observer: { store: string }, file: string, stamp: { dev: bigint; ino: bigint }): void;
+};
 const observing = new WeakMap<DurablePort, Observation>();
 function observe<T>(port: DurablePort, proof: Observation, read: () => T) {
   const previous = observing.get(port);
@@ -203,21 +209,23 @@ function observe<T>(port: DurablePort, proof: Observation, read: () => T) {
   }
 }
 
-export function writerAt(port: DurablePort, file: string, owner: SeatOwner, stamp: { dev: bigint; ino: bigint }) {
+export function writerAt(port: DurablePort, file: string, owner: SeatOwner, stamp: { dev: bigint; ino: bigint }, observer: { store: string }) {
   const identity = seatKey(owner);
+  const proof = observing.get(port);
+  if (proof?.history && seatKey(proof.owner) === identity) proof.history(observer, file, stamp);
   const held = OPEN.get(file);
   const closing = CLOSING.get(file);
-  if (closing) {
-    // The enrolled file remains current during its cold copy. Nothing may
-    // take a task, witness an interruption or start another scan through it.
-    const copy = closing.copy;
-    if (!held && copy?.port === port && copy.identity === identity &&
-        copy.fileId?.dev === stamp.dev && copy.fileId.ino === stamp.ino) return { instance: copy.instance };
+  if (closing || held?.history) {
+    // An inspection and its close preserve only physical presence. Neither
+    // can vouch for a task, an interruption, or a recovery scan.
+    const read = closing ? !held && closing.inspection : held;
+    if (read && read.port === port && read.identity === identity && read.fileId?.dev === stamp.dev &&
+        read.fileId.ino === stamp.ino && (!read.history || read.history.observer === observer))
+      return { instance: read.instance };
     return;
   }
   if (held && (!held.writes || held.port !== port || held.identity !== identity ||
       held.storageCause || held.fileId?.dev !== stamp.dev || held.fileId.ino !== stamp.ino)) return;
-  const proof = observing.get(port);
   return {
     instance: held?.instance,
     seat: held?.ready ? held.seat : undefined,
@@ -683,6 +691,73 @@ export class Seats {
       throw error;
     }
     return this.#counted(owner, held);
+  }
+
+  #inspect(file: string, owner: SeatOwner) {
+    return Seat.open({
+      file, chat: owner.chat, user: owner.user, readOnly: true, inspect: true,
+      busyTimeoutMs: 0, progressMs: this.latest.progressMs, persistWithinMs: this.latest.persistWithinMs,
+      restartLimit: this.latest.restartLimit ?? Infinity, report: () => { throw new Error("unavailable"); },
+    });
+  }
+
+  /** A bounded Stock read may share its own writer, or inspect an existing
+   * database without activating it. Only the observer sampled synchronously
+   * by the grant can attest the latter, including while the reader closes. */
+  async holdHistory(owner: SeatOwner, store: string, current: () => boolean, signal?: AbortSignal): Promise<HeldSeat> {
+    const port = this.#port;
+    if (!port || port.readOnly || this.#closing || signal?.aborted || !current()) throw new Error("unavailable");
+    const file = realFile(await placeOf(port, owner), false);
+    while (CLOSING.has(file)) {
+      await CLOSING.get(file);
+      signal?.throwIfAborted();
+    }
+    const identity = seatKey(owner);
+    const fileId = statSync(file, { bigint: true });
+    const matches = (stamp: { dev: bigint; ino: bigint }) => stamp.dev === fileId.dev && stamp.ino === fileId.ino;
+    let observer: object | undefined, mismatch = false, sampled = false;
+    const valid = observe(port, { owner, history(id, path, stamp) {
+      sampled = true;
+      if (id.store !== store) return;
+      if (path !== file || !matches(stamp) || observer && observer !== id) mismatch = true;
+      observer = id;
+    } }, current);
+    if (!valid || mismatch || sampled && !observer || this.#closing || signal?.aborted) throw new SeatHeld(file);
+    let open = OPEN.get(file);
+    if (open) {
+      const sameOpening = open.writes ? open.ready : open.history?.store === store && open.history.observer === observer;
+      if (!sameOpening || open.port !== port || open.identity !== identity || open.activity !== this.activity ||
+          open.storageCause || (open.fileId && !matches(open.fileId))) throw new SeatHeld(file);
+    } else {
+      const reader: Open = {
+        port, identity, fileId, history: { store, observer }, instance: Symbol(), activity: this.activity,
+        ready: false, writes: false, holds: 0, work: 0, timer: undefined, closed: Promise.withResolvers<void>(),
+        chat: owner.chat !== undefined, user: owner.user,
+        // Publish the observation before touching SQLite, as for a writer.
+        seat: Promise.resolve().then(() => {
+          if (this.#closing || signal?.aborted || !current() || !matches(statSync(file, { bigint: true }))) throw new SeatHeld(file);
+          return this.#pastReaders(file, owner, true, this.latest, () => this.#inspect(file, owner));
+        }),
+      };
+      open = reader;
+      OPEN.set(file, reader);
+      reader.seat.catch(() => {
+        if (OPEN.get(file) === reader) OPEN.delete(file);
+        if (this.#mine.get(file) === reader.instance) this.#mine.delete(file);
+        if (this.#closing) this.#wake();
+      });
+    }
+    const held = await this.#retain(file, open, this.latest, "step");
+    try {
+      if (this.#closing || signal?.aborted || !current()) throw new SeatHeld(file);
+      if (owner.chat !== undefined) await this.checkStandingCopy?.(held.seat, owner.user, owner.chat);
+      if (OPEN.get(file) !== open || held.seat.closing || !matches(statSync(file, { bigint: true })) ||
+          this.#closing || signal?.aborted || !current()) throw new SeatHeld(file);
+      return held;
+    } catch (error) {
+      await held.letGo();
+      throw error;
+    }
   }
 
   /**
@@ -1212,7 +1287,7 @@ export class Seats {
     const tokens = owner.chat !== undefined || owner.session !== "" ? await this.tokensOf?.(owner.user) : undefined;
     while (!OPEN.has(file) && CLOSING.has(file)) await CLOSING.get(file);
     let open = OPEN.get(file);
-    if (open && (open.identity !== seatKey(owner) || open.activity !== this.activity || readOnly === open.writes)) throw new SeatHeld(file);
+    if (open && (open.history || open.identity !== seatKey(owner) || open.activity !== this.activity || readOnly === open.writes)) throw new SeatHeld(file);
     this.#owners.set(file, owner);
     if (open === undefined) {
       const opening: Open = { port, identity: seatKey(owner), instance: Symbol(), activity: this.activity, seat: Promise.resolve(undefined as never), ready: false, holds: 0, work: 0, timer: undefined, closed: Promise.withResolvers<void>(), chat: owner.chat !== undefined, user: owner.user, writes: !readOnly };
@@ -1389,8 +1464,8 @@ export class Seats {
       release,
       letGo: async () => {
         release();
-        // While the harness closes, a step answers once its database is closed again, whoever let go of it last.
-        if (this.#closing) await held.closed.promise;
+        // The last history reader keeps the grant through SQLite cleanup.
+        if (this.#closing || held.history && !held.holds) await held.closed.promise;
       },
       close: async () => {
         this.#drop(file, held);
@@ -1456,7 +1531,7 @@ export class Seats {
     if (OPEN.get(file) !== open) return;
     OPEN.delete(file);
     clearTimeout(open.timer);
-    const closed = open.seat
+    const closed: Closing = open.seat
       // Flush pending trace records onto the open seat before any forget finish or close (only on idle close, never when closing under parked work).
       .then(async (seat) => {
         const owner = this.#owners.get(file);
@@ -1468,8 +1543,10 @@ export class Seats {
       .catch((error: unknown) => this.#log.error(open.chat ? "A chat's database could not be closed." : "A session's database could not be closed.", { file, error: error instanceof Error ? error.message : String(error) }))
       .finally(() => {
         if (CLOSING.get(file) === closed) CLOSING.delete(file);
+        if (open.history && this.#mine.get(file) === open.instance) this.#mine.delete(file);
         open.closed.resolve();
       });
+    if (open.history) closed.inspection = open;
     CLOSING.set(file, closed);
   }
 
@@ -1538,7 +1615,7 @@ export class Seats {
       if (seated && open) {
         // Pin the exact opening before yielding. Re-entering #holding here
         // could open a replacement after an idle close or a changed path.
-        if (open.identity !== seatKey(seated) || open.activity !== this.activity || !!port.readOnly === open.writes ||
+        if (open.history || open.identity !== seatKey(seated) || open.activity !== this.activity || !!port.readOnly === open.writes ||
             (this.standingAdmissions && open.port !== port)) throw new SeatHeld(file);
         const held = await this.#retain(file, open, this.latest, "step");
         try {
@@ -1571,11 +1648,7 @@ export class Seats {
       if (this.standingAdmissions && seated.chat !== undefined) {
         // A frozen backup cannot run activation, carry, or an accepted
         // retirement. Inspect the original cut on the copy's reader only.
-        const reader = await Seat.open({
-          file, chat: seated.chat, user: seated.user, readOnly: true, inspect: true,
-          busyTimeoutMs: 0, progressMs: this.latest.progressMs, persistWithinMs: this.latest.persistWithinMs,
-          restartLimit: this.latest.restartLimit ?? Infinity, report: () => { throw new Error("unavailable"); },
-        });
+        const reader = await this.#inspect(file, seated);
         try {
           await this.checkStandingCopy?.(reader, seated.user, seated.chat);
           await useStanding(reader, [], () => {
@@ -1594,14 +1667,14 @@ export class Seats {
     if (seated) {
       const instance = Symbol();
       this.#mine.set(file, instance);
-      done.copy = { port, identity: seatKey(seated), instance, fileId };
+      done.inspection = { port, identity: seatKey(seated), instance, fileId };
     }
     CLOSING.set(file, done);
     try {
       await copying;
     } finally {
       if (CLOSING.get(file) === done) CLOSING.delete(file);
-      if (done.copy && this.#mine.get(file) === done.copy.instance) this.#mine.delete(file);
+      if (done.inspection && this.#mine.get(file) === done.inspection.instance) this.#mine.delete(file);
     }
     return { copied: true, bytes: statSync(to).size };
   }

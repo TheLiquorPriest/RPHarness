@@ -91,7 +91,10 @@ export async function observeWriter(port: DurablePort, hold: WriterHold, signal:
     finally { sampling = false; }
     live = false;
   }
-  const opened = () => writerAt(port, real, owner, file);
+  // Object identity belongs to this enrollment, even when an identical
+  // store is enrolled again on the same physical file.
+  const observerId = { store };
+  const opened = () => writerAt(port, real, owner, file, observerId);
   requireProof(sample()?.barred && opened());
   const identity = { ...owner, generation, store, writer, ...(attempt === undefined ? {} : { attempt }) };
   const observer = {

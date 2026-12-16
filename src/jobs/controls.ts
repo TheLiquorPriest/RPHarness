@@ -37,7 +37,7 @@ export function custody(lease: AuthorityLease) {
   return digest([producer, store, root, actor, checkpoint, origin, basis]);
 }
 
-function lifetime(env: Environment, scope: TrustedScope, id: string) {
+export function lifetime(env: Environment, scope: TrustedScope, id: string) {
   const live = env.owner?.live;
   const selector = { kind: "job" as const, id, generation: scope.generation };
   const pins = [selector, undefined].map(key => ({ key, ...live?.activation(scope, key) }));
@@ -50,7 +50,8 @@ function lifetime(env: Environment, scope: TrustedScope, id: string) {
 /** The queued target is issued from the original producer, before the
  * first runner starts. A job id or a stored view alone cannot enroll it. */
 export async function jobPin(env: Environment, producer: EvidenceProducer, seats: Seats, settings: SeatSettings,
-  seated: SeatedJob, scope: RunScope, agent: AgentRef, id: string): Promise<JobPin | undefined> {
+  seated: SeatedJob, scope: RunScope, agent: AgentRef, id: string,
+  matches?: (lease: AuthorityLease) => boolean): Promise<JobPin | undefined> {
   const { seat, loop } = seated;
   const conversation = loop.conversation;
   if (!env.owner?.live || !conversation || !seated.kept || !producer.capture) return;
@@ -59,7 +60,7 @@ export async function jobPin(env: Environment, producer: EvidenceProducer, seats
     withAuthority(env, actual, { kind: "evidence", action: "record", target }, async binding => {
       const { lease, current } = binding;
       const { origin } = lease;
-      if (!owner || producer.custody?.(lease) !== owner || !same(lease.agent, agent) || lease.run !== id ||
+      if ((matches && !matches(lease)) || !owner || producer.custody?.(lease) !== owner || !same(lease.agent, agent) || lease.run !== id ||
         actual.user !== scope.user || actual.chat !== scope.chat || actual.session !== scope.session ||
         actual.turn !== scope.turn || "root" in origin || origin.job !== id ||
         origin.conversation !== String(conversation)) return;
@@ -68,13 +69,14 @@ export async function jobPin(env: Environment, producer: EvidenceProducer, seats
       const held = await binding.hold(seats, settings);
       if (held.seat !== seat || !current() || !active()) return;
       const entry = await seat.harness.snapshot(JOBS, id, seat.own);
-      if (entry?.conversation !== conversation || !current() || !active()) return;
+      if (entry?.conversation !== conversation || entry.task !== seated.task || !current() || !active() ||
+        (matches && !matches(lease))) return;
       return { current: active, seat, task: entry.task, conversation, generation: actual.generation,
         custody: custody(lease), evidence: digest(lease.use) };
     })));
 }
 
-export async function jobTask(tx: Tx, pin: JobPin, id: string) {
+export async function jobTask(tx: Tx, pin: Pick<JobPin, "task" | "conversation">, id: string) {
   const job = await tx.doc(JOBS, id, { task: 0, conversation: 0 });
   if (job.task !== pin.task || job.conversation !== pin.conversation) return false;
   const task = await tx.task(job.task as TaskId);

@@ -774,7 +774,7 @@ export class Jobs implements JobsApi, JobsWork {
         {
           id: view.id,
           scope,
-          call: startOf(view),
+          call: startOf(view), memberIds: view.memberIds, afterRestart: view.afterRestart, previous: view.target,
           ...(view.startedBy !== "user" ? { by: view.startedBy } : {}),
           ...this.#starterOf(view.startedBy),
           spend,
@@ -1010,7 +1010,7 @@ export class Jobs implements JobsApi, JobsWork {
       if (this.#switchesOf(scope.user).off) return { refusal: { refused: "off" } };
       const id = ask.id ?? core.ids();
       const spend = await core.usage.spend(scope.user);
-      const prepared = await prepareJob({ ...core, jobs: this }, { ...ask, id, spend, ...this.#starterOf(by, ask.owed !== true) });
+      const prepared = await prepareJob({ ...core, jobs: this }, { ...ask, id, memberIds, spend, ...this.#starterOf(by, ask.owed !== true) });
       if (!("run" in prepared)) return prepared;
       const own = jobCountsFor(prepared.settings, prepared.connection);
       let hit: LimitHit | undefined;
@@ -1446,7 +1446,7 @@ export class Jobs implements JobsApi, JobsWork {
         {
           id: view.id,
           scope,
-          call: startOf(view),
+          call: startOf(view), memberIds: view.memberIds, afterRestart: view.afterRestart,
           ...(view.startedBy !== "user" ? { by: view.startedBy } : {}),
           ...this.#starterOf(view.startedBy),
           spend,
@@ -1498,7 +1498,7 @@ export class Jobs implements JobsApi, JobsWork {
       const prepared =
         view.check !== undefined
           ? await prepareTagCheck({ ...this.#core, jobs: this }, { id: view.id, scope: view.scope, spend }, view.check.connection)
-          : await prepareJob({ ...this.#core, jobs: this }, { id: view.id, scope: view.scope, call: startOf(view), ...(view.startedBy !== "user" ? { by: view.startedBy } : {}), ...this.#starterOf(view.startedBy), spend, ...(view.limits !== undefined ? { limits: view.limits } : {}), ...(view.owed === true ? { owed: true as const } : {}) });
+          : await prepareJob({ ...this.#core, jobs: this }, { id: view.id, scope: view.scope, call: startOf(view), memberIds: view.memberIds, afterRestart: view.afterRestart, ...(view.startedBy !== "user" ? { by: view.startedBy } : {}), ...this.#starterOf(view.startedBy), spend, ...(view.limits !== undefined ? { limits: view.limits } : {}), ...(view.owed === true ? { owed: true as const } : {}) });
       if (!("run" in prepared)) {
         log.warn("A job that was waiting could not be queued again.", { job: view.id, agent: view.agent });
         return false;

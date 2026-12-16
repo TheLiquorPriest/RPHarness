@@ -187,6 +187,7 @@ export interface TeamDeps {
   /** Private actor and controls binding for the authenticated factory. */
   speech?: Speech;
   children?: ReturnType<typeof workChildren>;
+  jobOpening?<T>(agent: AgentRef, loop: WorkMaker, capture: () => T): Promise<T>;
   evidence?: import("../harness/stock-evidence").RunnerEvidence;
   env: Pick<Environment, "files" | "chat" | "lore" | "events" | "log" | "names">;
   /** The watches on the files guidance is loaded from: an agent's check before each request of what of its opening block no longer stands reads again only where they say a file changed. None: it reads every time. */
@@ -5017,6 +5018,7 @@ export class Team implements TeamWork {
       ...(loop.conversation !== undefined && { resumeParked: this.parkedRunner(loop.conversation, loops) })
     });
     const { agent, session, operation } = options;
+    if (operation === "job" && this.#d.jobOpening) return this.#d.jobOpening(agent, loop, capture);
     if (!children || operation !== "sub" && operation !== "task") return capture();
     const launch = start?.launch;
     try {

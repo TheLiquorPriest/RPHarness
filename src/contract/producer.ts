@@ -5,7 +5,7 @@ import type { AgentRef } from "./common";
 import type { TurnRequest } from "./turn";
 import type { AuthorityUse } from "./authority";
 import type { Check, Fence, FenceDecision } from "./contracts";
-import type { Delivery, EffectIntent, Ref, SourceMaterial, Span, TrustedChatScope } from "./evidence";
+import type { Delivery, EffectIntent, Ref, SourceMaterial, Span, TrustedChatScope, TrustedRunScope } from "./evidence";
 import type { JsonValue } from "./json";
 import type { ToolAdmission, ToolResult, ToolTier } from "./tools";
 import type { AgentOperation, CallPermission } from "./trace";
@@ -36,6 +36,22 @@ export interface ProducerTurn {
   readonly scope: TrustedChatScope & { turn: string };
   readonly agent: AgentRef;
   readonly run: string;
+}
+
+/** The writer's committed placement for one preauthorized kept job. */
+export interface ProducerJob {
+  readonly scope: TrustedRunScope;
+  readonly agent: AgentRef;
+  readonly run: string;
+  readonly task: number;
+  readonly conversation: number;
+  readonly resumed: boolean;
+}
+
+export interface ProducerJobAdmission {
+  current(): boolean;
+  enter(register: () => Promise<void>): Promise<void>;
+  release(): void;
 }
 
 /** The committed lead session. These positions do not authorize another operation. */
@@ -96,6 +112,9 @@ export interface ProducerPort {
    * same target at rev = run under the enrolled lead, adding run and decimal
    * conversation to the work. Keep both grants current until release. */
   turn?(input: ProducerTurn, signal: AbortSignal): Promise<ProducerTurnAdmission | undefined>;
+  /** Enter the same evidence.record job assignment with the committed decimal
+   * conversation for one registration. Keep its captures live until release. */
+  job?(input: ProducerJob, signal: AbortSignal): Promise<ProducerJobAdmission | undefined>;
   /** Host-only registration for protected window and artifact operations. */
   readonly contractTools?: ContractFacet;
   /** Capture at runner construction. Restore only the authenticated operation

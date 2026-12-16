@@ -161,6 +161,7 @@ export interface SeatedJob {
   /** The first agent's loop: fresh, or its work as the conversation holds it (`resumed`). */
   /** The seat holding the job's database (or memory storage). */
   seat: Seat;
+  task: number;
   loop: WorkMaker;
   loops: TeamLoops;
   /** Its run went on after a restart: its agent's work goes on where the conversation holds it. */
@@ -312,7 +313,7 @@ export async function seatJob(seats: Seats, port: DurablePort | undefined, owner
     let done = false;
     return {
       kept: seat.kept,
-      seat,
+      seat, task,
       untold: () => held.untold?.() ?? [],
       loop,
       loops: { ...seat.teamLoops(owner.session), kept: () => keptLoop(seat) },

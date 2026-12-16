@@ -6,6 +6,8 @@
 // the prompt RPH kept for that turn, so a mapper run as a job maps it. A job of a chat that no turn
 // started (the owner's own, as his "Map again") holds the chat's newest kept prompt instead.
 import { accounted } from "../durable/activity";
+import { check } from "../evidence/storage";
+import { openJob, type JobOpening } from "./opening";
 import { jobPin } from "./controls";
 import { digest } from "../harness/authority";
 import type { FailedCall, JobTrace } from "./trace";
@@ -20,7 +22,7 @@ import { stockSpeech } from "../harness/stock-speech";
 import { stockRunner, type StockEvidence } from "../harness/stock-evidence";
 import { AGENT_TOOLS, agentDrop, agentMessage, askAuthor, delegate, listenTool, readerSettingsOf, sayTool, task, Team, type TeamDeps } from "../agents";
 import type { DelegateCall } from "../agents/tools";
-import type { CarryProgress, AgentRef, Environment, JobLimits, JobResumeOptions, JobWrite, JsonObject, JsonValue, LimitHit, LoreEntry, ModelsApi, RuleFiring, RuleThen, RunAs, RunScope, Scope, SeatUnkept, StorePort, ToolCtx, Usage } from "../contract";
+import type { CarryProgress, AgentRef, Environment, JobLimits, JobResumeOptions, JobTarget, JobWrite, JsonObject, JsonValue, LimitHit, LoreEntry, ModelsApi, RuleFiring, RuleThen, RunAs, RunScope, Scope, SeatUnkept, StorePort, ToolCtx, Usage } from "../contract";
 import { canUseTool, createFacts, loadGuidance, type PartFields, rightState, windowRight } from "../files";
 import type { RecordGeneralRun } from "../harness/general-runs";
 import type { Fields, RuleMemory } from "../files/api";
@@ -131,6 +133,9 @@ export interface JobResume {
 
 /** What a job is asked: its run's id, where it runs, its definition and brief as `delegate` takes them, and who started it with which call. */
 export interface JobAsk {
+  previous?: JobTarget;
+  memberIds?: string[];
+  afterRestart?: "interrupted";
   id: string;
   /** Its chat, its own session, and the turn that started it, where one did. */
   scope: RunScope;
@@ -705,10 +710,22 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     },
     stretches: ownShared.stretches,
   };
+  const producer = !ask.by && !ask.talk && !ask.owner && core.controlProducer?.job ? core.controlProducer : undefined;
+  let opening: JobOpening | undefined;
+  const release = async () => {
+    try { opening?.release(); } finally { await seated?.end(); }
+  };
   const teamDeps: TeamDeps = {
     children,
     speech: stockSpeech(core.hub),
-    evidence: stockRunner(core.env, core.evidence, () => seated?.seat),
+    jobOpening: producer ? async (agent, loop, capture) => {
+      check(seated && seated.loop === loop && !opening, "forbidden");
+      const bound = await openJob(env, producer, core.seats, settings.durable, seated, asked, agent, capture);
+      opening = bound.opening;
+      return bound.hooks;
+    } : undefined,
+    evidence: stockRunner(core.env, core.evidence, () => seated?.seat,
+      producer ? lease => opening?.matches(lease) === true : undefined),
     cancelWork: core.workTools?.cleanup(() => seated?.seat),
     env,
     ...(core.watches !== undefined ? { watches: core.watches } : {}),
@@ -1139,12 +1156,15 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     if (session === undefined) {
       const made = ask.talk !== undefined ? await team.talker(ask.call.agent, scope.session, ask.talk.loop, ask.talk.opened, ask.talk.purpose) : await team.first(call, ask.by, ask.parent, scope.session, seated?.loop, on !== undefined && (on.connection !== undefined || on.model !== undefined || on.effort !== undefined) ? { ...(on.connection !== undefined ? { connection: on.connection } : {}), ...(on.model !== undefined ? { model: on.model } : {}), ...(on.effort !== undefined ? { effort: on.effort } : {}) } : undefined);
       if (!("runner" in made)) {
-        await seated?.end();
+        await release();
         return made;
       }
       first = made;
       firstAt.id = made.ref.id;
-      if (seated && core.controlProducer)
+      if (producer) {
+        check(opening && opening.pin.current(), "forbidden");
+        control = opening.pin;
+      } else if (seated && core.controlProducer)
         control = await jobPin(env, core.controlProducer, core.seats, settings.durable, seated, scope, made.ref, ask.id);
     }
     const definition = await guidance.definition(ask.call.agent, firstRun());
@@ -1161,7 +1181,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
           })
         : undefined;
   } catch (error) {
-    await seated?.end();
+    await release();
     throw error;
   }
   const purposeBound =
@@ -1191,13 +1211,16 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       const startedAt = env.clock.now();
       const what = ask.talk !== undefined ? "talk" : "job";
       const unregister = core.hub.started({ run: ask.id, scope, what, agents: [], started: startedAt });
-      try {
+      const play = async () => {
+        if (opening) check(opening.pin.current(), "forbidden");
         const enrolled = beginControls(core.hub, trace, what, first?.runner);
         if (enrolled) await enrolled;
         if (enrolled && first && control && core.jobTrace && keepsSpent) {
           const actor = stockControls(core.hub)?.jobActor(trace, first.runner);
+          if (opening) check(actor && opening.matches(actor.lease), "forbidden");
           if (actor) publication = await core.jobTrace(trace, actor, control);
         }
+        if (opening) check(publication && opening.pin.current(), "forbidden");
         core.usage.begin(ask.id);
         const end = await execute(signal, hearing, startedAt);
         if (publication) {
@@ -1205,6 +1228,9 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
           if (failure) await writeSpent(failure);
         }
         return end;
+      };
+      try {
+        return await (opening ? opening.run(play) : play());
       } finally {
         try { await seated?.end(); }
         finally { await retire(unregister); }
@@ -1225,7 +1251,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     missing: [...(first?.missing ?? [])],
     tell: (text, as) => first?.runner.tell(text, as) ?? false,
     ruleMemory: () => rules.memory(),
-    release: async () => seated?.end(),
+    release,
     ...(keepsSpent ? { madeUp } : {}),
     leave: async () => {
       if (session !== undefined) {
@@ -1236,9 +1262,12 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       // A run on a seat in memory cannot be left to go on at the next start: nothing of it is kept.
       if (seated === undefined || !seated.kept) return false;
       left = true;
-      await seated.leave();
-      // Its seat is closed, its work written back live: what of its run still waits in this process (an agent held while the job asks, a call's answer) is let go, and nothing of it reaches the database now.
-      for (const entry of working) entry.work.stop();
+      try { await seated.leave(); }
+      finally {
+        // Work still waiting in this process must no longer reach the seat.
+        for (const entry of working) entry.work.stop();
+        opening?.release();
+      }
       return true;
     },
     resumed: seated?.resumed === true || ask.resumeStanding !== undefined,

@@ -51,6 +51,7 @@ type Tools = Omit<ToolEvidence, "recover" | "unit"> & {
 // The host resolves these from verified producer checkpoints, never from
 // arguments. enter, effect and recovery establish the context for acquire().
 export interface EvidenceProducer {
+  job?: { open: NonNullable<import("../contract").ProducerPort["job"]>; current(): boolean };
   custody?(lease: Binding["lease"]): string;
   capture?(): <T>(run: () => Promise<T>) => Promise<T>;
   authenticate?(active: Active, caller: Caller, stage: Stage): Promise<string>;
@@ -77,9 +78,10 @@ export interface EvidenceProducer {
 
 export type StockEvidence = ReturnType<typeof createStockEvidence>;
 
-export function stockRunner(env: Environment, stock: StockEvidence | undefined, seat: () => Seat | undefined): RunnerEvidence | undefined {
+export function stockRunner(env: Environment, stock: StockEvidence | undefined, seat: () => Seat | undefined,
+  job?: (lease: Binding["lease"]) => boolean): RunnerEvidence | undefined {
   if (!stock && !env.authority && !env.evidence && !env.contracts && !env.owner && !env.work) return;
-  if (stock?.env === env) return stock.runner(seat);
+  if (stock?.env === env) return stock.runner(seat, false, job);
   if (stock?.talkEnv?.(env)) return stock.runner(() => undefined, true);
   const denied = async (): Promise<never> => { throw new Error("forbidden"); };
   return () => ({ begin: denied, admit: denied, edit: denied, privateTool: () => true });
@@ -94,9 +96,12 @@ export function createStockEvidence(deps: {
   const { env, producer, seats } = deps;
 
   async function bound<T>(scope: TrustedScope, use: Recording | Effect | Recovery,
-    run: (active: Active) => Promise<T>, signal?: AbortSignal, launch?: ChildPin) {
-    return withAuthority(env, scope, use, async binding => {
-      const { lease } = binding;
+    run: (active: Active) => Promise<T>, signal?: AbortSignal, launch?: ChildPin,
+    job?: (lease: Binding["lease"]) => boolean) {
+    return withAuthority(env, scope, use, async acquired => {
+      const { lease } = acquired;
+      const binding = job ? { ...acquired, current: () => acquired.current() && job(lease) } : acquired;
+      if (job) check(binding.current(), "forbidden");
       const held = await binding.hold(seats, await deps.settings(lease.scope), signal);
       const { seat } = held;
       const current = (s: TrustedScope) => binding.current() && sameScope(s, lease.scope) && !seat.closing;
@@ -238,7 +243,7 @@ export function createStockEvidence(deps: {
   const effect = <T>(scope: TrustedRunScope, use: Effect, run: (active: Active) => Promise<T>) =>
     producer.effect(scope, use, () => bound(scope, use, run));
 
-  function runner(holding: () => Seat | undefined, talk = false): RunnerEvidence {
+  function runner(holding: () => Seat | undefined, talk = false, job?: (lease: Binding["lease"]) => boolean): RunnerEvidence {
     return ({ agent, trace, session, operation }, loop, child) => {
       const captured = producer.capture?.() ?? (<T>(run: () => Promise<T>) => run());
       const conversation = loop.conversation;
@@ -264,7 +269,7 @@ export function createStockEvidence(deps: {
             lease.run === caller.run && lease.actor === caller.agent.id && scope.user === user && scope.turn === turn &&
             scope.session === session && scope.chat === chat && owned && a.binding.current(), "forbidden");
           return run(a, identity);
-        }, undefined, stage.kind === "request" ? child : undefined)));
+        }, undefined, stage.kind === "request" ? child : undefined, operation === "job" ? job : undefined)));
       }
 
       const cancel = (task: TaskId) => captured(() => recoverTask(caller, task));

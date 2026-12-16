@@ -12,7 +12,7 @@ import { PiSessionStore } from "../../src/durable/session-record";
 import { carryTarget, stockReply } from "../../src/harness/stock-reply";
 import { replyEdit, replyRelease, type ReplyWork } from "../../src/tools/reply";
 import { transact } from "../../src/windows/actions";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -27,6 +27,7 @@ import { createArtifactService } from "../../src/artifacts/service";
 import { definitionRef } from "../../src/artifacts/declarations";
 import { Context, heads, revisions, type Authority, type Options } from "../../src/artifacts/store";
 import { createEvidence } from "../../src/evidence/service";
+import { EvidenceTransaction } from "../../src/evidence/transaction";
 import { key } from "../../src/evidence/storage";
 import { withAuthority, type Binding } from "../../src/harness/authority";
 import { DEFAULT_SETTINGS } from "../../src/harness/settings";
@@ -649,6 +650,9 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
   const plans = new Map<string, WindowPlan>();
   const firstPart = { window: "reply", part: "tide", text: "red" };
   const editPart = { part: "tide", text: "amber" };
+  const search = { words: "contract_check", limit: 1 };
+  const resolve = { name: "contract_check", args: { mode: "resolve", name: "log" } };
+  const check = { name: "contract_check", args: { mode: "bindings", limit: 1 } };
   const script = [
     { pieces: [{ call: "window_write", args: firstPart, id: "write" }] },
     { pieces: [{ call: "reply_edit", args: editPart, id: "change" }] },
@@ -718,6 +722,15 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
         call.parent !== admission.parent || !same(admission.scope, active.scope) || !same(admission.work, active.origin) ||
         !same(admission.basis, active.basis) || admission.approvals.length) return;
       if (delegated && call.name === "write_reply" && call.tier === "read" && call.requiredRight === "windows.reply" && same(call.args, ask)) {
+        if (admission) operations.set(call.op, admission);
+        return { approvals: [], units: [] };
+      }
+      if (!delegated && standing && call.tier === "read" && (
+        call.name === "tool_search" && same(call.args, search) ||
+        call.name === "tool_use" && (same(call.args, resolve) || same(call.args, check)) ||
+        call.name === check.name && call.requiredRight === "start" && call.right === "yes" &&
+          (same(call.args, resolve.args) || same(call.args, check.args)) && same(call.gateArgs, call.args)
+      )) {
         if (admission) operations.set(call.op, admission);
         return { approvals: [], units: [] };
       }
@@ -848,6 +861,10 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
   const layout = join(dir, "files", ".prompts", "reply-part.md");
   const shipped = delegated ? await readFile(join(SHIPPED_GUIDANCE, ".prompts", "reply-part.md"), "utf8") : "";
   if (toolsTurn) {
+    if (standing) for (const part of ["tool-search", "contract-answers"]) {
+      const file = ".prompts/" + part + ".md";
+      await Bun.write(join(dir, "files", file), Bun.file(join(import.meta.dir, "../../guidance", file)));
+    }
     const keeper = KIT_SEED.files.find(f => f.path === ".agents/kit-keeper.md")!;
     if (delegated) {
       await mkdir(join(dir, "files", ".prompts"), { recursive: true });
@@ -858,7 +875,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
     }
     await writeFile(join(dir, "files", keeper.path), keeper.text.replace("skills:", delegated ?
       "standing: true\nwriter: " + writer.key + "\ntools: [workflow, window_write, write_reply, reply_edit, reply_release]\nskills:" : standing ?
-      "standing: true\ntools: [workflow, window_write, reply_edit, reply_release]\nskills:" : "tools: [window_write, reply_edit, reply_release]\nskills:"));
+      "standing: true\ntools: [workflow, tool_search, tool_use, window_write, reply_edit, reply_release]\nskills:" : "tools: [window_write, reply_edit, reply_release]\nskills:"));
   }
   await writeFile(join(dir, "files", "config.yml"), "reply:\n  form: two-step\n");
   const header = { version: 1, definitions: { page: { version: 1, storage: "window", parts: [{ key: "row", type: "text" }] } }, uses: [] };
@@ -880,7 +897,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
     const runs = new Set<string>();
     let parent: string | null = null;
     try {
-      for (const variant of delegated ? ["first", "reopen", "substitute", "revoked", "replacement", "draft", "withhold", "changed", "plain"] : standing ? ["first", "reopen", "pending", "withdraw", "stop", "drift", "branch", "file"] : candidates ? ["first", "reopen", "decline", "swap", "withdraw"] :
+      for (const variant of delegated ? ["first", "reopen", "substitute", "revoked", "replacement", "draft", "withhold", "changed", "plain"] : standing ? ["first", "reopen", "parent", "sibling", "pending", "withdraw", "stop", "drift", "branch", "file"] : candidates ? ["first", "reopen", "decline", "swap", "withdraw"] :
         mode === "fresh SQLite" ? ["first", "reopen", "replace"] :
         ["absent", "missing", "request", "deny", "stale", "abort", "actor", "conversation", "incarnation",
           "replaced", "roster", "later", "dispatch"]) {
@@ -926,10 +943,17 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
         opened = undefined;
         const before = operations.size;
         const manual = (good && live && !candidates) || late;
+        const substitute = variant === "parent" || variant === "sibling";
+        const carriers = new Map<string, ToolAdmission>();
+        const nested: ToolAdmission[] = [];
         let changed = false;
         const authorize = port.authorize.bind(port);
         port.authorize = async (call, admission, proof) => {
           const decision = await authorize(call, admission, proof);
+          if (decision && admission && standing) {
+            if (call.name === "tool_use") carriers.set(call.op, admission);
+            if (call.name === check.name) nested.push(admission);
+          }
           if (decision && admission && call.name === (variant === "later" ? "window_write" : "reply_release") && late) {
             changed = true;
             opened = { ...opened!, turnId: "substitute" };
@@ -972,17 +996,22 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
         const path = standing ? [chooseTool, play("before"), async () => {
           if (variant === "withdraw") current = false;
           if (variant === "stop") cancel.abort();
-          if (delegated || good || variant === "drift" || variant === "file") {
+          if (delegated || good || substitute || variant === "drift" || variant === "file") {
             if (!complete) throw new Error("unselected");
             await complete();
             if (variant === "file") await writeFile(file, workflowFile + "\n");
           }
           return variant === "pending" ? script[0]! : play("after");
         }] : [];
+        const discover = !delegated && standing && (good || substitute) ? [
+          { pieces: [{ call: "tool_search", args: search, id: "find" }] },
+          { pieces: [{ call: "tool_use", args: resolve, id: "resolve" }] },
+          { pieces: [{ call: "tool_use", args: check, id: "use" }] },
+        ] : [];
         const writing = delegated ? [...variant === "draft" ? [script[0]!] : [],
           { pieces: [{ call: "write_reply", args: ask, id: "delegate" }] },
           () => ({ pieces: [{ text: randomBytes(8).toString("hex") }] }), ...script.slice(2)] : manual ? script : [];
-        const model = scriptedModel([...path, ...writing, () => {
+        const model = scriptedModel([...path, ...discover, ...writing, () => {
           if (candidates) {
             expect(opened && active?.current() && !!bindingRev).toBe(true);
             expect(checked).toHaveLength(0);
@@ -1007,12 +1036,17 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
           } };
         const lifetime = new AbortController();
         const events: string[] = [];
+        const found: unknown[] = [];
         const event = host.trace.event.bind(host.trace);
         let returnedBy: Pick<ReplyRequest, "by" | "run" | "call"> | undefined;
         host.trace.event = record => {
           if (delegated && returnedBy && record.run === returnedBy.run && same(record.agent, returnedBy.by) &&
             record.event.kind === "call_ended") written = record.event.text;
-          if (active?.run && active.run === record.run && same(active.agent, record.agent)) events.push(record.event.kind);
+          if (active?.run && active.run === record.run && same(active.agent, record.agent)) {
+            events.push(record.event.kind);
+            if ((record.event.kind === "tool_started" || record.event.kind === "tool_ended") &&
+              ["find", "resolve", "use"].includes(record.event.callId)) found.push(record.event);
+          }
           event(record);
         };
         let child: AuthorityLease | undefined;
@@ -1188,6 +1222,22 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
         const h = createHarness(host, { models: {
           agentModel: async () => model.agentModel("off"), models: () => rigModels([model]), ended() {},
         } });
+        // Change only what the checkpoint reads, after the real nested dispatch.
+        // Both alternate identities belong to the same tool and standing work.
+        const read = EvidenceTransaction.prototype.operation;
+        const replace = substitute && spyOn(EvidenceTransaction.prototype, "operation").mockImplementation(
+          async function(this: EvidenceTransaction, op) {
+            const row = await read.call(this, op);
+            if (!changed && nested.length === 2 && row?.parked && carriers.get(op)?.invocation === nested[1]!.parent) {
+              const other = await read.call(this, nested[0]!.op);
+              if (other) {
+                changed = true;
+                return variant === "parent" ? { ...row, admission: { ...row.admission, invocation: other.admission.parent! } } :
+                  { ...row, parked: { task: other.fact.task } };
+              }
+            }
+            return row;
+          });
         try {
           const result = await (variant === "absent" ? h.answer(req, sink, cancel.signal) : under(initial, () => h.answer(req, sink, cancel.signal)));
           expect(offered).toBe(["absent", "missing", "request"].includes(variant) ? 0 : 1);
@@ -1259,8 +1309,33 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
             expect(outputs(1).at(-1)).toMatchObject({ toolName: "workflow", isError: false });
             expect(outputs(2).at(-1)).toMatchObject({ toolName: "workflow", isError: true });
             expect(JSON.stringify(outputs(2).at(-1))).toContain("missing");
-            if (good) {
+            if (good || substitute) {
               expect(outputs(3).at(-1)).toMatchObject({ toolName: "workflow", isError: false });
+              expect(outputs(4).at(-1)).toMatchObject({ toolName: "tool_search", isError: false });
+              expect(JSON.stringify(outputs(4).at(-1))).toContain(check.name);
+              expect(outputs(5).at(-1)).toMatchObject({ toolName: "tool_use", toolCallId: "resolve", isError: false });
+              expect(JSON.stringify(outputs(5).at(-1))).toContain("contractDigest");
+              expect(carriers.size).toBe(2);
+              expect(nested.map(n => n.parent)).toEqual([...carriers.values()].map(c => c.invocation));
+              expect(new Set([...carriers.values(), ...nested].map(a => a.invocation)).size).toBe(4);
+              expect(new Set([...carriers.values(), ...nested].map(a => a.op)).size).toBe(4);
+              expect(found).toMatchObject([
+                { kind: "tool_started", tool: "tool_search", callId: "find" },
+                { kind: "tool_ended", tool: "tool_search", callId: "find", clean: true },
+                { kind: "tool_started", tool: check.name, callId: "resolve", via: "tool_use" },
+                { kind: "tool_ended", tool: check.name, callId: "resolve", clean: true },
+                { kind: "tool_started", tool: check.name, callId: "use", via: "tool_use", args: {} },
+                { kind: "tool_ended", tool: check.name, callId: "use", clean: !substitute, result: { content: [] } },
+              ]);
+              const bindings = outputs(6).at(-1);
+              expect(bindings).toMatchObject({ toolName: "tool_use", toolCallId: "use", isError: substitute });
+              if (substitute) {
+                expect(changed).toBe(true);
+                expect(JSON.stringify(bindings)).toContain("forbidden");
+                expect(JSON.stringify(bindings)).not.toContain(bindingRev);
+                continue;
+              }
+              expect(JSON.stringify(bindings)).toContain(bindingRev);
               expect(events.filter(e => e === "workflow")).toHaveLength(2);
               expect(outputs(0).length > 0).toBe(!first);
               for (const a of [...operations.values()].slice(before)) expect(a.work.conversation).toBe(String(lead));
@@ -1326,6 +1401,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
             if (!authorized) expect(proofs.size).toBe(0);
           }
         } finally {
+          if (replace) replace.mockRestore();
           lifetime.abort();
           await h.close();
           await host.close();

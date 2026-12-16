@@ -35,7 +35,7 @@ import { canUseTool, createFacts, filterPermittedTools, loadGuidance, type PartF
 import { noteGeneralRun, type RecordGeneralRun } from "./general-runs";
 import type { AgentDefinition, Facts, Fields, Guidance, LinesPart, OwnFactValues, PromptPart, RuleRun, TemplatePart } from "../files/api";
 import { factFields, factsNamed } from "../files/facts";
-import { type AgentOutcome, type AgentRecord, AgentRunner, Budget, firstRequestTokens, type Judged, type KeepRequest, leftFact, type WorkMaker, type LoopTool, type LoopToolResult, type ParentCall, type RunnerOptions, type RunnerTexts, RunTrace, type TextChannel, type Work, type WorkInput } from "../loop";
+import { type AgentOutcome, type AgentRecord, AgentRunner, Budget, firstRequestTokens, type Judged, type KeepRequest, leftFact, type WorkMaker, type LoopTool, type LoopToolCtx, type LoopToolResult, type ParentCall, type RunnerOptions, type RunnerTexts, RunTrace, type TextChannel, type Work, type WorkInput } from "../loop";
 import type { StreamRules } from "../loop/rules";
 import type { KeptWindow, Window } from "../loop/window";
 import { charsTokens, promptTokens, tokensOf } from "../model/tokens";
@@ -2688,9 +2688,23 @@ export class Turn {
   }
 
   /** A tool found by `tool_use`, run as itself by the runner of the agent whose call carries it. */
-  #runAs(tool: LoopTool, args: JsonValue, ctx: ToolCtx): Promise<LoopToolResult> {
-    for (const { runner } of this.#working) if (runner.agent.id === ctx.agent.id) return runner.runAs(tool, args, ctx);
-    // Every agent's work is tracked from its start, before it can call anything: a call from any other runs nothing.
+  #runAs(tool: LoopTool, args: JsonValue, ctx: LoopToolCtx): Promise<LoopToolResult> {
+    for (const { runner } of this.#working) if (runner.agent === ctx.agent) return runner.runAs(tool, args, ctx);
+    // Standing owns the lead's work. Only its live carrier on this turn's
+    // enrolled conversation can lend the runner to the nested Pi call.
+    const lead = this.#standingLead;
+    const actor = this.#opened?.standing;
+    const runner = lead?.runner;
+    const seat = this.#seat?.seat;
+    const call = seat?.current();
+    if (actor && runner && runner === this.#leadRunner && runner.working && lead.ref === ctx.agent &&
+      runner.agent === ctx.agent && ctx.agent.key === actor.key && ctx.agent.id === this.#lead.id &&
+      lead.trace === this.#trace && ctx.run === this.run && ctx.scope === this.#trace.scope &&
+      seat && !seat.closing && call && call.api === ctx.pi?.api && call.context === ctx.pi.context &&
+      !call.api.parent && call.api.callId === ctx.callId && call.api.conversationId === actor.conversation &&
+      runner.conversation === actor.conversation && !ctx.signal.aborted && !this.#halt.signal.aborted &&
+      this.#open && !this.#played && !this.#left && !this.#desk.released && !this.#ended() && this.#admission?.current())
+      return runner.runAs(tool, args, ctx);
     this.#c.env.log.error("A tool found by tool_use was called by an agent the turn has no work of.", { agent: ctx.agent.id, tool: tool.name });
     return Promise.resolve({ content: [], error: true });
   }

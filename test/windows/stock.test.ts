@@ -951,7 +951,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
     const runs = new Set<string>();
     let parent: string | null = null;
     try {
-      for (const variant of sdk ? ["first"] : outline ? ["first", "reopen", "denied", "lost-return", "withdrawn", "swapped", "receipt", "changed-block", "user-copy"] :
+      for (const variant of sdk ? ["first"] : outline ? ["first", "reopen", "denied", "lost-return", "withdrawn", "swapped", "receipt", "changed-block", "withdrawn-block", "user-copy"] :
         delegated ? ["first", "reopen", "substitute", "revoked", "replacement", "draft", "withhold", "changed", "plain"] : standing ? ["first", "reopen", "parent", "sibling", "pending", "withdraw", "stop", "drift", "branch", "file"] : candidates ? ["first", "reopen", "decline", "swap", "withdraw"] :
         mode === "fresh SQLite" ? ["first", "reopen", "replace"] :
         ["absent", "missing", "request", "deny", "stale", "abort", "actor", "conversation", "incarnation",
@@ -986,6 +986,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
         let observedBrief: ProducerBriefingReceipt | undefined;
         const stages: string[] = [];
         let replaced = false;
+        let revoked = false;
         if (outline) {
           const refs = await Promise.all(files.map(async id => {
             const file = await host.files.read(at, id, { start: 1, end: 1 });
@@ -1015,6 +1016,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
           const read = port.record.bind(port);
           port.record = () => {
             const value = read();
+            if (revoked && value?.lead) return { ...value, briefing: issued, withdrawn: [at.turn] };
             return value?.lead ? { ...value, briefing: replaced ?
               { ...issued!, rendered: { ...issued!.rendered!, digest: digest("[]") } } : issued } : value;
           };
@@ -1064,7 +1066,10 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
           const decision = await authorize(call, admission, proof);
           if (proof?.briefing) {
             proof.briefing.name = "other";
-            if (variant === "changed-block" && call.name === "artifact_create" && !admission) replaced = true;
+            if (call.name === "artifact_create" && !admission) {
+              replaced = variant === "changed-block";
+              revoked = variant === "withdrawn-block";
+            }
           }
           if (outline && expectedWrite && (call.name === expectedWrite.name || call.name === "tool_use")) {
             authorizations.push(call.name);
@@ -1555,10 +1560,12 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
               }
               continue;
             }
-            if (variant === "user-copy" || variant === "changed-block") {
+            if (variant === "user-copy" || variant === "changed-block" || variant === "withdrawn-block") {
               expect(replaced).toBe(variant === "changed-block");
-              expect(!!observedBrief).toBe(replaced);
-              expect(model.requests).toHaveLength(replaced ? 5 : 0);
+              expect(revoked).toBe(variant === "withdrawn-block");
+              expect(!!observedBrief).toBe(replaced || revoked);
+              expect(model.requests).toHaveLength(replaced || revoked ? 5 : 0);
+              if (replaced || revoked) expect(authorizations).toEqual(["tool_use", "tool_use", "artifact_create"]);
               expect(commits).toHaveLength(0);
               expect(result.released).toBe(false);
               continue;

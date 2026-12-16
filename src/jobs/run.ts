@@ -7,7 +7,7 @@
 // started (the owner's own, as his "Map again") holds the chat's newest kept prompt instead.
 import { accounted } from "../durable/activity";
 import { check } from "../evidence/storage";
-import { openJob, type JobOpening } from "./opening";
+import { assignJob, openJob, type JobOpening } from "./opening";
 import { jobPin } from "./controls";
 import { digest } from "../harness/authority";
 import type { FailedCall, JobTrace } from "./trace";
@@ -133,6 +133,7 @@ export interface JobResume {
 
 /** What a job is asked: its run's id, where it runs, its definition and brief as `delegate` takes them, and who started it with which call. */
 export interface JobAsk {
+  ownerRequest?: string;
   previous?: JobTarget;
   memberIds?: string[];
   afterRestart?: "interrupted";
@@ -711,16 +712,20 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     stretches: ownShared.stretches,
   };
   const producer = !ask.by && !ask.talk && !ask.owner && core.controlProducer?.job ? core.controlProducer : undefined;
+  let assignment: Awaited<ReturnType<typeof assignJob>> | undefined;
   let opening: JobOpening | undefined;
+  const retireJob = () => {
+    try { opening?.release(); } finally { assignment?.release(); }
+  };
   const release = async () => {
-    try { opening?.release(); } finally { await seated?.end(); }
+    try { retireJob(); } finally { await seated?.end(); }
   };
   const teamDeps: TeamDeps = {
     children,
     speech: stockSpeech(core.hub),
     jobOpening: producer ? async (agent, loop, capture) => {
       check(seated && seated.loop === loop && !opening, "forbidden");
-      const bound = await openJob(env, producer, core.seats, settings.durable, seated, asked, agent, capture);
+      const bound = await openJob(env, producer, core.seats, settings.durable, seated, asked, agent, capture, assignment);
       opening = bound.opening;
       return bound.hooks;
     } : undefined,
@@ -1129,28 +1134,29 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     firstAt.key = session.key;
     causeRun.own = session.key;
   }
-  // A job's run is a task of its own session's (build 2), its first agent's work stored as it goes where the host gives each root session a database; where it gives none, or the database cannot be opened, the run is on a seat in memory, which keeps nothing. A talk's run works on its thread's conversation, which it is given.
-  if (ask.talk === undefined && session === undefined) {
-    const seats = core.seats;
-    const owner = { user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session };
-    const goesOn = ask.goOn === undefined ? undefined : { work: true };
-    // While the open of the chat's database carries its earlier databases, the job says how far it is, on its trace.
-    const unwatch = scope.chat !== undefined ? seats.watch(scope.user, scope.chat, (progress: CarryProgress) => trace.event(asJob, ask.parent, { kind: "carry", ...progress })) : () => undefined;
-    seated = await seatJob(seats, env.durable, owner, settings.durable, ask.id, env.log, ask.resume, goesOn, undefined, () => ({ run: ask.id, what: "job", scope, agent: asJob, ...(ask.call.for !== undefined ? { purpose: ask.call.for } : {}), ...(ask.owed === true ? { owed: true as const } : {}) })).finally(unwatch).catch(async (error: unknown) => {
-      if (env.durable === undefined) throw error;
-      const words = error instanceof Error ? error.message : String(error);
-      if (scope.chat !== undefined) env.log.error("The database of the job's chat could not be opened; the job's agents run on a seat in memory.", { job: ask.id, chat: scope.chat, error: words });
-      else env.log.error("The job's database could not be opened; the job's agents run on a seat in memory.", { job: ask.id, error: words });
-      unkept = unkeptOf(error);
-      return seatJob(seats, undefined, owner, settings.durable, ask.id, env.log, undefined, goesOn, await seats.memory(owner, settings.durable));
-    });
-  }
   let first: FirstAgent | undefined;
   let control: PreparedJob["control"];
   let connection: { id: string | null; name: string | null };
   let atOnce: number | undefined;
   let rawBound: Awaited<ReturnType<NonNullable<Environment["jobBound"]>>>;
   try {
+    // A job's run is a task of its own session's (build 2), its first agent's work stored as it goes where the host gives each root session a database; where it gives none, or the database cannot be opened, the run is on a seat in memory, which keeps nothing. A talk's run works on its thread's conversation, which it is given.
+    if (ask.talk === undefined && session === undefined) {
+      if (producer && asked.ownerRequest) assignment = await assignJob(producer, asked);
+      const seats = core.seats;
+      const owner = { user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session };
+      const goesOn = ask.goOn === undefined ? undefined : { work: true };
+      // While the open of the chat's database carries its earlier databases, the job says how far it is, on its trace.
+      const unwatch = scope.chat !== undefined ? seats.watch(scope.user, scope.chat, (progress: CarryProgress) => trace.event(asJob, ask.parent, { kind: "carry", ...progress })) : () => undefined;
+      seated = await seatJob(seats, env.durable, owner, settings.durable, ask.id, env.log, ask.resume, goesOn, undefined, () => ({ run: ask.id, what: "job", scope, agent: asJob, ...(ask.call.for !== undefined ? { purpose: ask.call.for } : {}), ...(ask.owed === true ? { owed: true as const } : {}) })).finally(unwatch).catch(async (error: unknown) => {
+        if (env.durable === undefined) throw error;
+        const words = error instanceof Error ? error.message : String(error);
+        if (scope.chat !== undefined) env.log.error("The database of the job's chat could not be opened; the job's agents run on a seat in memory.", { job: ask.id, chat: scope.chat, error: words });
+        else env.log.error("The job's database could not be opened; the job's agents run on a seat in memory.", { job: ask.id, error: words });
+        unkept = unkeptOf(error);
+        return seatJob(seats, undefined, owner, settings.durable, ask.id, env.log, undefined, goesOn, await seats.memory(owner, settings.durable));
+      });
+    }
     // Its agent's own session is the job's: its work is kept there, and a job that goes on reads it back. A talk's agent's is its thread.
     const on = ask.goOn?.resume?.options;
     if (session === undefined) {
@@ -1266,7 +1272,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       finally {
         // Work still waiting in this process must no longer reach the seat.
         for (const entry of working) entry.work.stop();
-        opening?.release();
+        retireJob();
       }
       return true;
     },

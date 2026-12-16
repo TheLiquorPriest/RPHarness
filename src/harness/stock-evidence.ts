@@ -51,7 +51,11 @@ type Tools = Omit<ToolEvidence, "recover" | "unit"> & {
 // The host resolves these from verified producer checkpoints, never from
 // arguments. enter, effect and recovery establish the context for acquire().
 export interface EvidenceProducer {
-  job?: { open: NonNullable<import("../contract").ProducerPort["job"]>; current(): boolean };
+  job?: {
+    assign?: import("../contract").ProducerPort["assignJob"];
+    open: NonNullable<import("../contract").ProducerPort["job"]>;
+    current(): boolean;
+  };
   custody?(lease: Binding["lease"]): string;
   capture?(): <T>(run: () => Promise<T>) => Promise<T>;
   authenticate?(active: Active, caller: Caller, stage: Stage): Promise<string>;

@@ -20,6 +20,7 @@
 // not ended, once its tokens reach it: its agents wait at their next call, in the session they have,
 // until he answers. Pi durable drains work submitted to it, but a job can still be reading the
 // host's files or pruning its store before there is any such work. Close waits for those starts too.
+import { digest } from "../harness/authority";
 import { accounted } from "../durable/activity";
 import { revision, type JobLookup } from "./controls";
 import type { DelegateCall } from "../agents/tools";
@@ -499,10 +500,14 @@ export class Jobs implements JobsApi, JobsWork {
 
   /** The user starts a job, tied to no turn: of the scope's chat, or of none where it names only him (C-23). The limits of his start stand in place of the settings' for it. The job, or why none could be started. */
   start(scope: Scope | UserScope, start: JobStart): Promise<JobView | JobRefusal> {
+    if (this.#core.controlProducer?.job?.assign) {
+      const [at, request] = structuredClone([scope, start] as const);
+      return this.#admit(at.user, () => this.#start(at, request, digest([at, request])));
+    }
     return this.#admit(scope.user, () => this.#start(scope, start));
   }
 
-  async #start(scope: Scope | UserScope, start: JobStart): Promise<JobView | JobRefusal> {
+  async #start(scope: Scope | UserScope, start: JobStart, ownerRequest?: string): Promise<JobView | JobRefusal> {
     const memberIds = selection(start.memberIds);
     const bad = badLimit(start.limits);
     if (bad !== undefined) return bad;
@@ -514,7 +519,7 @@ export class Jobs implements JobsApi, JobsWork {
       ...(start.leave !== undefined && start.leave.length > 0 ? { leave: [...start.leave] } : {}),
       ...(start.plays !== undefined ? { plays: start.plays } : {}),
     };
-    const begun = await this.#ownStart(scope.user, "chat" in scope ? scope.chat : undefined, { call, ...(start.limits !== undefined ? { limits: start.limits } : {}), ...(start.afterRestart !== undefined ? { afterRestart: start.afterRestart } : {}), ...("session" in scope && typeof scope.session === "string" ? { startedIn: scope.session } : {}) }, memberIds);
+    const begun = await this.#ownStart(scope.user, "chat" in scope ? scope.chat : undefined, { call, ownerRequest, ...(start.limits !== undefined ? { limits: start.limits } : {}), ...(start.afterRestart !== undefined ? { afterRestart: start.afterRestart } : {}), ...("session" in scope && typeof scope.session === "string" ? { startedIn: scope.session } : {}) }, memberIds);
     return this.#started(begun, start.agent);
   }
 

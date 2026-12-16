@@ -118,6 +118,8 @@ export function stockProducer(env: Environment, closing: () => boolean,
   const port = authority.producer;
   const handoff = port?.turn;
   const job = port?.job;
+  const assign = port?.assignJob;
+  check(!assign || job, "forbidden");
   const capture = port?.capture;
   const acquire = authority.acquire;
   const facet = port?.contractTools;
@@ -167,8 +169,9 @@ export function stockProducer(env: Environment, closing: () => boolean,
 
   const producer: EvidenceProducer = {
     job: port && job ? {
+      assign: assign?.bind(port),
       open: job.bind(port),
-      current: () => ready() && port.job === job && port.capture === capture && port.record === recordOf &&
+      current: () => ready() && port.job === job && port.assignJob === assign && port.capture === capture && port.record === recordOf &&
         authority.acquire === acquire && env.evidence === evidence && env.owner?.live === live,
     } : undefined,
     custody,

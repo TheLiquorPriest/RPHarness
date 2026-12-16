@@ -38,6 +38,20 @@ export interface ProducerTurn {
   readonly run: string;
 }
 
+/** A fresh owner start. The digest covers the original [scope, start]
+ * arguments using SHA-256 of UTF-8 JSON with recursively sorted keys. */
+export interface ProducerJobStart {
+  readonly requestDigest: string;
+  readonly session: string;
+  readonly run: string;
+}
+
+export interface ProducerJobAssignment {
+  current(): boolean;
+  enter(agent: AgentRef, bind: () => Promise<void>): Promise<void>;
+  release(): void;
+}
+
 /** The writer's committed placement for one preauthorized kept job. */
 export interface ProducerJob {
   readonly scope: TrustedRunScope;
@@ -112,6 +126,9 @@ export interface ProducerPort {
    * same target at rev = run under the enrolled lead, adding run and decimal
    * conversation to the work. Keep both grants current until release. */
   turn?(input: ProducerTurn, signal: AbortSignal): Promise<ProducerTurnAdmission | undefined>;
+  /** With job, assign an independently authenticated start exactly once
+   * to these new identities. Enter the assigned operation before acquire. */
+  assignJob?(input: ProducerJobStart, signal: AbortSignal): Promise<ProducerJobAssignment | undefined>;
   /** Enter the same evidence.record job assignment with the committed decimal
    * conversation for one registration. Keep its captures live until release. */
   job?(input: ProducerJob, signal: AbortSignal): Promise<ProducerJobAdmission | undefined>;

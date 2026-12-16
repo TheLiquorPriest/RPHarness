@@ -1,4 +1,4 @@
-import type { AgentRef, AuthorityLease, Environment, ProducerJobAdmission } from "../contract";
+import type { AgentRef, AuthorityLease, Environment, ProducerJobAdmission, ProducerJobAssignment } from "../contract";
 import type { SeatedJob } from "../durable/jobs";
 import { charge } from "../durable/read-index";
 import type { Seats, SeatSettings } from "../durable/seats";
@@ -24,33 +24,84 @@ function request(ask: JobAsk) {
     previous: ask.previous, resume: ask.goOn?.resume?.options, more: ask.goOn?.more };
 }
 
+// A host can enter the requested operation, but cannot supply the result of
+// registration or retain a callback that can be invoked again later.
+async function enter<T>(invoke: ProducerJobAdmission["enter"], current: () => boolean, register: () => Promise<T>) {
+  let accepting = true;
+  let work: Promise<T> | undefined;
+  try {
+    await invoke(async () => {
+      check(accepting && current(), "forbidden");
+      accepting = false;
+      work = register();
+      await work;
+    });
+  } finally {
+    accepting = false;
+    await work;
+  }
+  check(work && current(), "forbidden");
+  return work;
+}
+
+// The writer observer resolves the new session at seat open. The actual
+// first agent is available only later, when Team registers its runner.
+export async function assignJob(producer: EvidenceProducer, ask: JobAsk): Promise<ProducerJobAssignment> {
+  const { job } = producer;
+  const { ownerRequest, id: run, scope: { session } } = ask;
+  check(job?.assign && ownerRequest && !ask.resume && !ask.goOn && job.current(), "forbidden");
+  const stop = new AbortController();
+  let assignment: ProducerJobAssignment | undefined;
+  const release = () => {
+    if (stop.signal.aborted) return;
+    stop.abort();
+    assignment?.release();
+  };
+  try {
+    assignment = await job.assign({ requestDigest: ownerRequest, run, session }, stop.signal);
+    check(assignment && assignment.current() && job.current(), "forbidden");
+    const active = assignment;
+    return {
+      current: () => !stop.signal.aborted && job.current() && active.current(),
+      enter: active.enter.bind(active),
+      release,
+    };
+  } catch (error) {
+    release();
+    throw error;
+  }
+}
+
 export async function openJob<T>(env: Environment, producer: EvidenceProducer, seats: Seats, settings: SeatSettings,
-  seated: SeatedJob, ask: JobAsk, agent: AgentRef, capture: () => T) {
+  seated: SeatedJob, ask: JobAsk, agent: AgentRef, capture: () => T, assigned?: ProducerJobAssignment) {
   const { seat, task, loop } = seated;
   const { conversation } = loop;
   const { scope: at, id } = ask;
   const { job } = producer;
   check(job && job.current() && producer.capture && seated.kept && conversation && agent.job === id, "forbidden");
-  const prior = await env.authority?.acquire();
-  check(prior, "forbidden");
-  let ticket: ProducerJobAdmission | undefined;
   const stop = new AbortController();
+  const signal = seat.own.abortSignal ? AbortSignal.any([seat.own.abortSignal, stop.signal]) : stop.signal;
+  let acquired: AuthorityLease | undefined;
+  let ticket: ProducerJobAdmission | undefined;
+  const available = () => !signal.aborted && job.current() && (!assigned || assigned.current());
   const release = () => {
     if (stop.signal.aborted) return;
     stop.abort();
-    try { ticket?.release(); } finally { prior.release(); }
+    try { ticket?.release(); } finally { acquired?.release(); }
   };
-  try {
+  const bind = async () => {
+    const prior = await env.authority?.acquire();
+    acquired = prior;
+    check(prior && available(), "forbidden");
     const { scope, use, origin } = prior;
     const { durable } = env;
     const active = lifetime(env, structuredClone(scope), id);
     const stamp = (lease: AuthorityLease, work = lease.origin) => digest([lease.scope, lease.root, lease.store,
       lease.actor, lease.agent, lease.run, lease.checkpoint, lease.basis, work, lease.use, lease.limits]);
     const original = stamp(prior);
-    const current = () => !stop.signal.aborted && env.durable === durable && !durable?.readOnly &&
-      job.current() && active() && prior.current() &&
+    const current = () => available() && env.durable === durable && !durable?.readOnly &&
+      active() && prior.current() &&
       original === stamp(prior) && (!ticket || ticket.current());
-    const signal = seat.own.abortSignal ? AbortSignal.any([seat.own.abortSignal, stop.signal]) : stop.signal;
     const placed = () => seat.harness.commit(tx => jobTask(tx, { task, conversation }, id), seat.own);
     const start = request(ask);
     // A public continuation must name its exact predecessor. A restart
@@ -79,21 +130,12 @@ export async function openJob<T>(env: Environment, producer: EvidenceProducer, s
       const opening: JobOpening = { pin: { ...pin, current: () => current() && pin.current() }, matches, release, run };
       return { opening, hooks: capture() };
     }
-    let accepting = true;
-    let work: ReturnType<typeof register> | undefined;
-    try {
-      await ticket.enter(async () => {
-        check(accepting && current(), "forbidden");
-        accepting = false;
-        work = register();
-        await work;
-      });
-    } finally {
-      accepting = false;
-      await work;
-    }
-    check(work && current(), "forbidden");
-    return await work;
+    return enter(ticket.enter.bind(ticket), current, register);
+  };
+  try {
+    if (ask.ownerRequest === undefined) return await bind();
+    check(assigned && !seated.resumed && available(), "forbidden");
+    return await enter(register => assigned.enter(structuredClone(agent), register), available, bind);
   } catch (error) {
     release();
     throw error;

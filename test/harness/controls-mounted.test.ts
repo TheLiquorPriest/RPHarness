@@ -6,8 +6,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { normalizeContext } from "@earendil-works/pi-ai";
 import { expect, onTestFinished, spyOn, test } from "bun:test";
 import type {
-  ApprovalAsk, ApprovalSettled, ApprovalTarget, AuthorityLease, AuthorityUse, Control, Environment, LiveCommand, LiveObservation, LiveSelection, OwnerCandidate,
-  OwnerScope, PageRequest, ProducerJob, StockTraceRecord, TrustedRunScope,
+  AgentRef, ApprovalAsk, ApprovalSettled, ApprovalTarget, AuthorityLease, AuthorityUse, Control, Environment, LiveCommand, LiveObservation, LiveSelection, OwnerCandidate,
+  OwnerScope, PageRequest, ProducerJob, ProducerJobStart, StockTraceRecord, TrustedRunScope,
 } from "../../src/contract";
 import { PLAYER_SIGNAL } from "../../src/agents/say";
 import { Team } from "../../src/agents/team";
@@ -51,11 +51,11 @@ async function mounted(answers: Answer[], enabled = true, confirm = false, files
   await s.harness.close();
   const req = request("round", { lead: "lead" });
   const { user, chat } = req.scope;
-  const session = "job-1";
+  let selected: Assignment | undefined;
   const turn = undefined;
   const ref = { space: "harbour", kind: "grant", id: "local", rev: "r1", digest: "first" };
   const scope: TrustedRunScope = {
-    user, chat, session, turn, host: s.env.id, principal: "reader", generation: "one", grant: ref,
+    user, chat, session: req.scope.session, turn, host: s.env.id, principal: "reader", generation: "one", grant: ref,
     path: { space: ref.space, branch: "main", epoch: "epoch", attempt: "assignment" },
   };
   const envTrace: StockTraceRecord[] = [];
@@ -65,7 +65,9 @@ async function mounted(answers: Answer[], enabled = true, confirm = false, files
   const approvals = new Map<string, string>();
   const state = {
     stretch: undefined as string | undefined,
-    chatless: false, withdraw: false, replacement: false, substituted: false, lostOpening: false, released: 0,
+    assigned: 0, unassigned: 0, withdrawn: new Set<string>(),
+    assigning: undefined as ((request: string) => Promise<void>) | undefined,
+    chatless: false, unbound: false, withdraw: false, replacement: false, substituted: false, lostOpening: false, released: 0,
     history: undefined as string | undefined, account: user, unavailable: false, allowed: true, commandActor: undefined as string | undefined, active: new AbortController(), generation: "one", leases: 0, actors: 0, presses: 0,
     observed: undefined as LiveObservation | undefined, read: undefined as (() => Promise<string | undefined>) | undefined,
     member: undefined as LiveSelection | undefined, use: undefined as AuthorityUse | undefined, lost: false,
@@ -74,19 +76,30 @@ async function mounted(answers: Answer[], enabled = true, confirm = false, files
     verify: undefined as (() => boolean) | undefined,
   };
   const producing = new AsyncLocalStorage<AuthorityUse>();
-  const lead = { id: "lead-1", definition: "lead", job: "job-2" };
   const openings: ProducerJob[] = [];
   const stretch = { kind: "evidence", action: "record", target: ref } as const;
-  const initial = { agent: lead.definition, brief: "7" };
-  function grant(input: object) {
+  const initial = { agent: "lead", brief: "7" };
+  function grant(run: string, inputDigest: string) {
     return { kind: "evidence", action: "record", target: {
-      ...ref, kind: "job", id: lead.job, rev: lead.job, digest: digest(input),
+      ...ref, kind: "job", id: run, rev: run, digest: inputDigest,
     } } as const;
   }
-  const issuing = new AsyncLocalStorage<ReturnType<typeof grant>>();
-  const issue = <T>(run: () => Promise<T>, input: object = initial) => issuing.run(grant(input), run);
-  let record = grant(initial);
-  let conversation: string | undefined;
+  type Assignment = { scope: TrustedRunScope; agent: AgentRef & { job: string }; request: string;
+    record: ReturnType<typeof grant>; conversation?: string };
+  const issuing = new AsyncLocalStorage<{ request: string; requestDigest: string; inputDigest: string; claimed: boolean }>();
+  const assigned = new AsyncLocalStorage<Assignment>();
+  const retained = new Map<string, Assignment>();
+  const roots = new Map<string, string | undefined>([[req.scope.session, chat]]);
+  const observed = new Set<string>();
+  const issue = <T>(run: () => Promise<T>, input: object = initial, source: object = req.scope,
+    request: string = crypto.randomUUID()) => issuing.run({
+      request, requestDigest: digest([source, input]), inputDigest: digest(input), claimed: false,
+    }, run);
+  function restore<T>(job: string, run: () => Promise<T>, input: object = initial) {
+    const original = retained.get(job);
+    if (!original || state.withdrawn.has(original.request)) throw new Error("forbidden");
+    return assigned.run({ ...original, record: grant(job, digest(input)), conversation: undefined }, run);
+  }
   const opened = Promise.withResolvers<Seat>();
   const reopened = Promise.withResolvers<Seat>();
   if (speech) {
@@ -105,7 +118,8 @@ async function mounted(answers: Answer[], enabled = true, confirm = false, files
   const speaker: SpeechProducer = {
     select({ run, agent, call, op }) {
       const member = state.member;
-      if (!member || member.run !== run || member.agent.id !== agent || call !== "question" || !admitted.has(op)) return;
+      if (!selected || selected.agent.job !== run || !member || member.run !== run || member.agent.id !== agent || call !== "question" || !admitted.has(op)) return;
+      const { scope: { session }, conversation, record } = selected;
       return { scope, member, scan: 50, what: "job", root: session, store: "book", checkpoint: "cut",
         work: { assignment: "task", attempt: scope.path.attempt!, session, job: member.job, conversation, run },
         basis, record: record.target, destination, expires: state.expires, current: () => member === state.member && !state.lost,
@@ -115,15 +129,19 @@ async function mounted(answers: Answer[], enabled = true, confirm = false, files
   const lease = (use: AuthorityUse, producer = false): AuthorityLease => {
     const at = state.active;
     const generation = state.generation;
-    const member = state.member ?? (producer ? { agent: lead, run: lead.job } : undefined);
+    const assignedJob = producer ? assigned.getStore() : selected;
+    const lead = assignedJob?.agent;
+    const member = producer && lead ? { agent: lead, run: lead.job } : state.member;
+    const issued = assignedJob?.scope ?? scope;
+    const { session } = issued;
     let released = false;
     state.leases++;
     return {
-      scope: state.chatless ? { ...scope, chat: undefined, turn: undefined } : use.kind === "command" ? owner(use.op) : state.history ? { ...scope, generation } : scope,
-      root: session, store: "book", actor: (!producer && state.commandActor) || member?.agent.id || lead.id, checkpoint: "cut", agent: member?.agent, run: member?.run ?? state.history,
-      origin: { assignment: speech ? "task" : "work", attempt: "assignment", run: member?.run ?? lead.job, session,
-        job: member?.agent.job ?? (!member && use.kind === "command" && use.action === "cancelJob" ? lead.job : undefined),
-        conversation: !member || member.agent.job ? conversation : state.stretch }, basis, use,
+      scope: use.kind === "command" ? owner(use.op) : state.history ? { ...issued, generation } : issued,
+      root: session, store: "book", actor: (!producer && state.commandActor) || member?.agent.id || lead?.id || scope.principal, checkpoint: "cut", agent: member?.agent, run: member?.run ?? state.history,
+      origin: { assignment: speech ? "task" : assignedJob?.request ?? "work", attempt: "assignment", run: member?.run ?? lead?.job, session,
+        job: member?.agent.job ?? (!member && use.kind === "command" && use.action === "cancelJob" ? lead?.job : undefined),
+        conversation: !member || member.agent.job ? assignedJob?.conversation : state.stretch }, basis, use,
       cursorKey: new Uint8Array(32).fill(8),
       limits: { rows: 10, bytes: speech ? 65536 : 8192, scan: 50, preview: 10, chunk: 64, nodes: 64, depth: 5, documentBytes: 8192,
         pieces: 10, observers: 10, graph: 5, inputBytes: 8192, minCheckMs: 1, maxCheckMs: 10, retryMs: 5 },
@@ -149,19 +167,48 @@ async function mounted(answers: Answer[], enabled = true, confirm = false, files
       producer: {
         ...(speech && { speech: speaker }),
         ...(enabled && {
-          async job(input: ProducerJob, signal: AbortSignal) {
+          async assignJob(input: ProducerJobStart, signal: AbortSignal) {
             const permit = issuing.getStore();
-            const issued = state.chatless ? { ...scope, chat: undefined } : scope;
-            if (!permit || digest(input.agent) !== digest(lead) || input.run !== lead.job || digest(input.scope) !== digest(issued)) return;
+            if (!permit || permit.claimed || input.requestDigest !== permit.requestDigest || roots.has(input.session)) return;
+            permit.claimed = true;
+            await state.assigning?.(permit.request);
+            const issued: TrustedRunScope = state.chatless
+              ? { ...scope, session: input.session, chat: undefined, turn: undefined }
+              : { ...scope, session: input.session };
+            roots.set(input.session, issued.chat);
+            let released = false;
+            state.assigned++;
+            return {
+              current: () => !released && !signal.aborted && !state.withdrawn.has(permit.request),
+              async enter(agent: AgentRef, bind: () => Promise<void>) {
+                if (agent.job !== input.run || agent.definition !== initial.agent) throw new Error("forbidden");
+                const original = { agent: { ...agent, job: input.run }, scope: issued, request: permit.request,
+                  record: grant(input.run, permit.inputDigest) };
+                return state.unbound ? bind() : assigned.run(original, bind);
+              },
+              release() {
+                expect(released).toBe(false);
+                released = true;
+                state.unassigned++;
+                if (!retained.has(input.run)) roots.delete(input.session);
+              },
+            };
+          },
+          async job(input: ProducerJob, signal: AbortSignal) {
+            const original = assigned.getStore();
+            if (!original || digest(input.agent) !== digest(original.agent) || input.run !== original.agent.job ||
+              digest(input.scope) !== digest(original.scope)) return;
             openings.push(input);
             let released = false;
             return {
               current: () => !released && !signal.aborted && !state.withdraw,
               async enter(register: () => Promise<void>) {
-                record = permit;
-                conversation = state.substituted ? "other" : String(input.conversation);
-                await producing.run(permit, register);
+                const placed = { ...original, conversation: state.substituted ? "other" : String(input.conversation) };
+                await assigned.run(placed, () => producing.run(placed.record, register));
                 if (state.lostOpening) throw new Error("lost");
+                retained.set(input.run, placed);
+                selected = placed;
+                scope.session = placed.scope.session;
               },
               release() { expect(released).toBe(false); released = true; state.released++; },
             };
@@ -169,10 +216,12 @@ async function mounted(answers: Answer[], enabled = true, confirm = false, files
         }),
         capture() {
           const bound = producing.getStore() ?? (state.stretch ? stretch : undefined);
+          const original = assigned.getStore();
           if (!bound) return;
-          return run => producing.run(bound, run);
+          return run => original ? assigned.run(original, () => producing.run(bound, run)) : producing.run(bound, run);
         },
-        record: () => producing.getStore() ? { session, role: state.member?.kind === "stretch" ? "stretch" : "job", parts: [], withdrawn: [] } : undefined,
+        record: () => producing.getStore() ? { session: assigned.getStore()?.scope.session ?? scope.session,
+          role: state.member?.kind === "stretch" ? "stretch" : "job", parts: [], withdrawn: [] } : undefined,
         async authorize(call) {
           if (!producing.getStore()) return;
           if (call.name === "todo" && (!speech || call.from === "rph")) return { approvals: [], units: [] };
@@ -195,15 +244,15 @@ async function mounted(answers: Answer[], enabled = true, confirm = false, files
           const held = lease(producer, true);
           return state.replacement ? { ...held, checkpoint: "replacement" } : held;
         }
-        const permit = issuing.getStore();
-        if (permit && env.owner?.live) {
-          const held = lease(permit, true);
-          if ("root" in held.origin) throw new Error("assignment");
-          return { ...held, origin: { ...held.origin, conversation: undefined } };
-        }
+        const original = assigned.getStore();
+        if (original && env.owner?.live) return lease(original.record, true);
         if (state.use && state.allowed) return lease(state.use);
       },
-      seat: () => ({ check: () => "owned", interrupted: () => false }),
+      seat(owner) {
+        if (owner.user !== user || !roots.has(owner.session) || roots.get(owner.session) !== owner.chat) return;
+        observed.add(owner.session);
+        return { check: () => roots.has(owner.session) ? "owned" : "unknown", interrupted: () => false };
+      },
     },
     owner: {
       async authorize(c, phase) {
@@ -216,15 +265,14 @@ async function mounted(answers: Answer[], enabled = true, confirm = false, files
         head: () => state.observed,
         actor(run, agent) {
           if (agent.definition !== "lead") return;
-          if (agent.job) {
-            expect(agent).toEqual(lead);
-            expect(run).toBe(lead.job);
-          }
+          const original = assigned.getStore();
+          if (agent.job && (!original || digest(agent) !== digest(original.agent) || run !== original.agent.job)) return;
+          const session = original?.scope.session ?? scope.session;
           const member: LiveSelection = { id: "lead", run, agent, kind: agent.job ? "job" : "stretch",
             ...(agent.job && { job: agent.job }), scope: { user, chat, session }, generation: scope.generation, incarnation: state.incarnation };
           state.member = member;
           return {
-            member, lease: lease(agent.job ? record : stretch, true),
+            member, lease: lease(original?.record ?? stretch, true),
             observe(read) {
               state.actors++;
               state.read = read;
@@ -246,9 +294,7 @@ async function mounted(answers: Answer[], enabled = true, confirm = false, files
     work: { authorize: invalid, resolveRecipient: invalid, checkBasis: invalid, record: invalid },
     contracts: { connect() {}, registry: invalid, prepare: invalid, decision: invalid, finish: invalid },
   };
-  let ids = 0;
   const open = () => createHarness(env, {
-    ids: () => "job-" + (++ids),
     models: {
       models: () => listed,
       async agentModel(choice) {
@@ -260,7 +306,7 @@ async function mounted(answers: Answer[], enabled = true, confirm = false, files
   async function launch() {
     const job = await issue(() => h.jobs!.start(req.scope, { agent: "lead", brief: "7" }));
     if ("refused" in job) throw new Error(JSON.stringify(job));
-    expect(job.scope).toEqual({ user, chat, session });
+    expect(job.scope).toEqual({ user, chat, session: retained.get(job.id)!.scope.session });
     return job;
   }
   async function start() {
@@ -316,7 +362,7 @@ async function mounted(answers: Answer[], enabled = true, confirm = false, files
       digest: digest(["waits", branch, scope.generation, null, null]) } };
     return other.live.waitRecords!(scope, { signal });
   }
-  return { s, h, env, state, owner, start, launch, issue, openings, press, jobPress, approve, questions, settlements, approvedCalls, writes, open, opened, reopened, destination, waits, envTrace, first, second, scope };
+  return { s, h, env, state, owner, start, launch, issue, restore, retained, roots, observed, openings, press, jobPress, approve, questions, settlements, approvedCalls, writes, open, opened, reopened, destination, waits, envTrace, first, second, scope };
 }
 
 // Drain the factory's existing trace queue deterministically without a public
@@ -367,7 +413,7 @@ test("a registered stretch remains active after its SQLite seat is released unti
 });
 
 test("authenticated activity follows job recovery, queue, reopen, cancellation and outstanding writes without triggering a search", async () => {
-  const { h, env, scope, state, open, s, jobPress, issue } = await mounted([]);
+  const { h, env, scope, state, open, s, jobPress, issue, restore } = await mounted([]);
   const { user, chat } = scope;
   const jobs = env.store.jobs;
   const list = jobs.list.bind(jobs);
@@ -398,7 +444,7 @@ test("authenticated activity follows job recovery, queue, reopen, cancellation a
     find.open();
     await pressed;
     expect(snapshot().state).toBe("idle");
-    const job = await issue(() => h.jobs!.start({ user, chat }, { agent: "lead", brief: "7" }));
+    const job = await issue(() => h.jobs!.start({ user, chat }, { agent: "lead", brief: "7" }), undefined, { user, chat });
     if ("refused" in job) throw new Error(JSON.stringify(job));
     await s.clock.idle();
     expect((await h.jobs!.get(user, job.id))?.state).toBe("queued");
@@ -407,7 +453,7 @@ test("authenticated activity follows job recovery, queue, reopen, cancellation a
     expect(snapshot().state).toBe("unknown");
     await closed;
     current = open();
-    await issue(() => current.jobs!.switches(user));
+    await restore(job.id, () => current.jobs!.switches(user));
     const recovered = await current.jobs!.get(user, job.id);
     expect(recovered?.state).toBe("queued");
     expect(recovered?.target?.run).toBeNull();
@@ -529,7 +575,7 @@ test("a running job parked in SQLite rejoins behind its saved hold and stays cou
     await h.close();
     held.open();
     h = x.open();
-    const queued = await x.issue(() => h.jobs!.get(scope.user, job.id));
+    const queued = await x.restore(job.id, () => h.jobs!.get(scope.user, job.id));
     expect(queued?.state).toBe("queued");
     expect(x.openings).toHaveLength(2);
     expect(x.openings[1]).toEqual({ ...x.openings[0]!, resumed: true });
@@ -555,7 +601,7 @@ test("a rejected job bound releases preparation and admission without leaking a 
   const reject = gate();
   env.jobBound = async () => { checking.open(); await reject.opened; throw new Error("bound"); };
   try {
-    const starting = issue(() => h.jobs!.start({ user: scope.user }, { agent: "lead", brief: "7" }));
+    const starting = issue(() => h.jobs!.start({ user: scope.user }, { agent: "lead", brief: "7" }), undefined, { user: scope.user });
     await Promise.race([checking.opened, starting]);
     expect(h.activity!(scope).state).toBe("busy");
     reject.open();
@@ -690,6 +736,47 @@ test("failed job evidence survives the enrolled writer and SQLite reopen", async
   } finally { await reopened.close(); }
 });
 
+test("two identical owner starts keep separate assignments when registration completes out of order", async () => {
+  const x = await mounted([reply]);
+  const { h, state, scope, retained, s } = x;
+  const reached = gate();
+  const proceed = gate();
+  try {
+    await h.jobs!.setSwitches(scope.user, { held: true });
+    const source = request("round").scope;
+    const input = { agent: "lead", brief: "7" };
+    state.assigning = async request => {
+      if (request === "first") { reached.open(); await proceed.opened; }
+    };
+    const start = (request: string) => x.issue(() => h.jobs!.start(source, input), input, source, request);
+    const pending = start("first");
+    await Promise.race([reached.opened, pending]);
+    const second = await start("second");
+    proceed.open();
+    const first = await pending;
+    if ("refused" in first || "refused" in second) throw new Error("job");
+    expect(first.id).not.toBe(second.id);
+    expect(first.scope.session).not.toBe(second.scope.session);
+    for (const [job, request] of [[first, "first"], [second, "second"]] as const) {
+      expect(job.state).toBe("queued");
+      expect(retained.get(job.id)).toMatchObject({ request, scope: job.scope, agent: { job: job.id } });
+    }
+    state.withdrawn.add("first");
+    await h.jobs!.setSwitches(scope.user, { held: false });
+    for (const job of [first, second]) {
+      await s.trace.seen(r => r.event.kind === "job" && r.event.job.id === job.id && r.event.job.ended !== undefined);
+    }
+    expect((await h.jobs!.get(scope.user, first.id))?.state).toBe("failed");
+    expect((await h.jobs!.get(scope.user, second.id))?.state).toBe("done");
+    expect(x.first.requests).toHaveLength(1);
+    expect(x.envTrace.filter(r => r.event.kind === "run_started").map(r => r.run)).toEqual([second.id]);
+  } finally { proceed.open(); await h.close(); }
+  expect(state.assigned).toBe(2);
+  expect(state.unassigned).toBe(2);
+  expect(state.released).toBe(2);
+  expect(state.leases).toBe(0);
+});
+
 test("a kept job opens each new execution on its own placement and confirms only that failure after reopen", async () => {
   const x = await mounted([failedAnswer, { pieces: [], end: { error: "401: hidden-second" } }, failedAnswer]);
   const { scope, state, s, openings, envTrace } = x;
@@ -704,7 +791,7 @@ test("a kept job opens each new execution on its own placement and confirms only
       if (index) {
         const old = last.target!.rev;
         state.use = undefined;
-        const result = await x.issue(() => h.jobs!.resume(scope.user, run), { agent: "lead", brief: "7", previous: last.target, resume: {} });
+        const result = await x.restore(run, () => h.jobs!.resume(scope.user, run), { agent: "lead", brief: "7", previous: last.target, resume: {} });
         expect(result).toMatchObject({ id: run, state: "running" });
         await s.trace.seen(r => r.event.kind === "job" && r.event.job.state === "failed" &&
           r.event.job.target?.rev !== old && r.event.job.target?.rev !== first!.target!.rev);
@@ -715,8 +802,11 @@ test("a kept job opens each new execution on its own placement and confirms only
       expect(last.state).toBe("failed");
       expect(openings).toHaveLength(index + 1);
       expect(state.released).toBe(openings.length);
+      expect(state.assigned).toBe(1);
+      expect(state.unassigned).toBe(1);
       const placed = openings[index]!;
       expect(placed).toMatchObject({ scope, run, agent: state.member!.agent, resumed: false });
+      expect(x.observed.has(placed.scope.session)).toBe(true);
       expect(openings.slice(0, index).every(o => o.conversation !== placed.conversation && o.task !== placed.task)).toBe(true);
       const rows = envTrace.filter(row => row.seq > high);
       expect(rows.map(row => row.event.kind)).toEqual(["run_started", "call_started", "call_ended", "call_failed", "agent_ended"]);
@@ -755,19 +845,23 @@ test("a kept job opens each new execution on its own placement and confirms only
   } finally { await h.close(); }
 });
 
-for (const mode of ["missing", "wrong-start", "withdraw", "replacement", "substituted", "lostOpening"] as const)
+for (const mode of ["missing", "wrong-start", "wrong-source", "unbound", "withdraw", "replacement", "substituted", "lostOpening"] as const)
 test(`a kept job cannot use a ${mode} opening`, async () => {
   const x = await mounted([reply]);
   const { h, state, scope } = x;
   try {
     const start = () => h.jobs!.start(request("round").scope, { agent: "lead", brief: "7" });
-    const early = mode === "missing" || mode === "wrong-start";
+    const early = mode === "missing" || mode === "wrong-start" || mode === "wrong-source";
     if (!early) state[mode] = true;
     const begun = mode === "missing" ? start() : mode === "wrong-start" ?
-      x.issue(start, { agent: "lead", brief: "other" }) : x.issue(start);
+      x.issue(start, { agent: "lead", brief: "other" }) : mode === "wrong-source" ?
+      x.issue(start, undefined, request("other").scope) : x.issue(start);
     await expect(begun).rejects.toThrow(mode === "lostOpening" ? "lost" : "forbidden");
-    expect(x.openings).toHaveLength(early ? 0 : 1);
+    expect(state.assigned).toBe(early ? 0 : 1);
+    expect(x.openings).toHaveLength(early || mode === "unbound" ? 0 : 1);
     expect(state.released).toBe(x.openings.length);
+    expect(state.unassigned).toBe(state.assigned);
+    expect(x.roots.size).toBe(1);
     expect(x.first.requests).toEqual([]);
     expect(x.envTrace).toEqual([]);
     expect(state.leases).toBe(0);
@@ -780,7 +874,7 @@ test("a start grant cannot reopen the failed execution even with the same job an
   const failed = await x.start().finally(() => x.h.close());
   const next = x.open();
   try {
-    await expect(x.issue(() => next.jobs!.resume(x.scope.user, failed!.id))).rejects.toThrow("forbidden");
+    await expect(x.restore(failed!.id, () => next.jobs!.resume(x.scope.user, failed!.id))).rejects.toThrow("forbidden");
     expect(x.openings).toHaveLength(1);
     expect(x.first.requests).toHaveLength(1);
     expect((await next.jobs!.get(x.scope.user, failed!.id))?.target).toEqual(failed!.target);
@@ -812,6 +906,7 @@ test("a resumed job without enrollment cannot inherit its earlier failed job evi
   expect(job?.target?.rev).toBe(digest(await storedFailure(x, job!.id)));
   x.env.owner = { ...x.env.owner!, live: undefined };
   delete x.env.authority!.producer!.job;
+  delete x.env.authority!.producer!.assignJob;
   const next = x.open();
   try {
     const result = await next.jobs!.resume(x.scope.user, job!.id);
@@ -1658,7 +1753,7 @@ test(`the stock job speaker settles the original player question on ${dispositio
     await h.close();
     reopened = x.open();
     if (disposition === "repark") {
-      expect((await x.issue(() => reopened!.jobs!.get(scope.user, run)))?.state).toBe("running");
+      expect((await x.restore(run, () => reopened!.jobs!.get(scope.user, run)))?.state).toBe("running");
       expect(await sleeping(await x.reopened.promise)).toBe(task);
       expect(s.trace.of("spoke")).toHaveLength(1);
     }
@@ -1694,7 +1789,7 @@ test(`the stock job speaker settles the original player question on ${dispositio
     if (disposition === "stale-actor") state.incarnation = "second";
     if (disposition === "unconfirmed") state.confirmed = false;
     const denied = state.revoked || disposition === "changed-right" || disposition === "stale-actor" || !state.confirmed;
-    if (disposition !== "repark") expect((await x.issue(() => reopened!.jobs!.get(scope.user, run)))?.state).toBe("running");
+    if (disposition !== "repark") expect((await x.restore(run, () => reopened!.jobs!.get(scope.user, run)))?.state).toBe("running");
     await s.trace.seen(r => r.event.kind === "job" && ["done", "failed", "interrupted"].includes(r.event.job.state));
     expect((await reopened.jobs!.get(scope.user, run))?.state).toBe("done");
     expect(x.envTrace.filter(r => r.event.kind === "player_answered").map(r => r.event))

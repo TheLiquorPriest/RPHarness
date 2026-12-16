@@ -15,7 +15,7 @@ import { INPUT } from "../durable/view";
 import { inboxEntryOf, saidDataOf } from "../durable/said";
 import { inboxText, type InboxEntry } from "../standing/inbox";
 import type { RequestPart } from "../evidence/request";
-import { bounded, check, digest as textHash, effect, key, type Budget } from "../evidence/storage";
+import { bounded, check, digest as textHash, Documents, effect, key, type Budget, type Read } from "../evidence/storage";
 import type { Operation } from "../evidence/operations";
 import type { EvidenceTransaction } from "../evidence/transaction";
 import { toolFact, type ProtectedCall } from "../evidence/tools";
@@ -120,7 +120,8 @@ export function stockProducer(env: Environment, closing: () => boolean,
   const facet = port?.contractTools;
   const live = env.owner?.live;
   const registration = facet && structuredClone(facet.registration);
-  const leads = new Map<string, { agent: string; session: ProducerLeadSession; current(lease: AuthorityLease): boolean }>();
+  const leads = new Map<string, { agent: string; session: ProducerLeadSession; current(lease: AuthorityLease): boolean;
+    owns(operation: Operation): boolean }>();
   const workPort = env.work;
   const assignments = workPort?.assignments;
   const member = assignments?.member;
@@ -305,10 +306,21 @@ export function stockProducer(env: Environment, closing: () => boolean,
       // A binding lives for a single operation. Resolve external membership
       // before entering Pi and keep its issuer live through the writer.
       let prepared: AssignmentMember | undefined;
+      let supervisorRecord: AssignmentMember | undefined;
       let owner: ReturnType<NonNullable<typeof observe>>;
       let generationOwned: (() => boolean) | undefined;
       type Generation = { conversation: ConversationId } & Awaited<ReturnType<typeof requestGeneration>>;
       let sponsor: Generation | undefined;
+      // The supervisor is a separately registered root. Read it outside Pi,
+      // then compare the same held registration again after publication.
+      async function prepareSupervisor(route: AssignmentMember) {
+        check(assignments && member && installed() && lease.agent?.parent, "forbidden");
+        const root = await member.call(assignments, lease.agent.parent);
+        check(root && installed(), "forbidden");
+        bounded(root, lease.limits.bytes);
+        check(sameScope(root.scope, route.supervisor) && (!supervisorRecord || same(supervisorRecord, root)), "forbidden");
+        supervisorRecord = structuredClone(root);
+      }
       async function prepareChild(generation?: Generation) {
         check(outbox && lease.agent?.parent && lease.agent.id === actor && actor === scope.principal && use.kind === "evidence" &&
           (generation ? record && (record.role === "task" || record.role === "sub") :
@@ -319,6 +331,9 @@ export function stockProducer(env: Environment, closing: () => boolean,
         bounded(result, lease.limits.bytes);
         check(!prepared || same(prepared, result), "forbidden");
         prepared = structuredClone(result);
+        if (supervisorRecord || generation && launch &&
+          (await seat.harness.snapshot(effect, launchId(launch.parent, launch.task, launch.slot), seat.own))?.value)
+          await prepareSupervisor(prepared);
         if (replay) replayProof();
         owner = observe.call(authority, { user: scope.user, chat: scope.chat, session: lease.root });
         if (generation) {
@@ -327,7 +342,7 @@ export function stockProducer(env: Environment, closing: () => boolean,
           generationOwned = () => owner?.check({ kind: "generation", task, conversation }) === "owned";
           check(generationOwned(), "forbidden");
         }
-        return key(prepared);
+        return supervisorRecord ? key(prepared, supervisorRecord) : key(prepared);
       }
 
       function enrollment(budget: Budget, conversation: number) {
@@ -355,7 +370,57 @@ export function stockProducer(env: Environment, closing: () => boolean,
         return route;
       }
 
-      const initial = (pin: unknown, task: number, input: number) => key("launch", pin, task, input);
+      // The turn's assignment principal can differ from the parent actor
+      // who later sponsors work. Pin the admitted operation while its own
+      // lead is still held. A later issuer can compare it, never execute it.
+      const launchId = (parent: number, task: number, slot: number) =>
+        key(lease.store, "child-launch", parent, task, slot);
+      async function original(read: Read, parent: number, task: number, call: string, role: string) {
+        const link = await read<{ op: string; invocation: string }>(effect, key(lease.store, "invocation", parent, task));
+        check(link && named(link.op), "forbidden");
+        const op = await read<Operation>(effect, key(lease.store, "operation", link.op));
+        check(op && (op.phase === "dispatched" || op.phase === "closed"), "forbidden");
+        const { admission, fact } = op;
+        const issued = admission.scope;
+        check(admission.op === link.op && admission.invocation === link.invocation &&
+          link.invocation === key(issued, parent, task) && fact.task === task && fact.call === call &&
+          fact.tool === (role === "task" ? "task" : "delegate") && fact.conversation === parent &&
+          named(fact.custody) && admission.work.run === lease.run && admission.work.conversation === String(parent) &&
+          sameScope(issued, { ...scope, principal: issued.principal, grant: issued.grant }) &&
+          !same(issued.grant, scope.grant), "forbidden");
+        return op;
+      }
+      const seal = (pin: unknown, op: Operation) => key(pin, op.admission, op.fact);
+      const initial = (pin: unknown, task: number, input: number, proof?: string) =>
+        proof === undefined ? key("launch", pin, task, input) : key("launch", pin, task, input, proof);
+
+      async function verifiedLaunch(read: Read, route: AssignmentMember, pin: unknown,
+        task: number, slot: number, call: string, role: string, tx?: Tx) {
+        const { parent, supervisor } = route;
+        const proof = await read<string>(effect, launchId(parent, task, slot));
+        if (proof === undefined) {
+          check(!supervisorRecord && (!route.run || leads.get(route.run)?.agent !== lease.agent?.parent), "forbidden");
+          return;
+        }
+        const op = await original(read, parent, task, call, role);
+        check(proof === seal(pin, op) && !same(op.admission.scope.grant, route.scope.grant) &&
+          (op.admission.scope.principal === supervisor.principal || !same(op.admission.scope.grant, supervisor.grant)), "forbidden");
+        if (!tx) await prepareSupervisor(route);
+        const root = supervisorRecord;
+        const issuer = record ?? (tx ? replay : replayProof());
+        check(root && issuer?.session === route.scope.session && issuer.role === role, "forbidden");
+        read.budget.visit();
+        read.budget.consume(root);
+        check(root.parent === parent && root.conversation === parent && root.run === lease.run && root.peer === false &&
+          named(root.key) && named(root.node) && (!root.agent || root.agent.id === supervisor.principal) &&
+          Number.isSafeInteger(root.expires) && root.expires > env.clock.now() && reference(root.custody, scope.path.space) &&
+          sameScope(root.scope, supervisor) && sameScope(root.supervisor, supervisor), "forbidden");
+        return proof;
+      }
+      function placementKey(route: AssignmentMember, identity: unknown, task: number, input: number, proof?: string) {
+        return proof === undefined ? key(custody(lease), route, identity, task, input) :
+          key(custody(lease), route, identity, task, input, proof, supervisorRecord);
+      }
 
       async function savedMember(route: AssignmentMember, budget: Budget, tx?: Tx) {
         budget.visit();
@@ -375,7 +440,7 @@ export function stockProducer(env: Environment, closing: () => boolean,
           same(ref, lease.agent) && session === route.scope.session && conversation === route.conversation &&
           caller && typeof caller === "object" && !Array.isArray(caller) && caller.agent === lease.agent?.parent &&
           caller.run === lease.run && named(caller.call), "forbidden");
-        return { identity, operation, caller, child, task: saved.task };
+        return { identity, operation, call: caller.call, child, task: saved.task };
       }
 
       // Resolve material only outside Pi's writer. The comparison belongs
@@ -513,7 +578,21 @@ export function stockProducer(env: Environment, closing: () => boolean,
               (tool.kind === "model" ? tool.callId : tool.call.id) === launch.call && index !== undefined &&
               placed.requestId === [call, launch.task, launch.call, index].join(":"), "forbidden");
             await bindFields(writer, conversation, saved.task);
-            return initial(launch, task, input);
+            let proof: string | undefined;
+            const lead = leads.get(launch.run);
+            if (lead && lead.agent === launch.agent.parent) {
+              const docs = new Documents(tx, budget);
+              const op = await original(docs.read, launch.parent, launch.task, launch.call, launch.role);
+              check(scope.turn && lead.session.conversation === launch.parent && lead.owns(op) &&
+                op.phase === "dispatched" && reporter.memos?.["rph.effect.op"] === op.admission.op &&
+                reporter.memos?.["rph.effect.identity"] === op.fact.identity, "forbidden");
+              budget.visit();
+              await verifyLead(tx, scope.turn, lead.session);
+              proof = seal(launch, op);
+              await docs.put(effect, launchId(launch.parent, launch.task, launch.slot), proof);
+              check(lead.owns(op) && installed(), "forbidden");
+            }
+            return initial(launch, task, input, proof);
           }
           if (reporter.kind !== "rph.work") {
             check(!mapped.length, "forbidden");
@@ -539,14 +618,17 @@ export function stockProducer(env: Environment, closing: () => boolean,
             named(work.assignment) && named(work.piece) && named(work.attempt) &&
             (work.run === undefined || work.run === lease.run) && work.job === lease.agent.job &&
             route.expires > env.clock.now() && installed(), "forbidden");
+          let proof: string | undefined;
           if (launch) {
+            proof = await verifiedLaunch(new Documents(tx, budget).read, route, launch,
+              launch.task, launch.slot, launch.call, launch.role, tx);
             check(sponsor?.task === task && sponsor.input === input && sponsor.conversation === conversation, "forbidden");
             const pin = seat.workTeams?.sources(conversation, input, task);
             check(pin && pin.request === submission && same(pin.executor, attempt) && same(pin.notify, placed.notify) &&
               pin.parts.every(p => p.entry === placed.entry) && same(pin.custody, route.custody), "forbidden");
             await bindFields(writer, conversation, saved.task);
           }
-          return key(custody(lease), route, saved.identity, task, input);
+          return placementKey(route, saved.identity, task, input, proof);
         },
         async child(origin, delivery, { conversation, task, input, placement }, read, tx) {
           const { budget } = read;
@@ -564,29 +646,34 @@ export function stockProducer(env: Environment, closing: () => boolean,
           check(owned(), "forbidden");
           const route = enrollment(budget, conversation);
           const { parent, supervisor, scope: executor, expires } = route;
-          const current = () => owned() && env.clock.now() < expires;
+          const current = () => owned() && env.clock.now() < expires &&
+            (!supervisorRecord || env.clock.now() < supervisorRecord.expires);
           check(current(), "forbidden");
-          const { identity, operation, caller, child } = await savedMember(route, budget, tx);
-          if (!child || placement !== initial(child, task, input)) {
-            check(placement === key(custody(lease), route, identity, task, input), "forbidden");
-          }
+          const { identity, operation, call, child } = await savedMember(route, budget, tx);
+          let proof: string | undefined;
           if (child !== undefined) {
-            check(child && typeof child === "object" && !Array.isArray(child) && child.call === caller.call &&
+            check(child && typeof child === "object" && !Array.isArray(child) && child.call === call &&
               child.parent === parent && child.conversation === conversation && child.run === run && child.role === operation &&
               child.kept === true && child.fork === !!identity.fork && child.session === executor.session && same(child.agent, agent) &&
               same(child.scope, { user, chat, session, turn }) && child.custody === custody(lease) &&
               Number.isSafeInteger(child.task) && Number(child.task) > 0 && Number.isSafeInteger(child.slot) &&
               Number(child.slot) >= 0, "forbidden");
-            // Only the actual parent invocation can supply the omitted
-            // attempt on a supervisor root. No other path or grant may move.
-            const row = await read<{ invocation: string }>(effect, key(lease.store, "invocation", parent, child.task));
-            check(row?.invocation === key({ ...supervisor, path: scope.path }, parent, child.task), "forbidden");
+            proof = await verifiedLaunch(read, route, child, Number(child.task), Number(child.slot),
+              call, operation, tx);
+            if (proof === undefined) {
+              // A Talk root may omit only the original attempt. No unbound
+              // request may use a different principal or grant for replay.
+              const row = await read<{ invocation: string }>(effect, key(lease.store, "invocation", parent, child.task));
+              check(row?.invocation === key({ ...supervisor, path: scope.path }, parent, child.task), "forbidden");
+            }
           }
+          const first = child && placement === initial(child, task, input, proof);
+          if (!first) check(placement === placementKey(route, identity, task, input, proof), "forbidden");
           // New material is not a change of launch custody. Replay requires
           // an independent proof again under this exact coverage/publish lease.
           if (!visible(delivery.source)) {
             const issuer = tx ? replay : replayProof();
-            check(child && placement !== initial(child, task, input) && issuer?.session === executor.session &&
+            check(child && !first && issuer?.session === executor.session &&
               issuer.role === operation && issuer.refs.has(key(delivery.source)), "forbidden");
             grants.add(key(delivery.source));
           }
@@ -594,7 +681,7 @@ export function stockProducer(env: Environment, closing: () => boolean,
         },
         allows(_, access) {
           if (!live() || (replay && recordOf !== port?.record) || (mapped.length && !sourceCurrent()) || (prepared && (!installed() || prepared.expires <= env.clock.now())) ||
-            (generationOwned && !generationOwned())) return false;
+            (supervisorRecord && supervisorRecord.expires <= env.clock.now()) || (generationOwned && !generationOwned())) return false;
           if (use.kind === "recover") return access.action === "recover" && access.op === use.op;
           if (use.kind === "effect") return access.action === "recover" ? access.op === use.intent.op :
             access.action === "effect" || access.action === "receipt" ? same(access.intent, use.intent) :
@@ -874,8 +961,10 @@ export function stockProducer(env: Environment, closing: () => boolean,
                   check(!(await seat.harness.snapshot(LiveDoc, conversationId, seat.own))?.run && valid(), "forbidden");
                   claim.admit();
                 }
-                leads.set(run, { agent: agent.id, session: opened, current: other => valid() &&
-                  (other.use.kind !== "evidence" || other.use.action !== "record" ||
+                leads.set(run, { agent: agent.id, session: opened,
+                  owns: ({ admission, fact }) => valid() && fact.custody === expected && sameScope(admission.scope, lease.scope) &&
+                    same(admission.work, work) && same(admission.basis, lease.basis),
+                  current: other => valid() && (other.use.kind !== "evidence" || other.use.action !== "record" ||
                     custody(other) === expected && same(other.use, lease.use)) });
                 recorder?.attachConversation({ run, scope: req.scope, agent, conversation: conversationId }, {
                   scope: lease.scope, writable: (s, on) => on === seat && sameScope(s, lease.scope) && valid(),

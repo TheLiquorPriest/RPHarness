@@ -6,7 +6,7 @@ import { expect, onTestFinished, test } from "bun:test";
 import type { ConversationId, TaskId } from "@earendil-works/pi-durable";
 import type { AgentRef, AssignmentChild, AssignmentMember, AuthorityLease, AuthorityLimits, AuthorityUse, Environment,
   FenceDecision, ReplySink, LiveSelection, LiveObservation, OwnerCandidate, Ref, RunScope, ToolAdmission, TrustedRunScope, WorkAction, WorkOrigin, WorkRef } from "../../src/contract";
-import type { ContractFacet, ProducerLeadSession, ProducerPort } from "rp-harness/contract";
+import type { ContractFacet, DeliveryOutbox, DeliveryPacket, ProducerLeadSession, ProducerPort } from "rp-harness/contract";
 import { LEAD_FILE } from "../lead-file";
 import { machineClock } from "../../src/hosts/folder/basics";
 import { Seat } from "../../src/durable/seat";
@@ -33,8 +33,9 @@ import { digest as eventDigest, domain, heads, joins, memos } from "../../src/wo
 import { gate, request, stage } from "../harness/support";
 import { jobOf } from "../jobs/support";
 
+// Account for prior tool comparisons and the child delivery trail in one request.
 const limits: AuthorityLimits = {
-  rows: 8, bytes: 32768, scan: 64, preview: 128, chunk: 256, nodes: 1000, depth: 30, documentBytes: 128000,
+  rows: 8, bytes: 32768, scan: 384, preview: 128, chunk: 256, nodes: 1000, depth: 30, documentBytes: 128000,
   pieces: 8, observers: 4, graph: 20, inputBytes: 8192, minCheckMs: 100, maxCheckMs: 500, retryMs: 500,
 };
 const ref = (id: string, rev = "one"): Ref => ({ space: "room", kind: "fixture", id, rev, digest: digest(id) });
@@ -43,6 +44,7 @@ const unused = (): never => { throw new Error("unexpected"); };
 type Pin = { child?: AssignmentChild; executor?: AssignmentMember; use: AuthorityUse; checkpoint: string; task?: number; origin?: WorkOrigin };
 type Attached = { agent: AgentRef; scope: RunScope; run: string; conversation: ConversationId };
 
+const brief = ref("Amber");
 const task = { pieces: [{ agent: "helper", brief: "Amber", keep: true }] };
 const lane = (action: string) => ({ actions: [action], lane: "records" });
 const registration: ContractFacet["registration"] = {
@@ -86,6 +88,12 @@ async function fixture(job: boolean, answers: Answer[], facets: "both" | "work" 
   const decisions = new Map<string, FenceDecision>();
   const proofs = new Map<string, Ref>();
   const placed: string[] = [];
+  let outbox!: DeliveryOutbox;
+  let retained: DeliveryPacket | undefined;
+  const deliveries: string[] = [];
+  let later: { task: number; input: number } | undefined;
+  let firstTask: number | undefined;
+  let lost = false, revoked = false, replaced = false, generationLost = false, withdrawn = false;
   let bindingRev = "";
   let seat!: Seat;
   let file!: string;
@@ -136,7 +144,7 @@ async function fixture(job: boolean, answers: Answer[], facets: "both" | "work" 
     record() {
       const child = storage.getStore()?.child;
       return attached && { session: child?.session ?? attached.scope.session, role: child?.role ?? role,
-        lead: child ? undefined : opened, withdrawn: [], parts: [], proofs: child ? [] : [...proofs.values()] };
+        lead: child ? undefined : opened, withdrawn: [], parts: [], proofs: child ? later && !withdrawn ? [ref("source")] : [] : [...proofs.values()] };
     },
     async authorize(call, admission, proof) {
       if (!proof || proof.argsDigest !== hash(call.gateArgs === undefined ? [call.args] : [call.args, call.gateArgs])) return;
@@ -202,7 +210,7 @@ async function fixture(job: boolean, answers: Answer[], facets: "both" | "work" 
     const current = pin.executor?.scope ?? (pin.child ? { ...scope(), principal: agent.id, grant: ref("child") } :
       supervisor ? member!.supervisor : scope());
     return { scope: pin.use.kind === "command" ? { ...current, ...approved?.scope } : current,
-      agent: supervisor ? undefined : agent, run, actor: supervisor ? current.principal : agent.id, basis: { scope: current.path, sources: [ref("source")], reads: [], contracts: [workflow] },
+      agent: supervisor ? undefined : agent, run, actor: supervisor ? current.principal : agent.id, basis: { scope: current.path, sources: [pin.child ? brief : ref("source")], reads: [], contracts: [workflow] },
       origin: pin.origin ?? { assignment: "original", attempt: "first", run, job: agent.job, session: current.session,
         conversation: String(conversation) }, root: current.session, store: "store", limits, cursorKey,
       checkpoint: pin.checkpoint, use: pin.use };
@@ -210,7 +218,7 @@ async function fixture(job: boolean, answers: Answer[], facets: "both" | "work" 
   const lease = (pin: Pin): AuthorityLease => {
     let active = true;
     flags.held++;
-    return { ...facts(pin), current: () => active && (job || pin === prior || admitted),
+    return { ...facts(pin), current: () => active && (pin.child ? !revoked : job || pin === prior || admitted),
       held: f => decisions.get(f.op)?.fence === f.id, confirmed: () => false,
       release() { if (active) flags.held--; active = false; } };
   };
@@ -264,7 +272,18 @@ async function fixture(job: boolean, answers: Answer[], facets: "both" | "work" 
       },
     } },
     authority: {
-      producer, seat: () => ({ check: t => t.conversation === attached?.conversation || t.conversation === helper?.child?.conversation ? "owned" : "unknown", interrupted: () => false }), inventory: () => "ready",
+      producer, inventory: () => "ready",
+      seat: () => ({
+        check(t) {
+          if (t.conversation === attached?.conversation) return "owned";
+          if (t.conversation !== helper?.child?.conversation || generationLost) return "unknown";
+          const use = storage.getStore()?.use;
+          if (t.kind !== "generation" || use?.kind !== "evidence") return "owned";
+          if (use.action === "record" && !later) firstTask ??= t.task;
+          return t.task === firstTask || t.task === later?.task ? "owned" : "unknown";
+        },
+        interrupted: () => false,
+      }),
       async acquire() {
         const pin = storage.getStore();
         return pin && (attached || pin === prior) ? lease(pin) : undefined;
@@ -276,8 +295,24 @@ async function fixture(job: boolean, answers: Answer[], facets: "both" | "work" 
     } },
     trace: { record() {}, stream() {}, event() {}, delta() {}, flush: async () => {} },
     approvals: { permission: async () => "auto", asked: unused, settled: unused },
-    evidence: { ...!job && { connectOutbox() { calls.push("connected"); } }, resolve: async (_, refs) => ({ status: "resolved", sources: refs.map(source) }),
-      validate: async () => ({ status: "current" }), publish: unused },
+    evidence: { ...!job && { connectOutbox(port: DeliveryOutbox) { calls.push("connected"); outbox = port; } }, resolve: async (_, refs) => ({ status: "resolved", sources: refs.map(source) }),
+      validate: async () => ({ status: "current" }),
+      async publish(subject, event) {
+        if (!retained || !helper?.child || !same(subject, facts(helper).scope) ||
+          !same(event, retained.event) || !same(event.audience, [helper.child.agent.id])) throw Error("delivery");
+        const deliveryDigest = hash(retained);
+        let duplicate = false;
+        await s.env.store.update(subject, "fixture/" + event.id, old => {
+          if (old && old !== deliveryDigest) throw Error("changed");
+          duplicate = !!old;
+          return deliveryDigest;
+        });
+        const status = duplicate ? "duplicate" : "recorded";
+        deliveries.push(status);
+        if (lost) throw Error("lost");
+        if (replaced) parent = { ...parent!, custody: ref("swapped") };
+        return { ...event, status, deliveryDigest };
+      } },
     contracts: { connect() {},
       registry: async () => ({ rev: "r", actions: job ? [] : ["reply.release"], roles: [], predicates: [] }),
       async prepare(s, intent, action, proof) {
@@ -350,6 +385,11 @@ async function fixture(job: boolean, answers: Answer[], facets: "both" | "work" 
             const saved = await issued.promise;
             if (locator.store !== "store" || !member || locator.assignment !== saved.work.assignment ||
                 locator.submission && locator.submission !== saved.submission) throw Error("submission");
+            if (locator.input) {
+              if (locator.action !== "admit" || !locator.generationTask || locator.conversation !== member.conversation ||
+                locator.submission !== saved.submission) throw Error("placement");
+              later = { task: locator.generationTask, input: locator.input };
+            }
             const executor = locator.input || locator.action === "settle" ? member : undefined;
             const origin = executor ? saved.work : event?.work ?? root;
             const result = await storage.run({ use, executor, checkpoint: locator.checkpoint, origin },
@@ -376,10 +416,108 @@ async function fixture(job: boolean, answers: Answer[], facets: "both" | "work" 
         await storage.run(record, async () => { await bind(); await play(); });
       } };
   };
-  const harness = createHarness(env, {
+  const mount = () => createHarness(env, {
     models: { models: () => models, agentModel: async () => s.model.agentModel("off") },
   });
+  let harness = mount();
   close = async () => { release?.(); await harness.close(); };
+  const pending = (changes?: Partial<Pin>) => {
+    const { scope, actor, origin } = facts(helper!);
+    const target = { space: scope.path.space, kind: "coverage", id: actor, rev: scope.generation,
+      digest: hash(["coverage", actor, [origin, actor, null]]) };
+    return storage.run({ ...helper!, ...changes, use: { kind: "evidence", action: "coverage", target } }, () => outbox.pending(scope));
+  };
+  const flush = (packet: DeliveryPacket) => {
+    retained = packet;
+    const { event } = packet;
+    const target = { space: "room", kind: "delivery", id: event.id, rev: event.rev, digest: hash(event), part: hash(packet) };
+    return storage.run({ ...helper!, use: { kind: "evidence", action: "publish", target } }, () => outbox.flush(facts(helper!).scope));
+  };
+  const deliver = async (source: Ref) => {
+    const first = (await pending())!;
+    for (const status of ["offered", "admitted", "request-visible"] as const) {
+      const next = (await pending())!;
+      expect(next.delivery).toMatchObject({ status, source, request: first.delivery.request });
+      if (status === "request-visible") expect(next.delivery.span?.digest).toBe(source.digest);
+      expect(await flush(next)).toBe(1);
+    }
+    return first;
+  };
+  const originalPacket = async () => {
+    const active = member!, root = parent!, child = helper!.child!;
+    const packet = (await pending())!;
+    expect(packet.delivery).toMatchObject({ recipient: child.agent.id, source: brief, status: "offered" });
+    expect(packet.delivery.conversation).toBe(String(child.conversation));
+    expect(firstTask).toBe(packet.task);
+    expect(packet.input).toBeGreaterThan(0);
+    expect(new Set([scope().grant, facts(helper!).scope.grant, active.scope.grant, root.scope.grant].map(r => hash(r))).size).toBe(4);
+    await expect(pending({ checkpoint: "other" })).rejects.toThrow("forbidden");
+    await expect(pending({ child: { ...child, role: "sub" } })).rejects.toThrow("forbidden");
+    const { supervisor } = active;
+    for (const change of [{ expires: 1 }, { parent: active.parent + 1 }, { run: "other" },
+      { supervisor: { ...supervisor, path: { ...supervisor.path, branch: "other" } } },
+      { supervisor: { ...supervisor, grant: scope().grant } }, { scope: { ...active.scope, grant: facts(helper!).scope.grant } }]) {
+      member = { ...active, ...change };
+      await expect(pending()).rejects.toThrow("forbidden");
+    }
+    const borrowed = { ...supervisor, grant: scope().grant };
+    member = { ...active, supervisor: borrowed };
+    parent = { ...root, scope: borrowed, supervisor: borrowed };
+    await expect(pending()).rejects.toThrow("forbidden");
+    member = active;
+    parent = { ...root, scope: { ...root.scope, grant: ref("replacement") } };
+    await expect(pending()).rejects.toThrow("forbidden");
+    parent = root;
+    generationLost = true;
+    await expect(pending()).rejects.toThrow("forbidden");
+    generationLost = false;
+    revoked = true;
+    await expect(pending()).rejects.toThrow("forbidden");
+    revoked = false;
+    expect(deliveries).toEqual([]);
+    expect(await pending()).toEqual(packet);
+    return deliver(brief);
+  };
+  const replay = async (first: DeliveryPacket, second: DeliveryPacket) => {
+    const active = member!;
+    const packet = (await pending())!;
+    expect(packet).toMatchObject(later!);
+    expect(packet.delivery.request).toBe(second.delivery.request);
+    withdrawn = true;
+    await expect(pending()).rejects.toThrow("forbidden");
+    withdrawn = false;
+    await expect(flush(first)).rejects.toThrow("forbidden");
+    await expect(flush({ ...packet, task: first.task })).rejects.toThrow("forbidden");
+    await expect(flush({ ...packet, input: first.input })).rejects.toThrow("forbidden");
+    lost = true;
+    await expect(flush(packet)).rejects.toThrow("lost");
+    lost = false;
+    return async () => {
+      await harness.close();
+      harness = mount();
+      expect(await pending()).toEqual(packet);
+      member = { ...active, custody: ref("replacement") };
+      await expect(pending()).rejects.toThrow("forbidden");
+      member = { ...active, scope: { ...active.scope, grant: ref("replacement") } };
+      await expect(pending()).rejects.toThrow("forbidden");
+      member = active;
+      const root = parent!;
+      const supervisor = { ...root.scope, grant: ref("other") };
+      parent = { ...root, scope: supervisor, supervisor };
+      member = { ...active, supervisor };
+      await expect(pending()).rejects.toThrow("forbidden");
+      parent = root;
+      member = active;
+      replaced = true;
+      await expect(flush(packet)).rejects.toThrow("forbidden");
+      replaced = false;
+      parent = root;
+      expect(await pending()).toEqual(packet);
+      await deliver(ref("source"));
+      expect(deliveries).toEqual([...Array(7).fill("recorded"), "duplicate", "duplicate", "recorded", "recorded"]);
+      expect(await pending()).toBeUndefined();
+    };
+  };
   expect(await preview(harness)).toEqual(work ? [...WORK_TOOLS].sort() : []);
   const listed = await harness.definitions.tools(request("blue").scope);
   expect(listed.filter(t => t.name === "artifact_create")).toHaveLength(artifacts ? 1 : 0);
@@ -488,7 +626,7 @@ async function fixture(job: boolean, answers: Answer[], facets: "both" | "work" 
       expect(fallback).toBe(0);
     }, seat.own);
   }));
-  return { s, harness, placed, turn, start, sponsor, settled, readers, observing: () => observing, reopen, codec, create, cancel, verify, flags, calls, done, scope, operations, storage, seat: () => seat, target: () => target };
+  return { s, harness, placed, turn, deliver, originalPacket, replay, start, sponsor, settled, readers, observing: () => observing, reopen, codec, create, cancel, verify, flags, calls, done, scope, operations, storage, seat: () => seat, target: () => target };
 }
 
 for (const facets of ["work", "contracts", "neither"] as const)
@@ -534,6 +672,7 @@ test("an enrolled turn releases one protected reply after a nested work read and
   await Promise.race([f.s.model.received(3), answer]);
   expect(f.readers).toHaveLength(1);
   expect(f.calls).not.toContain("child-member");
+  const first = await f.originalPacket();
   await f.sponsor();
   await f.s.model.received(4);
   expect(f.calls).toContain("child-member");
@@ -542,12 +681,20 @@ test("an enrolled turn releases one protected reply after a nested work read and
   expect(await f.readers[1]!()).toBeDefined();
   working.open();
   await f.settled.promise;
+  const second = await f.deliver(brief);
+  expect(second.task).not.toBe(first.task);
+  expect(second.input).not.toBe(first.input);
+  expect(second.delivery.request).not.toBe(first.delivery.request);
+  const reopen = await f.replay(first, second);
   hold.open();
   const result = await answer;
   expect(f.observing()).toBeFalse();
   expect(f.calls.filter(c => c === "settled")).toHaveLength(1);
   expect(result.status).toBe("released");
   expect(f.placed).toEqual(["blue"]);
+  await reopen();
+  expect(f.s.model.requests).toHaveLength(6);
+  expect(f.s.model.requests[3].messages.filter(m => m.role === "user").at(-1)?.content).toContain("source");
   expect(f.calls.filter(c => c === "retired")).toHaveLength(1);
   for (const name of ["task", "work_list", "artifact_create"]) {
     expect(f.calls).toContain("plan:" + name);

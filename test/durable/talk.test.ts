@@ -580,6 +580,164 @@ test("shutdown closes artifact and talk admission and drains an existing generat
   } finally { await fixture.close(); }
 });
 
+for (const chat of [CHAT, undefined]) for (const mode of ["original", "withdrawn", "replaced"]) test(
+  `a protected ${chat ? "chat" : "chatless"} reply parks on shutdown only with its original writer (${mode})`, async () => {
+    const revoke = mode !== "original";
+    const wait = gate();
+    const f = await protectedTalk([{ pieces: [{ text: "Green" }] },
+      { pieces: [{ text: "Amber" }, { hold: wait }, { text: " light" }] }, { pieces: [{ text: "Blue" }] }]);
+    const { space, generation } = f;
+    const { user, session } = THREAD;
+    const { where, input, withCatalog, catalog, shelf } = threadAccess(f, chat);
+    const run = "inflight";
+    const send = (id: string) => f.sender({ ...input(id, talkUse(space, session, id, "keeper", "Beacon")), run: id,
+      agent: { id: "keeper-1", definition: "keeper" }, rights: [{ right: "start", state: "yes" }] });
+    let observed: Awaited<ReturnType<typeof observeWriter>> | undefined;
+    try {
+      const initial = await f.reopen();
+      const first = await send("seed");
+      await withCatalog(() => first.run(() => initial.talk!(where, "keeper", "Beacon", new WatchedSink())));
+      const h = await f.reopen(owner => owner.session === session ? observed?.writer : undefined);
+      const ticket = await send(run);
+      const disk = f.active.durable!;
+      const { dev, ino } = await stat(await disk.file(chat ? { user, chat } : { user, session }), { bigint: true });
+      const enrollment = { scope: ticket.scope, chat, session, file: { dev, ino }, store: ticket.store,
+        writer: "original", history: [], barred: true };
+      const owner = observed = await observeWriter(disk, { current: () => enrollment, original: () => undefined }, new AbortController().signal);
+      const identity = owner.writer.current();
+      expect(identity).toBeDefined();
+      const port = f.active.authority!;
+      const acquire = port.acquire.bind(port);
+      let lost = false;
+      port.acquire = async () => {
+        const lease = await acquire();
+        if (!lease) return;
+        return { ...lease, current: () => {
+          if (!same(owner.writer.current() ?? null, identity)) lost = true;
+          return !lost && lease.current();
+        } };
+      };
+      let closing = false;
+      const parked: unknown[] = [];
+      const update = f.active.store.update.bind(f.active.store);
+      f.active.store.update = (scope, name, fn) => update(scope, name, current => {
+        const leaving = closing && name.startsWith("talks/");
+        if (leaving && mode === "replaced") enrollment.writer = "other";
+        const result = fn(current);
+        if (leaving && result && typeof result === "object" && !Array.isArray(result)) parked.push(result.parked);
+        return result;
+      });
+      const kinds: string[] = [];
+      const record = f.active.trace.record!;
+      f.active.trace.record = row => {
+        if (row.run === run) kinds.push(row.event.kind);
+        record(row);
+      };
+      const sink = new WatchedSink();
+      let placed = 0;
+      const post = withCatalog(() => ticket.run(() => h.talk!(where, "keeper", "Beacon", sink, undefined,
+        { stored() { placed++; } })));
+      await Promise.race([sink.until(() => sink.text === "Amber"), post.then(() => { throw new Error("no reply"); })]);
+      closing = true;
+      if (mode === "withdrawn") owner.close();
+      const shutdown = h.close();
+      const late = new WatchedSink();
+      await h.talk!(where, "keeper", "Beacon", late);
+      expect(late.errors.map(error => error.code)).toEqual(["closed"]);
+      const [reply, drain] = await Promise.allSettled([post, shutdown]);
+      expect(drain.status).toBe("fulfilled");
+      expect(wait.isOpen).toBe(false);
+      expect(placed).toBe(1);
+      expect(f.s.model.requests).toHaveLength(2);
+      expect(kinds).toEqual(["run_started", "agent_started", "call_started"]);
+      expect(lost).toBe(revoke);
+      expect(reply.status).toBe(revoke ? "rejected" : "fulfilled");
+      if (revoke) {
+        expect(parked).toEqual([]);
+        return;
+      }
+      expect(owner.writer.current()).toEqual(identity);
+      expect(sink.errors.map(error => error.code)).toEqual(["closed"]);
+      expect(parked).toEqual([{ run, through: kinds.length }]);
+      owner.close();
+      const tasks = new Set<number>();
+      const next = await f.reopen(selected => selected.session !== session || !observed ? undefined : {
+        ...observed.writer,
+        check(task) {
+          const proof = observed!.writer.check(task);
+          if (task.kind === "generation" && proof === "owned") tasks.add(task.task);
+          return proof;
+        },
+      });
+      observed = await observeWriter(f.active.durable!, { current: () => enrollment, original: () => undefined }, new AbortController().signal);
+      const history = await f.enroll({ ...input("history", readUse(space, "run-heads", run, generation)), run });
+      const heads = await history.run(scope => next.watches.runHeads!(scope, run, { limit: 2 }));
+      expect(heads.items).toMatchObject([{ run, generation, state: "parked", high: kinds.length }]);
+      const trace = await f.enroll({ ...input("trace", readUse(space, "trace-page", run, generation)), run });
+      const cut = await trace.run(scope => next.watches.tracePage!({ scope, run, generation }, {}));
+      expect(kinds).toEqual(cut.items.map(row => row.kind));
+      const head = await f.enroll(input("head", readUse(space, "talk-head", session, generation)));
+      const direct = await head.run(scope => next.talks!.head!(scope));
+      const { scope: selected } = await catalog();
+      const list = await f.enroll(input("list", readUse(space, "talk-heads", selected.path.branch, selected.path.epoch), shelf));
+      const page = await list.run(scope => next.talks!.heads!(user, { scope, chat: chat ?? null }, { limit: 2 }));
+      expect(page.items).toMatchObject([{ view: { session, state: "open" }, indexState: "ready" }]);
+      expect(direct).toMatchObject({ view: page.items[0]!.view, rev: page.items[0]!.rev, latestRun: run });
+      expect(f.s.model.requests).toHaveLength(2);
+      const continuation = await send("later");
+      const answer = new WatchedSink();
+      await withCatalog(() => continuation.run(() => next.talk!(where, "keeper", "Beacon", answer)));
+      expect(tasks.size).toBe(1);
+      expect(answer.text).toBe("Blue");
+      expect(f.s.model.requests).toHaveLength(3);
+    } finally {
+      wait.open();
+      observed?.close();
+      await f.close();
+    }
+  },
+);
+
+test("two protected threads finish their checkpoints before the shared chat writer closes", async () => {
+  const wait = gate();
+  const f = await protectedTalk([{ pieces: [{ hold: wait }] }, { pieces: [{ hold: wait }] }]);
+  const h = await f.reopen();
+  const parked: string[] = [];
+  const closed: number[] = [];
+  const close = Seat.prototype.close;
+  const spy = spyOn(Seat.prototype, "close").mockImplementation(function (this: Seat) {
+    if (this.chat === CHAT) closed.push(parked.length);
+    return close.call(this);
+  });
+  try {
+    const send = async (session: string) => {
+      const sender = await f.sender({ ...f.input(session, talkUse(f.space, session, session, "keeper", "Beacon")),
+        session, root: session, run: session, agent: { id: "keeper-1", definition: "keeper" }, rights: [{ right: "start", state: "yes" }] });
+      await sender.run(() => h.talk!({ ...THREAD, session }, "keeper", "Beacon", new WatchedSink()));
+    };
+    const work = Promise.all([send("one"), send("two")]);
+    await Promise.race([f.s.model.received(2), work.then(() => { throw new Error("no reply"); })]);
+    const update = f.active.store.update.bind(f.active.store);
+    f.active.store.update = async (scope, name, fn) => {
+      const result = await update(scope, name, fn);
+      if (name.startsWith("talks/") && result && typeof result === "object" && !Array.isArray(result)) {
+        const tail = result.parked;
+        if (tail && typeof tail === "object" && !Array.isArray(tail) && typeof tail.run === "string") parked.push(tail.run);
+      }
+      return result;
+    };
+    await Promise.all([h.close(), work]);
+    expect(parked.sort()).toEqual(["one", "two"]);
+    expect(closed).toEqual([2]);
+    expect(wait.isOpen).toBe(false);
+    expect(f.s.model.requests).toHaveLength(2);
+  } finally {
+    spy.mockRestore();
+    wait.open();
+    await f.close();
+  }
+});
+
 for (const chat of [CHAT, undefined]) test(`a bounded ${chat ? "chat" : "chatless"} trace keeps its physical writer`, async () => {
   const f = await protectedTalk([{ pieces: [{ text: "Amber" }] }]);
   const { space, generation } = f;

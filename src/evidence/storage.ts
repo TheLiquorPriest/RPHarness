@@ -2,7 +2,7 @@
 // A reader uses snapshots only. A writer always uses the caller's Pi transaction.
 import { createHash } from "node:crypto";
 import { defineDocFamily, type Tx } from "@earendil-works/pi-durable";
-import type { Receipt, ReleaseCut, Sequence, TrustedScope, Ref, Basis, SourceNote, ScopeRef, EvidencePort, EffectIntent, Delivery } from "../contract/evidence";
+import type { Receipt, ReleaseCut, Sequence, TrustedScope, Ref, Basis, SourceNote, ScopeRef, EvidencePort, EffectIntent, Delivery, DeliveryPacket } from "../contract/evidence";
 import type { Fence, FenceDecision } from "../contract/contracts";
 import type { WorkEvent, WorkRef } from "../contract/work";
 import type { HeldSeat } from "../durable/seats";
@@ -18,7 +18,9 @@ export type Access =
   | { action: "note"; reader: string; note: SourceNote }
   | { action: "record"; value: unknown }
   | { action: "effect" | "receipt"; intent: EffectIntent }
-  | { action: "publish" | "receive"; event: WorkEvent }
+  | { action: "outbox"; publish: boolean; event?: WorkEvent }
+  | { action: "publish"; event: WorkEvent; packet?: DeliveryPacket }
+  | { action: "receive"; event: WorkEvent }
   | { action: "recover"; op: string }
   | { action: "inspect"; ref: Ref };
 
@@ -186,10 +188,17 @@ export class Documents {
   }
 
   async append<T>(list: string, item: T): Promise<number> {
-    const n = (await this.read<number>(index, list) ?? 0) + 1;
-    check(Number.isSafeInteger(n));
+    // Keep the counter draft in this transaction. Reopening it to advance
+    // the same list costs a second lookup for every delivery projection.
+    this.budget.visit();
+    const counter = await this.tx.doc(index, list, null);
+    const prior = counter.value === "" ? 0 : this.budget.decode(counter.value);
+    check(Number.isSafeInteger(prior) && prior >= 0 && prior < Number.MAX_SAFE_INTEGER, "unreadable");
+    const n = prior + 1;
+    const value = canonical(n);
+    check(value.length <= this.budget.maximum, "overloaded");
     await this.put(index, key(list, n), item);
-    await this.put(index, list, n, true);
+    counter.value = value;
     return n;
   }
 }

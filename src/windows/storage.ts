@@ -4,7 +4,8 @@
 import { copyJson } from "@earendil-works/chord/json";
 import { defineDocFamily, type SessionDocFamilyToken, type Tx } from "@earendil-works/pi-durable";
 import { createHash } from "node:crypto";
-import type { Attestation, JsonValue, Receipt, Ref, ScopeRef, TrustedScope, Unavailable, WindowRow } from "../contract";
+import type { Attestation, JsonValue, Receipt, Ref, ScopeRef, TrustedScope, Unavailable,
+  WindowRight as Right, WindowRow, WindowTarget as Target } from "../contract";
 import type { HeldSeat } from "../durable/seats";
 import type { WindowLife, WindowMember } from "./api";
 import { isWindowName } from "./kept";
@@ -12,17 +13,7 @@ import { isWindowName } from "./kept";
 export type Limits = { nodes: number; documentBytes: number; chunk: number; bytes: number; scan: number; rows: number };
 export type Seat = HeldSeat["seat"];
 export type Address = { name: string } | { id: string } | { artifact: string };
-export type Target = {
-  // Stable across moves. Different physical windows, branches and attempts must never alias.
-  id: string; name: string; life: WindowLife; artifact?: string;
-  membership: string; access: string; weighty?: true;
-  // Only an explicit inspection may skip admission for a managed seat.
-  opening?: "inspect" | "seat";
-  // Legacy is an affirmative file-only classification. Unknown is never a free namespace.
-  state: "active" | "legacy" | "unknown" | "retired";
-};
-export type Right = "read" | "create" | "revise" | "amend" | "lock" | "members" | "say" | "pin" | "release"
-  | "move" | "retire" | "reopen" | "carry" | "project";
+export type { Target, Right };
 export interface WindowAuthority {
   resolve(address: Address): Target | undefined;
   initial(target: Target): { members: WindowMember[]; children: string[] };

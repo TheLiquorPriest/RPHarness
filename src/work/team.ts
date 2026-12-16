@@ -15,22 +15,55 @@ export interface WorkTeam {
 }
 export type AttachWork = (parent: ConversationId, actor: string, team: WorkTeam) => Promise<() => void>;
 
+export type Successor = (previous: TaskId, task: TaskId, turns: number, current: () => boolean) => Promise<boolean>;
+
 export class WorkTeams {
   readonly #teams = new Map<ConversationId, {
     parent: ConversationId; actor: string; team: WorkTeam;
     retiring?: { previous?: AgentRunner; proof: string; request: string; input: SubmissionId; checking?: boolean };
   }>();
-  readonly #pins = new Map<ConversationId, { placed: Placement; task: TaskId; current(): boolean }>();
+  readonly #pins = new Map<ConversationId, {
+    placed: Placement; task: TaskId; turns: number; owns(task: TaskId): boolean; successor: Successor;
+  }>();
   attached(conversation: ConversationId) { return this.#teams.has(conversation); }
-  pin(conversation: ConversationId, placed: Placement, task: TaskId, current: () => boolean) {
-    if (this.#pins.has(conversation) || !current()) throw new Error("work_claim");
-    const pin = { placed, task, current };
+  pin(conversation: ConversationId, placed: Placement, task: TaskId, turns: number,
+    owns: (task: TaskId) => boolean, successor: Successor) {
+    if (this.#pins.has(conversation) || !owns(task)) throw new Error("work_claim");
+    const pin = { placed, task, turns, owns, successor };
     this.#pins.set(conversation, pin);
     return () => { if (this.#pins.get(conversation) === pin) this.#pins.delete(conversation); };
   }
+  // Pi hands the same submission to a new generation after a tool round.
+  // Keep the original claim. A delayed answer cannot promote a replaced pin.
+  async advance(conversation: ConversationId, placed: Placement, input: SubmissionId, task: TaskId,
+    owned: () => boolean) {
+    const pin = this.#pins.get(conversation);
+    if (!pin || pin.placed !== placed || placed.id !== input) return false;
+    const previous = pin.task;
+    const current = () => this.#pins.get(conversation) === pin && pin.task === previous && owned() &&
+      pin.owns(previous) && pin.owns(task);
+    if (!current()) return false;
+    if (previous === task) return true;
+    const turns = pin.turns + 1;
+    if (!await pin.successor(previous, task, turns, current) || !current()) return false;
+    pin.task = task;
+    pin.turns = turns;
+    return true;
+  }
+
+  pinned(conversation: ConversationId, placed: Placement, task: TaskId) {
+    const pin = this.#pins.get(conversation);
+    return pin?.placed === placed && pin.task === task;
+  }
+
+  // Only the active sponsored generation can project its revalidated fields.
+  sources(conversation: ConversationId, input: SubmissionId, task: TaskId) {
+    const pin = this.#pins.get(conversation);
+    if (pin && this.accepts(conversation, input, task)) return pin.placed;
+  }
   accepts(conversation: ConversationId, input?: SubmissionId, task?: TaskId) {
     const pin = this.#pins.get(conversation);
-    return !pin || pin.placed.id === input && (task === undefined || pin.task === task) && pin.current();
+    return !pin || pin.placed.id === input && (task === undefined || pin.task === task) && pin.owns(pin.task);
   }
 
   // The old observer must disappear before the new one can be installed.
@@ -38,7 +71,7 @@ export class WorkTeams {
   handoff(conversation: ConversationId, placed: Placement, previous: AgentRunner | undefined, prior: boolean, selection: string) {
     const owner = this.#teams.get(conversation);
     const pin = this.#pins.get(conversation);
-    if (!owner || pin?.placed !== placed || !pin.current()) throw new Error("work_claim");
+    if (!owner || pin?.placed !== placed || !pin.owns(pin.task)) throw new Error("work_claim");
     const proof = digest([pin.task, placed, selection]);
     const pending = owner.retiring;
     if (pending) {

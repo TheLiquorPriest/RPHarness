@@ -2004,7 +2004,8 @@ export class Team implements TeamWork {
     // The agent the user talks with has no brief: what its definition gives it goes as it is, and nothing when it is given nothing.
     // A stretch has no brief either: what its definition gives it goes as it is.
     const frame = origin.talk === true || stand !== undefined ? undefined : origin.agent === undefined ? own.jobBrief : own.brief;
-    const brief = frame?.render({ ...fields, ...(ref.job !== undefined ? { job: true } : {}), task: call.brief, attachments: headed(attachments), ...briefFields(call) }).text ?? joined([call.shared ?? "", call.brief, ...attachments.map((block) => block.text)]);
+    const renderBrief = (task: string) => frame?.render({ ...fields, ...(ref.job !== undefined ? { job: true } : {}), task, attachments: headed(attachments), ...briefFields(call) }).text ?? joined([call.shared ?? "", task, ...attachments.map((block) => block.text)]);
+    const brief = renderBrief(call.brief);
     const rules = d.rules();
     // A stretch's rules `repeat: once per session` count for its session alone, over its life.
     if (stand?.rules !== undefined) rules.standing(ref, stand.rules);
@@ -2053,6 +2054,16 @@ export class Team implements TeamWork {
         : await d.windows?.open(ref, { session, placed: placedBrief, ratio, laidAt, rescue, again: origin.session !== undefined, ...(loop?.window !== undefined ? { kept: loop.window } : {}), ...(loop?.inMemory === true ? { files: true } : {}) });
     // Its brief as it is laid: each item given at hand a line in it.
     const briefLaid = inBrief && agentWindow !== undefined ? await agentWindow.lay(briefMessage) : briefMessage;
+    // Identify the rendered task field itself. A matching attachment, a
+    // repeated field or a window rewrite cannot stand in for this position.
+    let position: ChildPin["brief"];
+    if (d.children && origin.launch && call.keep && inBrief && typeof briefLaid.content === "string") {
+      const marker = crypto.randomUUID();
+      const layout = joined([renderBrief(marker)]);
+      const from = layout.indexOf(marker);
+      if (from >= 0 && layout.lastIndexOf(marker) === from && layout.replace(marker, () => call.brief) === briefLaid.content)
+        position = { from, task: textHash(call.brief), frame: textHash(briefLaid.content) };
+    }
     // A writer's stretch: the prompt as sent first, converted for the model it runs on, then its opening block, as a writer is laid them (§10.2); the prefilled start after its work; none of it kept in its work.
     const at = d.trace.clock.now();
     const made = fixed === undefined || fixed.messages.length === 0 ? undefined : promptMessages(fixed.messages, model.model, at, fixed.mark);
@@ -2216,7 +2227,7 @@ export class Team implements TeamWork {
     const runner = new AgentRunner({
       ...options,
       ...await this.#hooks(options, loop, loops, origin.parent,
-        { launch: origin.launch, kept: call.keep === true, fork: false, reporterTaskId, anchor }),
+        { launch: origin.launch, kept: call.keep === true, fork: false, reporterTaskId, anchor, brief: position }),
       ...(point !== undefined ? { point } : {}),
       ...(compactor !== undefined ? { compaction: compactor } : {}),
       ...(stand !== undefined && typeof netWork === "number" && netWork > 0 ? { net: { work: netWork, plan: planNet } } : {}),
@@ -4999,7 +5010,7 @@ export class Team implements TeamWork {
   readonly #notifying = new Set<string>();
 
   async #hooks(options: Omit<RunnerOptions, "loop">, loop: WorkMaker, loops: TeamLoops, parent?: ParentCall,
-    start?: { launch?: Launch; kept: boolean; fork: boolean; reporterTaskId?: TaskId; anchor?: KeptLoop }) {
+    start?: { launch?: Launch; kept: boolean; fork: boolean; reporterTaskId?: TaskId; anchor?: KeptLoop; brief?: ChildPin["brief"] }) {
     const { children, evidence, trace } = this.#d;
     const capture = (child?: ChildPin) => ({
       evidence: evidence?.(options, loop, child), cancelParked: this.parkCleanup(options, loop),
@@ -5018,7 +5029,11 @@ export class Team implements TeamWork {
         parent.agent !== agent.parent || parent.run !== trace.run || facts.session !== session ||
         facts.conversation !== loop.conversation || !same(agent, facts.agent) ||
         !same(runScope(trace.scope), facts.scope)) throw new Error("work_child");
-      const { pin, hooks } = await children.bind(facts, pin => ({ pin, hooks: capture(pin) }));
+      const brief = start ? start.brief : this.#children.get(agent.id)?.brief;
+      const { pin, hooks } = await children.bind(facts, held => {
+        const pin = brief ? Object.freeze({ ...held, brief: Object.freeze({ ...brief }) }) : held;
+        return { pin, hooks: capture(pin) };
+      });
       if (launch) this.#children.set(agent.id, pin);
       return hooks;
     } catch (error) {

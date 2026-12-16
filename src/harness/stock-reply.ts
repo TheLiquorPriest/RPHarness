@@ -2,7 +2,8 @@
 // session writer. A grant can describe its own operation, never a Pi object.
 import { InboxDoc, type ConversationId, type EntryId, type Tx } from "@earendil-works/pi-durable";
 import { createHash } from "node:crypto";
-import type { AgentRef, ArtifactsApi, CarriedWindowsView, CarryWindowsOptions, EffectIntent, Environment, Receipt,
+import type { CarriedWindowsView, CarryRequest, CarryWindowsOptions, ContractFacet, ContractGrant as Grant, EffectIntent,
+  Environment, ImportWindow, Receipt, ReplyPermit, ReplyRequest,
   Ref, ReleaseCut, ReleaseForm, ReplySink, Scope, ToolAdmission, TrustedChatScope } from "../contract";
 import { bounded, Budget, Documents, cut, key, partition, snapshot, type Read } from "../evidence/storage";
 import { type PartEdit, mend } from "../reply/draft";
@@ -14,13 +15,11 @@ import { isCarryableTurnWindow, memberOf } from "../windows/kept";
 import { bytes, check, hash, same, Store, type Seat } from "../windows/storage";
 import { named, type Binding } from "./authority";
 import type { stockArtifacts } from "./stock-artifacts";
-import type { ContractFacet } from "./stock-contract-tools";
+import { verifyLead } from "./stock-producer";
 import type { StockEvidence } from "./stock-evidence";
 import type { stockWindows } from "./stock-windows";
 
-type Grant = NonNullable<ReturnType<ContractFacet["current"]>>;
 type Active = Parameters<Parameters<StockEvidence["record"]>[2]>[0];
-export type ImportWindow = Parameters<ArtifactsApi["create"]>[1];
 type Importer = (tx: Tx, seat: Seat) => Promise<Ref[]>;
 type Links = Pick<StockEvidence, "record" | "effect"> & {
   live(): boolean;
@@ -32,25 +31,11 @@ type Links = Pick<StockEvidence, "record" | "effect"> & {
   stock: ReturnType<typeof stockArtifacts>;
   windows: ReturnType<typeof stockWindows>;
 };
-type Caller = { by: AgentRef; run: string; call?: string; admission?: ToolAdmission };
-export type ReplyRequest = Caller & {
-  action: "make" | "write" | "edit" | "release";
-  digest: string;
-  expected: Ref | null;
-  order: number;
-};
-type Position = Omit<ReleaseCut["sessions"][number], "entry" | "inbox">;
-export type ReplyPermit = {
-  op: string;
-  sources: Ref[];
-  release?: { bindingRev: string; sessions: Position[]; lead: string; writer?: string; windows: string[] };
-};
-export type CarryRequest = {
-  from: Scope & { turn: string }; to: Scope & { turn: string }; options: CarryWindowsOptions;
-};
+type Caller = Pick<ReplyRequest, "by" | "run" | "call" | "admission">;
 type Send = Caller & {
   text: string; names: string[]; final: boolean; form: ReleaseForm; joiner: string;
   file?: { path: string; hash: string };
+  opened?: import("../contract").ProducerLeadSession;
   lead: number; writer?: number; seat: Seat; sink: ReplySink; current(): boolean;
 };
 type Release = NonNullable<ReplyPermit["release"]>;
@@ -62,6 +47,8 @@ async function sessions(tx: Tx, roster: Release, input: Send, max: number) {
   const positions: ReleaseCut["sessions"] = [];
   check(roster.sessions.length > 0 && roster.sessions.length <= max &&
     roster.sessions.find(p => p.key === roster.lead)?.conversation === input.lead &&
+    (!input.opened || roster.lead === input.opened.key && input.lead === input.opened.conversation &&
+      roster.sessions.find(p => p.key === roster.lead)?.incarnation === input.opened.incarnation) &&
     (input.form !== "narrator-live" || !!roster.writer) &&
     (input.writer === undefined || !!roster.writer && roster.sessions.find(p => p.key === roster.writer)?.conversation === input.writer) &&
     new Set(roster.sessions.map(p => p.conversation)).size === roster.sessions.length);
@@ -303,7 +290,12 @@ export function stockReply(env: Environment) {
           const receipt: Receipt = { state: "committed", op, index: 0, attempt: intent.origin.attempt,
             seq: String(order + 1) as Receipt["seq"], prior: [], changes: [part], resultRefs: [part] };
           async function checkpoint(mode: "prepare" | "before" | "complete") {
+            if (input.opened) check(await seat.leadIncarnation(input.opened.key) === input.opened.incarnation, "forbidden");
             return seat.harness.commit(async tx => {
+              if (input.opened) {
+                check(s.turn, "forbidden");
+                await verifyLead(tx, s.turn, input.opened);
+              }
               const store = db(tx);
               const w = a.service.transaction(s, tx);
               if (input.admission) await links.checkTool(a, tx, input.admission, "reply_release", call!);

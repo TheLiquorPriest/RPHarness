@@ -7,6 +7,7 @@
 export type * from "./approvals";
 export type * from "./chat";
 export type * from "./common";
+export type * from "./contract-tools";
 export type * from "./contracts";
 export type * from "./controls";
 export type * from "./evidence";
@@ -20,6 +21,7 @@ export type * from "./harness";
 export type * from "./json";
 export type * from "./lore";
 export type * from "./models";
+export type * from "./producer";
 export type * from "./prompt";
 export type * from "./settings";
 export type * from "./store";

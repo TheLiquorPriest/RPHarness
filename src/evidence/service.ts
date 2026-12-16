@@ -6,10 +6,10 @@ import type { Page, RangeRequest, ReadBudget, Unavailable } from "../contract/re
 import type { SessionsApi } from "../contract/harness";
 import type { WorkEvent } from "../contract/work";
 import { missing, page, range, unavailable } from "./reads";
-import { bounded, Budget, isRef, sequence, check, cut, dependency, effect, held, index, key, noteList, outbox, partition, snapshot, valid, type EvidenceHost, type Read } from "./storage";
-import { EvidenceTransaction, fresh, type StoredNote } from "./transaction";
+import { bounded, Budget, isRef, sequence, check, cut, dependency, effect, held, index, key, noteList, outbox, partition, snapshot, valid, type Read } from "./storage";
+import { EvidenceTransaction, claimOf, fresh, packetOf, type DeliveryHost, type StoredNote } from "./transaction";
 
-export function createEvidence(host: EvidenceHost) {
+export function createEvidence(host: DeliveryHost) {
   const root = (scope: TrustedScope) => partition(scope, host.store(scope));
   const limits = (scope: TrustedScope) => host.limits(scope);
   const readBudget = (scope: TrustedScope, request: ReadBudget = {}, fixed = 0) => {
@@ -95,16 +95,28 @@ export function createEvidence(host: EvidenceHost) {
         const group = key(root(scope), scope.path, scope.generation, work, recipient);
         const list = request === undefined ? group : key(group, request);
         const high = await read<number>(index, list);
+        const custody: (() => boolean)[] = [];
         const result = await page<Delivery>(host, scope, query, list, high ?? 0, async (at) => {
           const item = await read<Delivery>(index, key(list, at));
           if (!item) return;
           const permitted = () => allowed() && valid(host, scope, { action: "delivery", delivery: item, work });
           if (!permitted() || item.recipient !== recipient || request !== undefined && item.request !== request) return null;
+          if (host.custody && recipient === scope.principal) {
+            const claim = await claimOf(read, host, scope, work, item);
+            if (host.child || claim.placement) {
+              check(host.child && claim.placement, "forbidden");
+              const current = await host.child(work, item, claim, read);
+              check(current(), "forbidden");
+              custody.push(current);
+            }
+          }
           const refs = [item.source, ...item.recoveryRef ? [item.recoveryRef] : [], ...item.requiredBy ? [item.requiredBy] : []];
           if (!await visible(scope, recipient, refs, read.budget) || !permitted()) return null;
           return item;
         }, high === undefined ? "unknown" : undefined);
-        return allowed() && result.items.every(delivery => valid(host, scope, { action: "delivery", delivery, work }))
+        if (custody.length) await host.prepareChild?.();
+        return allowed() && custody.every(current => current()) &&
+          result.items.every(delivery => valid(host, scope, { action: "delivery", delivery, work }))
           ? result : unavailable<Delivery>(scope, "forbidden");
       });
     },
@@ -220,28 +232,64 @@ export function createEvidence(host: EvidenceHost) {
   const notes: NonNullable<SessionsApi["notes"]> = (scope, reader, refs, req) =>
     guard<Page<SourceNote>>(scope, [reader, refs, req], () => readNotes(scope, reader, refs, req), why => unavailable(scope, why));
 
-  // Each retry publishes the identical event. Only a matching durable intake ack advances
-  // the outbox. No local crash path claims that a recipient saw the source.
-  async function flush(scope: TrustedScope, signal?: AbortSignal): Promise<number> {
-    check(valid(host, scope, { action: "record", value: null }), "forbidden");
-    return held(host, scope, async (seat) => {
-      const read = snapshot(seat, readBudget(scope, {}, 2));
+  // Read only the first unacknowledged packet. The next event requires its
+  // own lease, even if the two events came from one request and one agent.
+  async function head(scope: TrustedScope, publish: boolean, signal?: AbortSignal) {
+    const current = () => !signal?.aborted && valid(host, scope, { action: "outbox", publish });
+    check(current(), "forbidden");
+    return held(host, scope, async seat => {
+      const read = snapshot(seat, readBudget(scope));
       const list = key(root(scope), scope.path, scope.generation, "pending");
       const high = await read<number>(index, list) ?? 0;
       const last = await read<number>(outbox, key(list, "ack")) ?? 0;
-      const end = Math.min(high, last + Math.floor(host.limits(scope).scan / 2));
-      check(end > last || high === last, "overloaded");
-      let done = 0;
-      for (let at = last + 1; at <= end && !signal?.aborted; at++) {
-        const event = await read<WorkEvent>(index, key(list, at));
-        check(event && sequence(event.seq) && event.sourceStore === host.store(scope) && key(event.scope) === key(scope.path) &&
-          event.generation === scope.generation && key(await read(outbox, key(event.sourceStore, "event", event.id))) === key(event) && valid(host, scope, { action: "publish", event }), "forbidden");
-        const ack = await host.port.publish(scope, structuredClone(event));
-        await seat.harness.commit((tx) => transaction(scope, tx).acknowledge(event, ack, at), seat.own);
-        done++;
+      check(Number.isSafeInteger(high) && Number.isSafeInteger(last) && last >= 0 && high >= last, "unreadable");
+      check(current(), "forbidden");
+      if (high === last) return;
+      const at = last + 1;
+      const event = await read<WorkEvent>(index, key(list, at));
+      check(event && sequence(event.seq) && event.seq !== "0" && event.sourceStore === host.store(scope) &&
+        key(event.scope) === key(scope.path) && event.generation === scope.generation &&
+        key(await read(outbox, key(event.sourceStore, "event", event.id))) === key(event) &&
+        await read(outbox, key(event.sourceStore, "event", event.id, "root")) === root(scope) &&
+        valid(host, scope, { action: "outbox", publish, event }), "forbidden");
+      const verified = event.kind === "delivery" ? await packetOf(read, host, scope, event) : undefined;
+      const packet = verified?.packet;
+      const allowed = () => current() && (!verified?.current || verified.current()) && (publish
+        ? valid(host, scope, { action: "publish", event, packet })
+        : !!packet && valid(host, scope, { action: "delivery", delivery: packet.delivery, work: event.work }));
+      check(allowed(), "forbidden");
+      if (packet) {
+        const { source, requiredBy, recoveryRef, recipient } = packet.delivery;
+        const refs = [source, ...requiredBy ? [requiredBy] : [], ...recoveryRef ? [recoveryRef] : []];
+        check(await visible(scope, recipient, refs, read.budget) && allowed(), "forbidden");
+        const seen = new Set<string>();
+        for (const ref of [scope.grant, ...refs]) check(await fresh(read, root(scope), host, scope, ref, seen), "stale");
+        // Visibility can yield while membership or supplemental proofs change.
+        if (verified?.current) await host.prepareChild?.();
+        check(allowed(), "forbidden");
       }
-      return done;
+      if (!publish) return { packet };
+      const reply = await host.port.publish(scope, structuredClone(event));
+      bounded(reply, limits(scope).bytes);
+      const ack = structuredClone(reply);
+      check(allowed(), "forbidden");
+      if (verified?.current) await host.prepareChild?.();
+      check(allowed(), "forbidden");
+      await seat.harness.commit(async tx => {
+        check(allowed(), "forbidden");
+        await transaction(scope, tx).acknowledge(event, ack, at);
+        check(allowed(), "forbidden");
+      }, seat.own);
+      return { packet };
     });
+  }
+
+  async function pending(scope: TrustedScope, signal?: AbortSignal) {
+    return (await head(scope, false, signal))?.packet;
+  }
+
+  async function flush(scope: TrustedScope, signal?: AbortSignal): Promise<number> {
+    return await head(scope, true, signal) ? 1 : 0;
   }
 
   async function verify(scope: TrustedScope, basis: Basis, checkPosition?: (tx: Tx, writer: EvidenceTransaction) => Promise<void>): Promise<void> {
@@ -286,7 +334,7 @@ export function createEvidence(host: EvidenceHost) {
   const authorized = (scope: TrustedScope, refs: readonly Ref[]) =>
     refs.every(ref => valid(host, scope, { action: "inspect", ref }));
 
-  return { api, notes, limits, authorized, recover, taskOperation, alternative, excerpt, transaction, commit, flush, verify, completeCut, authorizeSources };
+  return { api, notes, limits, authorized, recover, taskOperation, alternative, excerpt, transaction, commit, pending, flush, verify, completeCut, authorizeSources };
 }
 
 async function alreadyCovered(read: Read, lists: { list: string; from: number }[], before: number, source: Ref) {

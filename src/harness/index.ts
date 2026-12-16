@@ -590,18 +590,21 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   const producers = paired ? stockProducer(env, () => closing, (binding, seat) => ({
     ...destination.destination(binding, seat),
     pendingSpeech: speech?.destination(binding, seat),
-  })) : undefined;
+  }), traceRecorder) : undefined;
   const evidence = producers && storageReads ? createStockEvidence({
     env, seats, settings: scope => seats.settingsOf!(scope.user), producer: producers.producer,
     traceDetail: producers.trace(storageReads), talkEnv: candidate => Reflect.get(candidate, installation) === env,
   }) : undefined;
   const workTools = mountWorkTools(env, assignments, evidence, destination);
-  if (evidence) mounted?.connect(evidence);
+  if (evidence) {
+    mounted?.connect(evidence);
+    env.evidence?.connectOutbox?.(evidence.outbox);
+  }
   const jobs = new Jobs({ env, workTools, evidence, contractTools: mounted?.mount, controlProducer: producers?.producer, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios, recordGeneralRun, onTurnJobStarted: markTurnTagged, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) }, controls?.registerJobs.bind(controls));
   const jobCore: JobCore = { env, workTools, evidence, contractTools: mounted?.mount, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, external, fields, seats, watches, standing, sharedWindows: windowsAt, jobs, ratios, recordGeneralRun, onTurnJobStarted: markTurnTagged, onTurnJobEnded: (scope) => void checkTurnSettled(scope, true) };
   // The owner's stops of the turns a close leaves: waited for before the seats close, and none counts after.
   const leftStops = new LeftStops();
-  const core: TurnCore = { env, workTools, replies, evidence, contractTools: mounted?.mount, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: new Sessions(), sessionStore, jobs, external, fields, seats, watches, standing, windows: inProcess, ratios, leftStops, recordGeneralRun };
+  const core: TurnCore = { env, workTools, turn: producers?.turn, replies, evidence, contractTools: mounted?.mount, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: new Sessions(), sessionStore, jobs, external, fields, seats, watches, standing, windows: inProcess, ratios, leftStops, recordGeneralRun };
   // A talk with an agent keeps its thread in a database of its own, so there is one only where the host gives each root session a place for one.
   const talks = env.durable !== undefined ? new Talks({ stock: storageReads, core: { env, evidence, contractTools: mounted?.mount, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: sessionStore, jobs, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios, recordGeneralRun }, seats, starting: (user) => layer.turnStarting(user) }) : undefined;
   /** The harness's close has begun: nothing new starts, and nothing more is written for the owner's word (`ApprovalsApi.answer`). */

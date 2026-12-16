@@ -1,7 +1,7 @@
 // §5.recovery. Join the dispatched Pi operation. A window-effect destination
 // addresses one immutable receipt, which in turn pins the actual cut and line.
 import type { Tx } from "@earendil-works/pi-durable";
-import type { ArtifactsApi, EffectIntent, Receipt, Ref, ToolAdmission, TrustedScope } from "../contract";
+import type { EffectIntent, Receipt, Ref, ToolAdmission, TrustedScope, WindowPlan } from "../contract";
 import type { createArtifactService } from "../artifacts/service";
 import { Refusal, type Authority } from "../artifacts/store";
 import type { createEvidence } from "../evidence/service";
@@ -11,14 +11,7 @@ import { transact, type Action, type Command, type WindowWriter } from "./action
 import { owns } from "./authority";
 import { check, hash, receipts, same, Store, WindowError, type Cut, type Seat, type WindowAuthority, type WindowOptions } from "./storage";
 
-type Mutation = "create" | "revise" | "amend" | "lock";
-type Artifact = { [K in Mutation]: { kind: K; input: Parameters<ArtifactsApi[K]>[1] } }[Mutation];
-export type WindowPlan = Pick<Command, "expected" | "sources" | "reason" | "index"> & {
-  id: string;
-  actionId: string;
-  action: Action;
-  artifact?: Artifact;
-};
+export type { WindowPlan };
 
 // Use this in the evidence planner. The read tool's answer is unknown until
 // after dispatch. Its independently held output digest is checked at admission.

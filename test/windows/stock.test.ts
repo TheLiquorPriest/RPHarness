@@ -1,9 +1,9 @@
 // Real folder admission, Pi documents, evidence dispatch and window destinations.
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { AuthorityLease, FenceDecision, ReplySink, ToolCtx } from "../../src/contract";
-import { createHarness } from "../../src/harness";
-import { scriptedModel, rigModels } from "../../src/testing/rig";
-import { mountContracts, type ContractFacet } from "../../src/harness/stock-contract-tools";
+import type { AuthorityLease, FenceDecision, ProducerLeadSession, ReplySink, ToolCtx, TurnRequest } from "rp-harness/contract";
+import { createHarness } from "rp-harness";
+import { scriptedModel, rigModels } from "rp-harness/testing/rig";
+import { mountContracts } from "../../src/harness/stock-contract-tools";
 import { createStockEvidence } from "../../src/harness/stock-evidence";
 import { stockProducer } from "../../src/harness/stock-producer";
 import { PiSessionStore } from "../../src/durable/session-record";
@@ -11,13 +11,13 @@ import { carryTarget, stockReply } from "../../src/harness/stock-reply";
 import { replyEdit, replyRelease, type ReplyWork } from "../../src/tools/reply";
 import { transact } from "../../src/windows/actions";
 import { expect, test } from "bun:test";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defineDocFamily } from "@earendil-works/pi-durable";
 import type { ArtifactsApi, AuthorityUse, ContractFences, ContractsApi, Definition, EffectIntent, Ref,
-  ToolAdmission, TrustedChatScope } from "../../src/contract";
+  ToolAdmission, TrustedChatScope } from "rp-harness/contract";
 import { artifactTarget } from "../../src/harness/authority-artifacts";
 import { stockArtifacts } from "../../src/harness/stock-artifacts";
 import { Seats } from "../../src/durable/seats";
@@ -29,10 +29,10 @@ import { key } from "../../src/evidence/storage";
 import { withAuthority, type Binding } from "../../src/harness/authority";
 import { DEFAULT_SETTINGS } from "../../src/harness/settings";
 import { stockWindows, windowUse, type WindowProducer } from "../../src/harness/stock-windows";
-import { createFolderHost, type FolderController, type FolderEnrollment } from "../../src/hosts/folder";
+import { createFolderHost, type FolderController, type FolderEnrollment } from "rp-harness/hosts/folder";
 import { KIT_SEED } from "../../src/testing/kit/seed";
-import type { Entry } from "../../src/windows/authority";
-import { windowUnit, type WindowPlan } from "../../src/windows/checkpoint";
+import type { ContractFacet, ContractRegistration, ProducerPort, WindowDirectoryEntry as Entry, WindowPlan } from "rp-harness/contract";
+import { windowUnit } from "../../src/windows/checkpoint";
 import { openWindows } from "../../src/windows/open";
 import { hash, heads as windowHeads, same, type Head, type Seat } from "../../src/windows/storage";
 import { layFolderSeed } from "../hosts/folder-kit";
@@ -604,8 +604,8 @@ for (const disk of [false, true]) test("conditional window release and recovery 
   }
 });
 
-for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite", "tools SQLite"]) test("protected reply tools and exact release carry on " + mode, async () => {
-  const toolsTurn = mode === "tools SQLite";
+for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite", "tools SQLite", "registration SQLite", "fresh SQLite", "refused SQLite"]) test("protected reply tools and exact release carry on " + mode, async () => {
+  const toolsTurn = mode === "tools SQLite" || mode === "fresh SQLite" || mode === "refused SQLite";
   const disk = mode !== "memory";
   const dir = await mkdtemp(join(tmpdir(), "placed-"));
   const where = KIT_SEED.scope;
@@ -623,11 +623,19 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
   let active: AuthorityLease | undefined;
   let readable = true;
   let lead = 0;
+  let opened: ProducerLeadSession | undefined;
+  let wrongRoster = false;
   let bindingRev = "";
   const operations = new Map<string, ToolAdmission>();
   const plans = new Map<string, WindowPlan>();
   const firstPart = { window: "reply", part: "tide", text: "red" };
   const editPart = { part: "tide", text: "amber" };
+  const script = [
+    { pieces: [{ call: "window_write", args: firstPart, id: "write" }] },
+    { pieces: [{ call: "reply_edit", args: editPart, id: "change" }] },
+    { pieces: [{ call: "reply_release", args: {}, id: "publish" }] },
+  ];
+  const planned = new Map<string, string>();
   let lose = false;
   let substituted = false;
   let switchUse = false;
@@ -652,7 +660,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
     artifact_revise: "start", artifact_lock: "start", artifact_amend: "start", artifact_sign: "start",
     artifact_share: "start", artifact_bind: "start", contract_rebind: "start" };
   const write = { lane: "book", actions: ["record"] };
-  const registration = { rights, policy: { window_write: write, artifact_create: write, artifact_revise: write,
+  const registration: ContractRegistration = { rights, policy: { window_write: write, artifact_create: write, artifact_revise: write,
     artifact_lock: write, artifact_amend: write, artifact_sign: write, artifact_share: write, artifact_bind: write, contract_rebind: write } };
   async function open() {
     const host = await createFolderHost({ user, dir, durable: true, clock: new FakeClock(),
@@ -671,23 +679,45 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
     const read = port.record.bind(port);
     port.record = () => {
       const value = read();
-      return value && { ...value, proofs: [...proofs.values()] };
+      return value && { ...value, lead: opened, proofs: [...proofs.values()] };
     };
     port.effect = (u, fn) => use.run(u, fn);
-    port.authorize = async (call, admission) => {
-      if (!toolsTurn || !active?.current() || call.from !== "rph") return;
-      if (admission) operations.set(call.op, admission);
+    port.authorize = async (call, admission, proof) => {
+      if (!toolsTurn || !active?.current() || !active.agent || !active.scope.turn || call.from !== "rph" ||
+        !proof || proof.argsDigest !== hash(call.gateArgs === undefined ? [call.args] : [call.args, call.gateArgs])) return;
+      const stamp = hash([active.scope, active.agent, active.run, opened, call, proof]);
+      if (!admission) {
+        if (planned.has(call.op)) return;
+        planned.set(call.op, stamp);
+      } else if (planned.get(call.op) !== stamp || call.op !== admission.op || call.invocation !== admission.invocation ||
+        call.parent !== admission.parent || !same(admission.scope, active.scope) || !same(admission.work, active.origin) ||
+        !same(admission.basis, active.basis) || admission.approvals.length) return;
       if (call.name === "reply_edit" && call.requiredRight === "reply.mend" && same(call.args, editPart) ||
-        call.name === "reply_release" && call.requiredRight === "reply.release" && same(call.args, {}))
+        call.name === "reply_release" && call.requiredRight === "reply.release" && same(call.args, {})) {
+        if (admission?.intents.length) return;
+        if (admission) operations.set(call.op, admission);
         return { approvals: [], units: [] };
+      }
       if (call.name !== "window_write" || call.requiredRight !== "start" || !same(call.args, firstPart)) return;
-      const id = entry(to.turn, "reply").target.id;
+      const id = entry(active.scope.turn, "reply").target.id;
       const rev = [...proofs.values()].find(r => r.kind === "window" && r.id === id)?.rev;
       if (!rev) return;
       const plan: WindowPlan = { id, actionId: "record", index: 0, expected: rev, sources: [],
-        action: { kind: "write", name: "reply", part: firstPart.part, by, change: { text: firstPart.text } } };
-      plans.set(call.op, plan);
-      return { approvals: [], units: [windowUnit(active.scope, call.op, plan)] };
+        action: { kind: "write", name: "reply", part: firstPart.part, by: active.agent, change: { text: firstPart.text } } };
+      const { host, user, chat, principal, path, generation } = active.scope;
+      const resolved = hash(plan);
+      const unit = { action: plan.actionId, kind: plan.actionId, resolved, target: { space: path.space, id,
+        kind: "window-effect", rev: hash([call.op, plan.index]),
+        digest: hash([host, user, chat, principal, path, generation, call.op, plan.index, resolved]) } };
+      if (!admission) plans.set(call.op, plan);
+      else {
+        const target = { action: unit.action, target: unit.target };
+        const intent = hash([proof.identity, proof.argsDigest, unit.resolved, target, hash([[]])]);
+        if (!same(plans.get(call.op), plan) || !same(admission.intents, [{ op: call.op, index: plan.index, actor: principal,
+          origin: active.origin, basis: active.basis, kind: unit.kind, target: id, argsDigest: intent }])) return;
+        operations.set(call.op, admission);
+      }
+      return { approvals: [], units: [unit] };
     };
     const peer = host.contracts!;
     peer.prepare = async (scope, intent, action, proof) => {
@@ -722,7 +752,10 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
       current() {
         const g = active;
         if (!g?.current() || !g.scope.turn) return;
-        return { ...g, use: substituted ? { kind: "summary", target: record.target } : use.getStore() ?? g.use, entries: ["reply", "outline"].map(n => entry(g.scope.turn!, n)),
+        const { scope, store, root, origin, actor, agent, run, basis, checkpoint, limits } = g;
+        return { scope, store, root, origin, actor, agent, run, basis, checkpoint, limits, current: () => g.current(),
+          use: substituted ? { kind: "summary", target: record.target } : use.getStore() ?? g.use,
+          entries: ["reply", "outline"].map(n => entry(g.scope.turn!, n)),
           permits: a => same(operations.get(a.op), a),
           window: op => plans.has(op) ? { plan: plans.get(op)! } : undefined,
           field: (_, r) => {
@@ -732,8 +765,8 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
           reply: req => {
             if (switchUse) substituted = true;
             return readable ? { op: hash([g.scope, req]), sources: [], ...(req.action === "release" && { release: {
-              bindingRev, sessions: [{ key: "main", incarnation: "first", conversation: lead }],
-              lead: "main", windows: ["reply", "outline"] } }) } : undefined;
+              bindingRev, sessions: [{ key: opened?.key ?? "main", incarnation: wrongRoster ? "stale" : opened?.incarnation ?? "first", conversation: lead }],
+              lead: opened?.key ?? "main", windows: opened ? ["reply"] : ["reply", "outline"] } }) } : undefined;
           } };
       },
       enter: (u, fn) => use.run(u, fn),
@@ -749,7 +782,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
           target: carryTarget(provisional.scope as TrustedChatScope, side, request) } }, fn);
       },
     };
-    Object.assign(port, { contractTools: facet });
+    Object.assign(port, { contractTools: facet } satisfies Pick<ProducerPort, "contractTools">);
     return { host, under };
   }
   await layFolderSeed(KIT_SEED, dir);
@@ -760,6 +793,232 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
   await writeFile(join(dir, "files", "config.yml"), "reply:\n  form: two-step\n");
   const header = { version: 1, definitions: { page: { version: 1, storage: "window", parts: [{ key: "row", type: "text" }] } }, uses: [] };
   await writeFile(join(dir, "files", ".workflows", "log.md"), "---\ncontracts: " + JSON.stringify(header) + "\n---\n");
+  if (mode === "fresh SQLite" || mode === "refused SQLite") {
+    // The host knows its request and assignment. Only the handoff can tell it
+    // which agent, run and committed session actually took the turn.
+    // Compute the host fingerprint independently from the package internals.
+    const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value, (_, item) =>
+      item && typeof item === "object" && !Array.isArray(item)
+        ? Object.fromEntries(Object.keys(item).sort().map(k => [k, item[k]])) : item)).digest("hex");
+    const sessions: ProducerLeadSession[] = [];
+    const runs = new Set<string>();
+    try {
+      for (const variant of mode === "fresh SQLite" ? ["first", "reopen", "replace"] :
+        ["absent", "missing", "request", "deny", "stale", "abort", "actor", "conversation", "incarnation",
+          "replaced", "roster", "later", "dispatch"]) {
+        const { host, under } = await open();
+        const authority = host.authority!;
+        const port = authority.producer!;
+        const first = variant === "first";
+        wrongRoster = variant === "roster";
+        const good = mode === "fresh SQLite";
+        const live = variant !== "replace";
+        const late = variant === "dispatch" || variant === "later";
+        const authorized = good || wrongRoster || late;
+        const at = first ? where : { ...where, turn: "turn-" + variant };
+        const prompt = KIT_SEED.prompts[0]!.messages;
+        await host.givePrompt(at, { messages: prompt }, null);
+        const origin = { assignment: "ledger", session, attempt: variant };
+        const req: TurnRequest = { scope: at, lead: by.definition, kind: "new", work: origin,
+          parent: variant === "reopen" ? where.turn : null, prompt, briefing: [], since: [], carry: "nothing" };
+        const target = { ...record.target, id: at.turn, rev: input.generation,
+          digest: hash([variant === "request" ? { ...req, carry: "all" } : req]) };
+        const initial = { ...input, ...at, agent: undefined, run: undefined, rights: [], origin,
+          grant: "prior-" + variant, access: { ...record, target } };
+        const cancel = new AbortController();
+        let current = true;
+        let released = 0;
+        let offered = 0;
+        let actors = 0;
+        let observed = 0;
+        let actor: AuthorityLease | undefined;
+        let stalePlay: (() => Promise<void>) | undefined;
+        opened = undefined;
+        const before = operations.size;
+        const manual = (good && live) || late;
+        let changed = false;
+        const authorize = port.authorize.bind(port);
+        port.authorize = async (call, admission, proof) => {
+          const decision = await authorize(call, admission, proof);
+          if (decision && admission && call.name === (variant === "later" ? "window_write" : "reply_release") && late) {
+            changed = true;
+            opened = { ...opened!, turnId: "substitute" };
+          }
+          return decision;
+        };
+        const model = scriptedModel([...(manual ? script : []), { pieces: [{ text: "Amber" }] }]);
+        const sent: string[] = [];
+        const sink: ReplySink = { progress() {}, finish() {}, error() {}, content() { throw new Error("legacy"); },
+          async accepted(part, _span, delta) {
+            expect(part.run).toBe(active!.run!);
+            expect(live ? actor?.current() : active?.current()).toBe(true);
+            sent.push(delta);
+            return "placed";
+          } };
+        const lifetime = new AbortController();
+        const events: string[] = [];
+        const event = host.trace.event.bind(host.trace);
+        host.trace.event = record => {
+          if (active?.run && active.run === record.run && same(active.agent, record.agent)) events.push(record.event.kind);
+          event(record);
+        };
+        if (live) host.owner!.live = {
+          activation: () => ({ lifetime: variant, signal: lifetime.signal }), head: () => undefined,
+          actor(run, agent) {
+            if (!actor?.current() || !opened || actor.run !== run || !same(agent, actor.agent)) return;
+            return { lease: actor, member: { id: agent.id, kind: "lead", run, agent, tag: at.turn, scope: at,
+              generation: actor.scope.generation, incarnation: opened.incarnation }, approved: () => false,
+              observe() { actors++; observed++; return () => { actors--; }; } };
+          },
+        };
+        if (variant !== "missing") port.turn = async (turn, signal) => {
+          offered++;
+          const prior = active;
+          if (!prior?.current() || !same(turn.scope, prior.scope) || !same(req, turn.request) ||
+            !same(turn.agent, { ...by, id: turn.agent.id }) || runs.has(turn.run) || variant === "deny") return;
+          runs.add(turn.run);
+          if (variant === "abort") cancel.abort();
+          return {
+            current: () => current && !signal.aborted && prior.current(),
+            release() { current = false; released++; },
+            async enter(actual, play) {
+              stalePlay = play;
+              if (variant === "stale") current = false;
+              if (variant === "replaced") port.turn = async () => undefined;
+              lead = actual.conversation;
+              opened = variant === "incarnation" ? { ...actual, incarnation: "old" } : actual;
+              const work = { ...origin, run: turn.run, conversation: String(lead + Number(variant === "conversation")) };
+              const spec = { ...input, ...at, agent: variant === "actor" ? by : turn.agent, run: turn.run, origin: work,
+                grant: "lead-" + variant, access: { ...record, target: { ...target, rev: turn.run } } };
+              const pending = await controller.enroll(spec);
+              spec.checkpoint = hash(["absent", pending.scope.path, work]);
+              spec.grant = "release-" + variant;
+              await under(spec, async s => {
+                if (authorized) {
+                  if (live) actor = await authority.acquire();
+                  const basis = active!.basis;
+                  const workflow = basis.contracts[0]!;
+                  const call = <T>(action: "resolve" | "rebind", args: unknown[], fn: () => Promise<T>) =>
+                    use.run({ kind: "artifact", action, target: { space: s.path.space, kind: "artifact-call", id: action,
+                      rev: s.generation, digest: hash([action, ...args]) } }, fn);
+                  const resolution = await call("resolve", [workflow], () => h.contracts!.resolve(s, workflow));
+                  if (resolution.status !== "resolved") throw new Error(resolution.status);
+                  const selection = { work, basis, workflow, contractDigest: resolution.digest, comparison: basis.sources[0]!,
+                    state: "empty" as const, proof: basis.sources[0]! };
+                  const id = "choice-" + variant;
+                  const bound = await call("rebind", [id, null, selection], () => h.contracts!.rebind(s, id, null, selection));
+                  if (!bound.ok) throw new Error(bound.status);
+                  bindingRev = bound.bindingRev;
+                }
+                await play();
+                if (variant === "reopen") throw new Error("lost");
+              });
+            },
+          };
+        };
+        const h = createHarness(host, { models: {
+          agentModel: async () => model.agentModel("off"), models: () => rigModels([model]), ended() {},
+        } });
+        try {
+          const result = await (variant === "absent" ? h.answer(req, sink, cancel.signal) : under(initial, () => h.answer(req, sink, cancel.signal)));
+          expect(offered).toBe(["absent", "missing", "request"].includes(variant) ? 0 : 1);
+          expect(released).toBe(["absent", "missing", "request", "deny"].includes(variant) ? 0 : 1);
+          expect(actors).toBe(0);
+          if (stalePlay) await expect(stalePlay()).rejects.toThrow();
+          if (good) {
+            const reply = manual ? "amber" : "Amber";
+            expect(result).toMatchObject({ status: "released", released: true, reply });
+            expect(observed).toBe(live ? 1 : 0);
+            if (live) expect(actor?.current()).toBe(false);
+            expect(events[0]).toBe("run_started");
+            expect(events).toContain("call_started");
+            expect(events.at(-1)).toBe("run_ended");
+            expect(operations.size - before).toBe(manual ? 3 : 0);
+            expect(model.requests).toHaveLength(manual ? 4 : 1);
+            if (manual) {
+              const results = (index: number) => model.requests[index]!.messages.filter(m => m.role === "toolResult");
+              // Reopening the same conversation with no carry starts this
+              // request without any answer from the previous turn.
+              expect(results(0)).toHaveLength(0);
+              for (const [i, step] of script.entries()) {
+                const next = results(i + 1);
+                expect(next).toHaveLength(i + 1);
+                expect(next.at(-1)).toMatchObject({ toolName: step.pieces[0]!.call, isError: false });
+              }
+              for (const admission of [...operations.values()].slice(before)) {
+                expect(admission.work.conversation).toBe(String(opened!.conversation));
+                expect(admission.scope.turn).toBe(at.turn);
+                expect(admission.work.attempt).toBe(variant);
+              }
+            }
+            expect(sent).toEqual([reply]);
+            expect(opened!.firstEntry).toBeGreaterThan(0);
+            sessions.push(opened!);
+          } else {
+            expect(result.released).toBe(false);
+            expect(changed).toBe(late);
+            expect(model.requests).toHaveLength(variant === "dispatch" ? 3 : authorized ? 1 : 0);
+            expect(sent).toEqual([]);
+            expect(observed).toBe(authorized ? 1 : 0);
+            if (!authorized) expect(proofs.size).toBe(0);
+          }
+        } finally {
+          lifetime.abort();
+          await h.close();
+          await host.close();
+        }
+      }
+      if (mode === "fresh SQLite") {
+        expect(runs.size).toBe(3);
+        expect(new Set(sessions.map(s => s.turnId)).size).toBe(3);
+        expect(new Set(sessions.map(s => s.incarnation)).size).toBe(1);
+        expect(sessions[1]!.conversation).toBe(sessions[0]!.conversation);
+        expect(sessions[2]!.conversation).not.toBe(sessions[0]!.conversation);
+      }
+    } finally { await rm(dir, { recursive: true, force: true }); }
+    return;
+  }
+  if (mode === "registration SQLite") {
+    try {
+      for (const fault of ["missing", "malformed", "absent", "changed"]) {
+        const { host, under } = await open();
+        try {
+          const port = host.authority!.producer!;
+          const facet = port.contractTools!;
+          if (fault === "missing" || fault === "malformed") {
+            if (fault === "missing") Reflect.deleteProperty(facet, "registration");
+            else Object.assign(facet, { registration: { ...registration, policy: { ...registration.policy,
+              window_write: { lane: "book", actions: [] } } } });
+            expect(() => createHarness(host)).toThrow("forbidden");
+            continue;
+          }
+          if (fault === "absent") Reflect.deleteProperty(port, "contractTools");
+          const model = scriptedModel([]);
+          const ids = [run, by.id];
+          const h = createHarness(host, { ids: () => ids.shift() ?? crypto.randomUUID(), models: {
+            agentModel: async () => model.agentModel("off"), models: () => rigModels([model]), ended() {},
+          } });
+          try {
+            if (fault === "changed") registration.rights.window = "";
+            const prompt = KIT_SEED.prompts[0]!.messages;
+            await host.givePrompt(where, { messages: prompt }, null);
+            await under(input, async () => {
+              const sent: string[] = [];
+              const answer = await h.answer({ scope: where, parent: null, lead: by.definition, kind: "new", prompt,
+                briefing: [], carry: "nothing", since: [] }, {
+                progress() {}, finish() {}, error() {}, content(text) { sent.push(text); },
+                async accepted(_, __, delta) { sent.push(delta); return "placed"; },
+              }, new AbortController().signal);
+              expect(answer).toMatchObject({ status: "failed", released: false });
+              expect(model.requests).toHaveLength(0);
+              expect(sent).toEqual([]);
+            });
+          } finally { await h.close(); }
+        } finally { await host.close(); }
+      }
+    } finally { await rm(dir, { recursive: true, force: true }); }
+    return;
+  }
   const { host, under } = await open();
   const seats = new Seats(disk ? host.durable : undefined, host.log, settings);
   seats.settingsOf = async () => settings;
@@ -916,11 +1175,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
       interrupted: () => false,
     } : undefined;
     const model = scriptedModel([
-      ...toolsTurn ? [
-        { pieces: [{ call: "window_write", args: firstPart, id: "write" }] },
-        { pieces: [{ call: "reply_edit", args: editPart, id: "change" }] },
-        { pieces: [{ call: "reply_release", args: {}, id: "publish" }] },
-      ] : [],
+      ...toolsTurn ? script : [],
       { pieces: [{ text: "Amber" }] },
     ]);
     const ids = [run, by.id];

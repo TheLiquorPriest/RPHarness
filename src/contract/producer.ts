@@ -1,8 +1,11 @@
 // §5.revisions. Host-only producer records. These are comparisons against
 // the host's own authenticated operation, never tokens a tool can present.
+import type { ContractFacet } from "./contract-tools";
+import type { AgentRef } from "./common";
+import type { TurnRequest } from "./turn";
 import type { AuthorityUse } from "./authority";
 import type { Check, Fence, FenceDecision } from "./contracts";
-import type { Delivery, EffectIntent, Ref, SourceMaterial, Span } from "./evidence";
+import type { Delivery, EffectIntent, Ref, SourceMaterial, Span, TrustedChatScope } from "./evidence";
 import type { JsonValue } from "./json";
 import type { ToolAdmission, ToolResult, ToolTier } from "./tools";
 import type { AgentOperation, CallPermission } from "./trace";
@@ -27,7 +30,34 @@ export interface ProducerPart {
   wire?: { path: readonly (string | number)[]; span: Span };
 }
 
+/** The original preauthorized request and the lead resolved by this turn. */
+export interface ProducerTurn {
+  readonly request: TurnRequest;
+  readonly scope: TrustedChatScope & { turn: string };
+  readonly agent: AgentRef;
+  readonly run: string;
+}
+
+/** The committed lead session. These positions do not authorize another operation. */
+export interface ProducerLeadSession {
+  readonly key: string;
+  readonly incarnation: string;
+  readonly conversation: number;
+  readonly turnId: string;
+  readonly firstEntry: number;
+}
+
+export interface ProducerTurnAdmission {
+  current(): boolean;
+  /** Bind the verified writer, producer record and directory to the opened
+   * session for one call to play. Restore the previous operation on exit. */
+  enter(session: ProducerLeadSession, play: () => Promise<void>): Promise<void>;
+  release(): void;
+}
+
 export interface ProducerRecord {
+  /** Required for a lead admitted by turn. */
+  lead?: ProducerLeadSession;
   session: string;
   role: AgentOperation;
   withdrawn: readonly string[];
@@ -60,6 +90,14 @@ export interface ProducerPlan {
 
 type Effect = Extract<AuthorityUse, { kind: "effect" }>;
 export interface ProducerPort {
+  /** Before Answer, hold an evidence.record turn target for the assignment,
+   * session and attempt, with id = turn, rev = generation and digest = SHA-256
+   * of UTF-8 JSON [request] with object keys sorted recursively. Enter the
+   * same target at rev = run under the enrolled lead, adding run and decimal
+   * conversation to the work. Keep both grants current until release. */
+  turn?(input: ProducerTurn, signal: AbortSignal): Promise<ProducerTurnAdmission | undefined>;
+  /** Host-only registration for protected window and artifact operations. */
+  readonly contractTools?: ContractFacet;
   /** Capture at runner construction. Restore only the authenticated operation
    * for the lifetime of its pin, even across a scheduler callback. */
   capture(): (<T>(run: () => Promise<T>) => Promise<T>) | undefined;

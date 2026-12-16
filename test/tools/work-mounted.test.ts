@@ -6,7 +6,7 @@ import { expect, onTestFinished, test } from "bun:test";
 import type { ConversationId, TaskId } from "@earendil-works/pi-durable";
 import type { AgentRef, AssignmentChild, AssignmentMember, AuthorityLease, AuthorityLimits, AuthorityUse, Environment,
   FenceDecision, ReplySink, LiveSelection, LiveObservation, OwnerCandidate, Ref, RunScope, ToolAdmission, TrustedRunScope, WorkAction, WorkOrigin, WorkRef } from "../../src/contract";
-import type { ProducerPort } from "../../src/contract/producer";
+import type { ContractFacet, DeliveryOutbox, DeliveryPacket, ProducerLeadSession, ProducerPort } from "rp-harness/contract";
 import { LEAD_FILE } from "../lead-file";
 import { machineClock } from "../../src/hosts/folder/basics";
 import { Seat } from "../../src/durable/seat";
@@ -22,7 +22,7 @@ import { stockProducer } from "../../src/harness/stock-producer";
 import { artifactTarget } from "../../src/harness/authority-artifacts";
 import { hash } from "../../src/windows/storage";
 import type { Entry } from "../../src/windows/authority";
-import { createHarness } from "../../src/harness";
+import { createHarness } from "rp-harness";
 import type { Operation } from "../../src/evidence/operations";
 import type { Effect } from "../../src/evidence/transaction";
 import { WORK_TOOLS } from "../../src/tools/work";
@@ -30,22 +30,24 @@ import { handles, workDestination } from "../../src/harness/stock-work-proof";
 import type { WorkToolFacet } from "../../src/harness/stock-work-tools";
 import { rigModels, type Answer } from "../../src/testing/rig";
 import { digest as eventDigest, domain, heads, joins, memos } from "../../src/work/records";
-import { gate, request, stage } from "../harness/support";
+import { gate, request, stage, said } from "../harness/support";
 import { jobOf } from "../jobs/support";
 
+// Account for prior tool comparisons and the child delivery trail in one request.
 const limits: AuthorityLimits = {
-  rows: 8, bytes: 32768, scan: 64, preview: 128, chunk: 256, nodes: 1000, depth: 30, documentBytes: 128000,
+  rows: 8, bytes: 32768, scan: 384, preview: 128, chunk: 256, nodes: 1000, depth: 30, documentBytes: 128000,
   pieces: 8, observers: 4, graph: 20, inputBytes: 8192, minCheckMs: 100, maxCheckMs: 500, retryMs: 500,
 };
 const ref = (id: string, rev = "one"): Ref => ({ space: "room", kind: "fixture", id, rev, digest: digest(id) });
 const root = { root: ref("request") };
 const unused = (): never => { throw new Error("unexpected"); };
-type Pin = { child?: AssignmentChild; executor?: AssignmentMember; use: AuthorityUse; checkpoint: string; task?: number; origin?: WorkOrigin };
+type Pin = { source?: Ref; child?: AssignmentChild; executor?: AssignmentMember; use: AuthorityUse; checkpoint: string; task?: number; origin?: WorkOrigin };
 type Attached = { agent: AgentRef; scope: RunScope; run: string; conversation: ConversationId };
 
+const brief = ref("Amber");
 const task = { pieces: [{ agent: "helper", brief: "Amber", keep: true }] };
 const lane = (action: string) => ({ actions: [action], lane: "records" });
-const registration: contracts.ContractFacet["registration"] = {
+const registration: ContractFacet["registration"] = {
   rights: { window: "start", window_write: "start", artifact_list: "start", artifact_read: "start",
     artifact_history: "start", artifact_diff: "start", contract_check: "start", artifact_create: "start",
     artifact_revise: "start", artifact_lock: "start", artifact_amend: "start", artifact_sign: "start",
@@ -62,9 +64,15 @@ async function fixture(job: boolean, answers: Answer[], facets: "both" | "work" 
   const header = { version: 1, definitions: { group: schema }, uses: [] };
   let close: (() => Promise<void>) | undefined;
   onTestFinished(async () => { await close?.(); });
-  const s = await stage({ durable: true, answers, files: {
+  const s = await stage({ durable: true, answers, tools: job ? {} : {
+    color_read: { tier: "read", right: "records.world", description: "", run: async (_, ctx) => {
+      if (ctx.agent.id !== helper?.child?.agent.id) throw Error("child");
+      calls.push("read");
+      return said("Blue");
+    } },
+  }, files: {
     ".agents/keeper.md": LEAD_FILE.replace("name: lead", "name: keeper").replace(/tools: .+/, "tools: [task, work_list, work_wait, work_watch, artifact_create, tool_use, tool_search]"),
-    ".agents/helper.md": LEAD_FILE.replace("name: lead", "name: helper").replace(/tools: .+/, "tools: [todo]").replace(/reads:[\s\S]+?---/, "---"),
+    ".agents/helper.md": LEAD_FILE.replace("name: lead", "name: helper").replace(/tools: .+/, job ? "tools: [todo]" : "tools: [todo, color_read]").replace(/reads:[\s\S]+?---/, "---"),
     ".workflows/ledger.md": "---\ncontracts: " + JSON.stringify(header) + "\n---\n",
   } });
   const entry = (await workflowFiles(s.env.files, request("blue").scope, limits.scan, () => true))
@@ -79,13 +87,21 @@ async function fixture(job: boolean, answers: Answer[], facets: "both" | "work" 
   const cursorKey = randomBytes(32);
   const role = job ? "job" : "lead";
   const req = request("blue", { lead: "keeper" });
-  // The turn needs its enrolled lead before it opens the protected reply.
-  const lead: Attached = { agent: { id: "keeper", key: "keeper", definition: "keeper" },
-    run: "turn-run", scope: req.scope, conversation: 8 as ConversationId };
-  let attached: Attached | undefined = job ? undefined : lead;
+  let lead!: Attached;
+  let opened: ProducerLeadSession | undefined;
+  let admitted = false;
+  let attached: Attached | undefined;
   const decisions = new Map<string, FenceDecision>();
   const proofs = new Map<string, Ref>();
   const placed: string[] = [];
+  let outbox!: DeliveryOutbox;
+  let retained: DeliveryPacket | undefined;
+  const deliveries: string[] = [];
+  let later: { task: number; input: number } | undefined;
+  let firstTask: number | undefined, childOp: string | undefined;
+  const registered = new Map<number, number>();
+  const sources: Ref[] = [];
+  let lost = false, revoked = false, replaced = false, generationLost = false, withdrawn = false;
   let bindingRev = "";
   let seat!: Seat;
   let file!: string;
@@ -95,9 +111,10 @@ async function fixture(job: boolean, answers: Answer[], facets: "both" | "work" 
   let invocation: string | undefined;
   const readers: Array<() => Promise<string | undefined>> = [];
   let observing = false;
-  const issued = Promise.withResolvers<{ work: WorkRef; submission: string }>();
-  const settled = Promise.withResolvers<void>();
-  const ceiling = { lifetime: "scoped" as const, budgetLimit: { calls: 2 }, rightsLimit: [] };
+  const assignment = () => ({ issued: Promise.withResolvers<{ work: WorkRef; submission: string; source: Ref }>(),
+    settled: Promise.withResolvers<void>() });
+  let active = assignment();
+  const ceiling = { lifetime: "scoped" as const, budgetLimit: { calls: 2 }, rightsLimit: job ? [] : ["records.world"] };
   let release: (() => void) | undefined;
   let target = ref("directory");
   const flags = { revoke: false, role: false, cleanup: 0, held: 0, restricted: false, stale: false, wrongTask: false };
@@ -116,16 +133,19 @@ async function fixture(job: boolean, answers: Answer[], facets: "both" | "work" 
     onTestFinished(() => { Seat.open = open; });
   }
   const storage = new AsyncLocalStorage<Pin>();
-  const record = { use: { kind: "evidence", action: "record", target: ref("request") }, checkpoint: "producer" } as const;
+  const prior = { use: { kind: "evidence", action: "record", target: { space: "room", kind: "turn", id: req.scope.turn,
+    rev: "stable", digest: hash([req]) } }, checkpoint: "prior" } as const;
+  const record: Pin = { use: { kind: "evidence", action: "record", target: ref("request") }, checkpoint: "producer" };
   const scope = (): TrustedRunScope => {
-    const { user, chat, session, turn } = attached!.scope;
+    const { user, chat, session, turn } = job ? attached!.scope : req.scope;
     if (!chat) throw Error("chat");
     return { user, chat, session, turn, host: s.env.id, principal: "supervisor", generation: "stable", grant: ref("grant"),
       path: { space: "room", epoch: "one", branch: "blue", attempt: "first", ...(turn && { turn }) } };
   };
   const action = (name: string): WorkAction => name === "work_wait" ? "join" : name === "work_watch" ? "subscribe" : "list";
   const admissions = new Map<string, ToolAdmission>();
-  const producer: ProducerPort & { workTools?: WorkToolFacet; contractTools?: contracts.ContractFacet } = {
+  const planned = new Map<string, string>();
+  const producer: ProducerPort & { workTools?: WorkToolFacet; contractTools?: ContractFacet } = {
     capture() {
       const pin = storage.getStore()?.child ? helper : record;
       return pin && (run => storage.run(pin, run));
@@ -133,9 +153,26 @@ async function fixture(job: boolean, answers: Answer[], facets: "both" | "work" 
     record() {
       const child = storage.getStore()?.child;
       return attached && { session: child?.session ?? attached.scope.session, role: child?.role ?? role,
-        withdrawn: [], parts: [], proofs: child ? [] : [...proofs.values()] };
+        lead: child ? undefined : opened, withdrawn: [], parts: [], proofs: child ? later && !withdrawn ? [...sources] : [] : [...proofs.values()] };
     },
-    async authorize(call, admission) {
+    async authorize(call, admission, proof) {
+      if (!proof || proof.argsDigest !== hash(call.gateArgs === undefined ? [call.args] : [call.args, call.gateArgs])) return;
+      const stamp = hash([call, proof, attached, opened]);
+      if (helper && storage.getStore() === helper) {
+        if (!later || call.name !== "color_read" || !same(call.args, {}) || call.requiredRight !== "records.world" ||
+          call.right !== "yes" || call.tier !== "read" || call.parent) return;
+        if (!admission) {
+          childOp ??= call.op;
+          planned.set(call.op, stamp);
+        } else if (stamp !== planned.get(call.op) || call.op !== admission.op || call.invocation !== admission.invocation ||
+          !same(admission.scope, facts(helper).scope)) return;
+        if (call.op === childOp) return { approvals: [], units: [] };
+        return;
+      }
+      if (admission) {
+        if (stamp !== planned.get(call.op) || call.op !== admission.op || call.invocation !== admission.invocation ||
+          call.parent !== admission.parent || !same(admission.scope, scope())) return;
+      } else planned.set(call.op, stamp);
       calls.push((admission ? "dispatch:" : "plan:") + call.name);
       if (storage.getStore()?.child) return;
       if (call.name === "task" && !job && same(call.args, task) && storage.getStore() === record) {
@@ -151,7 +188,7 @@ async function fixture(job: boolean, answers: Answer[], facets: "both" | "work" 
         [{ target, action: action(call.name), kind: "work", resolved: call.args }] : [] };
     },
     effect: (use, fn) => storage.run({ ...record, use }, fn),
-    recover: (op, index, run) => storage.run({ ...record, use: { kind: "recover", op, index } }, run),
+    recover: (op, index, run) => storage.run({ ...(op === childOp && helper ? helper : record), use: { kind: "recover", op, index } }, run),
     aborted: async () => true,
     workTools: {
       async enter(input, run) {
@@ -180,12 +217,20 @@ async function fixture(job: boolean, answers: Answer[], facets: "both" | "work" 
   let observed: LiveObservation | undefined;
   let approved: OwnerCandidate | undefined;
   const facts = (pin: Pin) => {
+    if (pin === prior) {
+      const current = scope();
+      return { scope: current, run: undefined, agent: undefined, actor: current.principal,
+        origin: { assignment: "original", attempt: "first", session: current.session },
+        basis: { scope: current.path, sources: [ref("source")], reads: [], contracts: [workflow] },
+        root: current.session, store: "store", limits, cursorKey, checkpoint: pin.checkpoint, use: pin.use };
+    }
     const { run, conversation } = attached!;
     const agent = pin.child?.agent ?? pin.executor?.agent ?? attached!.agent;
-    const current = pin.executor?.scope ?? (pin.child ? { ...scope(), principal: agent.id, grant: ref("child") } : scope());
     const supervisor = !job && !!pin.origin && !pin.child && !pin.executor;
+    const current = pin.executor?.scope ?? (pin.child ? { ...scope(), principal: agent.id, grant: ref("child") } :
+      supervisor ? member!.supervisor : scope());
     return { scope: pin.use.kind === "command" ? { ...current, ...approved?.scope } : current,
-      agent: supervisor ? undefined : agent, run, actor: supervisor ? current.principal : agent.id, basis: { scope: current.path, sources: [ref("source")], reads: [], contracts: [workflow] },
+      agent: supervisor ? undefined : agent, run, actor: supervisor ? current.principal : agent.id, basis: { scope: current.path, sources: [pin.child ? brief : pin.source ?? ref("source")], reads: [], contracts: [workflow] },
       origin: pin.origin ?? { assignment: "original", attempt: "first", run, job: agent.job, session: current.session,
         conversation: String(conversation) }, root: current.session, store: "store", limits, cursorKey,
       checkpoint: pin.checkpoint, use: pin.use };
@@ -193,7 +238,8 @@ async function fixture(job: boolean, answers: Answer[], facets: "both" | "work" 
   const lease = (pin: Pin): AuthorityLease => {
     let active = true;
     flags.held++;
-    return { ...facts(pin), current: () => active, held: f => decisions.get(f.op)?.fence === f.id, confirmed: () => false,
+    return { ...facts(pin), current: () => active && (pin.child ? !revoked : job || pin === prior || admitted),
+      held: f => decisions.get(f.op)?.fence === f.id, confirmed: () => false,
       release() { if (active) flags.held--; active = false; } };
   };
   if (!work) delete producer.workTools;
@@ -216,8 +262,8 @@ async function fixture(job: boolean, answers: Answer[], facets: "both" | "work" 
           !job && t.id === "draft" && ["create", "revise", "release"].includes(right),
         reply: req => job || req.run !== lead.run || !same(req.by, lead.agent) ? undefined : {
           op: hash([scope(), req]), sources: [], ...(req.action === "release" && { release: {
-            bindingRev, sessions: [{ key: "main", incarnation: "first", conversation: lead.conversation }],
-            lead: "main", windows: ["reply"] } }) },
+            bindingRev, sessions: [{ key: opened!.key, incarnation: opened!.incarnation, conversation: opened!.conversation }],
+            lead: opened!.key, windows: ["reply"] } }) },
         visible: r => !job && r.kind === "reply-part" || same(r, ref("source")) || same(r, create.definition) || same(r, workflow),
         permits: admission => same(admission, admissions.get(admission.op)) };
     },
@@ -240,16 +286,27 @@ async function fixture(job: boolean, answers: Answer[], facets: "both" | "work" 
             } };
         }
         if (!attached || !same(agent, attached.agent) || run !== attached.run) return;
-        actor = { id: "keeper", run, agent, kind: job ? "job" : "lead", scope: attached.scope,
-          generation: scope().generation, incarnation: "first", ...(job ? { job: run } : { tag: attached.scope.turn }) };
+        actor = { id: job ? "keeper" : agent.id, run, agent, kind: job ? "job" : "lead", scope: attached.scope,
+          generation: scope().generation, incarnation: job ? "first" : opened!.incarnation, ...(job ? { job: run } : { tag: attached.scope.turn }) };
         return { member: actor, lease: lease(record), observe: () => () => {}, approved: c => same(c, approved) };
       },
     } },
     authority: {
-      producer, seat: () => ({ check: t => t.conversation === attached?.conversation || t.conversation === helper?.child?.conversation ? "owned" : "unknown", interrupted: () => false }), inventory: () => "ready",
+      producer, inventory: () => "ready",
+      seat: () => ({
+        check(t) {
+          if (t.conversation === attached?.conversation) return "owned";
+          if (t.conversation !== helper?.child?.conversation || generationLost) return "unknown";
+          const use = storage.getStore()?.use;
+          if (t.kind !== "generation" || use?.kind !== "evidence") return "owned";
+          if (use.action === "record" && !later) firstTask ??= t.task;
+          return t.task === firstTask || registered.has(t.task) ? "owned" : "unknown";
+        },
+        interrupted: () => false,
+      }),
       async acquire() {
         const pin = storage.getStore();
-        return pin && attached ? lease(pin) : undefined;
+        return pin && (attached || pin === prior) ? lease(pin) : undefined;
       },
     },
     events: { ...s.env.events, async job(where, event) {
@@ -258,8 +315,24 @@ async function fixture(job: boolean, answers: Answer[], facets: "both" | "work" 
     } },
     trace: { record() {}, stream() {}, event() {}, delta() {}, flush: async () => {} },
     approvals: { permission: async () => "auto", asked: unused, settled: unused },
-    evidence: { resolve: async (_, refs) => ({ status: "resolved", sources: refs.map(source) }),
-      validate: async () => ({ status: "current" }), publish: unused },
+    evidence: { ...!job && { connectOutbox(port: DeliveryOutbox) { calls.push("connected"); outbox = port; } }, resolve: async (_, refs) => ({ status: "resolved", sources: refs.map(source) }),
+      validate: async () => ({ status: "current" }),
+      async publish(subject, event) {
+        if (!retained || !helper?.child || !same(subject, facts(helper).scope) ||
+          !same(event, retained.event) || !same(event.audience, [helper.child.agent.id])) throw Error("delivery");
+        const deliveryDigest = hash(retained);
+        let duplicate = false;
+        await s.env.store.update(subject, "fixture/" + event.id, old => {
+          if (old && old !== deliveryDigest) throw Error("changed");
+          duplicate = !!old;
+          return deliveryDigest;
+        });
+        const status = duplicate ? "duplicate" : "recorded";
+        deliveries.push(status);
+        if (lost) throw Error("lost");
+        if (replaced) parent = { ...parent!, custody: ref("swapped") };
+        return { ...event, status, deliveryDigest };
+      } },
     contracts: { connect() {},
       registry: async () => ({ rev: "r", actions: job ? [] : ["reply.release"], roles: [], predicates: [] }),
       async prepare(s, intent, action, proof) {
@@ -285,7 +358,7 @@ async function fixture(job: boolean, answers: Answer[], facets: "both" | "work" 
         async child(child, capture) {
           if (job || !invocation || invocation !== key(scope(), child.parent, child.task) ||
               child.run !== lead.run || child.parent !== lead.conversation || child.call !== "given" ||
-              child.role !== "task" || child.agent.parent !== lead.agent.id || child.agent.id !== "helper-1" ||
+              child.role !== "task" || child.agent.parent !== lead.agent.id || !child.agent.id || child.agent.id === lead.agent.id ||
               child.agent.definition !== "helper" || !child.kept || child.slot !== 0 || child.fork ||
               !same(child.scope, req.scope) || helper && !same(helper.child, child)) return;
           helper ??= { child, use: { kind: "evidence", action: "record", target: ref("child") }, checkpoint: invocation,
@@ -295,7 +368,9 @@ async function fixture(job: boolean, answers: Answer[], facets: "both" | "work" 
         },
         async saved(child) {
           if (!same(helper?.child, child)) throw Error("custody");
-          const supervisor = scope();
+          // Sponsor the saved member as the actual parent under a separate
+          // grant. The original request principal is still the assignment owner.
+          const supervisor = { ...scope(), principal: lead.agent.id, grant: ref("sponsor") };
           const common = { run: lead.run, limits: ceiling, supervisor, peer: false, owed: false, parent: child.parent,
             expires: Date.now() + 60000 };
           member = { ...common, agent: child.agent, conversation: child.conversation, custody: ref("custody"),
@@ -311,24 +386,38 @@ async function fixture(job: boolean, answers: Answer[], facets: "both" | "work" 
         async invocation(s) { return { node: s.principal, task: flags.wrongTask ? -1 : storage.getStore()?.task }; },
         // This queue has no separately registered node lookup. The service
         // owner verifies table-backed queue edges in the assignment fixture.
-        member: async (actor, by) => by ? undefined : actor === member?.agent?.id ? member :
-          actor === parent?.scope.principal ? parent : undefined,
+        async member(actor, by) {
+          if (by) return;
+          if (actor === member?.agent?.id) {
+            if (storage.getStore() === helper) calls.push("child-member");
+            return member;
+          }
+          return actor === parent?.scope.principal ? parent : undefined;
+        },
         material: async (_, refs) => refs.map(r => ({ name: r.id, text: r.id, source: source(r) })),
         async producer(locator, run) {
           const event = locator.event;
-          const target = job ? "helper" : "helper-1";
+          const target = job ? "helper" : helper!.child!.agent.id;
           const use: AuthorityUse = event ? { kind: "evidence", action: "record",
             target: { ...ref(event.id, event.rev), digest: eventDigest(event) } } :
-            { kind: "work", action: locator.action === "record" ? unused() : locator.action, target: ref(target) };
+            { kind: "work", action: locator.action === "record" ? unused() : locator.action,
+              target: locator.input ? { ...ref(target), digest: hash(locator) } : ref(target) };
           if (!job) {
+            const { issued, settled } = active;
             const saved = await issued.promise;
             if (locator.store !== "store" || !member || locator.assignment !== saved.work.assignment ||
                 locator.submission && locator.submission !== saved.submission) throw Error("submission");
+            if (locator.input) {
+              if (locator.action !== "admit" || !locator.generationTask || locator.conversation !== member.conversation ||
+                locator.submission !== saved.submission) throw Error("placement");
+              later = { task: locator.generationTask, input: locator.input };
+              registered.set(later.task, later.input);
+            }
             const executor = locator.input || locator.action === "settle" ? member : undefined;
             const origin = executor ? saved.work : event?.work ?? root;
-            const result = await storage.run({ use, executor, checkpoint: locator.checkpoint, origin },
-              () => run(executor?.scope ?? scope(), use));
-            if (locator.action === "settle") { calls.push("settled"); settled.resolve(); }
+            const result = await storage.run({ use, executor, source: saved.source, checkpoint: locator.checkpoint, origin },
+              () => run(executor?.scope ?? member!.supervisor, use));
+            if (locator.action === "settle") { calls.push("settled:" + saved.submission); settled.resolve(); }
             return result;
           }
           return storage.run({ use, checkpoint: locator.checkpoint, origin: event?.work ?? root }, () => run(scope(), use));
@@ -337,23 +426,138 @@ async function fixture(job: boolean, answers: Answer[], facets: "both" | "work" 
     },
   };
   const models = rigModels([s.model]);
-  const ids = [lead.run, lead.agent.id];
-  const harness = createHarness(env, {
-    ...!job && { ids: () => ids.shift() ?? crypto.randomUUID() },
+  if (!job) producer.turn = async (input, signal) => {
+    if (storage.getStore() !== prior || !same(input.scope, scope()) || !same(input.request, req) ||
+      !same(input.agent, { id: input.agent.id, definition: req.lead, key: req.lead }) || attached) return;
+    admitted = true;
+    return { current: () => admitted && !signal.aborted, release() { admitted = false; calls.push("retired"); },
+      async enter(session, play) {
+        if (!admitted || session.key !== req.scope.session || attached) throw Error("session");
+        opened = session;
+        lead = attached = { agent: input.agent, run: input.run, scope: req.scope, conversation: session.conversation as ConversationId };
+        record.use = { ...prior.use, target: { ...prior.use.target, rev: input.run } };
+        await storage.run(record, async () => { await bind(); await play(); });
+      } };
+  };
+  const mount = () => createHarness(env, {
     models: { models: () => models, agentModel: async () => s.model.agentModel("off") },
   });
+  let harness = mount();
   close = async () => { release?.(); await harness.close(); };
+  const pending = (changes?: Partial<Pin>) => {
+    const { scope, actor, origin } = facts(helper!);
+    const target = { space: scope.path.space, kind: "coverage", id: actor, rev: scope.generation,
+      digest: hash(["coverage", actor, [origin, actor, null]]) };
+    return storage.run({ ...helper!, ...changes, use: { kind: "evidence", action: "coverage", target } }, () => outbox.pending(scope));
+  };
+  const flush = (packet: DeliveryPacket) => {
+    retained = packet;
+    const { event } = packet;
+    const target = { space: "room", kind: "delivery", id: event.id, rev: event.rev, digest: hash(event), part: hash(packet) };
+    return storage.run({ ...helper!, use: { kind: "evidence", action: "publish", target } }, () => outbox.flush(facts(helper!).scope));
+  };
+  const deliver = async (source: Ref) => {
+    const first = (await pending())!;
+    for (const status of ["offered", "admitted", "request-visible"] as const) {
+      const next = (await pending())!;
+      expect(next.delivery).toMatchObject({ status, source, request: first.delivery.request });
+      if (status === "request-visible") expect(next.delivery.span?.digest).toBe(source.digest);
+      expect(await flush(next)).toBe(1);
+    }
+    return first;
+  };
+  const originalPacket = async () => {
+    const active = member!, root = parent!, child = helper!.child!;
+    const packet = (await pending())!;
+    expect(packet.delivery).toMatchObject({ recipient: child.agent.id, source: brief, status: "offered" });
+    expect(packet.delivery.conversation).toBe(String(child.conversation));
+    expect(firstTask).toBe(packet.task);
+    expect(packet.input).toBeGreaterThan(0);
+    expect(new Set([scope().grant, facts(helper!).scope.grant, active.scope.grant, root.scope.grant].map(r => hash(r))).size).toBe(4);
+    await expect(pending({ checkpoint: "other" })).rejects.toThrow("forbidden");
+    await expect(pending({ child: { ...child, role: "sub" } })).rejects.toThrow("forbidden");
+    const { supervisor } = active;
+    for (const change of [{ expires: 1 }, { parent: active.parent + 1 }, { run: "other" },
+      { supervisor: { ...supervisor, path: { ...supervisor.path, branch: "other" } } },
+      { supervisor: { ...supervisor, grant: scope().grant } }, { scope: { ...active.scope, grant: facts(helper!).scope.grant } }]) {
+      member = { ...active, ...change };
+      await expect(pending()).rejects.toThrow("forbidden");
+    }
+    const borrowed = { ...supervisor, grant: scope().grant };
+    member = { ...active, supervisor: borrowed };
+    parent = { ...root, scope: borrowed, supervisor: borrowed };
+    await expect(pending()).rejects.toThrow("forbidden");
+    member = active;
+    parent = { ...root, scope: { ...root.scope, grant: ref("replacement") } };
+    await expect(pending()).rejects.toThrow("forbidden");
+    parent = root;
+    generationLost = true;
+    await expect(pending()).rejects.toThrow("forbidden");
+    generationLost = false;
+    revoked = true;
+    await expect(pending()).rejects.toThrow("forbidden");
+    revoked = false;
+    expect(deliveries).toEqual([]);
+    expect(await pending()).toEqual(packet);
+    return deliver(brief);
+  };
+  const replay = async (first: DeliveryPacket, previous: DeliveryPacket, second: DeliveryPacket) => {
+    const active = member!;
+    const packet = (await pending())!;
+    expect(packet.task).toBe(second.task);
+    expect(registered.get(packet.task)).toBe(packet.input);
+    expect(packet.delivery.request).toBe(second.delivery.request);
+    withdrawn = true;
+    await expect(pending()).rejects.toThrow("forbidden");
+    withdrawn = false;
+    await expect(flush(first)).rejects.toThrow("forbidden");
+    await expect(flush({ ...packet, task: previous.task })).rejects.toThrow("forbidden");
+    await expect(flush({ ...packet, task: first.task })).rejects.toThrow("forbidden");
+    await expect(flush({ ...packet, input: first.input })).rejects.toThrow("forbidden");
+    lost = true;
+    await expect(flush(packet)).rejects.toThrow("lost");
+    lost = false;
+    return async () => {
+      await harness.close();
+      harness = mount();
+      expect(await pending()).toEqual(packet);
+      member = { ...active, custody: ref("replacement") };
+      await expect(pending()).rejects.toThrow("forbidden");
+      member = { ...active, scope: { ...active.scope, grant: ref("replacement") } };
+      await expect(pending()).rejects.toThrow("forbidden");
+      member = active;
+      const root = parent!;
+      const supervisor = { ...root.scope, grant: ref("other") };
+      parent = { ...root, scope: supervisor, supervisor };
+      member = { ...active, supervisor };
+      await expect(pending()).rejects.toThrow("forbidden");
+      parent = root;
+      member = active;
+      replaced = true;
+      await expect(flush(packet)).rejects.toThrow("forbidden");
+      replaced = false;
+      parent = root;
+      expect(await pending()).toEqual(packet);
+      await deliver(ref("source"));
+      expect(deliveries).toEqual([...Array(13).fill("recorded"), "duplicate", "duplicate", "recorded", "recorded"]);
+      for (const source of [brief, ref("next"), ref("source")]) {
+        const further = await deliver(source);
+        expect(further).toMatchObject(later!);
+        expect(further.input).not.toBe(second.input);
+      }
+      expect(await pending()).toBeUndefined();
+    };
+  };
   expect(await preview(harness)).toEqual(work ? [...WORK_TOOLS].sort() : []);
   const listed = await harness.definitions.tools(request("blue").scope);
   expect(listed.filter(t => t.name === "artifact_create")).toHaveLength(artifacts ? 1 : 0);
-  expect(calls).toEqual([]);
+  expect(calls).toEqual(job ? [] : ["connected"]);
   const reopen = async () => {
     await close?.();
     close = undefined;
     return open.call(Seat, { file, restartLimit: 5, progressMs: 100, persistWithinMs: 1000, readOnly: true, report: unused });
   };
-  const turn = async (signal = new AbortController().signal) => {
-    await s.host.givePrompt(req.scope, { messages: req.prompt });
+  const bind = async () => {
     const current = scope();
     const { origin, basis } = facts(record);
     if ("root" in origin) return unused();
@@ -367,6 +571,9 @@ async function fixture(job: boolean, answers: Answer[], facets: "both" | "work" 
     const bound = await call("rebind", ["choice", null, selection], () => harness.contracts!.rebind(current, "choice", null, selection));
     if (!bound.ok) throw Error(bound.status);
     bindingRev = bound.bindingRev;
+  };
+  const turn = async (signal = new AbortController().signal) => {
+    await s.host.givePrompt(req.scope, { messages: req.prompt });
     const sink: ReplySink = { progress() {}, finish() {}, error() {}, content: unused,
       async accepted(part, span, text) {
         expect(part.run).toBe(lead.run);
@@ -375,19 +582,22 @@ async function fixture(job: boolean, answers: Answer[], facets: "both" | "work" 
         placed.push(text);
         return "placed";
       } };
-    return storage.run(record, () => harness.answer(req, sink, signal));
+    return storage.run(prior, () => harness.answer(req, sink, signal));
   };
-  const sponsor = async () => {
-    const current = scope();
+  const sponsor = async (source = ref("source")) => {
+    const op = "sponsor-" + source.id;
+    active = assignment();
+    sources.unshift(source);
     if (!member?.agent) throw Error("member");
+    const current = member.supervisor;
     const target = member.agent.id;
     const result = await storage.run({ use: { kind: "work", action: "start", target: ref(target) },
-      origin: root, checkpoint: "sponsor" }, () => harness.work!.start(current, { op: "sponsor", origin: root,
-      basis: facts(record).basis, pieces: [{ ...ceiling, target, slot: 0, briefRef: ref("source"), material: [],
+      origin: root, source, checkpoint: op }, () => harness.work!.start(current, { op, origin: root,
+      basis: { ...facts(record).basis, sources: [source] }, pieces: [{ ...ceiling, target, slot: 0, briefRef: source, material: [],
         reportTo: current.principal }] }));
     if (!result.ok) throw Error(result.cause);
     const input = result.pieces.items[0].current!;
-    issued.resolve({ submission: input.submission, work: { assignment: result.assignment, piece: input.piece,
+    active.issued.resolve({ source, submission: input.submission, work: { assignment: result.assignment, piece: input.piece,
       attempt: input.attempt, run: lead.run, session: member.scope.session, conversation: String(member.conversation) } });
   };
   const start = async () => {
@@ -449,7 +659,7 @@ async function fixture(job: boolean, answers: Answer[], facets: "both" | "work" 
       expect(fallback).toBe(0);
     }, seat.own);
   }));
-  return { s, harness, placed, turn, start, sponsor, settled, readers, observing: () => observing, reopen, codec, create, cancel, verify, flags, calls, done, scope, operations, storage, seat: () => seat, target: () => target };
+  return { s, harness, placed, turn, deliver, originalPacket, replay, start, sponsor, get settled() { return active.settled; }, readers, observing: () => observing, reopen, codec, create, cancel, verify, flags, calls, done, scope, operations, storage, seat: () => seat, target: () => target };
 }
 
 for (const facets of ["work", "contracts", "neither"] as const)
@@ -487,27 +697,60 @@ test("an enrolled turn releases one protected reply after a nested work read and
     { pieces: [{ call: "task", id: "given", args: task }] },
     { pieces: [{ text: "Amber" }] },
     { pieces: [{ hold }, { call: "tool_use", id: "find", args: { name: "work_list", args: {} } }] },
-    { pieces: [{ hold: working }, { text: "Gold" }] },
+    { pieces: [{ hold: working }, { call: "color_read", id: "read", args: {} }] },
+    { pieces: [{ text: "Gold" }] },
+    { pieces: [{ text: "Rose" }] },
     async () => ({ pieces: [{ call: "artifact_create", id: "add", args: f.create }] }),
     { pieces: [{ text: "<reply>blue</reply>" }] },
   ]);
   const answer = f.turn();
   await Promise.race([f.s.model.received(3), answer]);
   expect(f.readers).toHaveLength(1);
+  expect(f.calls).not.toContain("child-member");
+  const first = await f.originalPacket();
   await f.sponsor();
   await f.s.model.received(4);
+  expect(f.calls).toContain("child-member");
   expect(f.readers).toHaveLength(2);
   expect(await f.readers[0]!()).toBeUndefined();
   expect(await f.readers[1]!()).toBeDefined();
   working.open();
   await f.settled.promise;
+  const second = await f.deliver(brief);
+  expect(second.task).not.toBe(first.task);
+  expect(second.input).not.toBe(first.input);
+  expect(second.delivery.request).not.toBe(first.delivery.request);
+  await f.deliver(ref("source"));
+  const next = await f.deliver(brief);
+  expect(next.task).not.toBe(second.task);
+  expect(next.input).toBe(second.input);
+  expect(next.delivery.request).not.toBe(second.delivery.request);
+  const reopen = await f.replay(first, second, next);
+  await f.sponsor(ref("next"));
+  await f.settled.promise;
+  expect(f.calls.filter(c => c === "read")).toHaveLength(1);
+  for (const request of f.s.model.requests.slice(4, 6)) {
+    expect(request.messages.filter(m => m.role === "toolResult")).toMatchObject([
+      { toolName: "color_read", toolCallId: "read", isError: false },
+    ]);
+  }
   hold.open();
   const result = await answer;
   expect(f.observing()).toBeFalse();
-  expect(f.calls.filter(c => c === "settled")).toHaveLength(1);
+  const settlements = f.calls.filter(c => c.startsWith("settled:"));
+  expect(settlements).toHaveLength(2);
+  expect(new Set(settlements).size).toBe(2);
   expect(result.status).toBe("released");
   expect(f.placed).toEqual(["blue"]);
-  expect(f.s.model.requests[5].messages.filter(m => m.role === "toolResult").map(m => m.isError)).toEqual([false, false, false]);
+  await reopen();
+  expect(f.s.model.requests).toHaveLength(8);
+  expect(f.s.model.requests[3].messages.filter(m => m.role === "user").at(-1)?.content).toContain("source");
+  expect(f.calls.filter(c => c === "retired")).toHaveLength(1);
+  for (const name of ["task", "work_list", "artifact_create"]) {
+    expect(f.calls).toContain("plan:" + name);
+    expect(f.calls).toContain("dispatch:" + name);
+  }
+  expect(f.s.model.requests[7].messages.filter(m => m.role === "toolResult").map(m => m.isError)).toEqual([false, false, false]);
   expect(f.calls).toContain("nested:work_list");
   expect(f.calls).toContain("return");
   expect(f.flags.held).toBe(0);

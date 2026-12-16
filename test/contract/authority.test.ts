@@ -1,6 +1,33 @@
 import { expect, test } from "bun:test";
-import type { AuthorityPort, Environment, TrustedScope } from "rp-harness/contract";
+import type { AuthorityPort, ContractFacet, ContractGrant, ContractRegistration, Environment, Harness, HostTool,
+  ProducerCall, ProducerPlan, ProducerPort, ProducerRecord, ReplyPermit, ReplyRequest, ToolCtx, TrustedScope,
+  WindowDirectoryEntry, WindowMember, WindowPlan, WindowRight, WindowTarget } from "rp-harness/contract";
 import { digest, inventory, sameScope, validBasis, withAuthority } from "../../src/harness/authority";
+
+// The public producer is sufficient to type the host. Its callbacks and
+// custody stay outside tool arguments, tool context and the harness API.
+type Assert<T extends true> = T;
+type Exact<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
+type Producer = Assert<Exact<NonNullable<AuthorityPort["producer"]>, ProducerPort>>;
+type OptionalInput = Assert<Exact<Pick<ProducerPort, "contractTools">, { readonly contractTools?: ContractFacet }>>;
+type LiveGrant = Assert<Exact<ReturnType<ContractFacet["current"]>, ContractGrant | undefined>>;
+type RecordInput = Assert<Exact<ReturnType<ProducerPort["record"]>, ProducerRecord | undefined>>;
+type Authorize = Assert<Exact<Parameters<ProducerPort["authorize"]>[0], ProducerCall>>;
+type Plan = Assert<Exact<Awaited<ReturnType<ProducerPort["authorize"]>>, ProducerPlan | undefined>>;
+type NoWriter = Assert<Extract<keyof ContractGrant, "seat" | "tx" | "cursorKey" | "release" | "held" | "confirmed"> extends never ? true : false>;
+type NoAmbient = Assert<Extract<keyof ToolCtx | keyof Harness | keyof HostTool, "producer" | "contractTools"> extends never ? true : false>;
+type Complete = Assert<Omit<ContractRegistration["policy"], "window_write"> extends ContractRegistration["policy"] ? false : true>;
+type ExactWindow = Assert<Omit<WindowPlan, "expected"> extends WindowPlan ? false : true>;
+type ExactReply = Assert<Omit<ReplyRequest, "order"> extends ReplyRequest ? false : true>;
+type NoPositions = Assert<Extract<keyof NonNullable<ReplyPermit["release"]>["sessions"][number], "entry" | "inbox"> extends never ? true : false>;
+
+test("the public directory and role are data, without a writer or executor", () => {
+  const target: WindowTarget = { id: "draft", name: "reply", life: "turn", membership: "m1", access: "a1", state: "active" };
+  const members: WindowMember[] = [{ who: "@keeper", as: "owner" }];
+  const rights: WindowRight[] = ["create", "read", "revise", "release"];
+  const entry: WindowDirectoryEntry = { target, aliases: [], children: [], members, rights };
+  expect(JSON.parse(JSON.stringify(entry))).toEqual(entry);
+});
 
 const path = { space: "s", epoch: "e", branch: "b" };
 const grant = { space: "s", kind: "grant", id: "g", rev: "v", digest: "d" };

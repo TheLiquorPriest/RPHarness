@@ -782,6 +782,13 @@ export class AgentRunner {
           if (!protectedCall) throw error;
           // Pi must never fall back to raw output when the protected result
           // or its destination could not be verified. Keep the original operation.
+          if (stint && this.#carriers.has(tool)) {
+            // tool_execution_end also consumes the shared trace id. Discard
+            // the child's cached projection before it can replace this refusal.
+            stint.results.set(callId, { content: [], error: true });
+            stint.read.set(callId, []);
+            stint.reading.delete(callId);
+          }
           return { content: [], isError: true, terminate: false };
         }
       },
@@ -3214,8 +3221,11 @@ export class AgentRunner {
     const carrier = this.#carriers.has(name);
     const found = !carrier && stint.carried.has(id);
     let taken: { kept: LoopToolResult; read: ToolContent[] } | undefined;
-    if (carrier && stint.ranAs.has(id)) taken = { kept: stint.results.get(id) ?? ran, read: ran.content };
-    else if (carrier) taken = await this.#bounded(stint, call, ran, []);
+    if (carrier && stint.ranAs.has(id)) {
+      // A refused carrier wake cannot inherit a successful child's outcome.
+      const child = stint.results.get(id);
+      taken = { kept: ran.error && !child?.error ? ran : child ?? ran, read: ran.content };
+    } else if (carrier) taken = await this.#bounded(stint, call, ran, []);
     else {
       const argued = stint.argued.get(id) ?? [];
       stint.argued.delete(id);
@@ -3543,7 +3553,9 @@ export class AgentRunner {
       kept: this.#pi.kept,
     };
     // A tool that gave its lanes is given each lane's permission, his word among them, and holds back what it must itself.
-    const lanes = stint.lanes.get(callId);
+    // A carrier skips the gate. The permissions under its trace id belong
+    // to the discovered tool alone, even on the carrier's keyed wake.
+    const lanes = this.#carriers.has(name) ? undefined : stint.lanes.get(callId);
     if (lanes !== undefined) ctx.permissions = Object.fromEntries(lanes.map((one) => [one.lane, one]));
     const right = tool.right !== undefined ? stint.rights.get(callId) : undefined;
     if (right !== undefined) ctx.right = right;
@@ -3704,7 +3716,8 @@ export class AgentRunner {
       if (tool.admission || this.#o.evidence) {
         const gateArgs = this.#argsOf(ctx.callId, tool.name, args);
         const effective = structuredClone(gateArgs);
-        const decision = await this.#o.evidence?.admit({ tool, args, ctx, ...(gateArgs !== args && { gateArgs }), permission: stint.permissions.get(ctx.callId) });
+        const permission = this.#carriers.has(tool.name) ? undefined : stint.permissions.get(ctx.callId);
+        const decision = await this.#o.evidence?.admit({ tool, args, ctx, ...(gateArgs !== args && { gateArgs }), permission });
         if (!decision) throw new Error("forbidden");
         let retained = false;
         try {

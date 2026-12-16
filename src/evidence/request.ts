@@ -7,6 +7,7 @@ import type { WorkRef } from "../contract/work";
 import { checkView, sentOf } from "../durable/edits";
 import type { projectRequest } from "../durable/context";
 import type { createEvidence } from "./service";
+import type { ResultHistory } from "./transaction";
 import { bounded, check, digest, key } from "./storage";
 
 export interface RequestPart {
@@ -37,6 +38,7 @@ export interface RequestPlan {
   work: WorkRef;
   basis: Basis;
   parts: readonly RequestPart[];
+  history?: ResultHistory;
 }
 
 export interface WireEvidence {
@@ -148,7 +150,7 @@ export function requestHooks(service: ReturnType<typeof createEvidence>, scope: 
         await live(service => service.commit(scope, async (writer) => {
           if (status === "request-visible") {
             await writer.verify(basis);
-            await writer.claim(work, request, recipient, plan.conversation, projected.view);
+            await writer.claim(work, request, recipient, plan.conversation, projected.view, plan.history);
           }
           for (const [i, binding] of parts.entries()) {
             const { material, position } = binding;
@@ -176,9 +178,15 @@ export function requestHooks(service: ReturnType<typeof createEvidence>, scope: 
               ...(known ? { size: value.length, unit: "utf16", span: { ...span, part: position.part, digest: digest(value) } } : {}),
             });
           }
-        }));
+        }, status === "request-visible" ? plan.history : undefined));
       }
-      await record("request-visible", new Set(anchors.keys()));
+      try {
+        await record("request-visible", new Set(anchors.keys()));
+      } catch (error) {
+        // The delivery transaction may have rolled back after claim.
+        plan.history?.close();
+        throw error;
+      }
       required(new Set(anchors.flatMap((value, i) => value === undefined ? [] : [i])));
       return {
         async check(body) {

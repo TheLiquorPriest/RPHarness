@@ -146,6 +146,9 @@ export class Budget {
   visit(count = 1) {
     check(Number.isSafeInteger(count) && count >= 0 && (this.#left -= count) >= 0, "overloaded");
   }
+  get remaining() {
+    return this.#left;
+  }
   consume(value: unknown) {
     bounded(value, this.#bytes);
     check((this.#bytes -= Buffer.byteLength(canonical(value))) >= 0, "overloaded");

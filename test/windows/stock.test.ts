@@ -4,8 +4,8 @@ import type { AuthorityLease, FenceDecision, ProducerLeadSession, ReplyDelegatio
   ReplyRequest, ReplySink, ToolCtx, TurnRequest } from "rp-harness/contract";
 import { createHarness } from "rp-harness";
 import { SHIPPED_GUIDANCE } from "rp-harness/helpers";
-import { scriptedModel, rigModels } from "rp-harness/testing/rig";
-import { mountContracts } from "../../src/harness/stock-contract-tools";
+import { scriptedModel, rigModels, type Answer, type RecordedRequest } from "rp-harness/testing/rig";
+import { artifactUnit, mountContracts } from "../../src/harness/stock-contract-tools";
 import { createStockEvidence } from "../../src/harness/stock-evidence";
 import { stockProducer } from "../../src/harness/stock-producer";
 import { PiSessionStore } from "../../src/durable/session-record";
@@ -18,7 +18,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defineDocFamily } from "@earendil-works/pi-durable";
-import type { ArtifactsApi, AuthorityUse, ContractFences, ContractsApi, Definition, EffectIntent, Ref,
+import type { ArtifactReply, ArtifactsApi, AuthorityUse, ContractFences, ContractsApi, Definition, EffectIntent, JsonObject, Ref,
   ToolAdmission, TrustedChatScope } from "rp-harness/contract";
 import { artifactTarget } from "../../src/harness/authority-artifacts";
 import { stockArtifacts } from "../../src/harness/stock-artifacts";
@@ -607,9 +607,10 @@ for (const disk of [false, true]) test("conditional window release and recovery 
   }
 });
 
-for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite", "tools SQLite", "registration SQLite", "fresh SQLite", "refused SQLite", "candidate SQLite", "standing SQLite", "delegated SQLite"]) test("protected reply tools and exact release carry on " + mode, async () => {
+for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite", "tools SQLite", "registration SQLite", "fresh SQLite", "refused SQLite", "candidate SQLite", "standing SQLite", "delegated SQLite", "outline SQLite"]) test("protected reply tools and exact release carry on " + mode, async () => {
+  const outline = mode === "outline SQLite";
   const delegated = mode === "delegated SQLite";
-  const standing = delegated || mode === "standing SQLite";
+  const standing = outline || delegated || mode === "standing SQLite";
   const writers = new AsyncLocalStorage<AuthorityLease>();
   const ask = { part: "p1", beats: ["b02", "b01"], brief: JSON.stringify({ tide: "ebb", depth: 3, mark: "Æ🌊" }) };
   let verifiedDraft: Ref | undefined;
@@ -642,7 +643,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
   let choose: ContractFacet["choose"];
   let complete: (() => Promise<void>) | undefined;
   const candidates = mode === "candidate SQLite";
-  const scene = candidates || mode === "standing SQLite" ? ["Place.md", "Teller.md", "Person.md"] : [];
+  const scene = candidates || outline || mode === "standing SQLite" ? ["Place.md", "Teller.md", "Person.md"] : [];
   let approve: ((g: AuthorityLease, request: ReplyRequest, permit: ReplyPermit, candidate?: ReplyReleaseCandidate) => boolean) | undefined;
   let approvedEffect: EffectIntent | undefined;
   let wrongRoster = false;
@@ -651,7 +652,11 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
   const plans = new Map<string, WindowPlan>();
   const firstPart = { window: "reply", part: "tide", text: "red" };
   const editPart = { part: "tide", text: "amber" };
-  const search = { words: "contract_check", limit: 1 };
+  const search: JsonObject = outline ? { words: "contract_check artifact_create artifact_lock artifact_bind" } : { words: "contract_check", limit: 1 };
+  let expectedWrite: { name: string; args: JsonObject } | undefined;
+  const commits: (Extract<ArtifactReply, { ok: true }> & { action: string })[] = [];
+  let withheldOp: string | undefined;
+  let loseReturn = false;
   const resolve = { name: "contract_check", args: { mode: "resolve", name: "log" } };
   const check = { name: "contract_check", args: { mode: "bindings", limit: 1 } };
   const script = [
@@ -686,9 +691,9 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
   const write = { lane: "book", actions: ["record"] };
   const registration: ContractRegistration = { rights, policy: { window_write: write, artifact_create: write, artifact_revise: write,
     artifact_lock: write, artifact_amend: write, artifact_sign: write, artifact_share: write, artifact_bind: write, contract_rebind: write } };
-  async function open() {
+  async function open(threeSources = false) {
     const host = await createFolderHost({ user, dir, durable: true, clock: new FakeClock(),
-      authority: { key: secret, connect(c) { controller = c; }, limits: () => candidates ? { ...limits, scan: 100 } : limits,
+      authority: { key: secret, connect(c) { controller = c; }, limits: () => threeSources ? { ...limits, scan: 100 } : limits,
         registry: () => ({ rev: "one", actions: standing ? ["reply.release", "phase.play", "draft.accept", "draft.edit"] : ["reply.release"],
           roles: standing ? ["editor"] : [], predicates: [] }),
         async hold() { return { current: () => true, release() {} }; },
@@ -716,24 +721,33 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
       if (!toolsTurn || !active?.current() || !active.agent || !active.scope.turn || call.from !== "rph" ||
         !proof || proof.argsDigest !== hash(call.gateArgs === undefined ? [call.args] : [call.args, call.gateArgs])) return;
       const stamp = hash([active.scope, active.agent, active.run, opened, call, proof]);
+      const approvals = outline && call.name !== "workflow" ? [active.scope.grant, active.basis.contracts[0]!] : [];
       if (!admission) {
         if (planned.has(call.op)) return;
         planned.set(call.op, stamp);
       } else if (planned.get(call.op) !== stamp || call.op !== admission.op || call.invocation !== admission.invocation ||
         call.parent !== admission.parent || !same(admission.scope, active.scope) || !same(admission.work, active.origin) ||
-        !same(admission.basis, active.basis) || admission.approvals.length) return;
+        !same(admission.basis, active.basis) || !same(admission.approvals, approvals)) return;
       if (delegated && call.name === "write_reply" && call.tier === "read" && call.requiredRight === "windows.reply" && same(call.args, ask)) {
         if (admission) operations.set(call.op, admission);
         return { approvals: [], units: [] };
       }
+      if (outline && expectedWrite && call.name === expectedWrite.name && !commits.some(c => "artifact_" + c.action === call.name) &&
+        call.tier === "write" && call.requiredRight === "start" && call.right === "yes" &&
+        same(call.permission, { lane: "book", setting: "auto" }) && same(call.args, expectedWrite.args) &&
+        same(call.gateArgs, call.args) && call.parent && same(call.actions, write.actions)) {
+        if (admission) operations.set(call.op, admission);
+        return { approvals, units: [artifactUnit(active.scope, call.op, call.name, call.args, "record")] };
+      }
       if (!delegated && standing && call.tier === "read" && (
         call.name === "tool_search" && same(call.args, search) ||
-        call.name === "tool_use" && (same(call.args, resolve) || same(call.args, check)) ||
+        call.name === "tool_use" && !call.permission && !call.permissions && !call.parent && !call.right &&
+          (same(call.args, resolve) || same(call.args, check) || outline && same(call.args, expectedWrite)) ||
         call.name === check.name && call.requiredRight === "start" && call.right === "yes" &&
           (same(call.args, resolve.args) || same(call.args, check.args)) && same(call.gateArgs, call.args)
       )) {
         if (admission) operations.set(call.op, admission);
-        return { approvals: [], units: [] };
+        return { approvals, units: [] };
       }
       if (standing && call.name === "workflow" && call.tier === "read" &&
         (same(call.args, { name: "log" }) || same(call.args, { phase: "play" }))) {
@@ -809,11 +823,26 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
         return { scope, store, root, origin, actor, agent, run, basis, checkpoint: checkpointOf(g), limits, current: () => g.current(),
           ...(standing && { role: "editor" }),
           use: substituted ? { kind: "summary", target: record.target } : use.getStore() ?? g.use,
-          entries: ["reply", "outline"].map(n => entry(g.scope.turn!, n)),
-          permits: a => same(operations.get(a.op), a),
+          entries: ["reply", "outline"].map(n => {
+            const e = entry(g.scope.turn!, n);
+            if (outline && n === "outline") {
+              e.target.artifact = "sheet-" + g.scope.turn;
+              e.rights.push("lock");
+              e.definition = { ref: definitionRef(basis.contracts[0]!, "page", schema), schema };
+            }
+            return e;
+          }),
+          permits: (a, phase) => same(operations.get(a.op), a) && !(phase === "disclosure" && a.op === withheldOp),
+          witness: t => outline && t.artifact ? {
+            role: { space: scope.path.space, kind: "role", id: t.artifact, part: "editor", rev: scope.grant.rev,
+              digest: hash([scope.path, t.artifact, scope.principal, "editor", scope.grant.rev]) },
+            membership: "owner", sources: [[basis.sources[0]!], [basis.sources[2]!], [basis.sources[2]!]],
+          } : undefined,
           window: op => plans.has(op) ? { plan: plans.get(op)! } : undefined,
           field: (t, r) => {
-            if ("kind" in r && readable) {
+            // Only the draft head supplements the producer record. The
+            // outline's changing parts belong to the artifact destination.
+            if ("kind" in r && readable && !t.artifact) {
               proofs.set(hash(r), r);
               if (delegated && t.name === "reply" && r.kind === "window" && r.id === t.id && !r.part) verifiedDraft = r;
             }
@@ -841,7 +870,16 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
             return !approve || approve(g, req, permit, candidate) ? permit : undefined;
           } };
       },
-      enter: (u, fn) => use.run(u, fn),
+      enter: async (u, fn) => {
+        const v = await use.run(u, fn);
+        if (outline && u.kind === "artifact" && (u.action === "create" || u.action === "lock")) {
+          const result = v as ArtifactReply;
+          if (!result.ok) throw Error(result.status);
+          commits.push({ action: u.action, ...result });
+          if (loseReturn) throw Error("lost");
+        }
+        return v;
+      },
       async writer(caller, fn, placement) {
         if (delegated && assigned) return assigned(caller, fn, placement);
         if (!same(caller.by, writer) || caller.run !== run) throw new Error("forbidden");
@@ -863,7 +901,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
   const layout = join(dir, "files", ".prompts", "reply-part.md");
   const shipped = delegated ? await readFile(join(SHIPPED_GUIDANCE, ".prompts", "reply-part.md"), "utf8") : "";
   if (toolsTurn) {
-    if (standing) for (const part of ["tool-search", "contract-answers"]) {
+    if (standing) for (const part of ["tool-search", "contract-answers", ...outline ? ["artifact-answers"] : []]) {
       const file = ".prompts/" + part + ".md";
       await Bun.write(join(dir, "files", file), Bun.file(join(import.meta.dir, "../../guidance", file)));
     }
@@ -881,9 +919,14 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
   }
   await writeFile(join(dir, "files", "config.yml"), "reply:\n  form: two-step\n");
   const header = { version: 1, definitions: { page: { version: 1, storage: "window", parts: [{ key: "row", type: "text" }] } }, uses: [] };
-  const schema: Definition = { version: 1, storage: "document", parts: [{ key: "row", type: "text" }] };
+  const schema: Definition = { version: 1, storage: outline ? "window" : "document", parts: outline ? [
+    { key: "end", type: "text" },
+    { key: "beat", repeat: "bNN", min: 2, type: "record", fields: { mode: "text", people: "ref[]", place: "ref",
+      teller: "ref", purpose: "text", carries: "text", depends: { type: "list", items: "part", required: false } } },
+  ] : [{ key: "row", type: "text" }] };
   const declared = { version: 1, definitions: { page: schema }, uses: [{ id: "plan", role: "editor", definition: "page@1",
-    fresh: "current", scope: "work", require: "present", before: ["phase.play", "draft.accept", "draft.edit", "reply.release"] }] };
+    fresh: "current", scope: "work", require: "present", ...(outline && { window: "outline" }),
+    before: ["phase.play", "draft.accept", "draft.edit", "reply.release"] }] };
   const file = join(dir, "files", ".workflows", "log.md");
   const workflowFile = "---\n" + (standing ? "phases: { play: play }\n" : "") +
     "contracts: " + JSON.stringify(standing ? declared : header) + "\n---\n";
@@ -899,12 +942,14 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
     const runs = new Set<string>();
     let parent: string | null = null;
     try {
-      for (const variant of delegated ? ["first", "reopen", "substitute", "revoked", "replacement", "draft", "withhold", "changed", "plain"] : standing ? ["first", "reopen", "parent", "sibling", "pending", "withdraw", "stop", "drift", "branch", "file"] : candidates ? ["first", "reopen", "decline", "swap", "withdraw"] :
+      for (const variant of outline ? ["first", "reopen", "denied", "lost-return", "withdrawn", "swapped", "receipt"] :
+        delegated ? ["first", "reopen", "substitute", "revoked", "replacement", "draft", "withhold", "changed", "plain"] : standing ? ["first", "reopen", "parent", "sibling", "pending", "withdraw", "stop", "drift", "branch", "file"] : candidates ? ["first", "reopen", "decline", "swap", "withdraw"] :
         mode === "fresh SQLite" ? ["first", "reopen", "replace"] :
         ["absent", "missing", "request", "deny", "stale", "abort", "actor", "conversation", "incarnation",
           "replaced", "roster", "later", "dispatch"]) {
         if (delegated && variant === "plain") await rm(layout);
-        const { host, under } = await open();
+        const threeSources = scene.length > 0 && (candidates || variant === "first" || variant === "reopen");
+        const { host, under } = await open(threeSources);
         const authority = host.authority!;
         const port = authority.producer!;
         if (standing && variant === "reopen") Reflect.deleteProperty(port.contractTools!, "choose");
@@ -924,7 +969,15 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
         const late = variant === "dispatch" || variant === "later";
         const authorized = standing || good || wrongRoster || late || candidates;
         const at = first ? where : { ...where, turn: "turn-" + variant };
-        const prompt = KIT_SEED.prompts[0]!.messages;
+        const files = scene.length && (outline || candidates || first || variant === "reopen") ? scene.map(name => "@global/" + name) : input.files;
+        const prompt = outline ? structuredClone(KIT_SEED.prompts[0]!.messages) : KIT_SEED.prompts[0]!.messages;
+        if (outline) {
+          prompt.at(-1)!.content = JSON.stringify(await Promise.all(files.map(async id => {
+            const file = await host.files.read(at, id, { start: 1, end: 1 });
+            if (file.status !== "read") throw Error(file.status);
+            return { space: input.space, kind: "file", id, rev: file.hash, digest: file.hash };
+          })));
+        }
         await host.givePrompt(at, { messages: prompt }, standing ? parent : null);
         const origin = { assignment: "ledger", session, attempt: variant };
         const req: TurnRequest = { scope: at, lead: by.definition, kind: "new", work: origin,
@@ -932,9 +985,6 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
         parent = at.turn;
         const target = { ...record.target, id: at.turn, rev: input.generation,
           digest: hash([variant === "request" ? { ...req, carry: "all" } : req]) };
-        // Use the three registered files for both successful stretches.
-        // Later fault injections keep their original one-file assignment.
-        const files = scene.length && (candidates || first || variant === "reopen") ? scene.map(name => "@global/" + name) : input.files;
         const initial = { ...input, ...at, files, agent: undefined, run: undefined, rights: [], origin,
           grant: "prior-" + variant, access: { ...record, target } };
         const cancel = new AbortController();
@@ -950,11 +1000,24 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
         const manual = (good && live && !candidates) || late;
         const substitute = variant === "parent" || variant === "sibling";
         const carriers = new Map<string, ToolAdmission>();
+        commits.length = 0;
+        expectedWrite = undefined;
+        withheldOp = undefined;
+        loseReturn = variant === "lost-return";
+        const authorizations: string[] = [];
         const nested: ToolAdmission[] = [];
         let changed = false;
         const authorize = port.authorize.bind(port);
         port.authorize = async (call, admission, proof) => {
           const decision = await authorize(call, admission, proof);
+          if (outline && expectedWrite && (call.name === expectedWrite.name || call.name === "tool_use")) {
+            authorizations.push(call.name);
+            if (call.name === "tool_use" && admission && carriers.has(call.op)) {
+              expect(admission).toEqual(carriers.get(call.op)!);
+              if (variant === "denied") return;
+              if (variant === "withdrawn") withheldOp = commits[0]?.receipt.op;
+            }
+          }
           if (decision && admission && standing) {
             if (call.name === "tool_use") carriers.set(call.op, admission);
             if (call.name === check.name) nested.push(admission);
@@ -998,7 +1061,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
         };
         const play = (id: string) => ({ pieces: [{ call: "workflow", args: { phase: "play" }, id }] });
         const chooseTool = { pieces: [{ call: "workflow", args: { name: "log" }, id: "choose" }] };
-        const path = standing ? [chooseTool, play("before"), async () => {
+        const path = outline ? [chooseTool] : standing ? [chooseTool, play("before"), async () => {
           if (variant === "withdraw") current = false;
           if (variant === "stop") cancel.abort();
           if (delegated || good || substitute || variant === "drift" || variant === "file") {
@@ -1008,12 +1071,48 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
           }
           return variant === "pending" ? script[0]! : play("after");
         }] : [];
-        const discover = !delegated && standing && (good || substitute) ? [
+        const discover = !delegated && standing && (outline || good || substitute) ? [
           { pieces: [{ call: "tool_search", args: search, id: "find" }] },
           { pieces: [{ call: "tool_use", args: resolve, id: "resolve" }] },
           { pieces: [{ call: "tool_use", args: check, id: "use" }] },
         ] : [];
-        const writing = delegated ? [...variant === "draft" ? [script[0]!] : [],
+        const finish = () => ({ pieces: [{ text: generated ?? "Amber" }] });
+        const resultOf = (request: RecordedRequest, id: string) => {
+          const msg = request.messages.findLast(m => m.role === "toolResult" && m.toolCallId === id);
+          if (msg?.role !== "toolResult" || msg.content[0]?.type !== "text") throw Error(id);
+          const text = msg.content[0].text;
+          expect(msg.isError).toBe(false);
+          return JSON.parse(text.slice(text.indexOf("{")));
+        };
+        const writing: Answer[] = outline ? [request => {
+          const resolved = resultOf(request, "resolve");
+          const book = resultOf(request, "use");
+          expect(book.bindingRev).toBe(bindingRev);
+          expect(book.items[0]).toMatchObject({ state: "pending", workflow: resolved.workflow, use: { id: "plan" } });
+          const content = request.messages.filter(m => m.role === "user").map(m => typeof m.content === "string" ? m.content :
+            m.content.map(p => p.type === "text" ? p.text : "").join("")).findLast(text => text.includes('[{"space"'));
+          const start = content?.indexOf('[{"space"') ?? -1;
+          if (!content || start < 0) return finish();
+          const received = JSON.parse(content.slice(start, content.indexOf("]", start) + 1));
+          expect(received).toEqual(active!.basis.sources);
+          const [place, teller, who] = received;
+          if (!place || !teller || !who) throw Error("missing");
+          const beat = { mode: "told", people: [who], place, teller };
+          expectedWrite = { name: "artifact_create", args: { artifact: "sheet-" + at.turn,
+            definition: resolved.definitions[0].definition,
+            parts: [
+              { key: "end", value: "C", sources: [place] },
+              { key: "b01", value: { ...beat, purpose: "A", carries: "B" }, sources: [who] },
+              { key: "b02", value: { ...beat, purpose: "B", carries: "C", depends: ["b01"] }, sources: [who] },
+            ] } };
+          return { pieces: [{ call: "tool_use", args: expectedWrite, id: "create" }] };
+        }, request => {
+          if (!good || request.messages.findLast(m => m.role === "toolResult")?.isError) return finish();
+          const created = resultOf(request, "create").revision;
+          expectedWrite = { name: "artifact_lock", args: { artifact: created.artifact, definition: created.definition,
+            expectedRev: created.rev, parts: created.parts, role: "editor" } };
+          return { pieces: [{ call: "tool_use", args: expectedWrite, id: "lock" }] };
+        }] : delegated ? [...variant === "draft" ? [script[0]!] : [],
           { pieces: [{ call: "write_reply", args: ask, id: "delegate" }] },
           () => ({ pieces: [{ text: randomBytes(8).toString("hex") }] }), ...script.slice(2)] : manual ? script : [];
         const model = scriptedModel([...path, ...discover, ...writing, () => {
@@ -1022,7 +1121,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
             expect(checked).toHaveLength(0);
             generated = "Æ🌊" + randomBytes(8).toString("hex");
           }
-          return { pieces: [{ text: generated ?? "Amber" }] };
+          return finish();
         }]);
         const sent: string[] = [];
         const sink: ReplySink = { progress() {}, finish() {}, error() {}, content() { throw new Error("legacy"); },
@@ -1050,7 +1149,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
           if (active?.run && active.run === record.run && same(active.agent, record.agent)) {
             events.push(record.event.kind);
             if ((record.event.kind === "tool_started" || record.event.kind === "tool_ended") &&
-              ["find", "resolve", "use"].includes(record.event.callId)) found.push(record.event);
+              ["find", "resolve", "use", "create", "lock"].includes(record.event.callId)) found.push(record.event);
           }
           event(record);
         };
@@ -1231,9 +1330,16 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
         // Change only what the checkpoint reads, after the real nested dispatch.
         // Both alternate identities belong to the same tool and standing work.
         const read = EvidenceTransaction.prototype.operation;
-        const replace = substitute && spyOn(EvidenceTransaction.prototype, "operation").mockImplementation(
+        const replace = (substitute || variant === "swapped") && spyOn(EvidenceTransaction.prototype, "operation").mockImplementation(
           async function(this: EvidenceTransaction, op) {
             const row = await read.call(this, op);
+            if (variant === "swapped") {
+              if (row?.answer && op === commits[0]?.receipt.op && authorizations.length === 5) {
+                changed = true;
+                return { ...row, answer: { ...row.answer, visible: hash("other") } };
+              }
+              return row;
+            }
             if (!changed && nested.length === 2 && row?.parked && carriers.get(op)?.invocation === nested[1]!.parent) {
               const other = await read.call(this, nested[0]!.op);
               if (other) {
@@ -1243,6 +1349,14 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
               }
             }
             return row;
+          });
+        const receipt = EvidenceTransaction.prototype.recoveryReceipt;
+        const swapped = variant === "receipt" && spyOn(EvidenceTransaction.prototype, "recoveryReceipt").mockImplementation(
+          async function(this: EvidenceTransaction, intent) {
+            const r = await receipt.call(this, intent);
+            if (intent.op !== commits[0]?.receipt.op || authorizations.length !== 5) return r;
+            changed = true;
+            return { ...r, attempt: "other" };
           });
         try {
           const result = await (variant === "absent" ? h.answer(req, sink, cancel.signal) : under(initial, () => h.answer(req, sink, cancel.signal)));
@@ -1313,6 +1427,45 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
             expect(actor?.current()).toBe(false);
             const outputs = (index: number) => model.requests[index]!.messages.filter(m => m.role === "toolResult");
             expect(outputs(1).at(-1)).toMatchObject({ toolName: "workflow", isError: false });
+            if (outline) {
+              const sequence = (name: string) => ["tool_use", "tool_use", name, name, "tool_use"];
+              expect(authorizations, variant).toEqual([...sequence("artifact_create"), ...good ? sequence("artifact_lock") : []]);
+              expect(commits.map(c => c.action)).toEqual(good ? ["create", "lock"] : ["create"]);
+              expect(outputs(2).at(-1)).toMatchObject({ toolName: "tool_search", isError: false });
+              expect(found.slice(6)).toMatchObject(commits.flatMap(({ action }) => [
+                { kind: "tool_started", tool: "artifact_" + action, callId: action, via: "tool_use", args: {} },
+                { kind: "tool_ended", tool: "artifact_" + action, callId: action, result: { content: [] } },
+              ]));
+              for (const { receipt } of commits) {
+                const child = operations.get(receipt.op)!;
+                expect(receipt).toMatchObject({ index: 0, state: "committed", attempt: variant });
+                expect(child.intents[0]!.target).toBe(receipt.destinationRef!.id);
+                expect([...carriers.values()].find(a => a.invocation === child.parent)?.intents).toEqual([]);
+              }
+              const made = commits[0]!.revision;
+              const returned = outputs(5).at(-1);
+              expect(JSON.stringify(found)).not.toContain(made.rev);
+              expect(returned, variant).toMatchObject({ toolName: "tool_use", toolCallId: "create", isError: !good });
+              if (!good) {
+                if (variant === "swapped" || variant === "receipt") expect(changed).toBe(true);
+                if (variant === "withdrawn") expect(withheldOp === commits[0]!.receipt.op).toBe(true);
+                expect(JSON.stringify(model.requests[5]!.messages)).not.toContain(made.rev);
+                expect(model.requests).toHaveLength(6);
+                continue;
+              }
+              expect(model.requests).toHaveLength(7);
+              expect(outputs(0)).toHaveLength(first ? 0 : 6);
+              expect(outputs(5)).toHaveLength(first ? 5 : 11);
+              expect(outputs(6)).toHaveLength(first ? 6 : 12);
+              const created = resultOf(model.requests[5]!, "create").revision;
+              expect(created).toMatchObject({ rev: made.rev, digest: made.contentDigest, parts: made.parts });
+              expect(made.parts.every(p => p.kind === "window-part")).toBe(true);
+              expect(created.parts.map((p: Ref) => p.part)).toEqual(["end", "b01", "b02"]);
+              const locked = resultOf(model.requests[6]!, "lock").attestation;
+              expect(locked).toMatchObject({ kind: "lock", artifact: { rev: created.rev, digest: created.digest } });
+              sessions.push(opened!);
+              continue;
+            }
             expect(outputs(2).at(-1)).toMatchObject({ toolName: "workflow", isError: true });
             expect(JSON.stringify(outputs(2).at(-1))).toContain("missing");
             if (good || substitute) {
@@ -1343,7 +1496,9 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
               }
               expect(JSON.stringify(bindings)).toContain(bindingRev);
               expect(events.filter(e => e === "workflow")).toHaveLength(2);
-              expect(outputs(0).length > 0).toBe(!first);
+              expect(model.requests).toHaveLength(10);
+              expect(outputs(0)).toHaveLength(first ? 0 : 9);
+              expect(outputs(9)).toHaveLength(first ? 9 : 18);
               for (const a of [...operations.values()].slice(before)) expect(a.work.conversation).toBe(String(lead));
               expect(result).toMatchObject({ status: "released", released: true, reply: "amber" });
               expect(sent).toEqual(["amber"]);
@@ -1408,6 +1563,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
           }
         } finally {
           if (replace) replace.mockRestore();
+          if (swapped) swapped.mockRestore();
           lifetime.abort();
           await h.close();
           await host.close();

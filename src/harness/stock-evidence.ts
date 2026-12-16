@@ -16,7 +16,7 @@ import { readerInput, type ReaderSelection } from "../evidence/reader";
 import { missing, unavailable } from "../evidence/reads";
 import { requestHooks, type BeginRequest, type RequestPart } from "../evidence/request";
 import { createEvidence } from "../evidence/service";
-import type { DeliveryHost } from "../evidence/transaction";
+import { ResultHistory, type DeliveryHost } from "../evidence/transaction";
 import { common, type Target } from "../evidence/operations";
 import { bounded, check, key } from "../evidence/storage";
 import { recoverTool, toolAdmission, type ProtectedCall, type ToolEvidence } from "../evidence/tools";
@@ -253,6 +253,10 @@ export function createStockEvidence(deps: {
       const conversation = loop.conversation;
       check(conversation !== undefined, "forbidden");
       const caller: Caller = { role: operation, agent: structuredClone(agent), run: trace.run, scope: structuredClone(trace.scope), session, conversation };
+      const history = producer.authenticate ? new ResultHistory() : undefined;
+      if (history) trace.watch(record => {
+        if (record.agent.id === caller.agent.id && record.event.kind === "agent_ended") history.close();
+      });
       let attached: SeatWork | undefined;
       function enter<T>(stage: Stage, run: (active: Active, stamp: string) => Promise<T>, stamp?: string) {
         if (producer.authenticate) check(attached && attached.stamp?.agent === agent && attached.stamp.run === caller.run &&
@@ -359,8 +363,9 @@ export function createStockEvidence(deps: {
             }
             const excluded = key(withdrawn);
             const resolved = key(evidence.sources);
+            history?.attach(seat.harness);
             return requestHooks(service, scope, async () => ({
-              conversation, projection, request: plan.request, recipient: actor, basis: { ...basis, sources: refs }, work: origin, parts,
+              history, conversation, projection, request: plan.request, recipient: actor, basis: { ...basis, sources: refs }, work: origin, parts,
             }), run => enter(stage, async a => {
               const latest = producer.withdrawn(a.binding, caller);
               bounded(latest, a.binding.lease.limits.bytes);

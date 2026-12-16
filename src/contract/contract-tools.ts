@@ -8,6 +8,7 @@ import type { Id, Ref, ReleaseCut, Revision } from "./evidence";
 import type { CarryWindowsOptions, SharedWindowView, WindowsApi } from "./harness";
 import type { WindowRow } from "./reads";
 import type { ToolAdmission } from "./tools";
+import type { ReleaseForm } from "./turn";
 
 type WriteName = "artifact_create" | "artifact_revise" | "artifact_lock" | "artifact_amend" | "artifact_sign"
   | "artifact_share" | "artifact_bind" | "contract_rebind" | "window_write";
@@ -91,6 +92,19 @@ export interface ReplyRequest {
   order: number;
 }
 
+/** The protected writer's comparison for one release. The host must
+ * independently authorize the request and verify its digest on each check. */
+export interface ReplyReleaseCandidate {
+  readonly form: ReleaseForm;
+  readonly final: boolean;
+  readonly names: readonly string[];
+  /** SHA-256 of the exact UTF-8 bytes offered to the sink, including any joiner. */
+  readonly sha256: string;
+  readonly lead: number;
+  readonly writer?: number;
+  readonly file?: Readonly<{ path: string; hash: string }>;
+}
+
 export interface ReplyPermit {
   op: Id;
   sources: Ref[];
@@ -119,7 +133,7 @@ export interface ContractGrant extends WindowFacts, Pick<AuthorityLease, "use" |
   role?: string;
   permits(admission: ToolAdmission, phase: ContractPermission): boolean;
   window?(op: Id, index: number): { plan: WindowPlan; outputDigest?: string } | undefined;
-  reply?(request: ReplyRequest): ReplyPermit | undefined;
+  reply?(request: ReplyRequest, candidate?: ReplyReleaseCandidate): ReplyPermit | undefined;
   importWindow?(source: Ref, request: CarryRequest): ImportWindow | undefined;
 }
 

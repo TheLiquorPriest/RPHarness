@@ -3,7 +3,7 @@
 import { InboxDoc, type ConversationId, type EntryId, type Tx } from "@earendil-works/pi-durable";
 import { createHash } from "node:crypto";
 import type { CarriedWindowsView, CarryRequest, CarryWindowsOptions, ContractFacet, ContractGrant as Grant, EffectIntent,
-  Environment, ImportWindow, Receipt, ReplyPermit, ReplyRequest,
+  Environment, ImportWindow, Receipt, ReplyPermit, ReplyReleaseCandidate, ReplyRequest,
   Ref, ReleaseCut, ReleaseForm, ReplySink, Scope, ToolAdmission, TrustedChatScope } from "../contract";
 import { bounded, Budget, Documents, cut, key, partition, snapshot, type Read } from "../evidence/storage";
 import { type PartEdit, mend } from "../reply/draft";
@@ -161,15 +161,19 @@ export function stockReply(env: Environment) {
       return next;
     } catch (e) { cache.invalidate(); throw e; }
   }
-  function permit(g: Grant, request: ReplyRequest) {
+  function permit(g: Grant, request: ReplyRequest, candidate?: ReplyReleaseCandidate) {
     check(same(request.by, g.agent) && g.actor === request.by.id && g.run === request.run && !!g.reply &&
       !("root" in g.origin) && g.origin.run === request.run, "forbidden");
     const admission = request.admission;
     check(!admission || g.permits(admission, "admission"), "forbidden");
-    const proof = structuredClone(g.reply(structuredClone(request)));
+    const ask = () => candidate ? g.reply?.(structuredClone(request), Object.freeze({
+      ...candidate, names: Object.freeze([...candidate.names]),
+      ...(candidate.file && { file: Object.freeze({ ...candidate.file }) }),
+    })) : g.reply?.(structuredClone(request));
+    const proof = structuredClone(ask());
     check(proof && named(proof.op) && proof.sources.length <= g.limits.scan &&
       bytes(proof) <= g.limits.documentBytes && proof.sources.every(r => g.visible(r)), "forbidden");
-    return { proof, allows: () => g.current() && (!admission || g.permits(admission, "effect")) && same(proof, g.reply?.(structuredClone(request))) &&
+    return { proof, allows: () => g.current() && (!admission || g.permits(admission, "effect")) && same(proof, ask()) &&
       proof.sources.every(r => g.visible(r)) };
   }
   // A returned writer's prose is kept after its parent regains control.
@@ -247,29 +251,37 @@ export function stockReply(env: Environment) {
   function release(where: Scope, input: Send) {
     const place = async (parent = () => true) => {
       const cache = slot(where);
-      const { text, form, final, names, joiner, seat, sink, lead, writer, by, run, call } = input;
+      const { text, form, final, joiner, seat, sink, lead, writer, by, run, call } = input;
       const seen = cache.snapshot();
       const { value, parts, t } = await refresh(where);
       check(same(seen, value), "stale");
       const order = value.next;
       const first = parts.filter(p => p.releasedAt === undefined);
+      check(input.names.length <= first.length, "forbidden");
+      const names = [...input.names];
       const next = first.slice(0, names.length);
       check(value.window && !value.done && !value.pending && sink.accepted && input.current() && text.isWellFormed() &&
         (form === "narrator" ? same(next.map(p => p.name), names) && (final ? names.length === first.length : names.length > 0) &&
           (names.length ? text === (order ? joiner : "") + cache.view.joinParts(next, joiner) : order > 0 && !text) :
           final && names.length === 0 && !order && text.trim()), "forbidden");
-      const request: ReplyRequest = { by, run, call, admission: input.admission, action: "release", expected: value.window ?? null, order,
-        digest: hash([form, final, names, sha(text), lead, writer, input.file]) };
       const result = await record(where, async (a, g, s, valid, db) => {
-        const { proof, allows } = permit(g, request);
+        check(seat === a.seat && valid() && input.current() && names.length <= g.limits.scan &&
+          text.length <= g.limits.documentBytes && bytes(text) <= g.limits.documentBytes, "forbidden");
+        const sha256 = sha(text);
+        const file = input.file && { path: input.file.path, hash: input.file.hash };
+        if (form === "file") check(file && file.hash === sha256, "forbidden");
+        const candidate: ReplyReleaseCandidate = { form, final, names, sha256, lead,
+          ...(writer !== undefined && { writer }), ...(file && { file }) };
+        bounded(candidate, g.limits.documentBytes);
+        const request: ReplyRequest = { by, run, call, admission: input.admission, action: "release", expected: value.window ?? null, order,
+          digest: hash([form, final, names, sha256, lead, writer, file]) };
+        const { proof, allows } = permit(g, request, candidate);
         const { release: roster, op } = proof;
-        if (form === "file") check(input.file && input.file.hash === sha(text) &&
-          proof.sources.some(r => r.kind === "file" && r.id === input.file!.path && r.digest === input.file!.hash), "forbidden");
-        check(seat === a.seat && roster && named(roster.bindingRev) && roster.windows.length <= g.limits.scan &&
-          bytes(text) <= g.limits.documentBytes && roster.windows.includes("reply") &&
+        if (form === "file") check(proof.sources.some(r => r.kind === "file" && r.id === file?.path && r.digest === sha256), "forbidden");
+        check(roster && named(roster.bindingRev) && roster.windows.length <= g.limits.scan && roster.windows.includes("reply") &&
           !("root" in g.origin) && g.origin.run === run && input.current(), "forbidden");
         const part: Ref = { kind: "reply-part", space: s.path.space, id: key(s.path, s.generation, t.id, order),
-          rev: hash([request, proof]), digest: sha(text) };
+          rev: hash([request, proof]), digest: sha256 };
         const action = "reply.release";
         const intent: EffectIntent = { op, index: 0, actor: s.principal, origin: g.origin, basis: g.basis,
           kind: action, target: part.id, argsDigest: hash([part, order]) };

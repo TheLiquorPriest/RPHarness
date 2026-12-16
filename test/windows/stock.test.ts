@@ -1,6 +1,7 @@
 // Real folder admission, Pi documents, evidence dispatch and window destinations.
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { AuthorityLease, FenceDecision, ProducerLeadSession, ReplySink, ToolCtx, TurnRequest } from "rp-harness/contract";
+import type { AuthorityLease, FenceDecision, ProducerLeadSession, ReplyPermit, ReplyReleaseCandidate,
+  ReplyRequest, ReplySink, ToolCtx, TurnRequest } from "rp-harness/contract";
 import { createHarness } from "rp-harness";
 import { scriptedModel, rigModels } from "rp-harness/testing/rig";
 import { mountContracts } from "../../src/harness/stock-contract-tools";
@@ -604,7 +605,7 @@ for (const disk of [false, true]) test("conditional window release and recovery 
   }
 });
 
-for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite", "tools SQLite", "registration SQLite", "fresh SQLite", "refused SQLite"]) test("protected reply tools and exact release carry on " + mode, async () => {
+for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite", "tools SQLite", "registration SQLite", "fresh SQLite", "refused SQLite", "candidate SQLite"]) test("protected reply tools and exact release carry on " + mode, async () => {
   const toolsTurn = mode === "tools SQLite" || mode === "fresh SQLite" || mode === "refused SQLite";
   const disk = mode !== "memory";
   const dir = await mkdtemp(join(tmpdir(), "placed-"));
@@ -624,6 +625,9 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
   let readable = true;
   let lead = 0;
   let opened: ProducerLeadSession | undefined;
+  const candidates = mode === "candidate SQLite";
+  let approve: ((g: AuthorityLease, request: ReplyRequest, permit: ReplyPermit, candidate?: ReplyReleaseCandidate) => boolean) | undefined;
+  let approvedEffect: EffectIntent | undefined;
   let wrongRoster = false;
   let bindingRev = "";
   const operations = new Map<string, ToolAdmission>();
@@ -721,7 +725,8 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
     };
     const peer = host.contracts!;
     peer.prepare = async (scope, intent, action, proof) => {
-      if (action !== "reply.release" || proof.bindingRev !== bindingRev) throw new Error("forbidden");
+      if (action !== "reply.release" || proof.bindingRev !== bindingRev ||
+        candidates && !same(intent, approvedEffect)) throw new Error("forbidden");
       const id = hash([scope, intent, action, bindingRev]);
       decisions.set(intent.op, { state: "unresolved", fence: id });
       return { prepared: true, checks: [], fence: { id, action, scope: scope.path, op: intent.op,
@@ -762,11 +767,14 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
             if ("kind" in r && readable) proofs.set(hash(r), r);
             return readable;
           }, writable: () => readable, visible: () => readable,
-          reply: req => {
+          reply(req, candidate) {
             if (switchUse) substituted = true;
-            return readable ? { op: hash([g.scope, req]), sources: [], ...(req.action === "release" && { release: {
+            if (!readable) return;
+            if (req.action !== "release") expect(arguments.length).toBe(1);
+            const permit = { op: hash([g.scope, req]), sources: [], ...(req.action === "release" && { release: {
               bindingRev, sessions: [{ key: opened?.key ?? "main", incarnation: wrongRoster ? "stale" : opened?.incarnation ?? "first", conversation: lead }],
-              lead: opened?.key ?? "main", windows: opened ? ["reply"] : ["reply", "outline"] } }) } : undefined;
+              lead: opened?.key ?? "main", windows: opened ? ["reply"] : ["reply", "outline"] } }) };
+            return !approve || approve(g, req, permit, candidate) ? permit : undefined;
           } };
       },
       enter: (u, fn) => use.run(u, fn),
@@ -793,7 +801,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
   await writeFile(join(dir, "files", "config.yml"), "reply:\n  form: two-step\n");
   const header = { version: 1, definitions: { page: { version: 1, storage: "window", parts: [{ key: "row", type: "text" }] } }, uses: [] };
   await writeFile(join(dir, "files", ".workflows", "log.md"), "---\ncontracts: " + JSON.stringify(header) + "\n---\n");
-  if (mode === "fresh SQLite" || mode === "refused SQLite") {
+  if (mode === "fresh SQLite" || mode === "refused SQLite" || candidates) {
     // The host knows its request and assignment. Only the handoff can tell it
     // which agent, run and committed session actually took the turn.
     // Compute the host fingerprint independently from the package internals.
@@ -803,7 +811,8 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
     const sessions: ProducerLeadSession[] = [];
     const runs = new Set<string>();
     try {
-      for (const variant of mode === "fresh SQLite" ? ["first", "reopen", "replace"] :
+      for (const variant of candidates ? ["first", "reopen", "decline", "swap", "withdraw"] :
+        mode === "fresh SQLite" ? ["first", "reopen", "replace"] :
         ["absent", "missing", "request", "deny", "stale", "abort", "actor", "conversation", "incarnation",
           "replaced", "roster", "later", "dispatch"]) {
         const { host, under } = await open();
@@ -811,10 +820,10 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
         const port = authority.producer!;
         const first = variant === "first";
         wrongRoster = variant === "roster";
-        const good = mode === "fresh SQLite";
+        const good = mode === "fresh SQLite" || candidates && (first || variant === "reopen");
         const live = variant !== "replace";
         const late = variant === "dispatch" || variant === "later";
-        const authorized = good || wrongRoster || late;
+        const authorized = good || wrongRoster || late || candidates;
         const at = first ? where : { ...where, turn: "turn-" + variant };
         const prompt = KIT_SEED.prompts[0]!.messages;
         await host.givePrompt(at, { messages: prompt }, null);
@@ -835,7 +844,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
         let stalePlay: (() => Promise<void>) | undefined;
         opened = undefined;
         const before = operations.size;
-        const manual = (good && live) || late;
+        const manual = (good && live && !candidates) || late;
         let changed = false;
         const authorize = port.authorize.bind(port);
         port.authorize = async (call, admission, proof) => {
@@ -846,12 +855,57 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
           }
           return decision;
         };
-        const model = scriptedModel([...(manual ? script : []), { pieces: [{ text: "Amber" }] }]);
+        let generated: string | undefined;
+        const checked: ReplyReleaseCandidate[] = [];
+        let expected: Ref | undefined;
+        let withdrawn = false;
+        approvedEffect = undefined;
+        if (candidates) approve = (grant, request, permit, candidate) => {
+          if (request.action !== "release") return !candidate;
+          const head = request.expected;
+          if (!candidate || !opened || !current || !grant.current() || !same(grant.agent, request.by) ||
+            grant.run !== request.run || "root" in grant.origin || permit.sources.length ||
+            !same(request, { by: grant.agent, run: grant.run, action: "release", expected: head, order: 0, digest: request.digest }) ||
+            head?.kind !== "window" || head.id !== entry(at.turn, "reply").target.id || !proofs.has(hash(head)) ||
+            !bindingRev || permit.release?.bindingRev !== bindingRev || candidate.lead !== opened.conversation ||
+            candidate.form !== "message" || !candidate.final || candidate.names.length || candidate.writer !== undefined ||
+            candidate.file !== undefined || !/^[a-f0-9]{64}$/.test(candidate.sha256)) return false;
+          checked.push(candidate);
+          const { form, final, names, sha256, lead, writer, file } = candidate;
+          const digest = variant === "swap" ? hash(["other", sha256]) : sha256;
+          if (hash([form, final, names, digest, lead, writer, file]) !== request.digest || variant === "decline") return false;
+          const { path, generation } = grant.scope;
+          const part = { space: path.space, kind: "reply-part", id: hash([path, generation, head.id, request.order]),
+            rev: hash([request, permit]), digest };
+          if (expected && !same(expected, part)) return false;
+          expected ??= part;
+          approvedEffect ??= { op: permit.op, index: 0, actor: grant.scope.principal, origin: grant.origin,
+            basis: grant.basis, kind: "reply.release", target: part.id, argsDigest: hash([part, 0]) };
+          // A host may retain or try to overwrite its own copy between checks.
+          if (Reflect.set(candidate, "sha256", "other") || Reflect.set(names, 0, "other")) return false;
+          if (variant === "withdraw" && decisions.get(permit.op)?.state === "committed") withdrawn = true;
+          return !withdrawn;
+        };
+        const model = scriptedModel([...(manual ? script : []), () => {
+          if (candidates) {
+            expect(opened && active?.current() && !!bindingRev).toBe(true);
+            expect(checked).toHaveLength(0);
+            generated = "Æ🌊" + randomBytes(8).toString("hex");
+          }
+          return { pieces: [{ text: generated ?? "Amber" }] };
+        }]);
         const sent: string[] = [];
         const sink: ReplySink = { progress() {}, finish() {}, error() {}, content() { throw new Error("legacy"); },
           async accepted(part, _span, delta) {
             expect(part.run).toBe(active!.run!);
             expect(live ? actor?.current() : active?.current()).toBe(true);
+            if (candidates) {
+              expect(checked.length).toBeGreaterThan(1);
+              expect(part.part).toEqual(expected!);
+              expect(part.part.digest).toBe(createHash("sha256").update(delta).digest("hex"));
+              expect(decisions.get(part.decision.receipt.op)).toEqual(part.decision);
+              expect(sent).toEqual([]);
+            }
             sent.push(delta);
             return "placed";
           } };
@@ -925,8 +979,19 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
           expect(released).toBe(["absent", "missing", "request", "deny"].includes(variant) ? 0 : 1);
           expect(actors).toBe(0);
           if (stalePlay) await expect(stalePlay()).rejects.toThrow();
+          if (candidates) {
+            expect(generated).toBeDefined();
+            expect(checked.length).toBeGreaterThan(0);
+            expect(new Set(checked).size).toBe(checked.length);
+            expect(new Set(checked.map(c => c.names)).size).toBe(checked.length);
+            for (const copy of checked) expect(copy).toEqual({ form: "message", final: true, names: [],
+              lead: opened!.conversation, sha256: createHash("sha256").update(generated!).digest("hex") });
+            expect(withdrawn).toBe(variant === "withdraw");
+            if (!good) expect(sent).toEqual([]);
+            expect(!!approvedEffect).toBe(good || withdrawn);
+          }
           if (good) {
-            const reply = manual ? "amber" : "Amber";
+            const reply = generated ?? (manual ? "amber" : "Amber");
             expect(result).toMatchObject({ status: "released", released: true, reply });
             expect(observed).toBe(live ? 1 : 0);
             if (live) expect(actor?.current()).toBe(false);
@@ -967,6 +1032,12 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
           await h.close();
           await host.close();
         }
+      }
+      if (candidates) {
+        expect(sessions).toHaveLength(2);
+        expect(sessions[1]!.conversation).toBe(sessions[0]!.conversation);
+        expect(sessions[1]!.incarnation).toBe(sessions[0]!.incarnation);
+        expect(decisions.size).toBe(3);
       }
       if (mode === "fresh SQLite") {
         expect(runs.size).toBe(3);
@@ -1118,6 +1189,33 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
       await expect(replies.release(where, { ...caller, seat, sink, lead: lead + 1, text: "green", names: ["one"], final: false,
         form: "narrator", joiner: "\n", current: () => true })).rejects.toThrow();
       expect(placed).toEqual([]);
+      if (!disk) {
+        const seen: ReplyReleaseCandidate[] = [];
+        const sha = (value: string) => createHash("sha256").update(value).digest("hex");
+        approve = (_, request, __, candidate) => {
+          if (!candidate) return request.action !== "release";
+          const { form, final, names, sha256, lead, writer, file } = candidate;
+          expect(hash([form, final, names, sha256, lead, writer, file])).toBe(request.digest);
+          seen.push(candidate);
+          return form === "narrator" && names.length === 1 && (final
+            ? names[0] === "two" && sha256 === sha("\nbay") : names[0] === "one" && sha256 === sha("green"));
+        };
+        const whole = { ...caller, seat, sink, lead, names: [], final: true, joiner: "\n", current: () => true };
+        const read = await host.files.read(where, input.files[0]!);
+        if (read.status !== "read") throw new Error(read.status);
+        const file = { path: read.path, hash: read.hash };
+        await expect(replies.release(where, { ...whole, form: "file", file, text: read.text })).rejects.toThrow();
+        expect(seen.at(-1)).toEqual({ form: "file", final: true, names: [], lead, file, sha256: sha(read.text) });
+        expect(Reflect.set(seen[0]!.file!, "path", "other")).toBe(false);
+        const conversation = await seat.conversation("writer", seat.own);
+        await expect(replies.release(where, { ...whole, by: writer, writer: conversation, form: "narrator-live", text: "bay" })).rejects.toThrow();
+        expect(seen.at(-1)).toEqual({ form: "narrator-live", final: true, names: [], lead, writer: conversation, sha256: sha("bay") });
+        await expect(send("green\nbay", ["one", "two"], true)).rejects.toThrow();
+        expect(seen.at(-1)).toEqual({ form: "narrator", final: true, names: ["one", "two"], lead, sha256: sha("green\nbay") });
+        await expect(replies.release(where, { ...whole, form: "message", text: "a".repeat(limits.documentBytes + 1) })).rejects.toThrow();
+        expect(seen).toHaveLength(3);
+        expect(placed).toEqual([]);
+      }
       await replyRelease(tools, undefined).run({ through: "one" }, { ...ctx, callId: "first" });
       expect(draft.isReleased("one")).toBe(true);
       await expect(replies.change(where, caller, "edit", "one", { text: "wrong" })).rejects.toThrow();

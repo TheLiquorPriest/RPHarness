@@ -34,7 +34,7 @@ import { DEFAULT_SETTINGS } from "../../src/harness/settings";
 import { stockWindows, windowUse, type WindowProducer } from "../../src/harness/stock-windows";
 import { createFolderHost, type FolderController, type FolderEnrollment } from "rp-harness/hosts/folder";
 import { KIT_SEED } from "../../src/testing/kit/seed";
-import type { ContractFacet, ContractRegistration, ProducerPort, WindowDirectoryEntry as Entry, WindowPlan } from "rp-harness/contract";
+import type { ContractFacet, ContractGrant, ContractRegistration, ProducerPort, ProducerTurnAdmission, WindowDirectoryEntry as Entry, WindowPlan } from "rp-harness/contract";
 import { windowUnit } from "../../src/windows/checkpoint";
 import { openWindows } from "../../src/windows/open";
 import { hash, heads as windowHeads, same, type Head, type Seat } from "../../src/windows/storage";
@@ -701,7 +701,11 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
   const write = { lane: "book", actions: ["record"] };
   const registration: ContractRegistration = { rights, policy: { window_write: write, artifact_create: write, artifact_revise: write,
     artifact_lock: write, artifact_amend: write, artifact_sign: write, artifact_share: write, artifact_bind: write, contract_rebind: write } };
-  async function open(threeSources = false) {
+  const joint = mode === "outline SQLite" || candidates;
+  async function open(threeSources = false, variant = "") {
+    const issued = new WeakMap<AuthorityLease, AuthorityLease | undefined>();
+    const grants = new WeakMap<ContractGrant, AuthorityLease>();
+    const seen = { bound: 0, grant: 0, turn: 0, fault: false };
     const host = await createFolderHost({ user, dir, durable: true, clock: new FakeClock(),
       authority: { key: secret, connect(c) { controller = c; }, limits: () => threeSources ? { ...limits, scan: 100 } : limits,
         registry: () => ({ rev: "one", actions: standing ? ["reply.release", "phase.play", "draft.accept", "draft.edit"] : ["reply.release"],
@@ -718,7 +722,10 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
     authority.acquire = async () => {
       const lease = await acquire();
       if (!lease) return;
-      return { ...lease, checkpoint: checkpointOf(lease), use: use.getStore() ?? lease.use, held: f => decisions.get(f.op)?.fence === f.id };
+      const held: AuthorityLease = { ...lease, checkpoint: checkpointOf(lease), use: use.getStore() ?? lease.use,
+        held: f => decisions.get(f.op)?.fence === f.id };
+      issued.set(held, active);
+      return held;
     };
     const port = authority.producer!;
     const read = port.record.bind(port);
@@ -830,7 +837,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
         const g = writers.getStore() ?? active;
         if (!g?.current() || !g.scope.turn) return;
         const { scope, store, root, origin, actor, agent, run, basis, checkpoint, limits } = g;
-        return { scope, store, root, origin, actor, agent, run, basis, checkpoint: checkpointOf(g), limits, current: () => g.current(),
+        const grant: ContractGrant = { scope, store, root, origin, actor, agent, run, basis, checkpoint: checkpointOf(g), limits, current: () => g.current(),
           ...(standing && { role: "editor" }),
           use: substituted ? { kind: "summary", target: record.target } : use.getStore() ?? g.use,
           entries: ["reply", "outline"].map(n => {
@@ -881,6 +888,8 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
               lead: position()?.key ?? "main", windows: opened ? ["reply"] : ["reply", "outline"] } }) };
             return !approve || approve(g, req, permit, candidate) ? permit : undefined;
           } };
+        grants.set(grant, g);
+        return grant;
       },
       enter: async (u, fn) => {
         const v = await use.run(u, fn);
@@ -905,8 +914,26 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
           target: carryTarget(provisional.scope as TrustedChatScope, side, request) } }, fn);
       },
     };
+    if (joint) facet.observePinned = function(pinned, bound) {
+      const owner = grants.get(pinned);
+      const next = this.current();
+      // current() checked the issuing lease. Only the exact same holder
+      // and operation share that observation. A binding has its own life.
+      if (!owner || !next || ((grants.get(next) !== owner || !same(next.use, pinned.use)) && !pinned.current())) return;
+      if (bound) {
+        if (issued.get(bound) !== owner || !same(bound.use, pinned.use) || !bound.current()) return;
+        seen.bound++;
+      } else seen.grant++;
+      if (approvedEffect && decisions.get(approvedEffect.op)?.state === "committed" && variant.startsWith("joint-")) {
+        seen.fault = true;
+        if (variant === "joint-deny") return;
+        if (variant === "joint-change") this.observePinned = () => this.current();
+        if (variant === "joint-directory") pinned.entries[0]!.target.access = "changed";
+      }
+      return next;
+    };
     Object.assign(port, { contractTools: facet } satisfies Pick<ProducerPort, "contractTools">);
-    return { host, under };
+    return { host, under, issued, seen };
   }
   await layFolderSeed(KIT_SEED, dir);
   for (const name of scene) await writeFile(join(dir, "files", name), name);
@@ -955,13 +982,14 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
     let parent: string | null = null;
     try {
       for (const variant of sdk ? ["first"] : outline ? ["first", "reopen", "denied", "lost-return", "withdrawn", "swapped", "receipt", "changed-block", "withdrawn-block", "user-copy"] :
-        delegated ? ["first", "reopen", "substitute", "revoked", "replacement", "draft", "withhold", "changed", "plain"] : standing ? ["first", "reopen", "parent", "sibling", "pending", "withdraw", "stop", "drift", "branch", "file"] : candidates ? ["first", "reopen", "decline", "swap", "withdraw", "field"] :
+        delegated ? ["first", "reopen", "substitute", "revoked", "replacement", "draft", "withhold", "changed", "plain"] : standing ? ["first", "reopen", "parent", "sibling", "pending", "withdraw", "stop", "drift", "branch", "file"] :
+        candidates ? ["first", "reopen", "decline", "swap", "withdraw", "joint-deny", "joint-change", "joint-directory", "field"] :
         mode === "fresh SQLite" ? ["first", "reopen", "replace"] :
         ["absent", "missing", "request", "deny", "stale", "abort", "actor", "conversation", "incarnation",
-          "replaced", "roster", "later", "dispatch"]) {
+          "replaced", "ticket-deny", "ticket-remove", "ticket-throw", "ticket-cursor", "roster", "later", "dispatch"]) {
         if (delegated && variant === "plain") await rm(layout);
         const threeSources = scene.length > 0 && (candidates || variant === "first" || variant === "reopen");
-        const { host, under } = await open(threeSources);
+        const { host, under, issued: leases, seen } = await open(threeSources, variant);
         const authority = host.authority!;
         const port = authority.producer!;
         if (standing && variant === "reopen") Reflect.deleteProperty(port.contractTools!, "choose");
@@ -1316,7 +1344,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
             !same(turn.agent, { ...by, id: turn.agent.id }) || runs.has(turn.run) || variant === "deny") return;
           runs.add(turn.run);
           if (variant === "abort") cancel.abort();
-          return {
+          const ticket: ProducerTurnAdmission = {
             current: () => current && !signal.aborted && prior.current(),
             release() { current = false; released++; },
             async enter(actual, play) {
@@ -1394,6 +1422,17 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
               });
             },
           };
+          if (joint || variant.startsWith("ticket-")) ticket.currentWith = function(pending, writer, bound) {
+            if (!this.current() || leases.get(pending) !== prior || writer === bound || !active ||
+              leases.get(writer) !== active || leases.get(bound) !== active || active.run !== turn.run ||
+              !pending.current() || !writer.current() || !bound.current()) return false;
+            seen.turn++;
+            if (variant === "ticket-remove") delete this.currentWith;
+            if (variant === "ticket-cursor") bound.cursorKey[0] = bound.cursorKey[0]! ^ 1;
+            if (variant === "ticket-throw") throw Error("stale");
+            return variant !== "ticket-deny";
+          };
+          return ticket;
         };
         // Real Pi serializer and tool parser. Only the transport peer is offline.
         let omitted = false;
@@ -1514,6 +1553,12 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
           expect(released).toBe(["absent", "missing", "request", "deny"].includes(variant) ? 0 : 1);
           expect(actors).toBe(0);
           if (stalePlay) await expect(stalePlay()).rejects.toThrow();
+          if (joint && good) {
+            expect(seen.grant).toBeGreaterThan(0);
+            expect(seen.bound).toBeGreaterThan(0);
+            expect(seen.turn).toBeGreaterThan(0);
+          }
+          if (variant.startsWith("ticket-")) expect(seen.turn).toBeGreaterThan(0);
           if (standing) {
             expect(position()?.key, variant).toBe(by.key);
             if (wire) {
@@ -1738,7 +1783,8 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
             expect(withdrawn).toBe(variant === "withdraw");
             if (!good) expect(sent).toEqual([]);
             expect(substituted).toBe(replaceOnField);
-            expect(!!approvedEffect).toBe(good || withdrawn || replaceOnField);
+            expect(seen.fault).toBe(variant.startsWith("joint-"));
+            expect(!!approvedEffect).toBe(good || withdrawn || replaceOnField || seen.fault);
           }
           if (good) {
             const reply = generated ?? (manual ? "amber" : "Amber");
@@ -1798,7 +1844,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
         expect(sessions).toHaveLength(2);
         expect(sessions[1]!.conversation).toBe(sessions[0]!.conversation);
         expect(sessions[1]!.incarnation).toBe(sessions[0]!.incarnation);
-        expect(decisions.size).toBe(4);
+        expect(decisions.size).toBe(7);
       }
       if (mode === "fresh SQLite") {
         expect(runs.size).toBe(3);

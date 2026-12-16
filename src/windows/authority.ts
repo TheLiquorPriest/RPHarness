@@ -4,13 +4,21 @@ import type { Tx } from "@earendil-works/pi-durable";
 import { expand, matches } from "../artifacts/declarations";
 import { fenceId } from "../artifacts/fences";
 import type { Field, JsonValue, Ref, WindowDirectoryEntry as Entry, WindowFacts as ProducerFacts } from "../contract";
-import { reference, sameScope, type Binding } from "../harness/authority";
+import { originalBinding, reference, sameScope, type Binding } from "../harness/authority";
 import { isWindowName, memberOf } from "./kept";
 import { bytes, check, hash, same, type Right, type Seat, type Target, type WindowAuthority } from "./storage";
 
 export type { Entry };
 export interface WindowFacts extends ProducerFacts {
   seat(tx: Tx): Seat | undefined;
+}
+
+// Only the original stock facts and their exact comparison include the
+// binding. A spread or a second binding must run its own outer check.
+const paired = new WeakMap<WindowFacts, { binding: Binding; current: WindowFacts["current"]; held: Binding["current"] }>();
+export function boundFacts(binding: Binding, facts: WindowFacts) {
+  if (originalBinding(binding)) paired.set(facts, { binding, current: facts.current, held: binding.current });
+  return facts;
 }
 
 export function owns(seat: Seat | undefined, tx: Tx) {
@@ -23,7 +31,12 @@ export function windowAuthority(binding: Binding, facts: WindowFacts, open: () =
   seat: WindowFacts["seat"]): WindowAuthority {
   const { lease } = binding;
   const { scope, limits, use, agent } = lease;
-  const current = () => open() && binding.current() && facts.current() && lease.store === facts.store && sameScope(scope, facts.scope);
+  const pair = paired.get(facts);
+  const aligned = () => lease.store === facts.store && sameScope(scope, facts.scope);
+  const exact = () => open() && !!pair && binding.lease === lease && binding.current === pair.held && facts.current === pair.current;
+  const current = pair?.binding === binding
+    ? () => exact() && facts.current() && exact() && aligned()
+    : () => open() && binding.current() && facts.current() && aligned();
   check(current(), "forbidden");
   check(facts.entries.length <= limits.scan, "overloaded");
   const names = new Map<string, Entry>();

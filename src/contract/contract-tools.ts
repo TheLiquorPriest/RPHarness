@@ -156,6 +156,11 @@ export interface ContractGrant extends WindowFacts, Pick<AuthorityLease, "use" |
 export interface ContractFacet {
   readonly registration: ContractRegistration;
   current(): ContractGrant | undefined;
+  /** Optional at installation. Return the actual current grant only after a
+   * fresh synchronous check equivalent to current(), that grant's current(),
+   * pinned.current() and, if supplied, bound.current(). Verify the exact
+   * issued objects and their respective operations, including nested uses. */
+  observePinned?(pinned: ContractGrant, bound?: AuthorityLease): ContractGrant | undefined;
   enter<T>(use: AuthorityUse, run: () => Promise<T>): Promise<T>;
   /** An admitted choice may install a reviewed selection through ContractsApi.
    * The harness checks the resulting current binding independently. */

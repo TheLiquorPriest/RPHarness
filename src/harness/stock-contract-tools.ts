@@ -17,12 +17,12 @@ import type { Operation } from "../evidence/operations";
 import { type EvidenceTransaction, requestGeneration } from "../evidence/transaction";
 import { CONTRACT_TOOLS, contractTools, type ContractCall, type ContractToolsDeps } from "../tools/artifact";
 import type { OwnTool } from "../tools/kit";
-import { owns } from "../windows/authority";
+import { boundFacts, owns, type WindowFacts } from "../windows/authority";
 import { memberOf } from "../windows/kept";
 import type { WindowReaderDeps } from "../windows/api";
 import { type WindowPlan, type WindowUnit } from "../windows/checkpoint";
 import type { Seat } from "../windows/storage";
-import { type Binding, named, same, sameScope } from "./authority";
+import { type Binding, named, observePinned, same, sameScope } from "./authority";
 import { artifactTarget } from "./authority-artifacts";
 import { stockArtifacts } from "./stock-artifacts";
 import type { StockEvidence } from "./stock-evidence";
@@ -55,11 +55,20 @@ export function mountContracts(env: Environment, seats: Seats, closing: () => bo
   const port = authority.producer;
   const facet = port?.contractTools;
   const choose = facet?.choose;
+  const observe = facet?.observePinned;
+  const lookup = facet?.current;
+  const step = facet?.enter;
+  const writer = facet?.writer;
+  const carry = facet?.carry;
+  const { owner, durable, evidence: service } = env;
+  const session = owner?.live;
+  const acquire = authority.acquire;
   const registration = facet && structuredClone(facet.registration);
   if (facet !== undefined) {
     // Validate before attaching a participant. An absent facet is opt-out.
     requireThat(registration?.rights && registration.policy && typeof facet.current === "function" &&
-      typeof facet.enter === "function" && (choose === undefined || typeof choose === "function"), "forbidden");
+      typeof facet.enter === "function" && (choose === undefined || typeof choose === "function") &&
+      (observe === undefined || typeof observe === "function"), "forbidden");
     const { rights, policy } = registration;
     for (const name of [...CONTRACT_TOOLS, "window", "window_write"]) {
       requireThat(named(rights[name as keyof typeof rights]), "forbidden");
@@ -75,7 +84,10 @@ export function mountContracts(env: Environment, seats: Seats, closing: () => bo
   const seated = new WeakMap<Binding, Seat>();
   let evidence: StockEvidence | undefined;
   const live = () => !closing() && env.authority === authority && authority.producer === port &&
-    !!facet && port?.contractTools === facet && facet.choose === choose && same(registration, facet.registration);
+    !!facet && port?.contractTools === facet && facet.choose === choose && same(registration, facet.registration) &&
+    (observe === undefined || facet.observePinned === observe && facet.current === lookup && facet.enter === step &&
+      facet.writer === writer && facet.carry === carry && authority.acquire === acquire &&
+      env.owner === owner && owner?.live === session && env.durable === durable && !durable?.readOnly && env.evidence === service);
   function current() {
     const g = facet?.current();
     requireThat(g && live() && g.current(), "forbidden");
@@ -97,15 +109,33 @@ export function mountContracts(env: Environment, seats: Seats, closing: () => bo
   }
   function pin(g: Grant, binding?: Binding) {
     const lease = binding?.lease ?? g;
-    const { limits } = lease;
+    const { scan, bytes } = lease.limits;
     const directory = (v: Grant) => {
-      requireThat(v.entries.length <= limits.scan, "forbidden");
-      bounded(v.entries, limits.bytes);
+      requireThat(v.entries.length <= scan, "forbidden");
+      bounded(v.entries, bytes);
       return hash([identity(v), v.entries, v.role]);
     };
     const initial = stamp(lease);
     requireThat(initial === stamp(g), "forbidden");
     const digest = directory(g);
+    if (observe && facet) {
+      const { current, entries, field, visible, writable, witness, permits, window, reply, pin, importWindow } = g;
+      const held = binding?.current;
+      const intact = () => live() && (!binding || binding.lease === lease && binding.current === held) &&
+        g.current === current && g.entries === entries && g.field === field && g.visible === visible &&
+        g.writable === writable && g.witness === witness && g.permits === permits && g.window === window &&
+        g.reply === reply && g.pin === pin && g.importWindow === importWindow &&
+        initial === stamp(g) && digest === directory(g);
+      return () => {
+        try {
+          const path = transitions.getStore();
+          if (path && !path.includes(initial) || !intact()) return false;
+          const active = observePinned(facet, observe, g, binding);
+          return !!active && typeof active.current === "function" && path === transitions.getStore() &&
+            intact() && (path?.at(-1) ?? initial) === stamp(active) && digest === directory(active);
+        } catch { return false; }
+      };
+    }
     return () => {
       const path = transitions.getStore();
       const active = facet?.current();
@@ -152,10 +182,11 @@ export function mountContracts(env: Environment, seats: Seats, closing: () => bo
       const g = bound.get(binding) ?? current();
       bound.set(binding, g);
       const valid = pin(g, binding);
-      return { scope: g.scope, store: g.store, entries: g.entries, current: valid, seat: () => seated.get(binding),
+      const facts: WindowFacts = { scope: g.scope, store: g.store, entries: g.entries, current: valid, seat: () => seated.get(binding),
         field: (t, row) => g.field(t, row), visible: ref => g.visible(ref),
         writable: (t, r) => g.writable(t, r), witness: (t, p) => g.witness?.(t, p),
         pin: (t, r, f, held) => g.pin?.(t, r, f, held) === true };
+      return observe ? boundFacts(binding, facts) : facts;
     },
     role(where, by, name) {
       if (!live() || !facet?.current()) return;

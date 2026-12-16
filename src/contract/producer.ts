@@ -5,7 +5,7 @@ import type { PartRead, RunView } from "./harness";
 import type { ContractFacet } from "./contract-tools";
 import type { AgentRef } from "./common";
 import type { TurnRequest } from "./turn";
-import type { AuthorityUse } from "./authority";
+import type { AuthorityLease, AuthorityUse } from "./authority";
 import type { Check, Fence, FenceDecision } from "./contracts";
 import type { Basis, Delivery, EffectIntent, Ref, SourceMaterial, Span, TrustedChatScope, TrustedRunScope } from "./evidence";
 import type { WorkRef } from "./work";
@@ -90,6 +90,11 @@ export interface ProducerLeadSession {
 
 export interface ProducerTurnAdmission {
   current(): boolean;
+  /** Optional at issuance. Inside enter only, synchronously check this
+   * admission and all three original leases as for separate current() calls.
+   * Verify the pending turn, entered writer and its distinct record binding
+   * together on every call, including each holder's lifetime. */
+  currentWith?(pending: AuthorityLease, writer: AuthorityLease, bound: AuthorityLease): boolean;
   /** Bind the verified writer, producer record and directory to the opened
    * session for one call to play. Restore the previous operation on exit. */
   enter(session: ProducerLeadSession, play: () => Promise<void>): Promise<void>;

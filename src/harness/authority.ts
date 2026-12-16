@@ -5,7 +5,7 @@ import { copyJson } from "@earendil-works/chord/json";
 import { createHash } from "node:crypto";
 import type {
   AuthorityLease, AuthorityLimits, AuthorityUse, Basis, Environment, HostUserScope, InventoryState,
-  OwnerCandidate, Ref, TrustedScope,
+  ContractFacet, ContractGrant, OwnerCandidate, ProducerTurnAdmission, Ref, TrustedScope,
 } from "../contract";
 import type { HeldSeat, Seats, SeatSettings } from "../durable/seats";
 import type { Seat } from "../durable/seat";
@@ -96,6 +96,46 @@ export function participating(env: Environment) {
   return true;
 }
 
+function leaseStamp(lease: AuthorityLease) {
+  return digest([lease.scope, lease.use, lease.root, lease.store, lease.actor, lease.checkpoint, lease.basis,
+    lease.origin, lease.agent ?? null, lease.run ?? null, lease.limits, lease.catalog ?? null,
+    lease.catalog ? Object.hasOwn(lease.catalog.scope, "chat") : false]);
+}
+
+// Only an integrity comparison. Revocation and each holder's lifetime must
+// still be checked by the issuer on every observation.
+export function pinLease(lease: AuthorityLease, stamp = leaseStamp(lease)) {
+  const { current, held, confirmed, release } = lease;
+  const cursor = createHash("sha256").update(lease.cursorKey).digest("hex");
+  return () => lease.current === current && lease.held === held && lease.confirmed === confirmed &&
+    lease.release === release && Object.hasOwn(lease.scope, "chat") && stamp === leaseStamp(lease) &&
+    lease.cursorKey instanceof Uint8Array && cursor === createHash("sha256").update(lease.cursorKey).digest("hex");
+}
+
+// The local half of a binding can never authorize anything by itself.
+// A decorated binding (e.g. a job) must still run its complete check.
+const local = new WeakMap<Binding, () => boolean>();
+// Identity only. Even a released binding stays branded.
+export function originalBinding(binding: Binding) { return local.has(binding); }
+
+function joint<T>(binding: Binding, compare: (bound: AuthorityLease) => T) {
+  const { lease, current } = binding;
+  const intact = local.get(binding) ?? (() => binding.lease === lease && binding.current === current && binding.current());
+  if (!intact()) return;
+  const result = compare(lease);
+  return intact() ? result : undefined;
+}
+
+export function observePinned(facet: ContractFacet, observe: NonNullable<ContractFacet["observePinned"]>,
+  pinned: ContractGrant, binding?: Binding) {
+  return binding ? joint(binding, bound => observe.call(facet, pinned, bound)) : observe.call(facet, pinned);
+}
+
+export function currentWith(ticket: ProducerTurnAdmission, compare: NonNullable<ProducerTurnAdmission["currentWith"]>,
+  pending: AuthorityLease, writer: AuthorityLease, binding: Binding) {
+  return joint(binding, bound => compare.call(ticket, pending, writer, bound)) === true;
+}
+
 /** Internal adapters are per operation. Never expose one on Harness or
  * retain it as the active caller of a shared service. */
 export async function withAuthority<T>(env: Environment, scope: TrustedScope, expected: AuthorityUse | ((use: AuthorityUse) => boolean),
@@ -112,24 +152,21 @@ export async function withAuthority<T>(env: Environment, scope: TrustedScope, ex
   try {
     const use = structuredClone(lease.use);
     if (typeof expected === "function" && !expected(structuredClone(use))) denied();
-    const stamp = () => digest([lease.scope, lease.use, lease.root, lease.store, lease.actor, lease.checkpoint, lease.basis,
-      lease.origin, lease.agent ?? null, lease.run ?? null, lease.limits, lease.catalog ?? null,
-      lease.catalog ? Object.hasOwn(lease.catalog.scope, "chat") : false]);
     // The stamp pins the lease's scope and use together with its custody.
     // Still compare any independently supplied objects on every observation.
     if (identity !== digest(lease.scope) || !same(use, lease.use) ||
       (typeof expected !== "function" && requested !== digest(use))) denied();
-    const snapshot = stamp();
+    const snapshot = leaseStamp(lease);
+    const open = () => live && env.authority === authority && env.durable === durable && !durable.readOnly && env.evidence === evidence;
+    const matches = () => Object.hasOwn(scope, "chat") && Object.hasOwn(lease.scope, "chat") &&
+      (lease.scope === scope || identity === digest(scope)) &&
+      (typeof expected === "function" || lease.use === expected || requested === digest(expected));
     const current = () => {
-      try {
-        return live && env.authority === authority && env.durable === durable && !durable.readOnly && env.evidence === evidence &&
-          lease.current() && Object.hasOwn(scope, "chat") && Object.hasOwn(lease.scope, "chat") &&
-          (lease.scope === scope || identity === digest(scope)) &&
-          (typeof expected === "function" || lease.use === expected || requested === digest(expected)) &&
-          stamp() === snapshot;
-      } catch { return false; }
+      try { return open() && lease.current() && matches() && leaseStamp(lease) === snapshot; }
+      catch { return false; }
     };
     if (!current() || !complete(lease)) denied();
+    const intact = pinLease(lease, snapshot);
     if (use.kind !== "recover" && (await env.evidence?.validate(scope, lease.basis))?.status !== "current") denied();
     if (!current()) denied();
     const binding: Binding = {
@@ -162,6 +199,7 @@ export async function withAuthority<T>(env: Environment, scope: TrustedScope, ex
           await env.owner?.authorize(candidate, phase) === true && current();
       },
     };
+    local.set(binding, () => binding.current === current && binding.lease === lease && open() && matches() && intact());
     return await run(binding);
   } finally {
     live = false;

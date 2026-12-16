@@ -22,7 +22,7 @@ import type { Operation } from "../evidence/operations";
 import type { EvidenceTransaction } from "../evidence/transaction";
 import { toolFact, type ProtectedCall } from "../evidence/tools";
 import { refsOf, requestGeneration } from "../evidence/transaction";
-import { digest, named, reference, same, sameScope, validBasis, withAuthority } from "./authority";
+import { currentWith, digest, named, pinLease, reference, same, sameScope, validBasis, withAuthority } from "./authority";
 import type { EvidenceProducer } from "./stock-evidence";
 import type { StockReads } from "./stock-reads";
 
@@ -138,7 +138,8 @@ export function stockProducer(env: Environment, closing: () => boolean,
   const capture = port?.capture;
   const acquire = authority.acquire;
   const facet = port?.contractTools;
-  const live = env.owner?.live;
+  const owner = env.owner;
+  const live = owner?.live;
   const registration = facet && structuredClone(facet.registration);
   const leads = new Map<string, { agent: string; session: ProducerLeadSession; current(lease: AuthorityLease): boolean;
     owns(operation: Operation): boolean }>();
@@ -1130,6 +1131,8 @@ export function stockProducer(env: Environment, closing: () => boolean,
     const prior = await authority.acquire();
     check(prior, "forbidden");
     let ticket: ProducerTurnAdmission | undefined;
+    let compare: ProducerTurnAdmission["currentWith"];
+    let installed = () => true;
     let writer: AuthorityLease | undefined;
     let closed = false;
     const release = () => {
@@ -1141,9 +1144,11 @@ export function stockProducer(env: Environment, closing: () => boolean,
       const { scope, origin, use, limits } = prior;
       const stamp = custody(prior);
       const permission = key(prior.use, limits);
-      const turnCurrent = () => !closed && !signal.aborted && ready() && port?.turn === handoff && !!facet &&
+      const pending = handoff && pinLease(prior);
+      const open = () => !closed && !signal.aborted && ready() && port?.turn === handoff && !!facet &&
         port?.contractTools === facet && same(registration, facet.registration) && seat.kept && !seat.readOnly && !seat.closing && seat.chat === chat &&
-        prior.current() && stamp === custody(prior) && permission === key(prior.use, limits) &&
+        installed();
+      const turnCurrent = () => open() && prior.current() && stamp === custody(prior) && permission === key(prior.use, limits) &&
         env.owner?.live === live && (!ticket || ticket.current());
       const current = () => turnCurrent() && (!writer || writer.current());
       signal.throwIfAborted();
@@ -1166,6 +1171,13 @@ export function stockProducer(env: Environment, closing: () => boolean,
         heldSeat.release();
         if (handoff) {
           ticket = await handoff.call(port, structuredClone({ ...input, scope: { ...scope, chat, turn } }), signal);
+          compare = ticket?.currentWith;
+          if (ticket && compare !== undefined) {
+            check(typeof compare === "function", "forbidden");
+            const { current, enter, release } = ticket;
+            installed = () => !!ticket && ticket.currentWith === compare && ticket.current === current &&
+              ticket.enter === enter && ticket.release === release;
+          }
           signal.throwIfAborted();
           check(ticket && binding.current() && current() && matches(), "forbidden");
         }
@@ -1196,6 +1208,7 @@ export function stockProducer(env: Environment, closing: () => boolean,
           };
           await verify();
           const execute = async () => active(async lease => {
+            const entered = compare && pinLease(lease);
             const work = assignment(lease);
             const held = request(lease, ticket ? opened : undefined);
             const target = ticket ? { ...use.target, rev: run } : use.target;
@@ -1214,7 +1227,14 @@ export function stockProducer(env: Environment, closing: () => boolean,
               await verify();
               // This is the same lease installed as writer below. The
               // separately acquired binding must remain current as well.
-              const valid = () => turnCurrent() && (!writer || writer === lease) && lease.current() && binding.current();
+              const intact = () => open() && (!writer || writer === lease) && env.owner === owner && owner?.live === live &&
+                authority.acquire === acquire && pending?.() && entered?.() && stamp === custody(prior) &&
+                permission === key(prior.use, limits) && expected === custody(lease);
+              const valid = () => {
+                if (!compare) return turnCurrent() && (!writer || writer === lease) && lease.current() && binding.current();
+                try { return !!ticket && !!intact() && currentWith(ticket, compare, prior, lease, binding) && !!intact(); }
+                catch { return false; }
+              };
               const grant = facet?.current();
               check(grant && grant.current() && valid() && same(grant.use, lease.use) &&
                 same(grant.scope, lease.scope) && same(grant.origin, work) && same(grant.agent, agent) &&

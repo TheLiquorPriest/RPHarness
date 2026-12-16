@@ -67,6 +67,7 @@ export interface TalkProducer {
   readonly run: string;
   readonly agent: AgentRef;
   readonly trace: TracePort;
+  sealTrace(): void;
   readonly scope: TrustedRunScope;
   check(): void;
   seat(): Seat;
@@ -267,8 +268,12 @@ export class StockReads {
       limits: () => limits, writable,
     };
     let call: { number: number; attempt: number; text: number; thinking: number; seq: number } | undefined;
+    // The parked prefix is final. Pi can report cancellation while its
+    // writer is being dropped, when even sampling the lease is invalid.
+    let sealed = false;
     const trace: TracePort = {
       event: record => {
+        requireCurrent(!sealed);
         check();
         if (charge(record, capacity(limits)) < 0) throw new RangeError("trace-budget");
         requireCurrent(record.run === run && same(record.scope, request) && same(record.agent, agent));
@@ -283,6 +288,7 @@ export class StockReads {
         this.env.trace.record!(structuredClone(projection));
       },
       delta: delta => {
+        requireCurrent(!sealed);
         check();
         requireCurrent(call && call.number === delta.call && delta.run === run && agent && agent.id === delta.agent && agent.key === delta.key);
         const { text, thinking } = delta;
@@ -305,6 +311,7 @@ export class StockReads {
     try {
       await execute({
         scope, writer, owner: talkOwner(lease), run, agent, check, trace, flush,
+        sealTrace() { sealed = true; },
         attach: (lead, conversation) => {
           check();
           requireCurrent(held && writable(scope, held.seat) && same(lead, agent));

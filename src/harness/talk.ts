@@ -78,7 +78,10 @@ interface Thread {
   /** The sink of the newest message given to its agent at work: a run its work ended before taking is answered there. */
   late?: ReplySink;
   /** RPH stopped in order: its run is left where it stands, parked in its database, and its message told `closed`. Set while its seat is held. */
-  leave?(): Promise<void>;
+  leave?(parks: Map<Seat, Promise<void>[]>): Promise<void>;
+  /** The admitted run's final record and the close that keeps its writer until publication. */
+  publish?(): Promise<void>;
+  leaving?: Promise<void>;
   /** It was left so: nothing more of it runs here. */
   left?: boolean;
   /** Its agent's conversation on the thread's seat, once known: what a stop of a run a close left keeps to be ended. */
@@ -389,23 +392,43 @@ export class Talks {
       return;
     }
     let finishIndex: (() => Promise<void>) | undefined;
-    thread.leave = async () => {
+    const park = async () => {
+      const run = thread.run;
+      await finishIndex?.();
+      await seats.beforeClose?.(held.seat, scope);
+      const writer = thread.producer?.writer ?? this.#d.index?.writer;
+      if (writer && run) {
+        const bound = writer.scope(scope, run);
+        await held.seat.harness.commit(async tx => {
+          if (!held.seat.readOnly && writer.writable(bound, held.seat)) await parkRun(tx, bound, run);
+          else if (producer) throw new Error("talk-authority");
+          producer?.check();
+        }, held.seat.own);
+        await producer?.mirror();
+      }
+      if (producer) {
+        await thread.publish?.();
+        producer.check();
+      }
+    };
+    thread.leave = async parks => {
       thread.left = true;
+      producer?.sealTrace();
       if (!producer) this.#leftThreads.set(threadKey(scope), thread);
+      const pending = park();
+      const peers = parks.get(held.seat) ?? [];
+      if (producer) {
+        peers.push(pending);
+        parks.set(held.seat, peers);
+      }
       try {
-        await finishIndex?.();
-        await seats.beforeClose?.(held.seat, scope);
-        const writer = thread.producer?.writer ?? this.#d.index?.writer;
-        const run = thread.run;
-        if (writer && run) {
-          const bound = writer.scope(scope, run);
-          await held.seat.harness.commit(async tx => {
-            if (!held.seat.readOnly && writer.writable(bound, held.seat)) await parkRun(tx, bound, run);
-            producer?.check();
-          }, held.seat.own);
-          await producer?.mirror();
-        }
-      } finally { await held.close(); }
+        await pending;
+      } finally {
+        // A chat can share its physical writer. Only wait for its other
+        // checkpoints here, never for replies that need close to cancel Pi.
+        if (peers.length > 1) await Promise.allSettled(peers);
+        await held.close();
+      }
     };
     try {
       const { seat } = held;
@@ -470,7 +493,8 @@ export class Talks {
     } finally {
       thread.leave = undefined;
       try {
-        if (!thread.left) {
+        if (producer && thread.leaving) await thread.leaving;
+        else if (!thread.left) {
           await finishIndex?.();
           await producer?.flush();
         }
@@ -519,6 +543,10 @@ export class Talks {
       },
     };
     const prepared = await prepareJob(core, { id, scope, call: { agent, brief: "", attach: [] }, spend: await core.usage.spend(scope.user), talk: { loop, loops: seat.teamLoops(scope.session), memory, opened, ...(untold.length > 0 ? { untold } : {}), ...(carried.length > 0 ? { carried } : {}), ...(purpose !== undefined ? { purpose } : {}) } });
+    if (producer && thread.left) {
+      sink.error({ code: "closed", agent });
+      return false;
+    }
     if (!("run" in prepared)) {
       const said = "content" in prepared ? prepared.content.map((part) => (part.type === "text" ? part.text : "")).join("") : prepared.blocked.reason;
       const failed = new RunTrace(core.hub.tee(core.env.trace, scope), scope, id, core.env.clock);
@@ -545,8 +573,10 @@ export class Talks {
     thread.tell = (text, as) => prepared.tell?.(text, as) ?? false;
     // A message that comes before its agent is at work waits for it to start, then goes into its work.
     let through = 0;
+    let called = false;
     trace.watch((record) => {
       through = record.seq;
+      if (producer && record.event.kind === "call_started" && record.agent.id === lead.id) called = true;
       if (record.event.kind === "agent_started" && record.agent.id === lead.id) made();
     });
     // Its answer and its thinking reach the sink as they are written; a stretch of thinking is headed again after a piece of answer came between.
@@ -570,7 +600,27 @@ export class Talks {
       if (outcome.status === "stopped") thread.stopped = id;
     };
     let worked = false;
-    let called = false;
+    const save = async () => {
+      const remembered = prepared.ruleMemory?.();
+      // What its opening was made from is kept once a request carried it: a run that made no call told the agent nothing, and the next tells it again.
+      const now = called ? opening.now : undefined;
+      const parked = thread.left && through > 0 ? { run: id, through } : undefined;
+      if (remembered !== undefined || now !== undefined || parked) {
+        await core.env.store.update({ user: scope.user }, recordKey(scope), (current) => {
+          if (producer && producer.seat() !== seat) throw new Error("talk-authority");
+          producer?.check();
+          const record = recordOf(current);
+          if (!record && producer) throw new Error("talk-authority");
+          if (record === undefined) return current;
+          return { ...record, ...(parked ? { parked } : {}), ...(remembered !== undefined ? { rules: remembered as unknown as JsonObject } : {}), ...(now !== undefined ? { openings: { ...record.openings, [agent]: now as unknown as JsonObject } } : {}) };
+        });
+      }
+    };
+    // Normal completion and shutdown can overlap a pending store update.
+    // Reuse that write and keep its grant until the physical close ends.
+    let saved: Promise<void> | undefined;
+    const publish = () => saved ??= save();
+    if (producer) thread.publish = publish;
     try {
       const end = await prepared.run(thread.stop.signal, { text: () => undefined, spent: () => undefined, wrote: () => undefined });
       // Refused for its size as its first request was about to go: the message it was to take stays the thread's as it was given, is passed over so that no later run takes it, and is read as not sent, with the sizes; the next message is weighed on its own.
@@ -592,18 +642,7 @@ export class Talks {
       endRun({ status: thread.stop.signal.aborted ? "stopped" : "failed", released: false, usage: emptyUsage() });
       thread.tell = undefined;
       thread.run = undefined;
-      const remembered = prepared.ruleMemory?.();
-      // What its opening was made from is kept once a request carried it: a run that made no call told the agent nothing, and the next tells it again.
-      const now = called ? opening.now : undefined;
-      const parked = thread.left && through > 0 ? { run: id, through } : undefined;
-      if (remembered !== undefined || now !== undefined || parked) {
-        await core.env.store.update({ user: scope.user }, recordKey(scope), (current) => {
-          producer?.check();
-          const record = recordOf(current);
-          if (record === undefined) return current;
-          return { ...record, ...(parked ? { parked } : {}), ...(remembered !== undefined ? { rules: remembered as unknown as JsonObject } : {}), ...(now !== undefined ? { openings: { ...record.openings, [agent]: now as unknown as JsonObject } } : {}) };
-        });
-      }
+      if (!producer || !thread.left) await publish();
     }
     return worked;
   }
@@ -742,10 +781,11 @@ export class Talks {
    */
   async close(): Promise<void> {
     this.#closing = true;
+    const parks = new Map<Seat, Promise<void>[]>();
     for (const thread of this.#threads.values()) {
       if (thread.stop.signal.aborted) continue;
       if (thread.leave !== undefined) {
-        const leaving = thread.leave();
+        const leaving = thread.leaving ??= thread.leave(parks);
         const producer = thread.producer;
         if (producer) void leaving.catch(() => this.#d.seats.activity?.uncertain(producer.scope.user));
       }

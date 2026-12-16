@@ -77,6 +77,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import type { RequestCut, RequestGate, RequestPin } from "./retry";
 import { AgentDoc, configure, createRegistry, defineDoc, defineDocFamily, defineExtension, defineSignal, defineTask, defineTool, GenerationTask, Harness, hook, hookTask, LiveDoc, ProviderDoc, ToolTask, wrapTool, type AfterToolsDecision, type AgentChange, type HookApi, type AnyTask, type Conversation, type ConversationId, type EntryId, type EntryRecord, type Extension, type JsonObject, type Registry, type Report, type SubmissionNotify, type ToolExecutionApi, type ToolExecutionResult, type ToolPark, type SetTimer, type ToolRegistration, type ToolTaskInput } from "@earendil-works/pi-durable";
 import { CURRENT_SQLITE_SCHEMA_VERSION, SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
+import { createSession, type Session } from "@earendil-works/pi-durable";
 import { obj } from "@earendil-works/pi-schema";
 import { type CallStamp, cutCall, type ReadCall, runCalls, stampOf } from "./spent";
 import type { AgentOperation, AgentRef, ApprovalSettled, CallBreakPoint, JsonValue, RunScope, ToolContent, WaitOn } from "../contract";
@@ -580,7 +581,13 @@ export class Seat {
   get activity() { return this.#activity; }
   #readOnly = false;
   get readOnly(): boolean { return this.#readOnly; }
-  readonly harness: Harness;
+  readonly #session: Session;
+  readonly #harness?: Harness;
+  readonly reader: Pick<Session, "snapshot">;
+  get harness(): Harness {
+    if (!this.#harness) throw new Error("unavailable");
+    return this.#harness;
+  }
   readonly #registry: Registry;
   readonly #loops = new Map<ConversationId, SeatWork>();
   readonly #requests = new WeakMap<SeatWork, RequestGate>();
@@ -735,8 +742,10 @@ export class Seat {
   readonly #missedAfterTools = new Map<ConversationId, EntryRecord[]>();
   #onAgentConversation: SeatRunOptions["onAgentConversation"];
 
-  private constructor(harness: Harness, storage: Storage, registry: Registry, report: (report: Report) => void, db: NodeSqliteDatabase | undefined, own: { context: Context; cancel: () => void }, runs: ((entries: RunEntry[]) => Promise<boolean>) | undefined, chat: string | undefined, telemetry: SeatTelemetry | undefined) {
-    this.harness = harness;
+  private constructor(engine: Harness | { inspection: Session }, storage: Storage, registry: Registry, report: (report: Report) => void, db: NodeSqliteDatabase | undefined, own: { context: Context; cancel: () => void }, runs: ((entries: RunEntry[]) => Promise<boolean>) | undefined, chat: string | undefined, telemetry: SeatTelemetry | undefined) {
+    if ("inspection" in engine) this.#session = engine.inspection;
+    else this.#session = this.#harness = engine;
+    this.reader = this.#harness ?? { snapshot: this.#session.snapshot.bind(this.#session) };
     this.#storage = storage;
     this.standingReader = standingReader(storage);
     this.telemetry = telemetry;
@@ -769,6 +778,14 @@ export class Seat {
     const readOnly = "file" in options && options.readOnly === true;
     if ("file" in options) ({ db, storage } = await openSeatStore(options));
     else storage = new MemoryStorage();
+    if (readOnly && "inspect" in options && options.inspect) {
+      // Even a read-only Harness scans all live tasks on open. Inspection
+      // needs only Pi Session snapshots on the query_only connection.
+      const reader = new Seat({ inspection: createSession(storage) }, storage, createRegistry(), options.report, db,
+        withCancel(BACKGROUND_CONTEXT), undefined, options.chat, undefined);
+      reader.#readOnly = true;
+      return reader;
+    }
     if (!readOnly) options.activity?.observeStorage(storage);
     const telemetry = await options.telemetry?.();
     const own = withCancel(BACKGROUND_CONTEXT);
@@ -829,9 +846,6 @@ export class Seat {
     });
     const seat = new Seat(harness, storage, registry, options.report, db, own, options.runs, options.chat, telemetry);
     seat.#readOnly = readOnly;
-    // The archive reader only snapshots retirement records and copies the
-    // database. It needs neither the offered tools nor task registrations.
-    if (readOnly && "inspect" in options && options.inspect) return seat;
     if (!readOnly) {
       seat.#activity = options.activity;
       seat.#recovery = options.recovery;
@@ -3206,9 +3220,11 @@ export class Seat {
     this.#closing = true;
     const finished = this.activity?.closing();
     try {
-      closeAnchors(this);
-      await endKept(this);
-      await this.harness.close(BACKGROUND_CONTEXT);
+      if (this.#harness) {
+        closeAnchors(this);
+        await endKept(this);
+      }
+      await this.#session.close(BACKGROUND_CONTEXT);
     } catch (error) {
       this.activity?.uncertain();
       throw error;

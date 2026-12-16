@@ -7,6 +7,12 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { rigModels } from "../../src/testing/rig";
 import { anthropicStream, anthropicTurn } from "../model/support";
 import { randomBytes } from "node:crypto";
+import { stat } from "node:fs/promises";
+import { join } from "node:path";
+import { observeWriter } from "../../src/durable/inventory";
+import { Seat } from "../../src/durable/seat";
+import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
+import { lastCut } from "../../src/sessions/forget";
 import { createFolderHost, type FolderController, type FolderHost, type FolderEnrollment } from "../../src/hosts/folder";
 import { Budget, delivery, Documents, effect, key, partition, snapshot } from "../../src/evidence/storage";
 import type { Operation } from "../../src/evidence/operations";
@@ -276,6 +282,33 @@ async function protectedTalk(answers: StageOptions["answers"], fetch?: StageOpti
   };
 }
 
+function threadAccess(fixture: Awaited<ReturnType<typeof protectedTalk>>, chat: string | undefined) {
+  const { generation, space, enroll } = fixture;
+  const { user, session } = THREAD;
+  const where = { user, chat, session };
+  const input = (grant: string, access: FolderEnrollment["access"], id = session): FolderEnrollment =>
+    ({ ...fixture.input(grant, access), chat, turn: undefined, session: id, root: id });
+  const shelf = chat ? session : "catalog";
+  const catalog = () => enroll(input("shelf", readUse(space, "talk-head", shelf, generation), shelf));
+  const withCatalog = async <T>(call: () => Promise<T>) => {
+    if (chat) return call();
+    const port = fixture.active.authority!;
+    const acquire = port.acquire.bind(port);
+    return (await catalog()).run(async () => {
+      const held = (await acquire())!;
+      port.acquire = async () => {
+        const source = await acquire();
+        if (!source) return;
+        return { ...source, catalog: { scope: held.scope, root: held.root, store: held.store },
+          current: () => held.current() && source.current() };
+      };
+      try { return await call(); }
+      finally { port.acquire = acquire; held.release(); }
+    });
+  };
+  return { where, input, shelf, catalog, withCatalog };
+}
+
 for (const chat of [CHAT, undefined]) test(`an enrolled ${chat ? "chat" : "chatless"} Close owns one head and leaves its reply running`, async () => {
   const wait = gate();
   let revoke: (() => Promise<void>) | undefined;
@@ -299,28 +332,8 @@ for (const chat of [CHAT, undefined]) test(`an enrolled ${chat ? "chat" : "chatl
   } });
   const { generation, space, reopen, enroll } = fixture;
   const { user, session } = THREAD;
-  const where = { user, chat, session };
-  const input = (grant: string, access: FolderEnrollment["access"], id = session): FolderEnrollment =>
-    ({ ...fixture.input(grant, access), chat, turn: undefined, session: id, root: id });
+  const { where, input, shelf, catalog, withCatalog } = threadAccess(fixture, chat);
   let h = await reopen();
-  const shelf = chat ? session : "catalog";
-  const catalog = () => enroll(input("shelf", readUse(space, "talk-head", shelf, generation), shelf));
-  const withCatalog = async <T>(call: () => Promise<T>) => {
-    if (chat) return call();
-    const port = fixture.active.authority!;
-    const acquire = port.acquire.bind(port);
-    return (await catalog()).run(async () => {
-      const held = (await acquire())!;
-      port.acquire = async () => {
-        const source = await acquire();
-        if (!source) return;
-        return { ...source, catalog: { scope: held.scope, root: held.root, store: held.store },
-          current: () => held.current() && source.current() };
-      };
-      try { return await call(); }
-      finally { port.acquire = acquire; held.release(); }
-    });
-  };
   const send = async (run: string, message: string, sink: WatchedSink) => {
     const sender = await fixture.sender({ ...input(run, talkUse(space, session, run, "keeper", message)), run,
       agent: { id: "keeper-1", definition: "keeper" }, rights: [{ right: "start", state: "yes" }] });
@@ -564,6 +577,196 @@ test("shutdown closes artifact and talk admission and drains an existing generat
     expect(s.model.requests).toHaveLength(1);
     await expect(sender.run(async () => true)).rejects.toThrow("forbidden");
   } finally { await fixture.close(); }
+});
+
+for (const chat of [CHAT, undefined]) test(`a bounded ${chat ? "chat" : "chatless"} trace keeps its physical writer`, async () => {
+  const f = await protectedTalk([{ pieces: [{ text: "Amber" }] }]);
+  const { space, generation } = f;
+  const { user, session } = THREAD;
+  const { where, input, withCatalog } = threadAccess(f, chat);
+  const run = "recorded";
+  let observed: Awaited<ReturnType<typeof observeWriter>> | undefined;
+  try {
+    const initial = await f.reopen();
+    const sender = await f.sender({ ...input(run, talkUse(space, session, run, "keeper", "Beacon")), run,
+      agent: { id: "keeper-1", definition: "keeper" }, rights: [{ right: "start", state: "yes" }] });
+    await withCatalog(() => sender.run(() => initial.talk!(where, "keeper", "Beacon", new WatchedSink())));
+    const h = await f.reopen(() => observed?.writer);
+    const history = await f.enroll({ ...input("history", readUse(space, "run-heads", run, generation)), run });
+    const disk = f.active.durable!;
+    const locate = disk.file.bind(disk);
+    let redirect: string | undefined;
+    disk.file = owner => redirect ? Promise.resolve(redirect) : locate(owner);
+    const file = await disk.file(chat ? { user, chat } : { user, session });
+    const { dev, ino } = await stat(file, { bigint: true });
+    const signal = new AbortController().signal;
+    const enrollment = { scope: history.scope, chat, session, file: { dev, ino }, store: history.store,
+      writer: "original", history: [], barred: true };
+    const owner = await observeWriter(disk, { current: () => enrollment, original: () => undefined }, signal);
+    observed = owner;
+    const identity = owner.writer.current();
+    expect(identity).toBeDefined();
+    const authority = f.active.authority!;
+    const acquire = authority.acquire.bind(authority);
+    let lost = false;
+    authority.acquire = async () => {
+      const lease = await acquire();
+      if (!lease) return;
+      return { ...lease, current: () => {
+        if (!same(owner.writer.current() ?? null, identity)) lost = true;
+        return !lost && lease.current();
+      } };
+    };
+    const heads = (signal?: AbortSignal) => history.run(scope => h.watches.runHeads!(scope, run, { limit: 1, signal }));
+    const other = await observeWriter(disk, { current: () => enrollment, original: () => undefined }, signal);
+    const foreign = await observeWriter({ ...disk }, { current: () => enrollment, original: () => undefined }, signal);
+    await expect(observeWriter(disk, { current: () => ({ ...enrollment, file: { dev, ino: ino + 1n } }),
+      original: () => undefined }, signal)).rejects.toThrow();
+    const alternative = join(f.s.dir, "other.sqlite");
+    expect((await h.sessions.copyStore(chat ? { user, chat } : { user, session }, alternative)).copied).toBe(true);
+    const opened: Seat[] = [];
+    const closed: Seat[] = [];
+    let afterClose: (() => void) | undefined;
+    let during: (() => Promise<void>) | undefined;
+    let closing: (() => Promise<void>) | undefined;
+    const open = Seat.open.bind(Seat);
+    const tasks = spyOn(SqliteStorage.prototype, "scanTasks");
+    const documents = spyOn(SqliteStorage.prototype, "scanDocuments");
+    const writes = spyOn(SqliteStorage.prototype, "commit");
+    const spy = spyOn(Seat, "open").mockImplementation(async options => {
+      const seat = await open(options);
+      opened.push(seat);
+      if (seat.readOnly) {
+        const close = seat.close.bind(seat);
+        seat.close = async () => {
+          try { await closing?.(); } finally { await close(); closed.push(seat); afterClose?.(); }
+        };
+        await during?.();
+      }
+      return seat;
+    });
+    try {
+      const stamp = () => Promise.all([file, file + "-wal"].map(async path => {
+        if (!await Bun.file(path).exists()) return;
+        const { dev, ino, size, ctimeNs, mtimeNs } = await stat(path, { bigint: true });
+        return { dev, ino, size, ctimeNs, mtimeNs };
+      }));
+      const before = await stamp();
+      const list = await f.enroll(input("list", { kind: "artifact", action: "list",
+        target: artifactTarget(space, generation, "list", [{}]) }));
+      const activate = () => list.run(scope => h.artifacts!.list(scope, {}));
+      await history.run(async scope => {
+        redirect = alternative;
+        try {
+          const count = opened.length;
+          expect((await h.watches.runHeads!(scope, run, { limit: 1 })).items).toEqual([]);
+          expect(opened).toHaveLength(count);
+        } finally { redirect = undefined; }
+      });
+      const entered = Promise.withResolvers<void>();
+      const finish = Promise.withResolvers<void>();
+      const draining = Promise.withResolvers<void>();
+      const drain = Promise.withResolvers<void>();
+      during = () => { entered.resolve(); return finish.promise; };
+      closing = () => { draining.resolve(); return drain.promise; };
+      const reading = heads();
+      const physicalOnly = () => {
+        expect(owner.writer.current()).toEqual(identity);
+        expect(other.writer.current()).toBeUndefined();
+        expect(foreign.writer.current()).toBeUndefined();
+        expect(owner.writer.check({ task: 1, conversation: 1, kind: "generation" })).toBe("unknown");
+        expect(owner.writer.interrupted(run)).toBe(false);
+      };
+      try {
+        await Promise.race([entered.promise, reading.then(() => { throw new Error("early"); })]);
+        physicalOnly();
+        expect(opened[0]?.readOnly).toBe(true);
+        expect(() => opened[0]!.harness).toThrow("unavailable");
+        expect(Object.keys(opened[0]!.reader)).toEqual(["snapshot"]);
+        await expect(owner.pending(generation, undefined, 1, 65536, signal)).rejects.toThrow();
+        await expect(activate()).rejects.toThrow();
+        expect(opened).toHaveLength(1);
+        await expect(h.sessions.copyStore(chat ? { user, chat } : { user, session },
+          join(f.s.dir, "busy.sqlite"))).rejects.toThrow();
+        finish.resolve();
+        await draining.promise;
+        physicalOnly();
+      } finally { finish.resolve(); drain.resolve(); }
+      expect((await reading).items).toMatchObject([{ run, state: "ended" }]);
+      during = closing = undefined;
+      expect(lost).toBe(false);
+      expect(closed).toHaveLength(1);
+      expect(await stamp()).toEqual(before);
+      expect(tasks).not.toHaveBeenCalled();
+      expect(documents).not.toHaveBeenCalled();
+      expect(writes).not.toHaveBeenCalled();
+      expect(await owner.pending(generation, undefined, 1, 65536, signal)).toEqual({ items: [], done: true });
+      const events = await f.enroll({ ...input("events", readUse(space, "trace-page", run, generation)), run });
+      const page = await events.run(scope => h.watches.tracePage!({ scope, generation, run }, { limit: 1 }));
+      expect(page.items).toHaveLength(1);
+      expect(page.more).toBe(true);
+      expect((await history.run(scope => h.watches.runHeads!(scope, run, { bytes: 1 }))).unavailable).toBe("overloaded");
+      expect((await heads(AbortSignal.abort())).unavailable).toBe("cancelled");
+      const interrupted = new AbortController();
+      const cleanup = Promise.withResolvers<void>();
+      afterClose = cleanup.resolve;
+      during = async () => interrupted.abort();
+      expect(await heads(interrupted.signal)).toMatchObject({ items: [], unavailable: "cancelled" });
+      await cleanup.promise;
+      during = afterClose = undefined;
+      expect(closed).toHaveLength(opened.length);
+      const cancel = new AbortController();
+      closing = async () => cancel.abort();
+      expect(await heads(cancel.signal)).toMatchObject({ items: [], unavailable: "cancelled" });
+      expect(closed).toHaveLength(opened.length);
+      closing = async () => { f.pin.current = false; };
+      try {
+        expect(await heads()).toMatchObject({ items: [], unavailable: "forbidden" });
+        expect(closed).toHaveLength(opened.length);
+      } finally { f.pin.current = true; closing = undefined; }
+      during = () => events.revoke();
+      try {
+        const denied = await events.run(scope => h.watches.tracePage!({ scope, generation, run }, { limit: 1 }));
+        expect(denied.items).toEqual([]);
+        expect(denied.unavailable).toBe("forbidden");
+        expect(closed).toHaveLength(opened.length);
+      } finally { during = undefined; }
+      if (chat) {
+        await f.active.store.set({ user }, lastCut(chat), { id: "retired" });
+        expect((await heads()).items).toEqual([]);
+        expect(closed).toHaveLength(opened.length);
+        await f.active.store.delete({ user }, lastCut(chat));
+      }
+      expect((await heads()).items).toHaveLength(1);
+      expect(await stamp()).toEqual(before);
+      expect(tasks).not.toHaveBeenCalled();
+      expect(writes).not.toHaveBeenCalled();
+      expect(opened.every(seat => seat.readOnly)).toBe(true);
+      await activate();
+      const n = opened.length;
+      expect(opened.at(-1)?.readOnly).toBe(false);
+      const warm = await stamp();
+      expect((await heads()).items).toMatchObject([{ run, state: "ended" }]);
+      expect(await stamp()).toEqual(warm);
+      expect(opened).toHaveLength(n);
+      expect(tasks).toHaveBeenCalled();
+      expect(owner.writer.current()).toEqual(identity);
+      owner.close();
+      expect((await heads()).items).toEqual([]);
+      expect(lost).toBe(true);
+      expect(f.s.model.requests).toHaveLength(1);
+    } finally {
+      spy.mockRestore();
+      tasks.mockRestore();
+      documents.mockRestore();
+      writes.mockRestore();
+      foreign.close();
+      other.close();
+    }
+  } finally {
+    observed?.close();
+    await f.close();
+  }
 });
 
 test("factory reads an enrolled talk on the live writer and on a reopened observer with fresh grants", async () => {

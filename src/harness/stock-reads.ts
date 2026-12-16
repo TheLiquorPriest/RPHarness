@@ -9,7 +9,7 @@ import type {
 import { Activity } from "../durable/activity";
 import { capacity, charge, current, get, key, put, source, type ReadHost, type ReadLimits } from "../durable/read-index";
 import type { Seat } from "../durable/seat";
-import { Seats, stoppedBy, type HeldSeat, type SeatSettings } from "../durable/seats";
+import { type Seats, stoppedBy, type HeldSeat, type SeatSettings } from "../durable/seats";
 import { aggregate, mirrorHead, threadHead, talkReads, type TalkWriter } from "../durable/talk-index";
 import type { TraceRecorder, Projection } from "../durable/trace";
 import { traceDetail, traceReads } from "../durable/trace-index";
@@ -80,7 +80,6 @@ export interface TalkProducer {
 export class StockReads {
   readonly activity: Activity;
   readonly #projected = new WeakMap<TraceRecord, Projection>();
-  #observers?: Seats;
   #seats!: Seats;
   #recorder!: TraceRecorder;
 
@@ -107,11 +106,6 @@ export class StockReads {
     this.#seats = seats;
     this.#recorder = recorder;
     seats.guardRecovery(this.env.authority);
-    const port = this.env.durable;
-    if (port) this.#observers = new Seats({
-      readOnly: true, file: owner => port.file(owner), earlier: owner => port.earlier(owner),
-      earlierSessions: owner => port.earlierSessions(owner),
-    }, this.env.log, seats.latest);
   }
 
   parked(scope: TrustedRunScope, run: string, generation: string) {
@@ -123,7 +117,6 @@ export class StockReads {
 
   async close() {
     this.activity.close();
-    await this.#observers?.close(true);
   }
 
   // The hub passes the very same event synchronously to the host and recorder.
@@ -146,24 +139,35 @@ export class StockReads {
         if (use.target.kind === "talk-heads" && (lease.root !== lease.scope.session || lease.scope.turn || lease.run)) return fail("forbidden");
         const historical = use.target.kind === "run-heads" ? undefined : target;
         const limits = limitsOf(lease);
+        let released: Promise<void> | undefined;
         const host: ReadHost = {
           limits: () => limits, signingKey: lease.cursorKey,
           hold: async selected => {
             requireCurrent(!this.closing() && sameScope(scope, selected));
-            const held = await binding.hold({ hold: async (owner, settings, _, signal) => {
-              const open = await this.#seats.holdIfOpen(owner);
-              if (open) return open;
-              requireCurrent(this.#observers && binding.current() && !this.closing());
-              return this.#observers.hold(owner, settings, "step", signal);
-            } }, this.#seats.latest, budget.signal);
-            if (use.target.kind === "talk-heads" && scope.chat === undefined &&
-                !await aggregate(held.seat, lease.scope, lease.store)) throw new Error("talk-catalog");
-            return held;
+            const held = await binding.hold({ hold: (owner, _settings, _, signal) =>
+              this.#seats.holdHistory(owner, lease.store, () => !this.closing() && binding.current(), signal) }, this.#seats.latest, budget.signal);
+            try {
+              if (use.target.kind === "talk-heads" && scope.chat === undefined &&
+                  !await aggregate(held.seat, lease.scope, lease.store)) throw new Error("talk-catalog");
+              // A cold grant survives the last asynchronous reader close.
+              return held.seat.readOnly ? { ...held, release() { released = held.letGo(); } } : held;
+            } catch (error) {
+              await held.letGo();
+              throw error;
+            }
           },
           allowed: (selected, seat, access, actual) => !this.closing() && historical?.run === actual?.run && historical?.generation === actual?.generation && binding.allowed(selected, seat, access),
         };
-        const result = await read(host);
-        return binding.current() && !this.closing() ? result : fail("forbidden");
+        const { user, chat } = lease.scope;
+        const guard = this.#seats.standingAdmissions;
+        const end = chat !== undefined && guard ? guard.enter(user, chat, []) : undefined;
+        try {
+          if (chat !== undefined) guard?.checkCopy(user, chat);
+          const result = await read(host);
+          await released;
+          if (budget.signal?.aborted) return fail("cancelled");
+          return binding.current() && !this.closing() ? result : fail("forbidden");
+        } finally { end?.(); }
       });
     } catch {
       return fail(budget.signal?.aborted ? "cancelled" : "forbidden");

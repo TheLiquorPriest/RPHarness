@@ -60,7 +60,7 @@ export async function current<T>(tx: Tx, id: string): Promise<T | undefined> {
 }
 
 export async function get<T>(seat: Seat, id: string): Promise<T | undefined> {
-  return (await seat.harness.snapshot(INDEX, id, seat.own))?.["data"] as T | undefined;
+  return (await seat.reader.snapshot(INDEX, id, seat.own))?.["data"] as T | undefined;
 }
 
 export interface Slot { pos: string; id: string }

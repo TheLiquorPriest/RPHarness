@@ -67,7 +67,7 @@ function requireSame(condition: unknown): asserts condition {
 }
 
 export async function pendingStanding(seat: Seat): Promise<Intent | undefined> {
-  const doc = await seat.harness.snapshot(PENDING, SLOT, seat.own);
+  const doc = await seat.reader.snapshot(PENDING, SLOT, seat.own);
   if (!doc) return undefined;
   const intent = doc.intent as unknown as Intent;
   requireSame(intent && intent.chat === seat.chat && intent.receipt.state === "pending" && doc.digest === hash(intent));
@@ -79,7 +79,7 @@ export async function pendingStanding(seat: Seat): Promise<Intent | undefined> {
 }
 
 export async function standingCutoff(seat: Seat, key: string): Promise<Ref | undefined> {
-  const doc = await seat.harness.snapshot(CUT, key, seat.own);
+  const doc = await seat.reader.snapshot(CUT, key, seat.own);
   return doc?.ref as unknown as Ref | undefined;
 }
 

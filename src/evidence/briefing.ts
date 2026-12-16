@@ -183,7 +183,7 @@ export class LeadBriefing {
       rendered, run, role: "stretch", stretch: frame.stretch, conversation, request, call: input.call,
       message, messageRole: "user", block: 0, entry: src.entry, contribution,
       from: frame.from, form: "pointer", status: "request-visible", transport: "unknown", response: "unknown" });
-    const attempt = new BriefingAttempt(visible, edit, frame.digest, input.messages.length);
+    const attempt = new BriefingAttempt(visible, edit, frame.digest, input.messages);
     this.#latest = attempt;
     this.#first ??= attempt;
     return attempt;
@@ -204,7 +204,18 @@ export class BriefingAttempt {
   #transport = false;
   #response = false;
 
-  constructor(readonly visible: ProducerBriefingReceipt, readonly edit: EntryId, private readonly frame: string, private readonly count: number) {}
+  readonly #roles: string[];
+
+  constructor(readonly visible: ProducerBriefingReceipt, readonly edit: EntryId, private readonly frame: string, messages: readonly Message[]) {
+    // Pi's chat-completions adapter drops a user array once filtering out
+    // zero-length text leaves it empty. Account for that after the given
+    // item only. Never relocate the item by searching the serialized body.
+    this.#roles = messages.flatMap((message, index) => {
+      if (index > visible.message && message.role === "user" && Array.isArray(message.content) &&
+        message.content.every(part => part.type === "text" && part.text.length === 0)) return [];
+      return [message.role === "toolResult" ? "tool" : message.role];
+    });
+  }
 
   claim() {
     return { ...this.visible, edit: this.edit, messageDigest: this.frame };
@@ -214,7 +225,8 @@ export class BriefingAttempt {
   // chat-completions payload is supported. Folding and role changes fail.
   payload(api: string | undefined, value: unknown) {
     const messages = (value as { messages?: unknown } | null)?.messages;
-    check(!this.#payload && api === "openai-completions" && Array.isArray(messages) && messages.length === this.count, "unknown");
+    check(!this.#payload && api === "openai-completions" && Array.isArray(messages) && messages.length === this.#roles.length &&
+      this.#roles.every((role, i) => messages[i]?.role === role || role === "system" && messages[i]?.role === "developer"), "unknown");
     const matches = messages.filter(part => part?.role === "user" && Array.isArray(part.content) &&
       part.content.length === 1 && part.content[0]?.type === "text" &&
       typeof part.content[0].text === "string" && digest(part.content[0].text) === this.frame);

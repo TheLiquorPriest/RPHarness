@@ -40,6 +40,7 @@ import { openWindows } from "../../src/windows/open";
 import { hash, heads as windowHeads, same, type Head, type Seat } from "../../src/windows/storage";
 import { layFolderSeed } from "../hosts/folder-kit";
 import { FakeClock, TraceRecorder } from "../loop/support";
+import { bodyOf, chatStream, chunk, eventStream, rig as modelRig } from "../model/support";
 import { RunTrace } from "../../src/loop";
 import { lineOf } from "./support";
 
@@ -607,8 +608,10 @@ for (const disk of [false, true]) test("conditional window release and recovery 
   }
 });
 
-for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite", "tools SQLite", "registration SQLite", "fresh SQLite", "refused SQLite", "candidate SQLite", "standing SQLite", "delegated SQLite", "outline SQLite"]) test("protected reply tools and exact release carry on " + mode, async () => {
-  const outline = mode === "outline SQLite";
+for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite", "tools SQLite", "registration SQLite", "fresh SQLite", "refused SQLite", "candidate SQLite", "standing SQLite", "delegated SQLite", "outline SQLite", "given SDK SQLite", "omitted SDK SQLite"]) test("protected reply tools and exact release carry on " + mode, async () => {
+  const omit = mode === "omitted SDK SQLite";
+  const sdk = omit || mode === "given SDK SQLite";
+  const outline = sdk || mode === "outline SQLite";
   const delegated = mode === "delegated SQLite";
   const standing = outline || delegated || mode === "standing SQLite";
   const writers = new AsyncLocalStorage<AuthorityLease>();
@@ -942,7 +945,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
     const runs = new Set<string>();
     let parent: string | null = null;
     try {
-      for (const variant of outline ? ["first", "reopen", "denied", "lost-return", "withdrawn", "swapped", "receipt", "changed-block", "user-copy"] :
+      for (const variant of sdk ? ["first"] : outline ? ["first", "reopen", "denied", "lost-return", "withdrawn", "swapped", "receipt", "changed-block", "user-copy"] :
         delegated ? ["first", "reopen", "substitute", "revoked", "replacement", "draft", "withhold", "changed", "plain"] : standing ? ["first", "reopen", "parent", "sibling", "pending", "withdraw", "stop", "drift", "branch", "file"] : candidates ? ["first", "reopen", "decline", "swap", "withdraw"] :
         mode === "fresh SQLite" ? ["first", "reopen", "replace"] :
         ["absent", "missing", "request", "deny", "stale", "abort", "actor", "conversation", "incarnation",
@@ -975,6 +978,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
         const digest = (text: string) => createHash("sha256").update(text).digest("hex");
         let issued: ProducerBriefing | undefined;
         let observedBrief: ProducerBriefingReceipt | undefined;
+        const stages: string[] = [];
         let replaced = false;
         if (outline) {
           const refs = await Promise.all(files.map(async id => {
@@ -1049,6 +1053,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
               !same(receipt.pointers, issued.pointers) || receipt.status !== "request-visible" ||
               (observedBrief && !same(receipt, observedBrief))) return;
             observedBrief ??= structuredClone(receipt);
+            if (sdk) stages.push(call.name + (admission ? ":dispatch" : ":plan"));
           }
           const decision = await authorize(call, admission, proof);
           if (proof?.briefing) {
@@ -1375,8 +1380,45 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
             },
           };
         };
+        // Real Pi serializer and tool parser. Only the transport peer is offline.
+        let omitted = false;
+        const wire = sdk ? modelRig({ script(sent, index) {
+          const messages = bodyOf(sent).messages;
+          if (!Array.isArray(messages)) throw Error("messages");
+          stages.push("fetch");
+          if (index > 0 && messages.at(-1)?.role === "tool") stages.push(messages.at(-1).tool_call_id);
+          const tool = index === 0 ? chooseTool.pieces[0] : index === 1 ? discover[0]?.pieces[0] : undefined;
+          return eventStream(chatStream(tool ? [
+            chunk({ role: "assistant", tool_calls: [{ index: 0, id: tool.id, type: "function",
+              function: { name: tool.call, arguments: JSON.stringify(tool.args) } }] }), chunk({}, "tool_calls"),
+          ] : [chunk({ role: "assistant", content: "Amber" }), chunk({}, "stop")]));
+        } }) : undefined;
+        const connection = await wire?.layer.api.save(user, { provider: "openai-compatible", auth: "none",
+          name: "Fixture", baseUrl: "https://fixture.invalid/v1", api: "openai-completions", model: "served-model" });
         const h = createHarness(host, { models: {
-          agentModel: async () => model.agentModel("off"), models: () => rigModels([model]), ended() {},
+          agentModel: async () => {
+            if (!wire || !connection) return model.agentModel("off");
+            const agent = await wire.layer.agentModel({ user, connectionId: connection.id, model: null, effort: "off" });
+            return { ...agent, streamFn: (m, context, options) => agent.streamFn(m, context, {
+              ...options,
+              onPayload(payload, sent) {
+                stages.push(sent.api);
+                if (omit) {
+                  const rows = (payload as { messages: { role: string; content: { text: string }[] }[] }).messages;
+                  const part = rows.find(row => row.role === "user" && Array.isArray(row.content) &&
+                    row.content[0]?.text.includes(rendered))?.content[0];
+                  const span = issued!.rendered!.spans[1]!;
+                  if (part) {
+                    part.text = part.text.replace(rendered, rendered.slice(0, span.from) + rendered.slice(span.to));
+                    omitted = true;
+                  }
+                }
+                return payload;
+              },
+              onResponse(response) { stages.push("response:" + response.status); },
+            }) };
+          },
+          models: () => wire ? wire.layer.models(user) : rigModels([model]), ended() {},
         } });
         // Change only what the checkpoint reads, after the real nested dispatch.
         // Both alternate identities belong to the same tool and standing work.
@@ -1417,6 +1459,38 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
           if (stalePlay) await expect(stalePlay()).rejects.toThrow();
           if (standing) {
             expect(position()?.key, variant).toBe(by.key);
+            if (wire) {
+              expect(stages).toEqual(omit ? ["openai-completions"] : [
+                "openai-completions", "fetch", "response:200", "workflow:plan", "workflow:dispatch",
+                "openai-completions", "fetch", "choose", "response:200", "tool_search:plan", "tool_search:dispatch",
+                "openai-completions", "fetch", "find", "response:200",
+              ]);
+              expect(omitted).toBe(omit);
+              expect(wire.sent.length).toBe(omit ? 0 : 3);
+              expect(model.requests).toHaveLength(0);
+              expect(operations.size - before).toBe(omit ? 0 : 2);
+              expect(commits).toHaveLength(0);
+              if (!omit) {
+                expect(bindingRev).not.toBe("");
+                expect(observedBrief).toMatchObject({ status: "request-visible", transport: "transport", response: "response",
+                  pointers: issued!.pointers, rendered: issued!.rendered, role: "stretch", messageRole: "user" });
+                const receipt = observedBrief!;
+                for (const sent of wire.sent) {
+                  const messages = bodyOf(sent).messages;
+                  const part = Array.isArray(messages) && messages[receipt.message];
+                  expect(part?.role).toBe(receipt.messageRole);
+                  const text = part.content[receipt.block].text;
+                  expect(digest(text.slice(receipt.from, receipt.from + rendered.length))).toBe(receipt.rendered.digest);
+                  for (const [i, span] of receipt.rendered.spans.entries()) {
+                    expect(digest(text.slice(receipt.from + span.from, receipt.from + span.to))).toBe(receipt.pointers[i]!.digest);
+                  }
+                }
+              } else {
+                expect(observedBrief).toBeUndefined();
+                expect(bindingRev).toBe("");
+              }
+              continue;
+            }
             if (variant === "user-copy" || variant === "changed-block") {
               expect(replaced).toBe(variant === "changed-block");
               expect(!!observedBrief).toBe(replaced);
@@ -1632,10 +1706,14 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
           if (swapped) swapped.mockRestore();
           lifetime.abort();
           await h.close();
+          if (wire) {
+            wire.sent.length = 0;
+            await wire.done();
+          }
           await host.close();
         }
       }
-      if (standing) {
+      if (standing && !sdk) {
         expect(sessions).toHaveLength(2);
         expect(sessions[0]!.standing).toEqual(sessions[1]!.standing);
         expect(sessions[0]!.turnId).not.toBe(sessions[1]!.turnId);

@@ -2,7 +2,7 @@
 // wait owns the question and its CAS. This document binds the exact producing
 // invocation to its trace receipt and the owner's committed answer.
 import { ConversationIdle, type ConversationId, type TaskId, type ToolTaskCheckpoint, type Tx } from "@earendil-works/pi-durable";
-import type { AgentRef, Receipt, RunView, TrustedRunScope, TrustedScope, WorkRef } from "../contract";
+import type { AgentRef, Receipt, RunView, SpeechMaterial, SpeechReply, TrustedRunScope, TrustedScope, WorkRef } from "../contract";
 import type { ControlEvent } from "../contract/trace";
 import type { DeliveryWriter } from "../standing/api";
 import { inboxItemOf, plainJson, saidDraft, type ParkedSpeech, type ParkedSayCheckpoint, type ReverseGuard, type SaidData, type SaidReporterInput, type SaidReporterTarget } from "../durable/said";
@@ -25,6 +25,7 @@ interface Enrollment {
 
 export interface SpeechActor extends Enrollment {
   seat: Seat;
+  reply?: SpeechReply;
   work?: WorkRef;
   scan?: number;
   scope: TrustedRunScope;
@@ -36,7 +37,7 @@ export interface SpeechActor extends Enrollment {
   current(): boolean;
 }
 
-export interface SpeechProof extends Enrollment {
+export interface SpeechProof extends Enrollment, SpeechMaterial {
   scope: TrustedRunScope;
   agent: AgentRef;
   run: string;
@@ -44,21 +45,17 @@ export interface SpeechProof extends Enrollment {
   call: string;
   task: TaskId;
   conversation: ConversationId;
-  target: string;
   binding?: string;
-  address?: string;
   requestId?: string;
   destination?: ConversationId;
-  window?: string;
-  membershipRev?: string;
-  attachments: readonly { name: string; digest: string }[];
-  input: string;
-  content?: string;
-  waits?: boolean;
-  onBehalfOf?: string;
-  listening?: true;
-  terminal?: { to: string; status: string; content: string; reason?: string; back: boolean };
-  stretch?: string;
+}
+
+/** Private guard on the original speech transaction. */
+export interface WriterFrame {
+  reply: SpeechReply;
+  placed(writer?: DeliveryWriter): void;
+  ready(): Promise<boolean>;
+  verify(tx: Tx, conversation: ConversationId): Promise<void>;
 }
 
 export interface SpeechPorts {
@@ -496,7 +493,8 @@ export function createSpeech(ports: SpeechPorts) {
     return pin;
   };
 
-  function writer(ctx: LoopToolCtx, caller: SpeechActor, targets: ReadonlyMap<string, SpeechProof>): DeliveryWriter {
+  function writer(ctx: LoopToolCtx, caller: SpeechActor, targets: ReadonlyMap<string, SpeechProof>,
+    frame?: WriterFrame, sent?: () => void): DeliveryWriter {
     const { api, context } = ctx.pi!;
     const pins = new Map<string, () => boolean>();
     function authorized(data: SaidData, requestId?: string) {
@@ -544,9 +542,11 @@ export function createSpeech(ports: SpeechPorts) {
         const conversation = typeof target === "string" ? await seat.conversation(target, seat.own) : target;
         const handle = await api.conversation(conversation, context);
         if (!handle) return;
+        if (frame && !await frame.ready()) return;
         const submit = (draft: ReturnType<typeof saidDraft>) => api.commit(async tx => {
           const current = await pin(tx, data.to, conversation);
           if (!current?.()) return;
+          await frame?.verify(tx, conversation);
           const prior = await tx.submissionByRequest(conversation, options.requestId!);
           if (!current()) return;
           const id = prior?.id ?? await handle.admit(tx, draft);
@@ -564,6 +564,7 @@ export function createSpeech(ports: SpeechPorts) {
           }
         } else result = await submit(saidDraft(data, options));
         if (!result) return;
+        if (!result.replay) sent?.();
         const record = await seat.submitted(result.id);
         return { item: inboxItemOf(data), submissionId: result.id, status: record?.status ?? "queued", replay: result.replay };
       },

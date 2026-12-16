@@ -24,6 +24,7 @@ import type { Watches } from "./watches";
 import { layAgain, pinsAgain } from "./pins";
 import { type Context, withAbortSignal } from "@earendil-works/chord/context";
 import type { Api, AssistantMessage, Model, ThinkingContent, Message } from "@earendil-works/pi-ai";
+import { createHash } from "node:crypto";
 import { attach, fieldsOf, laneOf, readerSettingsOf, Team, type TeamDeps, type TeamWork } from "../agents";
 import type { DelegateCall } from "../agents/tools";
 import { headed, type KindSlice, marksOff, type Wanted } from "../agents/attachments";
@@ -254,17 +255,14 @@ function changeFields(changed: readonly { part: string; edits: readonly PartEdit
  * saw it; the part, and whether it is written already; and the brief. Without the part, the brief as
  * it is.
  */
-function partBrief(layout: TemplatePart | undefined, fields: { brief: string; part?: string; again?: boolean; changed: readonly { part: string; edits: readonly PartEdit[] }[]; written: readonly { name: string; text: string }[] }): string {
-  if (layout === undefined) return fields.brief;
+function partFields(fields: { brief: string; part?: string; again?: boolean; changed: readonly { part: string; edits: readonly PartEdit[] }[]; written: readonly { name: string; text: string }[] }): JsonObject {
   const edits = changeFields(fields.changed);
-  return layout
-    .render({
-      brief: fields.brief,
-      ...(fields.part !== undefined ? { part: fields.part, ...(fields.again === true ? { again: true } : {}) } : {}),
-      ...(edits.length > 0 ? { changed: true, edits } : {}),
-      ...(fields.written.length > 0 ? { draft: true, parts: fields.written.map(({ name, text }) => ({ name, text })) } : {}),
-    })
-    .text.trim();
+  return {
+    brief: fields.brief,
+    ...(fields.part !== undefined ? { part: fields.part, ...(fields.again === true ? { again: true } : {}) } : {}),
+    ...(edits.length > 0 ? { changed: true, edits } : {}),
+    ...(fields.written.length > 0 ? { draft: true, parts: fields.written.map(({ name, text }) => ({ name, text })) } : {}),
+  };
 }
 
 /** What goes before a message `agent_message` sends the writer: what was changed in the draft since it last saw it, laid out by `.prompts/reply-part.md`; empty where nothing was. */
@@ -3391,7 +3389,7 @@ export class Turn {
       // What was changed in the draft since the writer last saw it; a writer made anew is given the draft as it stands, as what it has written.
       const changed = draft?.seen() ?? [];
       const written = kept === undefined ? (draft?.parts().map(({ name, text }) => ({ name, text })) ?? []) : [];
-      const brief = partBrief(layout, { brief: call.brief, ...(call.part !== undefined ? { part: call.part, again: draft?.part(part) !== undefined } : {}), changed: kept === undefined ? [] : changed, written });
+      const brief = layout ? layout.render(partFields({ brief: call.brief, ...(call.part !== undefined ? { part: call.part, again: draft?.part(part) !== undefined } : {}), changed: kept === undefined ? [] : changed, written })).text.trim() : call.brief;
       const text = joined([brief, partGivenText, attached.text]);
       const message = placed(userMessage(text, env.clock.now()), WRITER_BRIEF);
       // Each item attached is a thing of the writer's window, which it can let go once its part stands.
@@ -3528,29 +3526,46 @@ export class Turn {
     if (team === undefined) throw new Error("write_reply was called before the turn's team was made.");
     const draft = this.#draft;
     const part = call.part ?? WHOLE_PART;
-    const changed = draft?.seen() ?? [];
-    const written = writer.shown ? [] : (draft?.parts().map((one) => ({ name: one.name, text: one.text })) ?? []);
-    const brief = partBrief(writer.layout, { brief: call.brief, ...(call.part !== undefined ? { part: call.part, again: draft?.part(part) !== undefined } : {}), changed: writer.shown ? changed : [], written });
     if (ctx.signal.aborted || this.#stopped) return { content: [] };
-    const hadBefore = draft?.part(part) !== undefined;
-    const beforeRev = draft?.revision(part) ?? 0;
     const writing: NonNullable<StandingWriter["writing"]> = { live: call.live, part, ...(call.beats !== undefined ? { beats: call.beats } : {}), channel: new SwitchedReply(new SilentReply()) };
     if (this.#c.replies && this.#opened?.standing) {
       if (!draft || call.live || !this.#admission?.current() || writer.key === this.#lead.key) throw new Error("forbidden");
       const destination = await this.#c.standing.openLead(this.scope, writer.key);
       writing.delegate = await this.#c.replies.delegate(this.scope, ctx, this.#opened, destination,
         { definition: name, ...laneOf(writer.definition) }, part, call.beats);
-      if (writer.writing || ctx.signal.aborted || this.#stopped) throw new Error("forbidden");
     }
-    writer.shown = true;
+    const { delegate } = writing;
+    const layout = delegate ? template(await loadGuidance(this.#c.env.files, this.scope).part(REPLY_PART)) : writer.layout;
+    const ready = async () => {
+      const latest = await loadGuidance(this.#c.env.files, this.scope).layered("prompts", REPLY_PART);
+      if (!latest) return !layout;
+      return !!layout && !latest.off && !latest.broken && latest.path === layout.source.path &&
+        latest.level === layout.source.level && createHash("sha256").update(latest.text).digest("hex") === layout.source.hash;
+    };
+    if (writer.writing || ctx.signal.aborted || this.#stopped) throw new Error("forbidden");
+    const hadBefore = draft?.part(part) !== undefined;
+    const beforeRev = draft?.revision(part) ?? 0;
+    const parts = draft?.parts() ?? [];
+    // A refused handoff must leave unseen changes available to the next call.
+    const changed = delegate ? parts.filter(p => p.since.length).map(p => ({ part: p.name, edits: p.since })) : draft?.seen() ?? [];
+    const fields = partFields({ brief: call.brief, ...(call.part !== undefined ? { part, again: hadBefore } : {}),
+      changed: writer.shown ? changed : [], written: writer.shown ? [] : parts });
+    const render = () => layout ? layout.render(fields).text.trim() : call.brief;
+    const send = (text: string, frame?: import("../agents/player").WriterFrame) =>
+      team.writeTo(writer.key, { text, attach: call.attach, purpose: "part" }, ctx, frame);
+    if (!delegate) writer.shown = true;
     writer.writing = writing;
     if (!call.live) this.#say("writing");
-    const said = await team.writeTo(writer.key, { text: brief, attach: call.attach, purpose: "part" }, ctx, writing.delegate?.placed).finally(() => {
+    const said = await (delegate ? delegate.deliver(layout?.source ?? null, fields, render, ready, send) : send(render())).finally(() => {
       writer.writing = undefined;
     });
     const back = said.answer;
     // A question back, words that reached nobody: as `say` answers them.
     if (back.kind !== "answered") return said.said;
+    if (delegate) {
+      draft!.seen();
+      writer.shown = true;
+    }
     const failed = { writer: name, ...(back.status === "failed" || back.status === "limit" || back.status === "stopped" ? { [back.status]: true } : {}) };
     if (call.live) return writing.shown?.released === true ? { content: [{ type: "text", text: writing.shown.shown }] } : answer(words("not_written", failed), true);
     const afterPart = draft?.part(part);
@@ -3561,7 +3576,6 @@ export class Turn {
     const by: AgentRef = writing.ref ?? { id: writer.key, definition: name, key: writer.key, ...laneOf(writer.definition) };
     const parent: ParentCall = { agent: ctx.agent.id, run: this.run, call: ctx.callId };
     const prose = wroteViaWindow ? afterPart.text : back.words;
-    const { delegate } = writing;
     const stood = wroteViaWindow ? this.#adoptPart(part, by, parent, hadBefore, call.beats) :
       await this.#keepPart(part, back.words, by, parent, call.beats, delegate && (async () => {
         writer.accepted = await delegate.accept(by, back.stretch, back.words);

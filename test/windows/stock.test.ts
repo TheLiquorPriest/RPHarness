@@ -1,8 +1,9 @@
 // Real folder admission, Pi documents, evidence dispatch and window destinations.
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { AuthorityLease, FenceDecision, ProducerLeadSession, ReplyDelegation, ReplyPermit, ReplyReleaseCandidate,
+import type { AuthorityLease, FenceDecision, ProducerLeadSession, ReplyDelegation, SpeechReply, ReplyPermit, ReplyReleaseCandidate,
   ReplyRequest, ReplySink, ToolCtx, TurnRequest } from "rp-harness/contract";
 import { createHarness } from "rp-harness";
+import { SHIPPED_GUIDANCE } from "rp-harness/helpers";
 import { scriptedModel, rigModels } from "rp-harness/testing/rig";
 import { mountContracts } from "../../src/harness/stock-contract-tools";
 import { createStockEvidence } from "../../src/harness/stock-evidence";
@@ -13,7 +14,7 @@ import { replyEdit, replyRelease, type ReplyWork } from "../../src/tools/reply";
 import { transact } from "../../src/windows/actions";
 import { expect, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defineDocFamily } from "@earendil-works/pi-durable";
@@ -609,7 +610,8 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
   const delegated = mode === "delegated SQLite";
   const standing = delegated || mode === "standing SQLite";
   const writers = new AsyncLocalStorage<AuthorityLease>();
-  const ask = { part: "tide", beats: ["two", "one"], brief: "tide" };
+  const ask = { part: "p1", beats: ["b02", "b01"], brief: JSON.stringify({ tide: "ebb", depth: 3, mark: "Æ🌊" }) };
+  let verifiedDraft: Ref | undefined;
   let assigned: ContractFacet["writer"];
   let last: ReplyDelegation | undefined;
   const placementOf = () => last;
@@ -796,8 +798,11 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
           entries: ["reply", "outline"].map(n => entry(g.scope.turn!, n)),
           permits: a => same(operations.get(a.op), a),
           window: op => plans.has(op) ? { plan: plans.get(op)! } : undefined,
-          field: (_, r) => {
-            if ("kind" in r && readable) proofs.set(hash(r), r);
+          field: (t, r) => {
+            if ("kind" in r && readable) {
+              proofs.set(hash(r), r);
+              if (delegated && t.name === "reply" && r.kind === "window" && r.id === t.id && !r.part) verifiedDraft = r;
+            }
             return readable;
           }, writable: () => readable, visible: () => readable,
           reply(req, candidate) {
@@ -840,15 +845,19 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
     return { host, under };
   }
   await layFolderSeed(KIT_SEED, dir);
+  const layout = join(dir, "files", ".prompts", "reply-part.md");
+  const shipped = delegated ? await readFile(join(SHIPPED_GUIDANCE, ".prompts", "reply-part.md"), "utf8") : "";
   if (toolsTurn) {
     const keeper = KIT_SEED.files.find(f => f.path === ".agents/kit-keeper.md")!;
     if (delegated) {
+      await mkdir(join(dir, "files", ".prompts"), { recursive: true });
+      await writeFile(layout, shipped);
       const other = KIT_SEED.files.find(f => f.path === ".agents/narrator.md")!;
       await writeFile(join(dir, "files", ".agents/" + writer.key + ".md"),
         other.text.replace("name: narrator", "name: " + writer.key + "\nstanding: true"));
     }
     await writeFile(join(dir, "files", keeper.path), keeper.text.replace("skills:", delegated ?
-      "standing: true\nwriter: " + writer.key + "\ntools: [workflow, write_reply, reply_edit, reply_release]\nskills:" : standing ?
+      "standing: true\nwriter: " + writer.key + "\ntools: [workflow, window_write, write_reply, reply_edit, reply_release]\nskills:" : standing ?
       "standing: true\ntools: [workflow, window_write, reply_edit, reply_release]\nskills:" : "tools: [window_write, reply_edit, reply_release]\nskills:"));
   }
   await writeFile(join(dir, "files", "config.yml"), "reply:\n  form: two-step\n");
@@ -871,10 +880,11 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
     const runs = new Set<string>();
     let parent: string | null = null;
     try {
-      for (const variant of delegated ? ["first", "reopen", "substitute", "revoked", "replacement"] : standing ? ["first", "reopen", "pending", "withdraw", "stop", "drift", "branch", "file"] : candidates ? ["first", "reopen", "decline", "swap", "withdraw"] :
+      for (const variant of delegated ? ["first", "reopen", "substitute", "revoked", "replacement", "draft", "withhold", "changed", "plain"] : standing ? ["first", "reopen", "pending", "withdraw", "stop", "drift", "branch", "file"] : candidates ? ["first", "reopen", "decline", "swap", "withdraw"] :
         mode === "fresh SQLite" ? ["first", "reopen", "replace"] :
         ["absent", "missing", "request", "deny", "stale", "abort", "actor", "conversation", "incarnation",
           "replaced", "roster", "later", "dispatch"]) {
+        if (delegated && variant === "plain") await rm(layout);
         const { host, under } = await open();
         const authority = host.authority!;
         const port = authority.producer!;
@@ -888,7 +898,9 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
         last = undefined;
         written = undefined;
         writerPermits = 0;
-        const good = mode === "fresh SQLite" || (standing || candidates) && (first || variant === "reopen");
+        verifiedDraft = undefined;
+        const withheld = delegated && ["changed", "withhold", "draft"].includes(variant);
+        const good = delegated && variant === "plain" || mode === "fresh SQLite" || (standing || candidates) && (first || variant === "reopen");
         const live = variant !== "replace";
         const late = variant === "dispatch" || variant === "later";
         const authorized = standing || good || wrongRoster || late || candidates;
@@ -967,7 +979,8 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
           }
           return variant === "pending" ? script[0]! : play("after");
         }] : [];
-        const writing = delegated ? [{ pieces: [{ call: "write_reply", args: ask, id: "delegate" }] },
+        const writing = delegated ? [...variant === "draft" ? [script[0]!] : [],
+          { pieces: [{ call: "write_reply", args: ask, id: "delegate" }] },
           () => ({ pieces: [{ text: randomBytes(8).toString("hex") }] }), ...script.slice(2)] : manual ? script : [];
         const model = scriptedModel([...path, ...writing, () => {
           if (candidates) {
@@ -1017,22 +1030,48 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
               observe() { actors++; observed++; return () => { actors--; }; } };
           },
         };
+        let framed: string | undefined;
+        let review: SpeechReply | undefined;
+        let approvals = 0;
         if (delegated) {
-          const speech: import("../../src/harness/stock-speech").SpeechProducer = {
+          // The host can render its own approved fields before entering the tool.
+          // Nothing in select supplies template values or unapproved draft bytes.
+          const authorize = port.authorize.bind(port);
+          port.authorize = async (call, admission, proof) => {
+            const decision = await authorize(call, admission, proof);
+            if (decision && admission && call.name === "write_reply" && !review) {
+              const part = await h.parts.read(at, "prompt", "reply-part");
+              const fields = { brief: ask.brief, part: ask.part };
+              if (!verifiedDraft || (part ? !part.inForce || part.text !== shipped ||
+                Buffer.byteLength(part.text) > limits.documentBytes : variant !== "plain")) return;
+              const text = part ? (await h.parts.preview(at, "prompt", "reply-part", part.text, fields)).text?.trim() : ask.brief;
+              if (!text || Buffer.byteLength(text) > limits.documentBytes) return;
+              framed = text;
+              review = { target: writer.key, window: structuredClone(verifiedDraft), admission: hash(admission),
+                fields: hash(fields), content: hash(text),
+                template: part ? { path: part.path, level: part.level, hash: createHash("sha256").update(part.text).digest("hex") } : null };
+              if (variant === "changed") await writeFile(layout, shipped + "\n");
+            }
+            return decision;
+          };
+          port.speech = {
             select({ run, agent, call, op }) {
               const a = operations.get(op);
               const g = actor;
-              if (!g?.current() || !a || !g.agent || agent !== g.agent.id || call !== "delegate" || run !== g.run ||
+              if (!review || !a || review.admission !== hash(a) || !g?.current() || !g.agent || agent !== g.agent.id || call !== "delegate" || run !== g.run ||
                 !same(a.work, g.origin) || g.use.kind !== "evidence") return;
-              return { scope: a.scope, member: { id: agent, kind: "lead", run, agent: g.agent, tag: at.turn, scope: at,
+              return { reply: review, scope: a.scope, member: { id: agent, kind: "lead", run, agent: g.agent, tag: at.turn, scope: at,
                 generation: g.scope.generation, incarnation: position()!.incarnation }, scan: limits.scan, what: "turn",
                 root: session, store: g.store, checkpoint: g.checkpoint, work: a.work, basis: a.basis, record: g.use.target,
                 current: () => current && g.current() && !(variant === "revoked" && !!written),
-                approve: m => same(m, { target: writer.key, attachments: [], waits: true, content: hash(ask.brief),
-                  input: hash({ text: ask.brief, attach: [], wait: true, wake: true, urgent: false, purpose: "part" }) }) };
+                approve(m) {
+                  approvals++;
+                  return (variant !== "withhold" || approvals === 1) && !!framed && same(m, {
+                    target: writer.key, attachments: [], waits: true, content: hash(framed),
+                    input: hash({ text: framed, attach: [], wait: true, wake: true, urgent: false, purpose: "part" }) });
+                } };
             },
           };
-          Object.assign(port, { speech });
           assigned = async (caller, run, placement) => {
             if (!placement || caller.by.key !== writer.key || caller.by.definition !== writer.key ||
               caller.call !== "delegate" || !same(placement.parent, operations.get(placement.parent.op)) ||
@@ -1166,6 +1205,23 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
             expect(lead).not.toBe(opened!.conversation);
             if (delegated) {
               expect(actor?.current()).toBe(false);
+              expect(review, variant).toBeDefined();
+              expect(framed === ask.brief).toBe(variant === "plain");
+              if (withheld) {
+                const results = model.requests.at(-1)!.messages.filter(m => m.role === "toolResult");
+                if (variant === "draft") expect(results.at(-2)).toMatchObject({ toolName: "window_write", isError: false });
+                expect(results.at(-1)).toMatchObject({ toolName: "write_reply", isError: true });
+                if (variant === "withhold") expect(approvals).toBeGreaterThan(1);
+                else expect(approvals, variant).toBe(0);
+                expect(events).not.toContain("spoke");
+                expect(observed).toBe(1);
+                expect(child).toBeUndefined();
+                expect(written).toBeUndefined();
+                expect(sent).toEqual([]);
+                expect(result.released).toBe(false);
+                continue;
+              }
+              expect(approvals).toBeGreaterThan(1);
               expect(child?.current()).toBe(false);
               expect(observed).toBe(2);
               expect(written).toBeDefined();
@@ -1193,7 +1249,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
                   expect(JSON.stringify(model.requests[4]!.messages)).toContain(previous.text);
                 }
                 previous = { placement: p, text: written!, run: returnedBy!.run };
-                sessions.push(opened!);
+                if (variant !== "plain") sessions.push(opened!);
               }
               continue;
             }

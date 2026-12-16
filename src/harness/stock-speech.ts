@@ -2,7 +2,7 @@
 // producer and Pi's original transaction can authorize a local delivery.
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Tx } from "@earendil-works/pi-durable";
-import type { Basis, Environment, LiveSelection, Receipt, Ref, RunView, ToolAdmission, TrustedRunScope, WorkRef } from "../contract";
+import type { Environment, Receipt, SpeechHolder, SpeechLocator, SpeechMaterial, ToolAdmission } from "../contract";
 import { createSpeech, type Speech, type SpeechPorts, type SpeechProof } from "../agents/player";
 import type { Seats } from "../durable/seats";
 import { check, key } from "../evidence/storage";
@@ -14,30 +14,6 @@ import { stockControls } from "./stock-controls";
 import type { EvidenceProducer, StockEvidence } from "./stock-evidence";
 import { custody } from "./stock-producer";
 
-type Locator = { run: string; agent: string; call: string; op: string };
-type SpeechMaterial = Pick<SpeechProof, "target" | "address" | "window" | "membershipRev" | "attachments" | "input" |
-  "content" | "waits" | "onBehalfOf" | "listening" | "stretch" | "terminal">;
-export interface SpeechHolder {
-  scope: TrustedRunScope;
-  member: LiveSelection;
-  root: string;
-  store: string;
-  checkpoint: string;
-  what: RunView["what"];
-  scan: number;
-  work: WorkRef;
-  basis: Basis;
-  record: Ref;
-  destination?: Ref;
-  expires?: number;
-  current(): boolean;
-  approve(material: SpeechMaterial): boolean;
-}
-
-export interface SpeechProducer {
-  select(locator: Locator): SpeechHolder | undefined;
-}
-
 const installed = new WeakMap<LiveHub, Speech>();
 export const stockSpeech = (hub: LiveHub) => installed.get(hub);
 type Active = Parameters<Parameters<StockEvidence["record"]>[2]>[0];
@@ -48,14 +24,14 @@ export function mountStockSpeech(env: Environment, hub: LiveHub, seats: () => Se
   const controls = stockControls(hub);
   if (!controls) return;
   const authority = env.authority;
-  const producer: (import("../contract/producer").ProducerPort & { speech?: SpeechProducer }) | undefined = authority?.producer;
+  const producer = authority?.producer;
   const facet = producer?.speech;
   const live = env.owner?.live;
   const calls = new AsyncLocalStorage<Invocation>();
   const ready = () => !!live && !!facet && !!authority && !closing() && env.authority === authority &&
     authority.producer === producer && producer?.speech === facet && env.owner?.live === live;
 
-  function select(locator: Locator) {
+  function select(locator: SpeechLocator) {
     if (!ready() || !facet || !live || ![locator.run, locator.agent, locator.call, locator.op].every(named)) return;
     const holder = facet.select({ ...locator });
     if (!holder) return;
@@ -75,7 +51,8 @@ export function mountStockSpeech(env: Environment, hub: LiveHub, seats: () => Se
     const pin = live.activation(scope);
     if (!pin || !named(pin.lifetime)) return;
     const stamp = () => digest([locator, holder.scope, holder.member, holder.store, holder.root, holder.checkpoint, holder.work,
-      holder.basis, holder.record, holder.what, holder.expires ?? null, holder.destination ?? null, pin.lifetime]);
+      holder.basis, holder.record, holder.what, holder.expires ?? null, holder.destination ?? null, pin.lifetime,
+      ...(holder.reply ? [holder.reply] : [])]);
     const participant = stamp();
     const current = () => {
       const active = live.activation(scope);
@@ -85,7 +62,7 @@ export function mountStockSpeech(env: Environment, hub: LiveHub, seats: () => Se
     if (current()) return { holder, current, participant };
   }
 
-  async function seated(locator: Locator) {
+  async function seated(locator: SpeechLocator) {
     const selected = select(locator);
     if (!selected) return;
     const { holder, current, participant } = selected;
@@ -98,7 +75,7 @@ export function mountStockSpeech(env: Environment, hub: LiveHub, seats: () => Se
       const { seat } = held;
       if (seat.readOnly || seat.chat !== scope.chat || !current()) return;
       return { seat, scope, scan: holder.scan, work: holder.work, run: locator.run, agent: member.agent, what, checkpoint, expires, participant, op: locator.op,
-        current: () => !seat.closing && current(), holder };
+        current: () => !seat.closing && current(), holder, reply: holder.reply };
     } finally { held.release(); }
   }
 

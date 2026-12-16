@@ -32,7 +32,7 @@
 // whoever woke it, and waits.
 import { runnerControls } from "../harness/stock-controls";
 import { createHash } from "node:crypto";
-import { playerQuestionId, type Speech, type SpeechProof } from "./player";
+import { playerQuestionId, type Speech, type SpeechProof, type WriterFrame } from "./player";
 import { admitSayTargets, registerSayTargets, isPlayerCheckpoint, type PlayerCheckpoint, type PlayerCaller } from "./say";
 import { digest, execution } from "../harness/controls/identity";
 import type { Message, ToolResultMessage } from "@earendil-works/pi-ai";
@@ -3493,12 +3493,12 @@ export class Team implements TeamWork {
    * of them, and as the caller is given it where the stretch did not answer.
    */
   async writeTo(key: SessionKey, words: { text: string; attach: readonly string[]; purpose?: string }, ctx: ToolCtx,
-    placed?: (writer: Say["writer"]) => void): Promise<{ answer: SayAnswer; reports: string[]; said: LoopToolResult }> {
+    frame?: WriterFrame): Promise<{ answer: SayAnswer; reports: string[]; said: LoopToolResult }> {
     const loaded = await this.#load(ctx.agent.definition);
     const scope = this.#chat();
     const standing = this.#d.standing;
     const to: Reached = { key };
-    const res = scope === undefined || standing === undefined ? { answer: { kind: "off", why: "no-session" } as const, reports: [], notices: [] } : await this.#tell(to, await this.#sessionRef(to), { text: words.text, attach: words.attach, wait: true, wake: true, urgent: false, purpose: words.purpose ?? "part" }, ctx, scope, standing, loaded, true, placed);
+    const res = scope === undefined || standing === undefined ? { answer: { kind: "off", why: "no-session" } as const, reports: [], notices: [] } : await this.#tell(to, await this.#sessionRef(to), { text: words.text, attach: words.attach, wait: true, wake: true, urgent: false, purpose: words.purpose ?? "part" }, ctx, scope, standing, loaded, true, frame);
     return { answer: res.answer, reports: res.reports, said: this.#sayAnswer(res.answer, addressOf(key), res.reports, loaded, res.notices.length > 0 ? { notices: res.notices } : undefined) };
   }
 
@@ -3517,7 +3517,7 @@ export class Team implements TeamWork {
    * admission transaction. No lease is inferred from a saved key. */
   async #delivery(
     ctx: ToolCtx, scope: Scope, standing: StandingApi, words: Spoken, targets: ReadonlyMap<string, Reached>,
-    attached: Say["attached"], window?: string, attachedBy?: Say["attachedBy"],
+    attached: Say["attached"], window?: string, attachedBy?: Say["attachedBy"], frame?: WriterFrame, sent?: () => void,
   ): Promise<Pick<Say, "authorize" | "writer">> {
     const speech = this.#d.speech;
     if (!speech && ![...targets.values()].some(t => t.membershipRev)) return {};
@@ -3531,7 +3531,9 @@ export class Team implements TeamWork {
       if (await pi.api.memo("rph.speech.selection", selection, pi.context) !== selection) return { authorize: async () => false };
     }
     const proofs = new Map<string, SpeechProof>();
-    const writer = actor && speech ? speech.writer(call, actor, proofs) : undefined;
+    if (frame && (!actor?.reply || !same(frame.reply, actor.reply) || frame.reply.content !== digest(words.text) ||
+      targets.size !== 1 || !targets.has(frame.reply.target))) throw new Error("forbidden");
+    const writer = actor && speech ? speech.writer(call, actor, proofs, frame, sent) : undefined;
     return {
       ...(writer ? { writer } : {}),
       authorize: async ({ key, membershipRev, attached: names }) => {
@@ -3574,17 +3576,21 @@ export class Team implements TeamWork {
 
   /** Words to one session, with what goes with them found for `reader` (the session) as the caller may hand it on: traced on the caller's record, said, and, with `wait`, waited for in no place of the caller's own. */
   async #tell(to: Reached, reader: AgentRef, words: Spoken, ctx: ToolCtx, scope: Scope, standing: StandingApi, loaded: Loaded, away = true,
-    placed?: (writer: Say["writer"]) => void): Promise<{ answer: SayAnswer; reports: string[]; notices: string[] }> {
+    frame?: WriterFrame): Promise<{ answer: SayAnswer; reports: string[]; notices: string[] }> {
     const { attached, reports, notices } = await this.#handedFor(words, reader, to.plays?.name ?? reader.plays ?? "", ctx, scope, loaded);
-    this.#spoke(ctx, to.key, false, words, attached);
-    const spoken = this.#spoken.get(ctx.agent.id) ?? new Set<SessionKey>();
-    spoken.add(to.key);
-    this.#spoken.set(ctx.agent.id, spoken);
+    const sent = () => {
+      this.#spoke(ctx, to.key, false, words, attached);
+      const spoken = this.#spoken.get(ctx.agent.id) ?? new Set<SessionKey>();
+      spoken.add(to.key);
+      this.#spoken.set(ctx.agent.id, spoken);
+    };
+    if (!frame) sent();
     const pi = (ctx as LoopToolCtx).pi;
     const cause = this.#d.cause?.();
     const requestId = pi !== undefined ? `said:${pi.api.taskId}:${ctx.callId}:${to.key}` : undefined;
-    const delivery = await this.#delivery(ctx, scope, standing, words, new Map([[to.key, to]]), attached);
-    placed?.(delivery.writer);
+    const delivery = await this.#delivery(ctx, scope, standing, words, new Map([[to.key, to]]), attached,
+      undefined, undefined, frame, frame && sent);
+    frame?.placed(delivery.writer);
     const saying = standing.say({
       scope,
       ...delivery,

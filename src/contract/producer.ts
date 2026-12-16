@@ -1,11 +1,14 @@
 // §5.revisions. Host-only producer records. These are comparisons against
 // the host's own authenticated operation, never tokens a tool can present.
+import type { LiveSelection } from "./environment";
+import type { PartRead, RunView } from "./harness";
 import type { ContractFacet } from "./contract-tools";
 import type { AgentRef } from "./common";
 import type { TurnRequest } from "./turn";
 import type { AuthorityUse } from "./authority";
 import type { Check, Fence, FenceDecision } from "./contracts";
-import type { Delivery, EffectIntent, Ref, SourceMaterial, Span, TrustedChatScope } from "./evidence";
+import type { Basis, Delivery, EffectIntent, Ref, SourceMaterial, Span, TrustedChatScope, TrustedRunScope } from "./evidence";
+import type { WorkRef } from "./work";
 import type { JsonValue } from "./json";
 import type { ToolAdmission, ToolResult, ToolTier } from "./tools";
 import type { AgentOperation, CallPermission } from "./trace";
@@ -97,6 +100,57 @@ export interface ProducerPlan {
 }
 
 type Effect = Extract<AuthorityUse, { kind: "effect" }>;
+/** Host comparison for write_reply. Hashes are SHA-256 of recursively
+ * key-sorted UTF-8 JSON, except template.hash which covers the file bytes.
+ * Render the reviewed template with explicit permitted fields via PartsApi. */
+export interface SpeechReply {
+  admission: string;
+  target: string;
+  window: Ref;
+  template: (Pick<PartRead, "path" | "level"> & { hash: string }) | null;
+  fields: string;
+  content: string;
+}
+
+export type SpeechLocator = { run: string; agent: string; call: string; op: string };
+export interface SpeechMaterial {
+  target: string;
+  address?: string;
+  window?: string;
+  membershipRev?: string;
+  attachments: readonly { name: string; digest: string }[];
+  input: string;
+  content?: string;
+  waits?: boolean;
+  onBehalfOf?: string;
+  listening?: true;
+  terminal?: { to: string; status: string; content: string; reason?: string; back: boolean };
+  stretch?: string;
+}
+
+export interface SpeechHolder {
+  scope: TrustedRunScope;
+  member: LiveSelection;
+  root: string;
+  store: string;
+  checkpoint: string;
+  what: RunView["what"];
+  scan: number;
+  work: WorkRef;
+  basis: Basis;
+  record: Ref;
+  destination?: Ref;
+  expires?: number;
+  current(): boolean;
+  /** Independently reviewed before a protected standing writer can receive the brief. */
+  reply?: SpeechReply;
+  approve(material: SpeechMaterial): boolean;
+}
+
+export interface SpeechProducer {
+  select(locator: SpeechLocator): SpeechHolder | undefined;
+}
+
 export interface ProducerPort {
   /** Before Answer, hold an evidence.record turn target for the assignment,
    * session and attempt, with id = turn, rev = generation and digest = SHA-256
@@ -106,6 +160,8 @@ export interface ProducerPort {
   turn?(input: ProducerTurn, signal: AbortSignal): Promise<ProducerTurnAdmission | undefined>;
   /** Host-only registration for protected window and artifact operations. */
   readonly contractTools?: ContractFacet;
+  /** Host-only selection of the authenticated speaker for an admitted operation. */
+  speech?: SpeechProducer;
   /** Capture at runner construction. Restore only the authenticated operation
    * for the lifetime of its pin, even across a scheduler callback. */
   capture(): (<T>(run: () => Promise<T>) => Promise<T>) | undefined;

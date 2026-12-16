@@ -2,6 +2,7 @@
 // session writer. A grant can describe its own operation, never a Pi object.
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { CauseRun, DeliveryWriter, SayAnswer, StretchInput } from "../standing/api";
+import type { WriterFrame } from "../agents/player";
 import type { LoopToolCtx } from "../loop/types";
 import { saidDataOf } from "../durable/said";
 import { KEYS } from "../durable/seat";
@@ -398,9 +399,30 @@ export function stockReply(env: Environment) {
     };
     return {
       wake,
-      placed(value?: DeliveryWriter) {
-        check(value && !delivery && value.task === pi.api.taskId && value.id(name) === item && current(), "forbidden");
-        delivery = value;
+      async deliver<T>(template: WriterFrame["reply"]["template"], fields: import("../contract").JsonObject,
+        render: () => string, ready: () => Promise<boolean>, send: (text: string, frame: WriterFrame) => Promise<T>) {
+        check(current() && same(slot(where).snapshot(), initial.value), "stale");
+        bounded(fields, g.limits.documentBytes);
+        const text = render();
+        check(text.isWellFormed() && text.length <= g.limits.documentBytes &&
+          Buffer.byteLength(text) <= g.limits.documentBytes, "overloaded");
+        const reply = { admission: hash(admission), target: name, window: expected, template, fields: hash(fields), content: hash(text) };
+        return record(where, async (a, _, __, valid, db) => send(text, {
+          reply,
+          placed(value) {
+            check(value && !delivery && value.task === pi.api.taskId && value.id(name) === item && current(), "forbidden");
+            delivery = value;
+          },
+          ready,
+          async verify(tx, to) {
+            check(to === conversation && current() && valid(), "forbidden");
+            await verifyLead(tx, s.turn!, opened);
+            await links.checkTool(a, tx, admission, "write_reply", callId);
+            const snapshot = await state(db(tx));
+            check(same(snapshot.value, initial.value) && same(slot(where).snapshot(), initial.value) &&
+              (await tx.doc(KEYS, "standing:" + name, 0)).id === to && current() && valid(), "stale");
+          },
+        }));
       },
       attach(input: StretchInput) { check(attach, "forbidden"); attach(input); },
       async accept(by: AgentRef, stretch: string, text: string) {

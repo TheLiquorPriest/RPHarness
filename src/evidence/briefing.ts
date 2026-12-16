@@ -204,18 +204,16 @@ export class BriefingAttempt {
   #transport = false;
   #response = false;
 
-  readonly #rows: { role: Message["role"]; empty?: boolean; blank?: boolean }[];
+  readonly #prefix: { role: Message["role"]; output?: string[] }[];
 
   constructor(readonly visible: ProducerBriefingReceipt, readonly edit: EntryId, private readonly frame: string, messages: readonly Message[]) {
-    // Retain only the structural facts needed to account for Pi's empty
-    // user rows. Responses keeps even an empty input_text block.
-    this.#rows = messages.map(message => {
-      const { role } = message;
-      if (role !== "user") return { role };
-      const { content } = message;
-      if (typeof content === "string") return { role, blank: !content.trim() };
-      return { role, empty: content.every(p => p.type === "text" && !p.text.length),
-        blank: content.every(p => p.type === "text" && !p.text.trim()) };
+    // Only the prefix can move the given slot. Keep structural facts, never
+    // the assistant's words, arguments or reasoning signatures.
+    this.#prefix = messages.slice(0, visible.message).map(message => {
+      if (message.role !== "assistant") return { role: message.role };
+      const output = message.content.flatMap(part => part.type === "thinking" ?
+        (part.thinkingSignature ? ["reasoning"] : []) : [part.type === "text" ? "message" : "function_call"]);
+      return { role: message.role, output };
     });
   }
 
@@ -232,31 +230,44 @@ export class BriefingAttempt {
     const rows = responses ? body?.input : body?.messages;
     check(!this.#payload && (responses || anthropic || api === "openai-completions") && Array.isArray(rows), "unknown");
     let slot = 0;
-    let found = false;
-    for (const [i, source] of this.#rows.entries()) {
-      if (anthropic && !i && source.role === "system") continue;
-      if (i > this.visible.message && !responses && (anthropic ? source.blank : source.empty)) continue;
+    for (let i = 0; i < this.#prefix.length; i++) {
+      const source = this.#prefix[i]!;
+      if (anthropic && i === 0 && source.role === "system") continue;
+      if (responses && source.output) {
+        // Responses emits separate items for signed reasoning, text and calls.
+        for (const type of source.output) {
+          const item = rows[slot++];
+          check(item?.type === type && item.role === (type === "message" ? "assistant" : undefined), "unknown");
+        }
+        continue;
+      }
       const row = rows[slot++];
-      if (source.role === "toolResult") {
-        // A tool_result shares Anthropic's user role but is never user text.
-        check(anthropic ? row?.role === "user" && Array.isArray(row.content) &&
-          row.content.length === 1 && row.content[0]?.type === "tool_result" :
-          responses ? row?.type === "function_call_output" && !row.role : row?.role === "tool", "unknown");
-      } else if (source.role === "assistant") {
-        check(responses ? row?.type === "function_call" && !row.role ||
-          row?.type === "message" && row.role === "assistant" : row?.role === "assistant", "unknown");
+      if (anthropic && source.role === "toolResult") {
+        // A group occupies one user row. No result can stand in for text.
+        const start = i;
+        while (this.#prefix[i + 1]?.role === "toolResult") i++;
+        check(row?.role === "user" && Array.isArray(row.content) && row.content.length === i - start + 1 &&
+          row.content.every((part: { type?: string }) => part?.type === "tool_result"), "unknown");
+      } else if (source.role === "toolResult") {
+        check(responses ? row?.type === "function_call_output" && row.role === undefined : row?.role === "tool", "unknown");
       } else if (source.role === "system") {
         check(!anthropic && (row?.role === "system" || row?.role === "developer"), "unknown");
+      } else if (source.role === "user") {
+        check(row?.role === "user" && row.type === undefined && (!anthropic || !Array.isArray(row.content) ||
+          row.content.every((part: { type?: string }) => part?.type !== "tool_result")), "unknown");
       } else {
-        check(row?.role === "user" && row.type === undefined, "unknown");
-        const part = Array.isArray(row.content) && row.content.length === 1 && row.content[0];
-        const match = part?.type === (responses ? "input_text" : "text") &&
-          typeof part.text === "string" && digest(part.text) === this.frame;
-        check(match === (i === this.visible.message), "unknown");
-        if (match) found = true;
+        check(row?.role === "assistant", "unknown");
       }
     }
-    check(found && slot === rows.length, "unknown");
+    // Later rows may expand or coalesce. They cannot replace the assigned
+    // row, and a second copy of the frame makes its origin ambiguous.
+    const matches = (part: { type?: string; text?: unknown }) => part?.type === (responses ? "input_text" : "text") &&
+      typeof part.text === "string" && digest(part.text) === this.frame;
+    const given = rows[slot];
+    check(given?.role === "user" && given.type === undefined && Array.isArray(given.content) &&
+      given.content.length === 1 && matches(given.content[0]), "unknown");
+    check(!rows.some((row, i) => i !== slot && row?.role === "user" &&
+      Array.isArray(row.content) && row.content.some(matches)), "unknown");
     this.#payload = true;
   }
 

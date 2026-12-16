@@ -951,7 +951,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
     const runs = new Set<string>();
     let parent: string | null = null;
     try {
-      for (const variant of sdk ? ["first"] : outline ? ["first", "reopen", "denied", "lost-return", "withdrawn", "swapped", "receipt", "changed-block", "user-copy"] :
+      for (const variant of sdk ? ["first"] : outline ? ["first", "reopen", "denied", "lost-return", "withdrawn", "swapped", "receipt", "changed-block", "withdrawn-block", "user-copy"] :
         delegated ? ["first", "reopen", "substitute", "revoked", "replacement", "draft", "withhold", "changed", "plain"] : standing ? ["first", "reopen", "parent", "sibling", "pending", "withdraw", "stop", "drift", "branch", "file"] : candidates ? ["first", "reopen", "decline", "swap", "withdraw"] :
         mode === "fresh SQLite" ? ["first", "reopen", "replace"] :
         ["absent", "missing", "request", "deny", "stale", "abort", "actor", "conversation", "incarnation",
@@ -986,6 +986,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
         let observedBrief: ProducerBriefingReceipt | undefined;
         const stages: string[] = [];
         let replaced = false;
+        let revoked = false;
         if (outline) {
           const refs = await Promise.all(files.map(async id => {
             const file = await host.files.read(at, id, { start: 1, end: 1 });
@@ -1015,6 +1016,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
           const read = port.record.bind(port);
           port.record = () => {
             const value = read();
+            if (revoked && value?.lead) return { ...value, briefing: issued, withdrawn: [at.turn] };
             return value?.lead ? { ...value, briefing: replaced ?
               { ...issued!, rendered: { ...issued!.rendered!, digest: digest("[]") } } : issued } : value;
           };
@@ -1064,7 +1066,10 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
           const decision = await authorize(call, admission, proof);
           if (proof?.briefing) {
             proof.briefing.name = "other";
-            if (variant === "changed-block" && call.name === "artifact_create" && !admission) replaced = true;
+            if (call.name === "artifact_create" && !admission) {
+              replaced = variant === "changed-block";
+              revoked = variant === "withdrawn-block";
+            }
           }
           if (outline && expectedWrite && (call.name === expectedWrite.name || call.name === "tool_use")) {
             authorizations.push(call.name);
@@ -1388,31 +1393,48 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
         };
         // Real Pi serializer and tool parser. Only the transport peer is offline.
         let omitted = false;
+        const explanation = "Let me look.";
         const wire = sdk ? modelRig({ script(sent, index) {
           const messages = bodyOf(sent)[field];
           if (!Array.isArray(messages)) throw Error("messages");
           stages.push("fetch");
           const last = messages.at(-1);
           if (index > 0) {
-            if (anthropic && last?.role === "user" && last.content[0]?.type === "tool_result") stages.push(last.content[0].tool_use_id);
+            if (anthropic && last?.role === "user") {
+              for (const block of last.content) if (block.type === "tool_result") stages.push(block.tool_use_id);
+            }
             if (responses && last?.type === "function_call_output") stages.push(last.call_id);
             if (last?.role === "tool") stages.push(last.tool_call_id);
           }
           const tool = index === 0 ? chooseTool.pieces[0] : index === 1 ? discover[0]?.pieces[0] : undefined;
-          if (anthropic) return eventStream(anthropicStream(anthropicTurn(tool ?
-            { tool: { id: tool.id, name: tool.call, input: tool.args } } : { text: "Amber" })));
+          if (anthropic) {
+            const events = anthropicTurn(tool ? { text: explanation,
+              tool: { id: tool.id, name: tool.call, input: tool.args } } : { text: "Amber" });
+            if (tool && index === 1) {
+              // Two independently identified reads in one assistant answer.
+              const second = anthropicTurn({ tool: { id: "again", name: tool.call, input: tool.args } });
+              events.splice(-2, 0, ...second.filter(e => e.index === 0).map(e => ({ ...e, index: 2 })));
+            }
+            return eventStream(anthropicStream(events));
+          }
           if (responses) {
-            const item = tool ? { type: "function_call", id: "fc_" + tool.id, call_id: tool.id, name: tool.call,
-              arguments: JSON.stringify(tool.args) } :
-              { type: "message", id: "msg_1", role: "assistant", content: [{ type: "output_text", text: "Amber" }] };
+            const output: Record<string, unknown>[] = [{
+              type: "message", id: "msg_" + index, role: "assistant", status: "completed",
+              content: [{ type: "output_text", text: tool ? explanation : "Amber" }],
+            }];
+            if (tool) {
+              if (index === 1) output.unshift({ type: "reasoning", id: "rs_1", summary: [] });
+              output.push({ type: "function_call", id: "fc_" + tool.id, call_id: tool.id, name: tool.call,
+                arguments: JSON.stringify(tool.args), status: "completed" });
+            }
             return eventStream(anthropicStream([
-              { type: "response.output_item.done", output_index: 0, item: { ...item, status: "completed" } },
+              ...output.map((item, output_index) => ({ type: "response.output_item.done", output_index, item })),
               { type: "response.completed", response: { id: "resp_" + index, object: "response", status: "completed",
-                output: [item], usage: { input_tokens: 10, output_tokens: 3, total_tokens: 13 } } },
+                output, usage: { input_tokens: 10, output_tokens: 3, total_tokens: 13 } } },
             ]));
           }
           return eventStream(chatStream(tool ? [
-            chunk({ role: "assistant", tool_calls: [{ index: 0, id: tool.id, type: "function",
+            chunk({ role: "assistant", content: explanation }), chunk({ tool_calls: [{ index: 0, id: tool.id, type: "function",
               function: { name: tool.call, arguments: JSON.stringify(tool.args) } }] }), chunk({}, "tool_calls"),
           ] : [chunk({ role: "assistant", content: "Amber" }), chunk({}, "stop")]));
         } }) : undefined;
@@ -1432,7 +1454,15 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
                   const part = rows[anthropic ? 0 : 1]?.content?.[0];
                   const span = issued!.rendered!.spans[1]!;
                   if (part?.text?.includes(rendered)) {
-                    part.text = part.text.replace(rendered, rendered.slice(0, span.from) + rendered.slice(span.to));
+                    if (responses) {
+                      // Keep every byte of the given frame but shift it past the next user item.
+                      const next = rows[2];
+                      if (next?.role !== "user" || next.content?.[0]?.text !== "") return payload;
+                      rows[2] = rows[1]!;
+                      rows[1] = next;
+                    } else {
+                      part.text = part.text.replace(rendered, rendered.slice(0, span.from) + rendered.slice(span.to));
+                    }
                     omitted = true;
                   }
                 }
@@ -1485,22 +1515,37 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
             if (wire) {
               expect(stages).toEqual(omit ? [api] : [
                 api, "fetch", "response:200", "workflow:plan", "workflow:dispatch",
-                api, "fetch", "choose", "response:200", "tool_search:plan", "tool_search:dispatch",
-                api, "fetch", "find", "response:200",
+                api, "fetch", "choose", "response:200", "tool_search:plan",
+                ...(anthropic ? ["tool_search:plan", "tool_search:dispatch"] : []),
+                "tool_search:dispatch",
+                api, "fetch", "find", ...(anthropic ? ["again"] : []), "response:200",
               ]);
               expect(omitted).toBe(omit);
               expect(wire.sent.length).toBe(omit ? 0 : 3);
               expect(model.requests).toHaveLength(0);
-              expect(operations.size - before).toBe(omit ? 0 : 2);
+              expect(operations.size - before).toBe(omit ? 0 : anthropic ? 3 : 2);
               expect(commits).toHaveLength(0);
               if (!omit) {
                 expect(bindingRev).not.toBe("");
                 expect(observedBrief).toMatchObject({ status: "request-visible", transport: "transport", response: "response",
                   pointers: issued!.pointers, rendered: issued!.rendered, role: "stretch", message: 1, block: 0, messageRole: "user" });
                 const receipt = observedBrief!;
-                for (const sent of wire.sent) {
+                for (const [index, sent] of wire.sent.entries()) {
                   const messages = bodyOf(sent)[field];
-                  const part = Array.isArray(messages) && messages[receipt.message - (anthropic ? 1 : 0)];
+                  if (!Array.isArray(messages)) throw Error("messages");
+                  if (index > 0 && responses) {
+                    expect(messages.slice(index === 1 ? -3 : -4).map(row => row.type)).toEqual([
+                      ...(index === 2 ? ["reasoning"] : []), "message", "function_call", "function_call_output",
+                    ]);
+                    expect(messages.at(-3).content[0].text).toBe(explanation);
+                  } else if (index > 0 && anthropic) {
+                    expect(messages.at(-2).content[0].text).toBe(explanation);
+                    expect(messages.at(-1).content.map((part: { type: string }) => part.type)).toEqual(
+                      index === 1 ? ["tool_result"] : ["tool_result", "tool_result"]);
+                  } else if (index > 0) {
+                    expect(messages.at(-2).content).toBe(explanation);
+                  }
+                  const part = messages[receipt.message - (anthropic ? 1 : 0)];
                   expect(part?.role).toBe(receipt.messageRole);
                   expect(part.content[receipt.block].type).toBe(responses ? "input_text" : "text");
                   const text = part.content[receipt.block].text;
@@ -1515,10 +1560,12 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
               }
               continue;
             }
-            if (variant === "user-copy" || variant === "changed-block") {
+            if (variant === "user-copy" || variant === "changed-block" || variant === "withdrawn-block") {
               expect(replaced).toBe(variant === "changed-block");
-              expect(!!observedBrief).toBe(replaced);
-              expect(model.requests).toHaveLength(replaced ? 5 : 0);
+              expect(revoked).toBe(variant === "withdrawn-block");
+              expect(!!observedBrief).toBe(replaced || revoked);
+              expect(model.requests).toHaveLength(replaced || revoked ? 5 : 0);
+              if (replaced || revoked) expect(authorizations).toEqual(["tool_use", "tool_use", "artifact_create"]);
               expect(commits).toHaveLength(0);
               expect(result.released).toBe(false);
               continue;

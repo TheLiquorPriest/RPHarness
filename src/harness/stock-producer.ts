@@ -346,10 +346,19 @@ export function stockProducer(env: Environment, closing: () => boolean,
       }
       const visible = (ref: Ref) => grants.has(key(ref)) || use.kind === "effect" && local?.approved?.(ref) === true;
       // Stock evidence surrounds allows and current with the operation's
-      // binding. Only the independent producer enrollment remains there.
-      const registered = () => ready() && enrolled(lease, record?.lead) && (!record?.briefing ||
-        port?.record === recordOf && env.evidence === evidence && evidence?.resolve === resolveSources &&
-        same(request(lease).briefing, record.briefing));
+      // binding. Pin the original enrollment, not a result of checking it.
+      const pin = record?.briefing && { owner: briefingOf(lease), stamp: digest(record.briefing) };
+      const attached = () => ready() && port?.record === recordOf && env.evidence === evidence &&
+        evidence?.resolve === resolveSources && !!pin?.owner && briefingOf(lease) === pin.owner;
+      const registered = () => {
+        if (!pin) return ready() && enrolled(lease, record?.lead);
+        if (!attached()) return false;
+        // request rechecks the live lead, custody and withdrawals after
+        // calling the producer. Do not walk that same lead twice here.
+        const current = request(lease);
+        return attached() && current.role === "stretch" && current.session === current.lead?.standing?.session &&
+          !!current.briefing && digest(current.briefing) === pin.stamp;
+      };
       const live = () => binding.current() && registered();
       const installed = () => live() && env.work === workPort && workPort?.assignments === assignments &&
         assignments?.member === member && authority.seat === observe && env.evidence?.connectOutbox === outbox;

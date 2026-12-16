@@ -183,6 +183,24 @@ export type Job =
   | { type: "record"; scope: TrustedScope; event: WorkEvent }
   | { type: "poke"; task: TaskId; key: string; heard?: boolean };
 
+export function phaseAction(phase: Pick<import("./runtime").Phase, "packet" | "reporting">): WorkAction | "record" {
+  const { packet, reporting } = phase;
+  switch (packet?.type) {
+    case "dispatch": return reporting ? "settle" : "admit";
+    case "notice": return "deliver";
+    case "stop": case "expire": return "cancel";
+    case "record": return "record";
+    default: return "effect";
+  }
+}
+
+export function reporterLocator(store: string, phase: import("./runtime").Phase): import("../contract").AssignmentLocator {
+  const { packet, task, assignment, key, reporting } = phase;
+  return { store, task, assignment, checkpoint: key, reporting,
+    action: phaseAction(phase), event: packet?.type === "record" ? packet.event : undefined,
+    submission: packet && "dispatch" in packet ? packet.dispatch.executor.submission : undefined };
+}
+
 // The wire sentinel is valid only in a stored, explicitly chatless trusted
 // scope. Never promote a missing property on an old or external object.
 function scopeShape(v: unknown): v is TrustedScope {

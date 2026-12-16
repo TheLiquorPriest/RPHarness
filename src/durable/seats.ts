@@ -150,6 +150,7 @@ interface Open {
   fileId?: { dev: bigint; ino: bigint };
   identity: string;
   instance: symbol;
+  compareWork?: Seat["compareWork"];
   activity?: Activity;
   seat: Promise<Seat>;
   /** True once `seat` has resolved and is ready to accept background writes without waiting on open/lock/carry. */
@@ -249,6 +250,7 @@ export function writerAt(port: DurablePort, file: string, owner: SeatOwner, stam
   return {
     instance: held?.instance,
     seat: held?.ready ? held.seat : undefined,
+    compareWork: held?.ready ? held.compareWork : undefined,
     proof: proof && seatKey(proof.owner) === identity ? proof : undefined,
   };
 }
@@ -1458,9 +1460,12 @@ export class Seats {
       open = opening;
       OPEN.set(file, open);
       void open.seat.then(
-        () => {
+        seat => {
           opening.ready = true;
-          if (!readOnly) this.onSeatOpened?.(owner);
+          if (!readOnly) {
+            opening.compareWork = seat.compareWork.bind(seat);
+            this.onSeatOpened?.(owner);
+          }
         },
         () => undefined,
       );

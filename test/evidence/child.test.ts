@@ -2,6 +2,8 @@
 // derives both the original brief and the sponsored request positions.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
+import { mkdir, open as create, stat } from "node:fs/promises";
+import { dirname } from "node:path";
 import { expect, onTestFinished, spyOn, test } from "bun:test";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import type { AssignmentChild, AssignmentMember, AuthorityLease, AuthorityUse, DeliveryOutbox, DeliveryPacket,
@@ -11,7 +13,7 @@ import { Seats } from "../../src/durable/seats";
 import { DEFAULT_SETTINGS } from "../../src/harness/settings";
 import type { Operation } from "../../src/evidence/operations";
 import { Budget, delivery, digest as textDigest, effect, index, key, partition, snapshot } from "../../src/evidence/storage";
-import { createHarness } from "../../src";
+import { createHarness, initializeWriter, observeWriter, type WriterWork } from "../../src";
 import { digest, same } from "../../src/harness/authority";
 import * as stock from "../../src/harness/stock-evidence";
 import { evidenceTarget } from "../../src/harness/stock-producer";
@@ -87,7 +89,8 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded" | "history" |
   await s.harness.close();
   const supervisor: TrustedRunScope = { ...thread, host: s.env.id, principal: lead.id, generation: "stable",
     grant: ref("grant"), path: { space: "room", epoch: "one", branch: "blue" } };
-  const scope = { ...supervisor, path: { ...supervisor.path, attempt: "first" } };
+  const signed = mode === "history" && !fault;
+  const scope = { ...supervisor, ...(signed && { principal: "reader", grant: ref("account") }), path: { ...supervisor.path, attempt: "first" } };
   const ticket: Pin = { use: talkUse("room", thread.session, run, lead.definition, "Beacon"), checkpoint: "talk",
     agent: lead, origin: { assignment: "thread", attempt: "first", session: thread.session, talk: thread.session, run }, scope };
   const storage = new AsyncLocalStorage<Pin>();
@@ -143,15 +146,54 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded" | "history" |
   let retained: DeliveryPacket | undefined;
   let revoked = false, lost = false, revokeOnAck = false, deny = false, replaceOnAck = false;
   let captures = 0;
+  const decisions: { admitted: boolean; call?: string }[] = [];
   const origin = () => {
     if (!helper?.origin.assignment) throw Error("origin");
     return helper.origin;
   };
+  const reporters = new Map<number, { kind: "reporter"; task: number; conversation: number }>();
+  const placementsSeen: Extract<WriterWork, { kind: "placement" }>[] = [];
+  let physical: Awaited<ReturnType<typeof observeWriter>> | undefined;
+  let replaced = false;
+  const connect = async (initialize: boolean) => {
+    if (!round || fault) return;
+    const port = s.env.durable!;
+    const file = await port.file({ user: USER, chat: CHAT });
+    if (initialize) {
+      await mkdir(dirname(file), { recursive: true });
+      await (await create(file, "wx", 0o600)).close();
+    }
+    const { dev, ino } = await stat(file, { bigint: true });
+    const { host, user, principal, generation, grant, session } = scope;
+    const signal = new AbortController().signal;
+    let barred = true;
+    const hold = { current: () => ({ scope: { host, user, principal, generation, grant }, chat: CHAT, session,
+      store: "store", writer: replaced ? "another" : "owner", attempt: "first", earlier: false, history: [], barred,
+      file: { dev, ino } }), original: () => undefined };
+    if (initialize) await initializeWriter(port, hold, signal);
+    physical = await observeWriter(port, hold, signal);
+    barred = false;
+  };
+  await connect(true);
+  onTestFinished(() => physical?.close());
   const env: Environment = {
     ...s.env, clock: machineClock,
     authority: {
       inventory: () => "ready",
-      seat: owner => same(owner, thread) ? {
+      seat: owner => same(owner, thread) ? physical ? {
+        check: physical.writer.check, interrupted: physical.writer.interrupted,
+        work(query) {
+          if (deny || revoked || !physical) return "unknown";
+          const state = physical.writer.work(query);
+          if (query.kind === "delivery" && state === "completed" && helper?.child && !later) {
+            const { task, input } = query.packet;
+            if (physical.writer.work({ kind: "launch", child: helper.child, task, input }) !== "completed") return "unknown";
+            first ??= task;
+            if (childOp && task !== first) follow ??= task;
+          }
+          return state;
+        },
+      } : {
         check(q) {
           if (q.task === unavailable || q.kind !== "generation") return "unknown";
           if (q.conversation !== helper?.child?.conversation) return "owned";
@@ -184,7 +226,8 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded" | "history" |
             parts: [], withdrawn: [], proofs: pin.child && later && approved ?
               pin.use.kind === "evidence" && pin.use.action === "record" ? proof() : [assigned, attachment, extra] : [] };
         },
-        async authorize(call, admission) {
+        async authorize(call, admission, comparison) {
+          if (call.name !== "task" && comparison?.call !== undefined) throw Error("call");
           if (round && helper && storage.getStore() === helper && later && call.name === "color_read" &&
             call.requiredRight === "records.world" && call.right === "yes" && same(call.args, {})) {
             sponsoredOp ??= call.op;
@@ -195,6 +238,7 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded" | "history" |
             if (call.op === childOp) return { approvals: [], units: [] };
           }
           if (storage.getStore() !== ticket || call.name !== "task" || !same(call.args, args)) return;
+          decisions.push({ admitted: !!admission, call: comparison?.call });
           operation ??= call.op;
           if (operation !== call.op) return;
           if (admission) invocation = call.invocation;
@@ -282,8 +326,29 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded" | "history" |
           const placed = await issued.promise;
           if (!member || locator.assignment !== placed.work.assignment || locator.store !== "store" ||
             locator.submission && locator.submission !== placed.submission) throw Error("attempt");
+          if (physical && !locator.input) {
+            const { writer } = physical;
+            const reporter = writer.reporter(locator);
+            if (!reporter || writer.work({ kind: "task", key: reporter }) !== "live" ||
+                writer.reporter({ ...locator, checkpoint: "substitution" }) || writer.check(reporter) !== "unknown") {
+              settled.reject(Error("reporter"));
+              throw Error("reporter");
+            }
+            reporters.set(locator.task, reporter);
+          }
           const successor = locator.input && locator.input === later?.input;
           if (locator.input) {
+            if (physical) {
+              const previous = successor ? placementsSeen.at(-1)!.locator : undefined;
+              const query = structuredClone({ kind: "placement" as const, locator, member, work: placed.work, previous });
+              const reporter = reporters.get(locator.task);
+              if (!reporter || physical.writer.work({ kind: "task", key: reporter }) !== "live" ||
+                  physical.writer.work(query) !== "live") {
+                settled.reject(Error("placement"));
+                throw Error("placement");
+              }
+              placementsSeen.push(query);
+            }
             if (!locator.generationTask || locator.conversation !== member.conversation ||
               locator.submission !== placed.submission || locator.action !== "admit") throw Error("placement");
             later = { task: locator.generationTask, input: locator.input };
@@ -371,6 +436,17 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded" | "history" |
   member = { ...enrolled, supervisor: { ...scope, path: { ...scope.path, attempt: "other" } } };
   await expect(pending()).rejects.toThrow("forbidden");
   member = enrolled;
+  if (signed) {
+    const owner = parent!;
+    parent = undefined;
+    await expect(pending()).rejects.toThrow("forbidden");
+    parent = { ...owner, run: "substitute" };
+    await expect(pending()).rejects.toThrow("forbidden");
+    parent = owner;
+    member = { ...enrolled, scope: { ...enrolled.scope, grant: scope.grant } };
+    await expect(pending()).rejects.toThrow("forbidden");
+    member = enrolled;
+  }
   deny = true;
   await expect(flush(packet)).rejects.toThrow("forbidden");
   deny = false;
@@ -390,6 +466,32 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded" | "history" |
   await corrupt({ task: producer.child!.task + 1 });
   await corrupt({ slot: 1 });
   await corrupt({ brief: null });
+  if (inspect) {
+    await storage.run(producer, () => inspect().record(producer.scope, ref("child"), async ({ seat }) => {
+      const child = producer.child!;
+      const seal = key("store", "child-launch", child.parent, child.task, child.slot);
+      const id = key("store", "operation", operation);
+      const saved = await seat.harness.commit(async tx => {
+        const row = await tx.doc(effect, seal, null);
+        const value = row.value;
+        row.value = "";
+        return value;
+      }, seat.own);
+      expect(saved).toBeTruthy();
+      try { await expect(pending()).rejects.toThrow("forbidden"); }
+      finally { await seat.harness.commit(async tx => { (await tx.doc(effect, seal, null)).value = saved; }, seat.own); }
+      const prior = await seat.harness.commit(async tx => {
+        const doc = await tx.doc(effect, id, null);
+        const value = doc.value;
+        const row: Operation = JSON.parse(value);
+        row.fact.custody = "other";
+        doc.value = JSON.stringify(row);
+        return value;
+      }, seat.own);
+      try { await expect(pending()).rejects.toThrow("forbidden"); }
+      finally { await seat.harness.commit(async tx => { (await tx.doc(effect, id, null)).value = prior; }, seat.own); }
+    }));
+  }
   expect(published).toEqual([]);
   expect(await pending()).toEqual(packet);
   for (const status of ["offered", "admitted", "request-visible"] as const) {
@@ -553,6 +655,38 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded" | "history" |
   hold.open();
   await talk;
   await h.close();
+  if (physical) {
+    expect(decisions).toContainEqual({ admitted: false, call: "t-1" });
+    expect(decisions).toContainEqual({ admitted: true, call: "t-1" });
+    expect(decisions.every(d => d.call === "t-1")).toBe(true);
+    const { writer } = physical;
+    const delivery = { kind: "delivery" as const, scope: producer.scope, packet: placed };
+    expect(writer.work(delivery)).toBe("completed");
+    expect(writer.work({ ...delivery, packet })).toBe("completed");
+    expect(writer.work({ ...delivery, scope: changedGrant(producer.scope) })).toBe("unknown");
+    expect(writer.work({ ...delivery, packet: { ...placed, event: { ...placed.event, seq: "1" } } })).toBe("unknown");
+    expect(writer.work({ ...delivery, packet: { ...placed, task: packet.task } })).toBe("unknown");
+    expect(writer.work({ ...delivery, packet: { ...placed, input: packet.input } })).toBe("unknown");
+    expect(writer.work({ ...delivery, packet: { ...placed, delivery: { ...placed.delivery, recipient: lead.id } } })).toBe("unknown");
+    expect(writer.work({ kind: "launch", child: { ...producer.child!, slot: 1 }, task: packet.task })).toBe("unknown");
+    expect(writer.work({ kind: "launch", child: producer.child!, task: packet.task, input: packet.input })).toBe("completed");
+    expect(placementsSeen).toHaveLength(3);
+    for (const query of placementsSeen) {
+      expect(writer.work(query)).toBe("completed");
+      const reporter = reporters.get(query.locator.task)!;
+      expect(writer.work({ kind: "task", key: reporter })).toBe("completed");
+      expect(writer.work({ kind: "task", key: { ...reporter, conversation: member!.conversation } })).toBe("unknown");
+      expect(writer.work({ ...query, previous: query.locator })).toBe("unknown");
+      expect(writer.work({ ...query, member: { ...query.member, custody: ref("replacement") } })).toBe("unknown");
+      expect(writer.work({ ...query, locator: { ...query.locator, generationTask: packet.task } })).toBe("unknown");
+    }
+    replaced = true;
+    expect(writer.work(delivery)).toBe("unknown");
+    replaced = false;
+    expect(writer.work(delivery)).toBe("unknown");
+    physical.close();
+    await connect(false);
+  }
   h = open();
   lost = false;
   await expect(pending({ checkpoint: ticket.checkpoint })).rejects.toThrow("forbidden");
@@ -648,6 +782,9 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded" | "history" |
   try {
     const read = snapshot(held.seat, new Budget({ scan: 8, bytes: 65536 }));
     const rows = await Promise.all([operation, childOp, sponsoredOp].map(op => read<Operation>(effect, key("store", "operation", op))));
+    expect(rows[0]?.admission.scope).toEqual(ticket.scope);
+    expect(rows[0]?.fact.call).toBe("t-1");
+    expect(new Set([ticket.scope.grant, supervisor.grant, producer.scope.grant, enrolled.scope.grant].map(digest)).size).toBe(4);
     expect(rows.map(row => [row?.phase, row?.fact.tool])).toEqual([["closed", "task"], ["closed", "todo"], ["closed", "color_read"]]);
     const root = partition(producer.scope, "store");
     const claims = await Promise.all(requests.map(request => {

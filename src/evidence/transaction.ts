@@ -107,12 +107,12 @@ export async function packetOf(read: Read, host: DeliveryHost, scope: TrustedSco
   read.budget.consume(packet);
   if (row.recipient !== scope.principal) return { packet };
   check(host.child && claim.placement, "forbidden");
-  const current = await host.child(event.work, row, claim, read, tx);
+  const current = await host.child(event.work, row, { ...claim, event }, read, tx);
   check(current(), "forbidden");
   return { packet, current };
 }
 
-type RequestClaim = { conversation: ConversationId; custody: string; task: number; input: number; placement?: string };
+type RequestClaim = { event?: WorkEvent; conversation: ConversationId; custody: string; task: number; input: number; placement?: string };
 
 // A coverage index is only a locator. Check the exact child stage against
 // the same sealed event used for replay, including unknown observations.
@@ -129,6 +129,7 @@ export async function claimOf(read: Read, host: DeliveryHost, scope: TrustedScop
       key(event.work) === key(work) && event.generation === scope.generation && key(event.scope) === key(scope.path) &&
       key(await read(delivery, stage)) === key(row) &&
       identity?.seal === seal({ event, delivery: row, task: claim.task, input: claim.input }, claim.custody, claim.placement), "unreadable");
+    return { ...claim, event };
   }
   return claim;
 }
@@ -459,7 +460,17 @@ export class EvidenceTransaction {
     const entries = view.entries.map(entry => entry.id);
     const placement = recipient === this.scope.principal
       ? await this.host.placement?.(this.#docs.tx, this.#docs.budget, conversation, generation, this) : undefined;
-    check(await this.#docs.put(delivery, id, { conversation, custody, entries, results, placement, ...generation }), "uncertain");
+    // A terminal Pi generation no longer carries its input. Index the first
+    // authenticated request on this task, never a second copy of its proof.
+    const subject = key(this.scope);
+    let turns: number | undefined;
+    if (placement) {
+      turns = (await this.#docs.tx.doc(LiveDoc, conversation)).run?.turns;
+      const address = key(this.#store, "placed-request", generation.task);
+      const first = await this.#docs.read<string>(index, address);
+      if (!first) await this.#docs.put(index, address, id);
+    }
+    check(await this.#docs.put(delivery, id, { conversation, custody, entries, results, placement, subject, turns, ...generation }), "uncertain");
     this.#claim = { id, conversation, placement, ...generation };
   }
 

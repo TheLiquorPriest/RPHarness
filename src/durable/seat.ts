@@ -95,6 +95,7 @@ import { SeatWork, FITTED, FOUND_DETAILS, FOUND_FAILED, FOUND_READ, wasCut } fro
 import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit";
 import type { ImageProcessor } from "@earendil-works/pi-durable/tools";
 import { copyInto, openSeatDatabase, SeatMigrationRefused } from "./sqlite";
+import { SeatDatabase } from "./work-observation";
 import { keepBeforeMigration, schemaVersion } from "./schema";
 import { closeAnchors, JOBS } from "./jobs";
 import { endKept, keptLoop } from "./kept";
@@ -2724,6 +2725,15 @@ export class Seat {
   /** Whether a run of this process currently holds `conversation` taken up. */
   isTaken(conversation: ConversationId): boolean {
     return this.#taken.has(conversation);
+  }
+
+  compareWork(owner: Parameters<SeatDatabase["compareWork"]>[0], query: import("./work-observation").Comparison) {
+    if (this.closing || this.readOnly || !(this.#db instanceof SeatDatabase)) return "unknown";
+    const locator = query.kind === "placement" ? query.locator : undefined;
+    const arm = locator?.conversation && this.#arms.get(locator.conversation as ConversationId);
+    const gate = arm && arm.signal === TAKEN_UP && arm.task === locator?.generationTask && arm.claimed === locator.input
+      ? arm.gate : undefined;
+    return this.#db.compareWork(owner, query, gate);
   }
 
   // Called at the Stop reservation after the writer matched LiveDoc, the

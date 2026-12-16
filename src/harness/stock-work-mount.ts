@@ -10,10 +10,10 @@ import { createEvidence } from "../evidence/service";
 import { loadGuidance } from "../files";
 import { connectFolderAssignments } from "../hosts/folder/authority-work";
 import type { Successor } from "../work/team";
-import { attempts, clocks, digest, domain, heads, locate, narrow, owners, packets, same, trusted } from "../work/records";
+import { attempts, clocks, digest, domain, heads, locate, narrow, owners, packets, reporterLocator, same, trusted } from "../work/records";
 import { Refusal } from "../work/waits";
 import { named, reference, sameScope, type Binding } from "./authority";
-import { base, createStockWork, phaseAction, type StockWorkDeps } from "./stock-work";
+import { base, createStockWork, type StockWorkDeps } from "./stock-work";
 
 type Writer = Parameters<StockWorkDeps["producer"]>[1];
 type Mount = Pick<StockWorkDeps, "seats" | "settings">;
@@ -136,9 +136,7 @@ export function mountStockWork(env: Environment, services: Mount) {
     request: () => current() ? port.request() : undefined,
     async producer(seat, writer, phase, run) {
       const { packet, task, assignment, key, reporting } = phase;
-      const locator: AssignmentLocator = { store: writer.store, task, assignment, checkpoint: key, reporting,
-        action: phaseAction(phase), event: packet?.type === "record" ? packet.event : undefined,
-        submission: packet && "dispatch" in packet ? packet.dispatch.executor.submission : undefined };
+      const locator = reporterLocator(writer.store, phase);
       await seat.harness.commit(async tx => {
         const row = await tx.task(task);
         check(row?.kind === "rph.work" && row.version === 1 && row.state.status === "running" && !row.abortRequested &&
@@ -186,7 +184,7 @@ export function mountStockWork(env: Environment, services: Mount) {
       seatOf(binding);
       const saved = item.agent && !item.peer && item.parent !== conversation
         ? await seatOf(binding).workMember(tx, item.parent as ConversationId, actor) : undefined;
-      return { ...item, actor, role: role(item, saved), job: item.agent?.job, conversation, status, listeners: observed };
+      return { ...item, actor, registration: digest(item), role: role(item, saved), job: item.agent?.job, conversation, status, listeners: observed };
     },
     async reporter(binding, tx, executor, expected) {
       const item = await route(binding, executor.executor);

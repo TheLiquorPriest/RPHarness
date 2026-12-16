@@ -187,8 +187,28 @@ export type HoldFor = "work" | "step";
 /** Every seat of the process, by its database's real path. */
 const OPEN = new Map<string, Open>();
 /** The closes under way, and the copies made of a file no seat holds, by the same path: a seat opens again only once the last is done. */
-type Closing = Promise<void> & { inspection?: Pick<Open, "port" | "identity" | "instance" | "fileId" | "history"> };
+type Closing = Promise<void> & { initializing?: true; inspection?: Pick<Open, "port" | "identity" | "instance" | "fileId" | "history"> };
 const CLOSING = new Map<string, Closing>();
+
+// A reservation is not yet enrolled. It cannot wait for or hand off to
+// a Seat or a copy, even if the host later publishes the same file.
+export function reserveEmpty(file: string) {
+  if (OPEN.has(file) || CLOSING.has(file)) throw new SeatHeld(file);
+  const { promise, resolve } = Promise.withResolvers<void>();
+  const held: Closing = promise;
+  held.initializing = true;
+  CLOSING.set(file, held);
+  return () => {
+    if (CLOSING.get(file) === held) CLOSING.delete(file);
+    resolve();
+  };
+}
+
+function closingOf(file: string) {
+  const closing = CLOSING.get(file);
+  if (closing?.initializing) throw new SeatHeld(file);
+  return closing;
+}
 
 // A writer check is synchronous. Only the guarded Pi call that supplied
 // this key can vouch for it, and only until that call returns.
@@ -709,7 +729,7 @@ export class Seats {
     if (!port || port.readOnly || this.#closing || signal?.aborted || !current()) throw new Error("unavailable");
     const file = realFile(await placeOf(port, owner), false);
     while (CLOSING.has(file)) {
-      await CLOSING.get(file);
+      await closingOf(file);
       signal?.throwIfAborted();
     }
     const identity = seatKey(owner);
@@ -1277,15 +1297,15 @@ export class Seats {
     this.#files.set(seatKey(owner), file);
 
     // Checked again after each wait, and the seat made at once after the last check, so no copy or close begins between.
-    while (OPEN.get(file) === undefined && CLOSING.has(file)) await CLOSING.get(file);
+    while (OPEN.get(file) === undefined && CLOSING.has(file)) await closingOf(file);
     // The runs the owner stopped while a close left them, which the open ends first.
     let stops: ReadonlyMap<number, ReadonlySet<string>> = new Map();
     if (OPEN.get(file) === undefined && !readOnly && this.records !== undefined) {
       stops = await this.records.stopsOf(owner);
-      while (OPEN.get(file) === undefined && CLOSING.has(file)) await CLOSING.get(file);
+      while (OPEN.get(file) === undefined && CLOSING.has(file)) await closingOf(file);
     }
     const tokens = owner.chat !== undefined || owner.session !== "" ? await this.tokensOf?.(owner.user) : undefined;
-    while (!OPEN.has(file) && CLOSING.has(file)) await CLOSING.get(file);
+    while (!OPEN.has(file) && CLOSING.has(file)) await closingOf(file);
     let open = OPEN.get(file);
     if (open && (open.history || open.identity !== seatKey(owner) || open.activity !== this.activity || readOnly === open.writes)) throw new SeatHeld(file);
     this.#owners.set(file, owner);
@@ -1630,7 +1650,7 @@ export class Seats {
         }
         return { copied: true, bytes: statSync(to).size };
       }
-      const closing = CLOSING.get(file);
+      const closing = closingOf(file);
       if (closing === undefined) break;
       await closing;
     }

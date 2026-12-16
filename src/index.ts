@@ -5,4 +5,4 @@
 
 export type * from "./contract/index";
 export { createHarness, type CreateHarnessOptions } from "./harness/index";
-export { observeWriter, type WriterHold } from "./durable/inventory";
+export { initializeWriter, observeWriter, type WriterHold } from "./durable/inventory";

@@ -197,29 +197,42 @@ export async function observeWriter(port: DurablePort, hold: WriterHold, signal:
   const opened = () => writerAt(port, real, owner, file, observerId);
   requireProof(sample()?.barred && opened());
   const identity = { ...owner, generation, store, writer, ...(attempt === undefined ? {} : { attempt }) };
-  let comparing = false, invocation: symbol | undefined;
-  function compare(query: Comparison) {
+  type Target = { subject: Enrollment; active(): ReturnType<typeof opened>; invocation?: symbol };
+  const parent: Target = { subject: first, active: () => sample()?.barred === false ? opened() : undefined };
+  let comparing = false;
+  function compare(target: Target, query: Comparison) {
     if (comparing || earlier || signal.aborted) return "unknown";
     comparing = true;
     try {
       bounded(query, 512 * 1024);
       const requested = structuredClone(query);
-      const before = sample();
-      const seat = before && opened();
-      if (!seat || before.barred || signal.aborted) return "unknown";
-      const state = seat.instance ? seat.compareWork?.(first, requested) :
-        requested.kind === "reporter" ? undefined : coldWork(real, first, requested);
-      if (!state || state === "unknown" || sample()?.barred !== false || signal.aborted || !isDeepStrictEqual(query, requested))
-        return "unknown";
-      const after = opened();
-      if (!after || after.instance !== seat.instance) return "unknown";
+      const seat = target.active();
+      if (!seat || signal.aborted) return "unknown";
+      const state = seat.instance ? seat.compareWork?.(target.subject, requested) :
+        requested.kind === "reporter" ? undefined : coldWork(real, target.subject, requested);
+      if (!isDeepStrictEqual(query, requested)) return "unknown";
+      const after = target.active();
+      if (!state || state === "unknown" || !after || after.instance !== seat.instance || signal.aborted) return "unknown";
       if (state !== "completed") {
-        if (!seat.instance || invocation && invocation !== seat.instance) return "unknown";
-        invocation = seat.instance;
+        if (!seat.instance || target.invocation && target.invocation !== seat.instance ||
+            parent.invocation && parent.invocation !== seat.instance) return "unknown";
+        target.invocation = seat.instance;
       }
       return state;
     } catch { return "unknown" as const; }
     finally { comparing = false; }
+  }
+  function comparisons(target: Target) {
+    return {
+      work(query: WriterWork): "live" | "completed" | "unknown" {
+        const result = compare(target, query);
+        return typeof result === "string" ? result : "unknown";
+      },
+      reporter(locator: AssignmentLocator): { kind: "reporter"; task: number; conversation: number } | undefined {
+        const result = compare(target, { kind: "reporter", locator });
+        return typeof result === "object" ? result : undefined;
+      },
+    };
   }
   const observer = {
     current: () => sample() && opened() ? { ...identity } : undefined,
@@ -229,14 +242,7 @@ export async function observeWriter(port: DurablePort, hold: WriterHold, signal:
       return !earlier && seat?.instance && proof && index(proof.task) && index(proof.conversation) &&
         ["generation", "reporter", "listen"].includes(proof.kind) && isDeepStrictEqual(task, proof) ? "owned" : "unknown";
     },
-    work(query: WriterWork): "live" | "completed" | "unknown" {
-      const result = compare(query);
-      return typeof result === "string" ? result : "unknown";
-    },
-    reporter(locator: AssignmentLocator): { kind: "reporter"; task: number; conversation: number } | undefined {
-      const result = compare({ kind: "reporter", locator });
-      return typeof result === "object" ? result : undefined;
-    },
+    ...comparisons(parent),
     interrupted(run: string) {
       const seat = sample() && opened();
       // RunRecords asks on its own persisted entry only while its writer is absent.
@@ -292,7 +298,77 @@ export async function observeWriter(port: DurablePort, hold: WriterHold, signal:
       throw new Error("unavailable");
     } finally { scanning = false; }
   }
-  return { writer: observer, pending, close() { live = false; } };
+
+  /** Compare one additional Talk on the enrolled chat. The host holds the
+   * signed membership independently, withdraws it synchronously on loss
+   * and rechecks after publication before letting the member act. */
+  function alias(member: {
+    current(): (NonNullable<ReturnType<WriterHold["current"]>> & { origin: { kind: "talk"; opened: number } }) | undefined;
+  }): { writer: typeof observer; close(): void } | undefined {
+    if (!id(chat) || earlier !== false || !id(attempt) || signal.aborted || scanning || sampling || comparing) return;
+    try {
+      if (sample()?.barred !== false) return;
+      const { current } = member;
+      const initial = structuredClone(member.current());
+      if (!initial || !id(initial.session) || initial.session === session || initial.origin?.kind !== "talk" ||
+          !index(initial.origin.opened)) return;
+      const name = initial.session;
+      const subject = { ...first, session: name };
+      if (!isDeepStrictEqual(initial, { ...subject, barred: false, origin: { kind: "talk", opened: initial.origin.opened } })) return;
+      const memberId = { store };
+      let held = true, checking = false;
+      function close() { held = false; }
+      function active(identityOnly = false) {
+        if (sampling || !held || !live || signal.aborted) return;
+        if (checking) { close(); return; }
+        checking = true;
+        try {
+          const now = member.current === current && member.current();
+          if (now && typeof now.barred === "boolean" && isDeepStrictEqual(now, { ...initial, barred: now.barred }) &&
+              sample()?.barred === now.barred && current === member.current && live && held && !signal.aborted) {
+            // A later barred refresh must still verify the physical identity.
+            // It cannot inspect work or obtain an active proof here.
+            if (now.barred && !identityOnly) return;
+            // A different member's temporary inspection cannot speak for
+            // this member and does not withdraw its signed enrollment.
+            return writerAt(port, real, { ...owner, session: name }, file, memberId);
+          }
+        } catch { /* An invalid member cannot retire its peers. */ }
+        finally { checking = false; }
+        close();
+      }
+      const start = active();
+      if (!start || start.instance && parent.invocation && start.instance !== parent.invocation) return;
+      const target: Target = { subject, active, invocation: parent.invocation ?? start.instance };
+      const writer: typeof observer = {
+        current() {
+          const before = active(true);
+          const after = before && active(true);
+          return after && after.instance === before.instance ? { ...identity, session: name } : undefined;
+        },
+        check(task) {
+          const seat = active();
+          const proof = seat?.proof;
+          if (!seat?.instance || proof?.owner.session !== name || observer.check(task) !== "owned" ||
+              target.invocation && target.invocation !== seat.instance ||
+              parent.invocation && parent.invocation !== seat.instance) return "unknown";
+          const after = active();
+          if (after?.instance !== seat.instance || after.proof !== proof) return "unknown";
+          target.invocation = seat.instance;
+          return "owned";
+        },
+        interrupted(run) {
+          const seat = active();
+          if (!seat || seat.instance || seat.proof?.owner.session !== name || !observer.interrupted(run)) return false;
+          const after = active();
+          return !!after && !after.instance && after.proof === seat.proof;
+        },
+        ...comparisons(target),
+      };
+      return { writer, close };
+    } catch { return; }
+  }
+  return { writer: observer, pending, alias, close() { live = false; } };
 }
 
 export type Inspection = {

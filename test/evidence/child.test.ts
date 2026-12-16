@@ -39,6 +39,7 @@ const unused = (): never => { throw Error("unexpected"); };
 
 test("a kept Task and its sponsored placement replay only the original private deliveries", () => exercise());
 test("a later assignment retains the child's earlier tool result without adopting the operation", () => exercise("history"));
+test("a signed Talk beside a held chat writer compares its own kept child and delivery", () => exercise("alias"));
 test("a new placement cannot resend retained assignment fields without fresh proof", () => exercise("withheld"));
 test("two permitted revisions with the same digest cannot identify the original brief", () => exercise("ambiguous"));
 test("changing the independent material at the writer prevents a sponsored request", () => exercise("changed"));
@@ -56,10 +57,11 @@ const faults = ["withdrawn source", "replaced member", "revoked predecessor", "r
 for (const fault of faults) test("a sponsored tool round keeps its pin after a " + fault, () =>
   exercise("history", undefined, fault));
 
-async function exercise(mode?: "ambiguous" | "changed" | "bounded" | "history" | "withheld",
+async function exercise(mode?: "alias" | "ambiguous" | "changed" | "bounded" | "history" | "withheld",
   inspect?: () => stock.StockEvidence, fault?: typeof faults[number]) {
-  const history = mode === "history" || mode === "withheld";
-  const round = mode === "history" && !inspect;
+  const retainedHistory = mode === "history" || mode === "alias";
+  const history = retainedHistory || mode === "withheld";
+  const round = retainedHistory && !inspect;
   const ceiling = { lifetime: "scoped" as const, rightsLimit: round ? ["records.world"] : [], budgetLimit: { calls: 2 } };
   const readsBy: string[] = [];
   let sponsoredOp: string | undefined;
@@ -89,7 +91,7 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded" | "history" |
   await s.harness.close();
   const supervisor: TrustedRunScope = { ...thread, host: s.env.id, principal: lead.id, generation: "stable",
     grant: ref("grant"), path: { space: "room", epoch: "one", branch: "blue" } };
-  const signed = mode === "history" && !fault;
+  const signed = retainedHistory && !fault;
   const scope = { ...supervisor, ...(signed && { principal: "reader", grant: ref("account") }), path: { ...supervisor.path, attempt: "first" } };
   const ticket: Pin = { use: talkUse("room", thread.session, run, lead.definition, "Beacon"), checkpoint: "talk",
     agent: lead, origin: { assignment: "thread", attempt: "first", session: thread.session, talk: thread.session, run }, scope };
@@ -153,7 +155,12 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded" | "history" |
   };
   const reporters = new Map<number, { kind: "reporter"; task: number; conversation: number }>();
   const placementsSeen: Extract<WriterWork, { kind: "placement" }>[] = [];
-  let physical: Awaited<ReturnType<typeof observeWriter>> | undefined;
+  type Observed = Awaited<ReturnType<typeof observeWriter>>;
+  let physical: Pick<Observed, "writer" | "close"> | undefined;
+  let catalog: Observed | undefined;
+  let peer: ReturnType<Observed["alias"]>;
+  let compareActive: ((query: Extract<WriterWork, { kind: "delivery" }>) => void) | undefined;
+  let withdrawAt = 0;
   let replaced = false;
   const connect = async (initialize: boolean) => {
     if (!round || fault) return;
@@ -167,15 +174,68 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded" | "history" |
     const { host, user, principal, generation, grant, session } = scope;
     const signal = new AbortController().signal;
     let barred = true;
-    const hold = { current: () => ({ scope: { host, user, principal, generation, grant }, chat: CHAT, session,
+    const hold = { current: () => ({ scope: { host, user, principal, generation, grant }, chat: CHAT,
+      session: initialize && mode === "alias" ? "catalog" : session,
       store: "store", writer: replaced ? "another" : "owner", attempt: "first", earlier: false, history: [], barred,
       file: { dev, ino } }), original: () => undefined };
     if (initialize) await initializeWriter(port, hold, signal);
-    physical = await observeWriter(port, hold, signal);
+    if (!initialize || mode !== "alias") {
+      physical = await observeWriter(port, hold, signal);
+      barred = false;
+      return;
+    }
+    const root = await observeWriter(port, hold, signal);
+    catalog = root;
+    const origin = { kind: "talk" as const, opened: 123 };
+    const opening = { ...hold.current(), session, origin };
+    const membership = () => ({ ...opening, barred });
+    expect(root.alias({ current: membership })).toBeUndefined();
     barred = false;
+    await expect(observeWriter(port, { ...hold, current: membership }, signal)).rejects.toThrow();
+    for (const substitute of [
+      { session: hold.current().session }, { chat: "other" }, { chat: undefined }, { earlier: true },
+      { file: { dev, ino: ino + 1n } }, { writer: "other" }, { store: "other" }, { attempt: "other" },
+      { scope: { ...opening.scope, principal: "other" } }, { scope: { ...opening.scope, generation: "other" } },
+      { scope: { ...opening.scope, grant: ref("other") } }, { origin: { ...origin, opened: NaN } },
+    ]) expect(root.alias({ current: () => ({ ...membership(), ...substitute }) })).toBeUndefined();
+    const enrolled = root.alias({ current: () => --withdrawAt === 0 ? undefined : membership() });
+    if (!enrolled) throw Error("alias");
+    const pinned = root.writer.current();
+    if (!pinned) throw Error("writer");
+    expect(enrolled.writer.current()).toEqual({ ...pinned, session });
+    expect(enrolled).not.toHaveProperty("pending");
+    expect(enrolled).not.toHaveProperty("alias");
+    physical = enrolled;
+    compareActive = query => {
+      // The parent is waiting for its answer on the same open Pi writer.
+      const another = { ...membership(), session: "peer", origin: { ...origin, opened: 124 } };
+      let replaceAt = 0;
+      const peerHold = { current() {
+        if (--replaceAt === 0) another.origin.opened++;
+        return another;
+      } };
+      peer = root.alias(peerHold);
+      expect(peer?.writer.current()).toEqual({ ...pinned, session: "peer" });
+      expect(root.writer.work(query)).toBe("unknown");
+      expect(peer?.writer.work(query)).toBe("unknown");
+      expect(enrolled.writer.work(query)).toBe("completed");
+      const crossed = { ...query, scope: { ...query.scope, session: "peer" } };
+      expect(peer?.writer.work(crossed)).toBe("unknown");
+      expect(enrolled.writer.work(crossed)).toBe("unknown");
+      replaceAt = 2;
+      expect(peer?.writer.current()).toBeUndefined();
+      another.origin.opened--;
+      expect(peer?.writer.current()).toBeUndefined();
+      expect(root.writer.current()?.session).toBe("catalog");
+      barred = true;
+      expect(enrolled.writer.current()).toEqual({ ...pinned, session });
+      expect(enrolled.writer.work(query)).toBe("unknown");
+      barred = false;
+      expect(enrolled.writer.work(query)).toBe("completed");
+    };
   };
   await connect(true);
-  onTestFinished(() => physical?.close());
+  onTestFinished(() => { physical?.close(); peer?.close(); catalog?.close(); });
   const env: Environment = {
     ...s.env, clock: machineClock,
     authority: {
@@ -347,6 +407,7 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded" | "history" |
                 settled.reject(Error("placement"));
                 throw Error("placement");
               }
+              if (catalog) expect(catalog.writer.work(query)).toBe("unknown");
               placementsSeen.push(query);
             }
             if (!locator.generationTask || locator.conversation !== member.conversation ||
@@ -422,6 +483,7 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded" | "history" |
   expect(h.evidence).not.toHaveProperty("flush");
   const enrolled = member!;
   const producer = helper!;
+  compareActive?.({ kind: "delivery", scope: producer.scope, packet });
   const changedGrant = (s: TrustedRunScope) => ({ ...s, grant: { ...s.grant, rev: "other" } });
   await expect(pending({ scope: changedGrant(producer.scope) })).rejects.toThrow("forbidden");
   await expect(pending({ origin: { ...origin(), attempt: "other" } })).rejects.toThrow("forbidden");
@@ -683,11 +745,19 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded" | "history" |
       expect(writer.work({ ...query, member: { ...query.member, custody: ref("replacement") } })).toBe("unknown");
       expect(writer.work({ ...query, locator: { ...query.locator, generationTask: packet.task } })).toBe("unknown");
     }
+    if (catalog) {
+      withdrawAt = 2;
+      expect(writer.work(delivery)).toBe("unknown");
+      expect(withdrawAt).toBe(0);
+      expect(writer.current()).toBeUndefined();
+      expect(catalog.writer.current()?.session).toBe("catalog");
+    }
     replaced = true;
     expect(writer.work(delivery)).toBe("unknown");
     replaced = false;
     expect(writer.work(delivery)).toBe("unknown");
     physical.close();
+    catalog?.close();
     await connect(false);
   }
   h = open();

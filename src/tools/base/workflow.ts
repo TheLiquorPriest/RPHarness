@@ -8,7 +8,8 @@
 // choice and each phase on the agent's trace. A name not in force, or a phase its workflow does not
 // list, is answered with the names there are, and nothing is recorded. Every word it answers with is
 // a line of `.prompts/workflow.md`.
-import type { AgentRef, TraceEvent } from "../../contract";
+import type { AgentRef, Check, ToolCtx, TraceEvent } from "../../contract";
+import { diagnostic } from "../artifact-results";
 import { joined } from "../../agents/attachments";
 import type { Guidance, WorkflowEntry } from "../../files/api";
 import { listOnce } from "../../files/template";
@@ -29,6 +30,7 @@ export type WorkflowEvent = Extract<TraceEvent, { kind: "workflow" }>;
 
 /** What `workflow` works with beside the base tools' own. */
 export interface WorkflowDeps {
+  admit?(ctx: ToolCtx, workflow: WorkflowEntry, args: unknown, choice: boolean, phase?: string): Promise<Check | undefined>;
   /** Records a choice or a phase entered on the agent's trace; none records nothing. */
   traced?(agent: AgentRef, event: WorkflowEvent): void;
   /** The workflows the agent's briefing was handed whole this run, for a situation of its turn, by name: each stands before it already. */
@@ -87,14 +89,16 @@ export function workflowTool(deps: BaseToolsDeps, own: WorkflowDeps): OwnTool {
       const entered = phase === undefined ? undefined : workflow.phases.find((p) => p.name === phase);
       if (phase !== undefined && entered === undefined) return answer(words("no_phase", { name: workflow.name, phase, ...phaseList }), true);
 
+      const choice = named !== undefined && (entered === undefined || named !== chosen);
+      const events: WorkflowEvent[] = [];
       const out: (string | undefined)[] = [];
       // A name with no phase, or a workflow other than the one it follows, is a choice: the body is given, or said to be before it already.
-      if (named !== undefined && (entered === undefined || named !== chosen)) {
+      if (choice) {
         const handed = own.handed?.(agent).includes(workflow.name) === true;
         const before = handed || next.loaded.includes(workflow.name);
         next.chosen = workflow.name;
         if (!next.loaded.includes(workflow.name)) next.loaded.push(workflow.name);
-        own.traced?.(agent, { kind: "workflow", workflow: workflow.name, by: "chosen" });
+        events.push({ kind: "workflow", workflow: workflow.name, by: "chosen" });
         if (before) out.push(words("already", { name: workflow.name, ...(handed ? { handed: true } : {}), ...phaseList }));
         else {
           out.push(words("loaded", { name: workflow.name, ...phaseList }));
@@ -114,10 +118,13 @@ export function workflowTool(deps: BaseToolsDeps, own: WorkflowDeps): OwnTool {
         const gave = whole.map((skill) => skill.name);
         const before = skills.filter(isBefore);
         for (const name of gave) if (!next.skills.includes(name)) next.skills.push(name);
-        own.traced?.(agent, { kind: "workflow", workflow: workflow.name, by: "chosen", phase: entered.name, ...(gave.length > 0 ? { skills: gave } : {}) });
+        events.push({ kind: "workflow", workflow: workflow.name, by: "chosen", phase: entered.name, ...(gave.length > 0 ? { skills: gave } : {}) });
         out.push(words("phase", { name: workflow.name, phase: entered.name, line: entered.line, ...(gave.length > 0 ? { skills: listOnce(gave) } : {}), ...(before.length > 0 ? { before: listOnce(before) } : {}) }));
         if (whole.length > 0) out.push(await skillsLaidOut(guidance, { loaded: whole }));
       }
+      const refused = await own.admit?.(ctx, workflow, args, choice, entered?.name);
+      if (refused) return answer(JSON.stringify(diagnostic(refused)), true);
+      for (const event of events) own.traced?.(agent, event);
       await ctx.kept?.workflow.write(ctx, next);
       const said = joined(out.flatMap((line) => (line === undefined ? [] : [line])));
       return answer(said === "" ? undefined : said);

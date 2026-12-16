@@ -5,7 +5,7 @@ import type { ExecutorScope } from "../contract/executor";
 import type { AssignmentMember, AuthorityLease, Environment, Ref, SourceMaterial, ToolAdmission, TrustedScope } from "../contract";
 import type { ProducerCall, ProducerLeadSession, ProducerPart, ProducerTurn, ProducerTurnAdmission } from "../contract/producer";
 import type { TraceRecorder } from "../durable/trace";
-import type { Seat } from "../durable/seat";
+import { KEYS, type Seat } from "../durable/seat";
 import type { Seats, SeatSettings } from "../durable/seats";
 import { isStoredSessionDoc, SESSION_DOC, type PiSessionStore } from "../durable/session-record";
 import { charge, get, key as indexKey, source } from "../durable/read-index";
@@ -53,8 +53,16 @@ function assignment(lease: AuthorityLease) {
   return origin;
 }
 
+export async function verifyIncarnation(seat: Seat, user: string, lead: ProducerLeadSession) {
+  const actor = lead.standing;
+  check(await seat.leadIncarnation(lead.key) === lead.incarnation &&
+    (!actor || await seat.standingReader.incarnation(seat, user, actor.key) === actor.incarnation), "forbidden");
+}
+
 /** The session head must still designate the admitted turn on this line. */
 export async function verifyLead(tx: Tx, turn: string, lead: ProducerLeadSession) {
+  const actor = lead.standing;
+  if (actor) check((await tx.doc(KEYS, "standing:" + actor.key, 0)).id === actor.conversation, "forbidden");
   const doc = await tx.doc(SESSION_DOC, lead.key, null);
   const row = isStoredSessionDoc(doc) && doc.turns[turn];
   check(row && row.id === lead.turnId && row.turn === turn && row.conversationId === lead.conversation &&
@@ -198,10 +206,10 @@ export function stockProducer(env: Environment, closing: () => boolean,
       check(record.session === caller.session && record.role === caller.role &&
         (work.conversation === String(conversation) || !work.conversation && work.talk === lease.scope.session &&
           lease.use.kind === "evidence" && lease.use.target.kind === "talk"), "forbidden");
-      if (record.lead) check(await seat.leadIncarnation(record.lead.key) === record.lead.incarnation, "forbidden");
+      if (record.lead) await verifyIncarnation(seat, lease.scope.user, record.lead);
       const identity = await seat.harness.commit(async tx => {
         if (record.lead) {
-          check(lease.scope.turn && record.lead.conversation === conversation &&
+          check(lease.scope.turn && (record.lead.standing ?? record.lead).conversation === conversation &&
             record.lead.key === lease.scope.session, "forbidden");
           await verifyLead(tx, lease.scope.turn, record.lead);
         }
@@ -620,7 +628,7 @@ export function stockProducer(env: Environment, closing: () => boolean,
             if (lead && lead.agent === launch.agent.parent) {
               const docs = new Documents(tx, budget);
               const op = await original(docs.read, launch.parent, launch.task, launch.call, launch.role);
-              check(scope.turn && lead.session.conversation === launch.parent && lead.owns(op) &&
+              check(scope.turn && (lead.session.standing ?? lead.session).conversation === launch.parent && lead.owns(op) &&
                 op.phase === "dispatched" && reporter.memos?.["rph.effect.op"] === op.admission.op &&
                 reporter.memos?.["rph.effect.identity"] === op.fact.identity, "forbidden");
               budget.visit();
@@ -925,6 +933,7 @@ export function stockProducer(env: Environment, closing: () => boolean,
     const prior = await authority.acquire();
     check(prior, "forbidden");
     let ticket: ProducerTurnAdmission | undefined;
+    let writer: AuthorityLease | undefined;
     let closed = false;
     const release = () => {
       if (closed) return;
@@ -938,7 +947,7 @@ export function stockProducer(env: Environment, closing: () => boolean,
       const current = () => !closed && !signal.aborted && ready() && port?.turn === handoff && !!facet &&
         port?.contractTools === facet && same(registration, facet.registration) && seat.kept && !seat.readOnly && !seat.closing && seat.chat === chat &&
         prior.current() && stamp === custody(prior) && permission === key(prior.use, limits) &&
-        env.owner?.live === live && (!ticket || ticket.current());
+        env.owner?.live === live && (!ticket || ticket.current()) && (!writer || writer.current());
       signal.throwIfAborted();
       check(current() && scope.chat && scope.user === user && scope.chat === chat && scope.session === session &&
         scope.turn === turn && prior.root === session && use.kind === "evidence" && use.action === "record" &&
@@ -965,18 +974,26 @@ export function stockProducer(env: Environment, closing: () => boolean,
       });
       check(current(), "forbidden");
       return { current, release, fresh: !!ticket,
-        async enter<T>(begun: Awaited<ReturnType<PiSessionStore["beginTurn"]>>, play: (lead?: ProducerLeadSession) => Promise<T>) {
+        async enter<T>(begun: Awaited<ReturnType<PiSessionStore["beginTurn"]>>, play: (lead?: ProducerLeadSession) => Promise<T>,
+          standing?: { key: string; session: string; conversation: ConversationId }) {
           const { conversationId, turnId, firstEntryId } = begun;
           const incarnation = await seat.leadIncarnation(session);
           check(current() && named(incarnation) && (!ticket || named(turnId) && firstEntryId > 0), "forbidden");
-          const opened: ProducerLeadSession = { key: session, incarnation, conversation: conversationId, turnId, firstEntry: firstEntryId };
+          const actor = standing && await seat.standingReader.incarnation(seat, user, standing.key);
+          if (standing) check(ticket && standing.key === agent.key && named(actor) &&
+            standing.conversation !== conversationId, "forbidden");
+          const opened: ProducerLeadSession = { key: session, incarnation, conversation: conversationId, turnId,
+            firstEntry: firstEntryId, ...(standing && { standing: { ...standing, incarnation: actor! } }) };
+          const actual = standing?.conversation ?? conversationId;
           const verify = async () => {
+            await verifyIncarnation(seat, user, opened);
+            if (standing) check(await seat.find("standing:" + standing.key, seat.own) === actual, "forbidden");
             const doc = await seat.harness.snapshot(SESSION_DOC, session, seat.own);
             const row = isStoredSessionDoc(doc) && doc.turns[turn];
             check(row && row.id === turnId && row.turn === turn && row.conversationId === conversationId &&
               row.firstEntryId === firstEntryId && doc.activeConversation === conversationId &&
               (!ticket || doc.newestRun === turn && row.lead === agent.definition && row.kind === req.kind) &&
-              await seat.find(session, seat.own) === conversationId && await seat.leadIncarnation(session) === incarnation &&
+              await seat.find(session, seat.own) === conversationId &&
               await sessions.leadRoot(req.scope) && current() && matches(), "forbidden");
           };
           await verify();
@@ -987,8 +1004,9 @@ export function stockProducer(env: Environment, closing: () => boolean,
             check(current() && lease.root === prior.root && lease.store === prior.store &&
               same({ ...scope, grant: lease.scope.grant }, lease.scope) && same(lease.basis, prior.basis) &&
               same(lease.limits, limits) && same(lease.agent, agent) && lease.run === run &&
-              same(work, { ...origin, run, conversation: String(conversationId) }) &&
-              same(lease.use, { ...use, target }) && held.session === session && held.role === "lead" &&
+              same(work, { ...origin, run, conversation: String(actual) }) &&
+              same(lease.use, { ...use, target }) && held.session === (standing?.session ?? session) &&
+              held.role === (standing ? "stretch" : "lead") &&
               (ticket || custody(lease) === stamp), "forbidden");
             return withAuthority(env, lease.scope, lease.use, async binding => {
               const expected = custody(lease);
@@ -1003,13 +1021,14 @@ export function stockProducer(env: Environment, closing: () => boolean,
                 grant.run === run && grant.actor === agent.id && grant.store === lease.store && grant.root === session &&
                 grant.checkpoint === lease.checkpoint && same(grant.basis, lease.basis), "forbidden");
               if (!ticket) return play();
+              writer = lease;
               check(!leads.has(run), "forbidden");
               // Live enrollment claims its own runner. A local claim must
               // never take over an existing generation on an observed seat.
-              const claim = live ? undefined : seats.claimRecovery(seat, conversationId, valid);
+              const claim = live ? undefined : seats.claimRecovery(seat, actual, valid);
               try {
                 if (claim) {
-                  check(!(await seat.harness.snapshot(LiveDoc, conversationId, seat.own))?.run && valid(), "forbidden");
+                  check(!(await seat.harness.snapshot(LiveDoc, actual, seat.own))?.run && valid(), "forbidden");
                   claim.admit();
                 }
                 leads.set(run, { agent: agent.id, session: opened,
@@ -1017,7 +1036,7 @@ export function stockProducer(env: Environment, closing: () => boolean,
                     same(admission.work, work) && same(admission.basis, lease.basis),
                   current: other => valid() && (other.use.kind !== "evidence" || other.use.action !== "record" ||
                     custody(other) === expected && same(other.use, lease.use)) });
-                recorder?.attachConversation({ run, scope: req.scope, agent, conversation: conversationId }, {
+                recorder?.attachConversation({ run, scope: req.scope, agent, conversation: actual }, {
                   scope: lease.scope, writable: (s, on) => on === seat && sameScope(s, lease.scope) && valid(),
                 });
                 return await play(opened);

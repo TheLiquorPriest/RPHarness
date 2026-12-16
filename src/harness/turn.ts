@@ -668,6 +668,9 @@ export class Turn {
   #left = false;
   /** The conversation of the lead's run on the session's seat, once known. */
   #conversation: ConversationId | undefined;
+  // A standing actor works in its own conversation. Session bookkeeping
+  // stays on the turn's line, whose entry positions are local to that line.
+  #turnConversation?: ConversationId;
   /** The owner's stop of the run a close left, once it is begun (`#stopLeft`): whether it won, the run kept to be ended at the next open or stopped in its database. */
   #stopKept: Promise<boolean> | undefined;
   /** Its end was kept as a restart's, the run left parked: a stop of it that wins after says it was stopped. */
@@ -793,7 +796,7 @@ export class Turn {
         this.#opened = lead;
         return finish(() => this.#play(opened));
       };
-      return await (this.#admission ? this.#admission.enter(opened.begun, proceed) : proceed());
+      return await (this.#admission ? this.#admission.enter(opened.begun, proceed, opened.standing) : proceed());
     } catch (error) {
       // A lost host return cannot replace a turn that actually ran.
       if (started) return await started;
@@ -812,7 +815,7 @@ export class Turn {
       const cut = this.#stopped && this.#halt.signal.aborted && ((error instanceof Error && error.name === "AbortError") || this.#left);
       if (!cut && !this.#left) env.log.error("A turn failed in the harness.", { turn: this.scope.turn, run: this.run, error: errorWords(error) });
       // A run that broke before it began says it began, its end after it.
-      if (this.#standingLead === undefined) this.#begin();
+      if (!this.#standingLead || this.#admission?.fresh) this.#begin();
       // One that broke because its session's database could not be opened (the session's lines are read from it first) says so, not hidden; for a copy not made, a record behind or one pi durable would not move on, in its line.
       const unopened = !cut && failedOpen(error) !== undefined;
       if (unopened) this.#tellUnkept(unkeptOf(error));
@@ -866,7 +869,7 @@ export class Turn {
       }
       const seatForFinish = this.#left ? undefined : this.#seat?.seat;
       const finishing = this.#c.sessionStore
-        .finishTurn(seatForFinish, this.scope, this.#conversation, spent, halted)
+        .finishTurn(seatForFinish, this.scope, this.#turnConversation, spent, halted)
         .catch((error: unknown) => env.log.error("The turn's end could not be kept in its session.", { turn: this.scope.turn, run: this.run, error: errorWords(error) }));
       this.#finishingTurn = finishing;
       await finishing;
@@ -888,7 +891,7 @@ export class Turn {
       if (outcome.status !== "stopped" && (await this.#stopWon())) outcome = this.#outcome({ status: "stopped" });
       this.#sink.error(replyError(outcome, this.#lastText));
     }
-    if (this.#standingLead === undefined) this.#trace.event(this.#lead, undefined, { kind: "run_ended", outcome });
+    if (!this.#standingLead || this.#admission?.fresh) this.#trace.event(this.#lead, undefined, { kind: "run_ended", outcome });
     await this.#tell(env.events.ended(this.scope, outcome));
     usage.end(this.run);
     this.#unwatch();
@@ -1143,7 +1146,7 @@ export class Turn {
       this.#admission = await this.#c.turn({ request: original, run: this.run, agent: this.#lead },
         this.#seat.seat, seats, settings.durable, this.#halt.signal, this.#c.sessionStore);
       if (this.#admission.fresh) {
-        if (!definition || definition.standing) throw new Error("forbidden");
+        if (!definition) throw new Error("forbidden");
         this.#req = req = structuredClone(req);
       }
     }
@@ -1251,16 +1254,19 @@ export class Turn {
     // A lead whose definition stands (`standing: true`) runs as a piece of its own standing session (`4.45 (a)`), not in a turn's own run (`run: "turn"`).
     const leadStanding = refusal === undefined && definition?.standing === true ? await this.#c.standing.resolve(scope, definition.name, undefined) : undefined;
     const standingLeadKey = leadStanding !== undefined && "key" in leadStanding ? leadStanding.key : undefined;
+    if (this.#admission?.fresh && definition?.standing && standingLeadKey !== this.#lead.key) throw new Error("forbidden");
     if (standingLeadKey !== undefined && definition !== undefined) {
       this.#standingLead = { key: standingLeadKey, definition, channel: new SwitchedReply(new SilentReply()), laid: false };
-      const retiring = endControls(this.#trace);
-      if (retiring) await retiring;
-      this.#c.hub.ended(this.run);
+      if (!this.#admission?.fresh) {
+        const retiring = endControls(this.#trace);
+        if (retiring) await retiring;
+        this.#c.hub.ended(this.run);
+      }
     }
     // The run's first record says what it goes on with: why the run it resumes had stopped, and the call it goes back to.
     const going = this.#resuming;
     const begin = () => {
-      if (this.#standingLead === undefined) this.#begin(going === undefined ? undefined : { after: going.cause, ...(req.resume?.from !== undefined ? { from: req.resume.from } : {}) });
+      if (!this.#standingLead || this.#admission?.fresh) this.#begin(going === undefined ? undefined : { after: going.cause, ...(req.resume?.from !== undefined ? { from: req.resume.from } : {}) });
     };
     if (!this.#admission?.fresh) begin();
     // A legacy file that could not be read is told, not hidden (§17.2): the trace and the live view have it, and the briefing says so; the turn goes on from what was read.
@@ -1297,10 +1303,13 @@ export class Turn {
       legacyLog: loaded.log,
       current: this.#admission?.current,
     });
-    this.#conversation = begun.conversationId;
+    const standing = this.#admission?.fresh && standingLeadKey !== undefined
+      ? await this.#c.standing.openLead(scope, standingLeadKey) : undefined;
+    this.#turnConversation = begun.conversationId;
+    this.#conversation = standing?.conversation ?? begun.conversationId;
     this.#turnEntryId = begun.turnId;
     return { env, scope, guidance, req, settings, places, progress, notices, toolNotices, frame, contract, briefing, carried,
-      definition, loaded, sharedWindows, hooks, windows, earlier, weighed, resuming, continued, begun, begin };
+      definition, loaded, sharedWindows, hooks, windows, earlier, weighed, resuming, continued, begun, begin, standing };
   }
 
   async #play(opened: Awaited<ReturnType<Turn["prepareLead"]>>): Promise<RunOutcome> {
@@ -1308,7 +1317,10 @@ export class Turn {
     const { env, scope, guidance, req, settings, places, progress, notices, toolNotices, frame, contract, briefing, carried,
       definition, loaded, sharedWindows, hooks, windows, earlier, weighed, resuming, continued, begun, begin } = opened;
     if (!this.#seat) throw new Error("forbidden");
-    if (this.#admission?.fresh) begin();
+    if (this.#admission?.fresh) {
+      begin();
+      await this.#c.contractTools?.configured();
+    }
     if (this.#admission) this.#draft = sharedWindows.reply();
     if (!this.#draft) throw new Error("forbidden");
     const afterBegin = await this.#c.sessionStore.read(scope, { seat: this.#seat.seat, conversationId: begun.conversationId });
@@ -1432,7 +1444,17 @@ export class Turn {
         return typeof value === "function" ? value.bind(target) : value;
       },
     });
+    const actor = this.#opened?.standing;
     const teamDeps: TeamDeps = {
+      ...(actor && {
+        key: actor.key, stretchWindows: { open: (agent, opened) => windows.open(agent, opened) },
+        standingLead: { id: this.#lead.id, turn: {
+          incarnation: actor.incarnation,
+          current: selected => !!this.#leadRunner && selected.has(this.#leadRunner) && !this.#ended() &&
+            [...this.#working].every(entry => selected.has(entry.runner)),
+          stop: () => this.stop(),
+        } },
+      }),
       children: workChildren(this.#c.env),
       speech: stockSpeech(this.#c.hub),
       evidence: stockRunner(this.#c.env, this.#c.evidence, () => this.#seat?.seat),
@@ -1499,7 +1521,22 @@ export class Turn {
     const team = new Team(teamDeps);
     this.#team = team;
     // The turn's run is the cause of every stretch its words wake, and tags every stretch that begins on words said under it: its trace, its stop, and what it lays in the writer that stands. Each stretch is a run of its own.
-    this.#cause = standing.cause({ ids: { run: this.run, turn: scope.turn }, scope, trace: this.#trace, signal: this.#halt.signal, tags: true, lay: (key, input) => this.#lay(key, input) });
+    const capture = actor && env.authority?.producer?.capture();
+    if (actor && !capture) throw new Error("forbidden");
+    this.#cause = standing.cause({ ids: { run: this.run, turn: scope.turn }, scope, trace: this.#trace, signal: this.#halt.signal, tags: true,
+      ...(actor && capture && {
+        places: teamDeps.chatPlaces,
+        lead: { key: actor.key, handle: this.#lead.id, enter: capture, team: {
+          make: async input => {
+            if (!this.#admission?.current() || input.session !== actor.session || input.loop.conversation !== actor.conversation ||
+              input.handle !== this.#lead.id || input.definition !== this.#lead.definition || !input.fixed || this.#leadRunner)
+              throw new Error("forbidden");
+            return team.stretch(input);
+          },
+          over: () => team.over(),
+        } },
+      }),
+      lay: (key, input) => this.#lay(key, input) });
     // His servers' tools are named clear of the names RPH's own and the host's hold; a name one of his tools bore before that no tool bears now finds that tool.
     // Code mode runs code: held only where the owner has switched it on for this user, as the turn starts.
     const scripts = this.#c.scripts !== undefined && (await codemodeAllowed(env.switches, scope.user)) ? this.#c.scripts : undefined;
@@ -2142,6 +2179,7 @@ export class Turn {
     const lastUser = req.prompt.findLast((message) => message.role === "user");
     const lastAny = req.prompt.at(-1);
     const turnText = (lastUser !== undefined ? promptText(lastUser) : lastAny !== undefined ? promptText(lastAny) : req.asked?.join("\n") ?? "").trim() || req.kind;
+    if (this.#opened?.standing && !this.#admission?.current()) throw new Error("forbidden");
     const woke = await wakeLead.call(this.#c.standing, { scope, key: lead.key, text: turnText, cause: this.#cause, ...(req.purpose !== undefined ? { purpose: req.purpose } : {}), ...(req.resume !== undefined ? { resume: true } : {}) });
     const halt = Promise.withResolvers<{ kind: "halt" }>();
     const onHalt = (): void => halt.resolve({ kind: "halt" });
@@ -2150,7 +2188,7 @@ export class Turn {
     let winner: { kind: "released" } | { kind: "ended"; end: Awaited<typeof woke.done> } | { kind: "halt" };
     try {
       winner = await Promise.race([
-        this.#releasedSignal.promise.then(() => ({ kind: "released" as const })),
+        ...(!this.#opened?.standing ? [this.#releasedSignal.promise.then(() => ({ kind: "released" as const }))] : []),
         woke.done.then((end) => ({ kind: "ended" as const, end })),
         halt.promise,
       ]);
@@ -2522,6 +2560,7 @@ export class Turn {
       // The lead's run is its scenario (`#leadRun`); each agent the team made, the one it was made for.
       runOf: (agent) => this.#runOf(agent),
       workflows: {
+        admit: this.#c.contractTools?.workflow,
         traced: (agent: AgentRef, event: WorkflowEvent) => this.#trace.event(agent, this.#parents.get(agent.id), event),
         handed: (agent: AgentRef) => (agent.id === this.#lead.id ? this.#workflowsHanded : []),
       },
@@ -2693,6 +2732,7 @@ export class Turn {
         lead.ref = ref;
         if (trace !== undefined) lead.trace = trace;
         if (runner !== undefined) lead.runner = runner;
+        if (this.#opened?.standing) this.#leadRunner = runner;
         const useTrace = trace ?? this.#trace;
         for (const fired of lead.due ?? []) {
           if (fired.carried !== true) useTrace.event(ref, undefined, { kind: "rule_fired", firing: { ...fired.firing, agent: ref, action: "briefing" } });
@@ -3169,7 +3209,7 @@ export class Turn {
   /** Records the turn's release mark (window watermarks + lead/standing entry cursors + queued `rph.said` IDs) on Pi's `rph.session` document (RPE 4.75). */
   async #recordRelease(syncWindows?: Record<string, number>, form?: ReleaseForm, releaseRun?: string, releaseCall?: number): Promise<void> {
     const seat = this.#seat?.seat;
-    const conv = this.#conversation;
+    const conv = this.#turnConversation;
     if (seat === undefined || this.#left) return;
     const at = this.#c.env.clock.now();
     const turnFolder = this.#places?.turn;
@@ -4048,6 +4088,10 @@ export class Turn {
     this.#shown(record);
     const { event } = record;
     const agent = record.agent.id;
+    // A stale writer loses its Pi claim. Stop here before the next request
+    // can park behind a claim this turn can no longer hold.
+    if (this.#opened?.standing && agent === this.#lead.id && !this.#ended() &&
+      (event.kind === "call_ended" || event.kind === "tool_ended") && !this.#admission?.current()) this.stop();
     switch (event.kind) {
       case "call_started":
         this.#calls.set(agent, event.call);

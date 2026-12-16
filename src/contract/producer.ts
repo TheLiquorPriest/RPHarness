@@ -45,6 +45,14 @@ export interface ProducerLeadSession {
   readonly conversation: number;
   readonly turnId: string;
   readonly firstEntry: number;
+  /** When present, the turn above owns this standing stretch. Use its
+   * conversation for the work and its session for the stretch record. */
+  readonly standing?: {
+    readonly key: string;
+    readonly session: string;
+    readonly incarnation: string;
+    readonly conversation: number;
+  };
 }
 
 export interface ProducerTurnAdmission {

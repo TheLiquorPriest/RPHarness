@@ -605,8 +605,9 @@ for (const disk of [false, true]) test("conditional window release and recovery 
   }
 });
 
-for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite", "tools SQLite", "registration SQLite", "fresh SQLite", "refused SQLite", "candidate SQLite"]) test("protected reply tools and exact release carry on " + mode, async () => {
-  const toolsTurn = mode === "tools SQLite" || mode === "fresh SQLite" || mode === "refused SQLite";
+for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite", "tools SQLite", "registration SQLite", "fresh SQLite", "refused SQLite", "candidate SQLite", "standing SQLite"]) test("protected reply tools and exact release carry on " + mode, async () => {
+  const standing = mode === "standing SQLite";
+  const toolsTurn = standing || mode === "tools SQLite" || mode === "fresh SQLite" || mode === "refused SQLite";
   const disk = mode !== "memory";
   const dir = await mkdtemp(join(tmpdir(), "placed-"));
   const where = KIT_SEED.scope;
@@ -625,6 +626,9 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
   let readable = true;
   let lead = 0;
   let opened: ProducerLeadSession | undefined;
+  const position = () => opened?.standing ?? opened;
+  let choose: ContractFacet["choose"];
+  let complete: (() => Promise<void>) | undefined;
   const candidates = mode === "candidate SQLite";
   let approve: ((g: AuthorityLease, request: ReplyRequest, permit: ReplyPermit, candidate?: ReplyReleaseCandidate) => boolean) | undefined;
   let approvedEffect: EffectIntent | undefined;
@@ -669,15 +673,21 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
   async function open() {
     const host = await createFolderHost({ user, dir, durable: true, clock: new FakeClock(),
       authority: { key: secret, connect(c) { controller = c; }, limits: () => limits,
-        registry: () => ({ rev: "one", actions: ["reply.release"], roles: [], predicates: [] }),
+        registry: () => ({ rev: "one", actions: standing ? ["reply.release", "phase.play", "draft.accept", "draft.edit"] : ["reply.release"],
+          roles: standing ? ["editor"] : [], predicates: [] }),
         async hold() { return { current: () => true, release() {} }; },
         async inventory() { return { current: () => true, release() {} }; } } });
     const authority = host.authority!;
+    const checkpointOf = (lease: AuthorityLease) => {
+      if (!standing || use.getStore()?.kind !== "effect") return lease.checkpoint;
+      const { path, principal, grant } = lease.scope;
+      return hash([lease.origin, bindingRev, hash([path, "sheet-" + path.turn, principal, "editor", grant.rev])]);
+    };
     const acquire = authority.acquire.bind(authority);
     authority.acquire = async () => {
       const lease = await acquire();
       if (!lease) return;
-      return { ...lease, use: use.getStore() ?? lease.use, held: f => decisions.get(f.op)?.fence === f.id };
+      return { ...lease, checkpoint: checkpointOf(lease), use: use.getStore() ?? lease.use, held: f => decisions.get(f.op)?.fence === f.id };
     };
     const port = authority.producer!;
     const read = port.record.bind(port);
@@ -696,6 +706,11 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
       } else if (planned.get(call.op) !== stamp || call.op !== admission.op || call.invocation !== admission.invocation ||
         call.parent !== admission.parent || !same(admission.scope, active.scope) || !same(admission.work, active.origin) ||
         !same(admission.basis, active.basis) || admission.approvals.length) return;
+      if (standing && call.name === "workflow" && call.tier === "read" &&
+        (same(call.args, { name: "log" }) || same(call.args, { phase: "play" }))) {
+        if (admission) operations.set(call.op, admission);
+        return { approvals: [], units: [] };
+      }
       if (call.name === "reply_edit" && call.requiredRight === "reply.mend" && same(call.args, editPart) ||
         call.name === "reply_release" && call.requiredRight === "reply.release" && same(call.args, {})) {
         if (admission?.intents.length) return;
@@ -754,11 +769,16 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
     }
     const facet: ContractFacet = {
       registration,
+      ...(standing && { choose: async (admission: ToolAdmission, workflow: Ref) => {
+        if (!choose || !same(operations.get(admission.op), admission)) throw new Error("forbidden");
+        await choose(admission, workflow);
+      } }),
       current() {
         const g = active;
         if (!g?.current() || !g.scope.turn) return;
         const { scope, store, root, origin, actor, agent, run, basis, checkpoint, limits } = g;
-        return { scope, store, root, origin, actor, agent, run, basis, checkpoint, limits, current: () => g.current(),
+        return { scope, store, root, origin, actor, agent, run, basis, checkpoint: checkpointOf(g), limits, current: () => g.current(),
+          ...(standing && { role: "editor" }),
           use: substituted ? { kind: "summary", target: record.target } : use.getStore() ?? g.use,
           entries: ["reply", "outline"].map(n => entry(g.scope.turn!, n)),
           permits: a => same(operations.get(a.op), a),
@@ -772,8 +792,8 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
             if (!readable) return;
             if (req.action !== "release") expect(arguments.length).toBe(1);
             const permit = { op: hash([g.scope, req]), sources: [], ...(req.action === "release" && { release: {
-              bindingRev, sessions: [{ key: opened?.key ?? "main", incarnation: wrongRoster ? "stale" : opened?.incarnation ?? "first", conversation: lead }],
-              lead: opened?.key ?? "main", windows: opened ? ["reply"] : ["reply", "outline"] } }) };
+              bindingRev, sessions: [{ key: position()?.key ?? "main", incarnation: wrongRoster ? "stale" : position()?.incarnation ?? "first", conversation: lead }],
+              lead: position()?.key ?? "main", windows: opened ? ["reply"] : ["reply", "outline"] } }) };
             return !approve || approve(g, req, permit, candidate) ? permit : undefined;
           } };
       },
@@ -796,12 +816,19 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
   await layFolderSeed(KIT_SEED, dir);
   if (toolsTurn) {
     const keeper = KIT_SEED.files.find(f => f.path === ".agents/kit-keeper.md")!;
-    await writeFile(join(dir, "files", keeper.path), keeper.text.replace("skills:", "tools: [window_write, reply_edit, reply_release]\nskills:"));
+    await writeFile(join(dir, "files", keeper.path), keeper.text.replace("skills:", standing ?
+      "standing: true\ntools: [workflow, window_write, reply_edit, reply_release]\nskills:" : "tools: [window_write, reply_edit, reply_release]\nskills:"));
   }
   await writeFile(join(dir, "files", "config.yml"), "reply:\n  form: two-step\n");
   const header = { version: 1, definitions: { page: { version: 1, storage: "window", parts: [{ key: "row", type: "text" }] } }, uses: [] };
-  await writeFile(join(dir, "files", ".workflows", "log.md"), "---\ncontracts: " + JSON.stringify(header) + "\n---\n");
-  if (mode === "fresh SQLite" || mode === "refused SQLite" || candidates) {
+  const schema: Definition = { version: 1, storage: "document", parts: [{ key: "row", type: "text" }] };
+  const declared = { version: 1, definitions: { page: schema }, uses: [{ id: "plan", role: "editor", definition: "page@1",
+    fresh: "current", scope: "work", require: "present", before: ["phase.play", "draft.accept", "draft.edit", "reply.release"] }] };
+  const file = join(dir, "files", ".workflows", "log.md");
+  const workflowFile = "---\n" + (standing ? "phases: { play: play }\n" : "") +
+    "contracts: " + JSON.stringify(standing ? declared : header) + "\n---\n";
+  await writeFile(file, workflowFile);
+  if (standing || mode === "fresh SQLite" || mode === "refused SQLite" || candidates) {
     // The host knows its request and assignment. Only the handoff can tell it
     // which agent, run and committed session actually took the turn.
     // Compute the host fingerprint independently from the package internals.
@@ -810,26 +837,33 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
         ? Object.fromEntries(Object.keys(item).sort().map(k => [k, item[k]])) : item)).digest("hex");
     const sessions: ProducerLeadSession[] = [];
     const runs = new Set<string>();
+    let parent: string | null = null;
     try {
-      for (const variant of candidates ? ["first", "reopen", "decline", "swap", "withdraw"] :
+      for (const variant of standing ? ["first", "reopen", "pending", "withdraw", "stop", "drift", "branch", "file"] : candidates ? ["first", "reopen", "decline", "swap", "withdraw"] :
         mode === "fresh SQLite" ? ["first", "reopen", "replace"] :
         ["absent", "missing", "request", "deny", "stale", "abort", "actor", "conversation", "incarnation",
           "replaced", "roster", "later", "dispatch"]) {
         const { host, under } = await open();
         const authority = host.authority!;
         const port = authority.producer!;
+        if (standing && variant === "reopen") Reflect.deleteProperty(port.contractTools!, "choose");
+        if (variant === "branch") parent = null;
         const first = variant === "first";
         wrongRoster = variant === "roster";
-        const good = mode === "fresh SQLite" || candidates && (first || variant === "reopen");
+        complete = undefined;
+        choose = undefined;
+        bindingRev = "";
+        const good = mode === "fresh SQLite" || (standing || candidates) && (first || variant === "reopen");
         const live = variant !== "replace";
         const late = variant === "dispatch" || variant === "later";
-        const authorized = good || wrongRoster || late || candidates;
+        const authorized = standing || good || wrongRoster || late || candidates;
         const at = first ? where : { ...where, turn: "turn-" + variant };
         const prompt = KIT_SEED.prompts[0]!.messages;
-        await host.givePrompt(at, { messages: prompt }, null);
+        await host.givePrompt(at, { messages: prompt }, standing ? parent : null);
         const origin = { assignment: "ledger", session, attempt: variant };
         const req: TurnRequest = { scope: at, lead: by.definition, kind: "new", work: origin,
-          parent: variant === "reopen" ? where.turn : null, prompt, briefing: [], since: [], carry: "nothing" };
+          parent: standing ? parent : variant === "reopen" ? where.turn : null, prompt, briefing: [], since: [], carry: "nothing" };
+        parent = at.turn;
         const target = { ...record.target, id: at.turn, rev: input.generation,
           digest: hash([variant === "request" ? { ...req, carry: "all" } : req]) };
         const initial = { ...input, ...at, agent: undefined, run: undefined, rights: [], origin,
@@ -886,7 +920,19 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
           if (variant === "withdraw" && decisions.get(permit.op)?.state === "committed") withdrawn = true;
           return !withdrawn;
         };
-        const model = scriptedModel([...(manual ? script : []), () => {
+        const play = (id: string) => ({ pieces: [{ call: "workflow", args: { phase: "play" }, id }] });
+        const chooseTool = { pieces: [{ call: "workflow", args: { name: "log" }, id: "choose" }] };
+        const path = standing ? [chooseTool, play("before"), async () => {
+          if (variant === "withdraw") current = false;
+          if (variant === "stop") cancel.abort();
+          if (good || variant === "drift" || variant === "file") {
+            if (!complete) throw new Error("unselected");
+            await complete();
+            if (variant === "file") await writeFile(file, workflowFile + "\n");
+          }
+          return variant === "pending" ? script[0]! : play("after");
+        }] : [];
+        const model = scriptedModel([...path, ...(manual ? script : []), () => {
           if (candidates) {
             expect(opened && active?.current() && !!bindingRev).toBe(true);
             expect(checked).toHaveLength(0);
@@ -921,7 +967,7 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
           actor(run, agent) {
             if (!actor?.current() || !opened || actor.run !== run || !same(agent, actor.agent)) return;
             return { lease: actor, member: { id: agent.id, kind: "lead", run, agent, tag: at.turn, scope: at,
-              generation: actor.scope.generation, incarnation: opened.incarnation }, approved: () => false,
+              generation: actor.scope.generation, incarnation: position()!.incarnation }, approved: () => false,
               observe() { actors++; observed++; return () => { actors--; }; } };
           },
         };
@@ -939,11 +985,12 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
               stalePlay = play;
               if (variant === "stale") current = false;
               if (variant === "replaced") port.turn = async () => undefined;
-              lead = actual.conversation;
+              lead = (actual.standing ?? actual).conversation;
               opened = variant === "incarnation" ? { ...actual, incarnation: "old" } : actual;
               const work = { ...origin, run: turn.run, conversation: String(lead + Number(variant === "conversation")) };
               const spec = { ...input, ...at, agent: variant === "actor" ? by : turn.agent, run: turn.run, origin: work,
                 grant: "lead-" + variant, access: { ...record, target: { ...target, rev: turn.run } } };
+              if (actual.standing) spec.producer = { ...spec.producer, role: "stretch", session: actual.standing.session };
               const pending = await controller.enroll(spec);
               spec.checkpoint = hash(["absent", pending.scope.path, work]);
               spec.grant = "release-" + variant;
@@ -952,9 +999,46 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
                   if (live) actor = await authority.acquire();
                   const basis = active!.basis;
                   const workflow = basis.contracts[0]!;
-                  const call = <T>(action: "resolve" | "rebind", args: unknown[], fn: () => Promise<T>) =>
+                  const call = <T>(action: "resolve" | "rebind" | "create" | "bind" | "revise", args: unknown[], fn: () => Promise<T>) =>
                     use.run({ kind: "artifact", action, target: { space: s.path.space, kind: "artifact-call", id: action,
-                      rev: s.generation, digest: hash([action, ...args]) } }, fn);
+                      rev: s.generation, digest: hash([action, ...args]), ...(standing && { part: "editor" }) } }, fn);
+                  if (standing) {
+                    const select = async () => {
+                      const r = await call("resolve", [workflow], () => h.contracts!.resolve(s, workflow));
+                      if (r.status !== "resolved") throw Error(r.status);
+                      const base = { work, basis, workflow, contractDigest: r.digest };
+                      const selection: Parameters<ContractsApi["rebind"]>[3] = { ...base, comparison: basis.sources[0]!,
+                        state: "declared", requirements: [{ use: "plan", state: "pending" }] };
+                      const args = ["pick-" + variant, null, selection] as const;
+                      const bound = await call("rebind", [...args], () => h.contracts!.rebind(s, ...args));
+                      if (!bound.ok) throw Error(bound.status);
+                      bindingRev = bound.bindingRev;
+                      complete = async () => {
+                        const definition = { space: workflow.space, kind: "definition", id: "page", rev: "1", digest: hash([workflow, schema]) };
+                        const artifact = "sheet-" + at.turn;
+                        const add = { definition, artifact, basis, expectedRev: null, op: "add-" + variant,
+                          parts: [{ key: "row", value: "red", sources: basis.sources }] };
+                        const made = await call("create", [add], () => h.artifacts!.create(s, add));
+                        if (!made.ok) throw Error(made.status);
+                        const link = { definition, artifact, basis, expectedRev: made.revision.rev, op: "link-" + variant,
+                          bindingRev, selection: { ...base, use: "plan", state: "bound" as const, artifact: made.receipt.changes[0]! } };
+                        const linked = await call("bind", [link], () => h.artifacts!.bind(s, link));
+                        if (!linked.ok) throw Error(linked.status);
+                        bindingRev = linked.affected[0]!.rev;
+                        if (variant === "drift") {
+                          const revise = { ...add, expectedRev: made.revision.rev, op: "move", parts: [{ key: "row", value: "amber", sources: basis.sources }] };
+                          const moved = await call("revise", [revise], () => h.artifacts!.revise(s, revise));
+                          if (!moved.ok) throw Error(moved.status);
+                        }
+                      };
+                    };
+                    if (variant === "reopen") await select();
+                    choose = async (admission, source) => {
+                      if (!same(admission.work, work) || !same(source, workflow)) throw Error("forbidden");
+                      if (!bindingRev) await select();
+                    };
+                    return play();
+                  }
                   const resolution = await call("resolve", [workflow], () => h.contracts!.resolve(s, workflow));
                   if (resolution.status !== "resolved") throw new Error(resolution.status);
                   const selection = { work, basis, workflow, contractDigest: resolution.digest, comparison: basis.sources[0]!,
@@ -979,6 +1063,39 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
           expect(released).toBe(["absent", "missing", "request", "deny"].includes(variant) ? 0 : 1);
           expect(actors).toBe(0);
           if (stalePlay) await expect(stalePlay()).rejects.toThrow();
+          if (standing) {
+            expect(position()?.key, variant).toBe(by.key);
+            if (variant === "branch") {
+              expect(result.released).toBe(false);
+              expect(model.requests).toHaveLength(0);
+              expect(sent).toEqual([]);
+              continue;
+            }
+            expect(lead).not.toBe(opened!.conversation);
+            expect(observed, variant).toBe(1);
+            expect(actor?.current()).toBe(false);
+            const outputs = (index: number) => model.requests[index]!.messages.filter(m => m.role === "toolResult");
+            expect(outputs(1).at(-1)).toMatchObject({ toolName: "workflow", isError: false });
+            expect(outputs(2).at(-1)).toMatchObject({ toolName: "workflow", isError: true });
+            expect(JSON.stringify(outputs(2).at(-1))).toContain("missing");
+            if (good) {
+              expect(outputs(3).at(-1)).toMatchObject({ toolName: "workflow", isError: false });
+              expect(events.filter(e => e === "workflow")).toHaveLength(2);
+              expect(outputs(0).length > 0).toBe(!first);
+              for (const a of [...operations.values()].slice(before)) expect(a.work.conversation).toBe(String(lead));
+              expect(result).toMatchObject({ status: "released", released: true, reply: "amber" });
+              expect(sent).toEqual(["amber"]);
+              sessions.push(opened!);
+            } else {
+              expect(result.released).toBe(false);
+              expect(sent).toEqual([]);
+              expect(events.filter(e => e === "workflow")).toHaveLength(1);
+              if (variant === "stop" || variant === "file" || variant === "withdraw") expect(result.status).toBe("stopped");
+              if (variant === "drift") expect(JSON.stringify(outputs(3).at(-1))).toContain("stale");
+              if (variant === "pending") expect(outputs(3).at(-1)).toMatchObject({ toolName: "window_write", isError: true });
+            }
+            continue;
+          }
           if (candidates) {
             expect(generated).toBeDefined();
             expect(checked.length).toBeGreaterThan(0);
@@ -1032,6 +1149,11 @@ for (const mode of ["memory", "reopened SQLite", "lost SQLite", "revoked SQLite"
           await h.close();
           await host.close();
         }
+      }
+      if (standing) {
+        expect(sessions).toHaveLength(2);
+        expect(sessions[0]!.standing).toEqual(sessions[1]!.standing);
+        expect(sessions[0]!.turnId).not.toBe(sessions[1]!.turnId);
       }
       if (candidates) {
         expect(sessions).toHaveLength(2);

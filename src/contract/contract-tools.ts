@@ -143,6 +143,9 @@ export interface ContractFacet {
   readonly registration: ContractRegistration;
   current(): ContractGrant | undefined;
   enter<T>(use: AuthorityUse, run: () => Promise<T>): Promise<T>;
+  /** An admitted choice may install a reviewed selection through ContractsApi.
+   * The harness checks the resulting current binding independently. */
+  choose?(admission: ToolAdmission, workflow: Ref): Promise<void>;
   writer?<T>(caller: Pick<ReplyRequest, "by" | "run" | "call">, run: () => Promise<T>): Promise<T>;
   carry?<T>(side: "source" | "destination", request: CarryRequest, run: () => Promise<T>): Promise<T>;
 }

@@ -302,6 +302,7 @@ export interface TeamDeps {
   sharedWindows?: SharedWindows;
   /** Opens a stretch's own window, restored from what its start kept (`Team.stretch`). None: a stretch's agent has its window as any agent the team makes has one (`windows`). */
   stretchWindows?: StretchWindows;
+  standingLead?: { id: string; turn: NonNullable<Parameters<typeof runnerControls>[1]["turn"]> };
   /** The chat's line of places (`limits.chat.agentsAtOnce`): an agent the team starts takes a place there beside one of the team's own. None: the team's own alone. */
   chatPlaces?(): PlaceLine;
   /**
@@ -2234,7 +2235,8 @@ export class Team implements TeamWork {
       loop,
       placeAt: () => placeHolder.gate?.(),
     });
-    const enrolled = runnerControls(d.trace, { runner, connection, model, child: this.#children.get(ref.id) });
+    const enrolled = runnerControls(d.trace, { runner, connection, model, child: this.#children.get(ref.id),
+      turn: stand && ref.id === d.standingLead?.id ? d.standingLead.turn : undefined });
     if (enrolled) await enrolled;
     const compactAtClose =
       stand !== undefined && typeof netClose === "number" && netClose > 0

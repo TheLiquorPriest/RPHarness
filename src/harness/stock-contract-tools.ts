@@ -3,11 +3,14 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { ReplyOwner } from "./stock-reply";
 import type { TaskId, Tx } from "@earendil-works/pi-durable";
-import type { AuthorityLease, AuthorityUse, ContractGrant as Grant, EffectIntent, Environment, JsonValue, Receipt, Ref,
+import type { AuthorityLease, AuthorityUse, Check, ContractGrant as Grant, EffectIntent, Environment, JsonValue, Receipt, Ref,
   ToolAdmission, TrustedChatScope, TrustedRunScope, TrustedScope } from "../contract";
 import { definitionRef, fits, hash } from "../artifacts/declarations";
 import { fenceId } from "../artifacts/fences";
-import { receipts, requireThat } from "../artifacts/store";
+import { bookAt, inspect } from "../artifacts/bindings";
+import { workflowRef } from "../files/workflows";
+import type { WorkflowDeps } from "../tools/base/workflow";
+import { Context, receipts, requireThat } from "../artifacts/store";
 import type { Seats } from "../durable/seats";
 import { Budget, bounded, effect, key, snapshot } from "../evidence/storage";
 import type { Operation } from "../evidence/operations";
@@ -29,6 +32,8 @@ import { stockWindows, type WindowProducer } from "./stock-windows";
 type ArtifactUse = Extract<AuthorityUse, { kind: "artifact" }>;
 type RunTools = Pick<ContractToolsDeps, "guidance" | "reach" | "texts">;
 export type ContractMount = {
+  configured(): Promise<void>;
+  workflow: NonNullable<WorkflowDeps["admit"]>;
   tools(run: RunTools): OwnTool[];
   window(tool: OwnTool): OwnTool;
 };
@@ -49,11 +54,12 @@ export function mountContracts(env: Environment, seats: Seats, closing: () => bo
   const authority = env.authority!;
   const port = authority.producer;
   const facet = port?.contractTools;
+  const choose = facet?.choose;
   const registration = facet && structuredClone(facet.registration);
   if (facet !== undefined) {
     // Validate before attaching a participant. An absent facet is opt-out.
     requireThat(registration?.rights && registration.policy && typeof facet.current === "function" &&
-      typeof facet.enter === "function", "forbidden");
+      typeof facet.enter === "function" && (choose === undefined || typeof choose === "function"), "forbidden");
     const { rights, policy } = registration;
     for (const name of [...CONTRACT_TOOLS, "window", "window_write"]) {
       requireThat(named(rights[name as keyof typeof rights]), "forbidden");
@@ -69,7 +75,7 @@ export function mountContracts(env: Environment, seats: Seats, closing: () => bo
   const seated = new WeakMap<Binding, Seat>();
   let evidence: StockEvidence | undefined;
   const live = () => !closing() && env.authority === authority && authority.producer === port &&
-    !!facet && port?.contractTools === facet && same(registration, facet.registration);
+    !!facet && port?.contractTools === facet && facet.choose === choose && same(registration, facet.registration);
   function current() {
     const g = facet?.current();
     requireThat(g && live() && g.current(), "forbidden");
@@ -119,16 +125,26 @@ export function mountContracts(env: Environment, seats: Seats, closing: () => bo
     const g = current();
     const valid = pin(g);
     requireThat(facet && sameScope(g.scope, s), "forbidden");
-    const result = await facet.enter(structuredClone(use), () => inside(g, use, async () => {
-      const next = current();
-      const authorized = pin(next);
-      requireThat(same(next.use, use) && authorized() && valid(), "forbidden");
-      const value = await run();
-      requireThat(authorized() && valid(), "forbidden");
-      return value;
-    }));
-    requireThat(valid(), "forbidden");
-    return result;
+    let open = true;
+    let entered = false;
+    let result: { value: T } | undefined;
+    try {
+      await facet.enter(structuredClone(use), () => inside(g, use, async () => {
+        requireThat(open && !entered, "forbidden");
+        entered = true;
+        const next = current();
+        const authorized = pin(next);
+        requireThat(same(next.use, use) && authorized() && valid(), "forbidden");
+        const value = await run();
+        requireThat(authorized() && valid(), "forbidden");
+        result = { value };
+        return value;
+      }));
+    } finally {
+      open = false;
+    }
+    requireThat(result && valid(), "forbidden");
+    return result.value;
   }
   const producer: WindowProducer = {
     ...readers, scope, detail: s => s, enter,
@@ -306,7 +322,8 @@ export function mountContracts(env: Environment, seats: Seats, closing: () => bo
     });
   }
 
-  async function checkpoint(w: EvidenceTransaction, tx: Tx, a: Active, admission: ToolAdmission, call?: ContractCall) {
+  async function checkpoint(w: EvidenceTransaction, tx: Tx, a: Active, admission: ToolAdmission,
+    call?: Omit<ContractCall, "tool" | "args"> & { tool: ContractCall["tool"] | "workflow"; args: unknown }) {
     const row = await w.operation(admission.op);
     const { lease } = a.binding;
     requireThat(row?.phase === "dispatched" && same(row.admission, admission) && owns(a.seat, tx) &&
@@ -332,7 +349,55 @@ export function mountContracts(env: Environment, seats: Seats, closing: () => bo
       target: artifactTarget(s.path.space, s.generation, action, args, current().role) }, run);
   }
 
-  function windowWrite<T>(admission: ToolAdmission, action: WindowPlan["action"], run: (unit: WindowUnit) => Promise<T>) {
+  // A configured selection and a choice made in a tool have the same
+  // authority: the current Pi book for this work, including explicit emptiness.
+  async function selection(g: Grant, requested?: Ref) {
+    const { scope: s, origin: work } = g;
+    requireThat(!("root" in work), "forbidden");
+    const page = { limit: 1 };
+    const result = await artifact(s, "bindings", [work, page], () => stock.contracts.bindings(s, work, page));
+    requireThat(!result.unavailable && !result.gaps.length, "unresolved");
+    if (result.bindingRev === null) return;
+    const row = result.items[0];
+    requireThat(row && row.rev === result.bindingRev && same(row.work, work) && same(row.basis, g.basis) &&
+      (!requested || same(row.workflow, requested)) && g.basis.contracts.some(r => same(row.workflow, r)), "stale");
+    const r = await artifact(s, "resolve", [row.workflow], () => stock.contracts.resolve(s, row.workflow));
+    requireThat(r.status === "resolved" && same(r.source, row.workflow) && r.digest === row.contractDigest &&
+      (row.state === "empty") === !r.effective.uses.length, "changed_definition");
+    return { work, rev: row.rev, source: r.source, uses: r.effective.uses };
+  }
+
+  async function withSelection<T>(g: Grant, source: Ref | undefined, action: string | undefined,
+    run: (verify: (seat: Seat, tx: Tx) => Promise<Check | undefined>) => Promise<T>) {
+    const valid = pin(g);
+    const s = g.scope;
+    const selected = await selection(g, source);
+    requireThat(selected && valid(), "unresolved");
+    const { work, rev, uses } = selected;
+    const needed = action !== undefined && uses.some(u => u.before.includes(action));
+    const method = needed ? "check" : "bindings";
+    const args = needed ? [work, action, rev] : [work, { limit: 1 }];
+    return artifact(s, method, args, () => stock.action(s, method, args, async (v, seat) => {
+      const registry = await v.options.port.registry(s);
+      return run(async (held, tx) => {
+        requireThat(valid() && v.binding.current() && held === seat && owns(seat, tx), "forbidden");
+        const ctx = new Context(v.options, s, v.auth, v.options.limits(s), seat, tx);
+        const check = needed ? (await inspect(ctx, registry, work, action, rev)).check : undefined;
+        if (!needed) await bookAt(ctx, work, rev);
+        requireThat(valid() && v.binding.current(), "forbidden");
+        return check?.status === "satisfied" ? undefined : check;
+      });
+    }));
+  }
+
+  function draft<T>(g: Grant, action: "draft.accept" | "draft.edit",
+    run: (verify: (seat: Seat, tx: Tx) => Promise<void>) => Promise<T>) {
+    return withSelection(g, undefined, action, verify => run(async (seat, tx) => {
+      requireThat(!await verify(seat, tx), "forbidden");
+    }));
+  }
+
+  async function windowWrite<T>(admission: ToolAdmission, action: WindowPlan["action"], run: (unit: WindowUnit) => Promise<T>) {
     const g = current();
     const { scope: s, op } = admission;
     requireThat(admission.intents.length <= g.limits.scan && g.permits(admission, "admission"), "forbidden");
@@ -343,11 +408,13 @@ export function mountContracts(env: Environment, seats: Seats, closing: () => bo
     requireThat(matches.length === 1, "forbidden");
     const selected = matches[0]!;
     const { plan } = selected;
+    const before = reply && s.chat && g.entries.some(e => e.target.id === plan.id && e.target.name === "reply")
+      ? await reply.refresh(s as TrustedChatScope) : undefined;
     const result = writing(admission, plan.index, (a, grant, valid) => {
       const allowed = () => same(selected, grant.window?.(op, plan.index)) && valid();
       requireThat(allowed(), "forbidden");
       const unit: WindowUnit = {
-        ...a, plan, outputDigest: selected.outputDigest, draft: reply?.draft,
+        ...a, plan, outputDigest: selected.outputDigest,
         invocation: admission.invocation, checkpoint: grant.checkpoint,
         async stage(tx, intent, receipt) {
           const row = await checkpoint(a.service.transaction(s, tx), tx, a, admission);
@@ -357,14 +424,23 @@ export function mountContracts(env: Environment, seats: Seats, closing: () => bo
         async settle() { return allowed(); },
       };
       const edit = plan.artifact;
-      if (!edit) return run(unit);
+      if (!edit) {
+        if (!before || !reply) return run(unit);
+        requireThat(action.kind === "write", "forbidden");
+        const kind = before.value.parts.some(p => p.name === action.part) ? "draft.edit" : "draft.accept";
+        requireThat(before.value.window?.rev === plan.expected, "stale");
+        return draft(grant, kind, verify => run({ ...unit, draft: async (e, ...rest) => {
+          await verify(e.seat, e.tx);
+          return reply.draft(e, ...rest);
+        } }));
+      }
       return artifact(s, edit.kind, [edit.input], () => stock.action(s, edit.kind, [edit.input], async (view, seat) => {
         requireThat(seat === a.seat && view.binding.current() && allowed(), "forbidden");
         return run({ ...unit, artifact: { auth: view.auth, inTransaction: view.service.inTransaction },
           async settle() { return allowed() && view.binding.current(); } });
       }));
     });
-    if (!reply || !s.chat || !g.entries.some(e => e.target.id === plan.id && e.target.name === "reply")) return result;
+    if (!reply || !before) return result;
     const where = s as TrustedChatScope;
     return reply.track(where, async () => {
       const value = await result;
@@ -450,6 +526,33 @@ export function mountContracts(env: Environment, seats: Seats, closing: () => bo
   };
 
   const mount: ContractMount | undefined = registration && {
+    async configured() {
+      const g = current();
+      const valid = pin(g);
+      requireThat((await selection(g) || choose) && valid(), "unresolved");
+    },
+    async workflow(ctx, workflow, args, choice, phase) {
+      const { admission, agent, run, signal, callId } = ctx;
+      requireThat(admission && !admission.intents.length && !admission.parent, "forbidden");
+      return recording(admission, async (a, g, valid) => {
+        const { scope: s } = admission;
+        const source = workflowRef(s.path.space, workflow);
+        const verify = (w: EvidenceTransaction, tx: Tx) => checkpoint(w, tx, a, admission,
+          { agent, run, signal, callId, args, admission, tool: "workflow" });
+        requireThat(g.basis.contracts.some(ref => same(source, ref)) && g.permits(admission, "admission"), "forbidden");
+        await a.service.commit(s, verify);
+        requireThat(valid() && g.permits(admission, "effect"), "forbidden");
+        if (choice && choose) await choose.call(facet, structuredClone(admission), structuredClone(source));
+        requireThat(valid() && !signal.aborted, "forbidden");
+        const refused = await withSelection(g, source, phase && "phase." + phase, check =>
+          a.service.commit(s, async (w, tx) => {
+            await verify(w, tx);
+            return check(a.seat, tx);
+          }));
+        requireThat(valid() && g.permits(admission, "disclosure") && !signal.aborted, "forbidden");
+        return refused;
+      });
+    },
     window(tool) {
       const { policy, rights } = registration;
       if (tool.name === "window") return { ...tool, right: rights.window };
@@ -487,7 +590,7 @@ export function mountContracts(env: Environment, seats: Seats, closing: () => bo
     },
   };
   if (facet && reply) reply.connect({
-    current, live, stock, windows, facet, pin,
+    current, live, stock, windows, facet, pin, draft,
     async checkTool(a, tx, admission, tool, call) {
       const { scope } = a.binding.lease;
       const row = await checkpoint(a.service.transaction(scope, tx), tx, a, admission);

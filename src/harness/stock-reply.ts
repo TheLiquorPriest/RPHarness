@@ -15,7 +15,7 @@ import { isCarryableTurnWindow, memberOf } from "../windows/kept";
 import { bytes, check, hash, same, Store, type Seat } from "../windows/storage";
 import { named, type Binding } from "./authority";
 import type { stockArtifacts } from "./stock-artifacts";
-import { verifyLead } from "./stock-producer";
+import { verifyIncarnation, verifyLead } from "./stock-producer";
 import type { StockEvidence } from "./stock-evidence";
 import type { stockWindows } from "./stock-windows";
 
@@ -26,6 +26,8 @@ type Links = Pick<StockEvidence, "record" | "effect"> & {
   current(): Grant;
   pin(grant: Grant, binding?: Binding): () => boolean;
   facet: ContractFacet;
+  draft<T>(g: Grant, action: "draft.accept" | "draft.edit",
+    run: (verify: (seat: Seat, tx: Tx) => Promise<void>) => Promise<T>): Promise<T>;
   checkTool(a: Active, tx: Tx, admission: ToolAdmission, tool: string, call: string): Promise<void>;
   create<T>(s: TrustedChatScope, input: ImportWindow, run: (create: Importer) => Promise<T>): Promise<T>;
   stock: ReturnType<typeof stockArtifacts>;
@@ -45,10 +47,11 @@ const at = (s: Scope) => [s.user, s.chat, s.session, s.turn];
 
 async function sessions(tx: Tx, roster: Release, input: Send, max: number) {
   const positions: ReleaseCut["sessions"] = [];
+  const actor = input.opened?.standing ?? input.opened;
   check(roster.sessions.length > 0 && roster.sessions.length <= max &&
     roster.sessions.find(p => p.key === roster.lead)?.conversation === input.lead &&
-    (!input.opened || roster.lead === input.opened.key && input.lead === input.opened.conversation &&
-      roster.sessions.find(p => p.key === roster.lead)?.incarnation === input.opened.incarnation) &&
+    (!actor || roster.lead === actor.key && input.lead === actor.conversation &&
+      roster.sessions.find(p => p.key === roster.lead)?.incarnation === actor.incarnation) &&
     (input.form !== "narrator-live" || !!roster.writer) &&
     (input.writer === undefined || !!roster.writer && roster.sessions.find(p => p.key === roster.writer)?.conversation === input.writer) &&
     new Set(roster.sessions.map(p => p.conversation)).size === roster.sessions.length);
@@ -218,7 +221,8 @@ export function stockReply(env: Environment) {
         const active = () => parent() && valid() && allows();
         check(!proof.release && active() && !value.pending && !value.done &&
           (kind !== "edit" || previous && edit && mend(previous.text, edit).ok), "forbidden");
-        return a.seat.harness.commit(async tx => {
+        const commit = (verify?: (seat: Seat, tx: Tx) => Promise<void>) => a.seat.harness.commit(async tx => {
+          await verify?.(a.seat, tx);
           const store = db(tx);
           const w = a.service.transaction(s, tx);
           if (caller.admission) await links.checkTool(a, tx, caller.admission, "reply_edit", caller.call!);
@@ -240,6 +244,7 @@ export function stockReply(env: Environment) {
           check(active(), "forbidden");
           return { receipt: result.receipt, next: await state(store) };
         }, a.seat.own);
+        return kind === "make" ? commit() : links.draft(g, previous ? "draft.edit" : "draft.accept", commit);
       });
       check(!caller.admission || identify(where).g.permits(caller.admission, "disclosure"), "forbidden");
       cache.install(result.next);
@@ -302,7 +307,7 @@ export function stockReply(env: Environment) {
           const receipt: Receipt = { state: "committed", op, index: 0, attempt: intent.origin.attempt,
             seq: String(order + 1) as Receipt["seq"], prior: [], changes: [part], resultRefs: [part] };
           async function checkpoint(mode: "prepare" | "before" | "complete") {
-            if (input.opened) check(await seat.leadIncarnation(input.opened.key) === input.opened.incarnation, "forbidden");
+            if (input.opened) await verifyIncarnation(seat, s.user, input.opened);
             return seat.harness.commit(async tx => {
               if (input.opened) {
                 check(s.turn, "forbidden");

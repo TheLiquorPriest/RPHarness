@@ -7,11 +7,13 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { rigModels } from "../../src/testing/rig";
 import { anthropicStream, anthropicTurn } from "../model/support";
 import { randomBytes } from "node:crypto";
-import { copyFile, rename, stat } from "node:fs/promises";
+import { renameSync } from "node:fs";
+import { copyFile, rename, stat, unlink } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 import { join } from "node:path";
 import { observeWriter } from "../../src/durable/inventory";
-import { compareEarlierTalk } from "../../src/durable/earlier-talk";
+import { inspectEarlierTalk, reserveEarlierTalk, type EarlierTalkCall } from "../../src";
 import { rootKey } from "../../src/durable/sessions";
 import { Seat } from "../../src/durable/seat";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
@@ -67,15 +69,32 @@ for (const chat of [CHAT, undefined]) test(`earlier talk comparison requires the
     const { dev, ino } = await sample();
     return { user, session, chat, file: { dev, ino }, limits: { scan: 192, bytes: 524288 } };
   };
+  // The host observed both events as they happened, independently of
+  // any later reads from the thread's database.
+  const accepts = (call: EarlierTalkCall) => {
+    const records = s.trace.records.filter(r => r.run === call.run);
+    const start = records.find(r => r.event.kind === "call_started")?.event;
+    const ends = records.filter(r => r.event.kind === "call_ended");
+    const end = ends[0];
+    return ends.length === 1 && start?.kind === "call_started" && end?.event.kind === "call_ended" &&
+      end.scope.user === user && end.scope.chat === chat && end.scope.session === session &&
+      !end.event.cutShort && !end.event.error && same(call, {
+        run: end.run, agent: end.agent?.id, definition: end.agent?.definition, call: end.event.call,
+        connection: start.connection, model: end.event.model, stop: end.event.stop, usage: end.event.usage,
+      });
+  };
   const compare = (selection: Awaited<ReturnType<typeof select>>, signal = new AbortController().signal) =>
-    compareEarlierTalk(s.env, { current: () => selection }, signal);
-  await s.harness.talk!(scope, "keeper", "one", new WatchedSink());
+    inspectEarlierTalk(s.env, { current: () => selection, accepts }, signal);
+  const first = new WatchedSink(), second = new WatchedSink();
+  await s.harness.talk!(scope, "keeper", "  one\nline", first);
   expect(await compare(await select())).toBe("unavailable");
   await s.harness.close();
-  expect(await compare(await select())).toBe("consistent");
+  const initial = await compare(await select());
+  expect(initial).toMatchObject({ kind: "unverified", exchanges: [{ question: "  one\nline", answer: first.text }] });
   await copyFile(path, old);
   await s.restart(true);
-  await s.harness.talk!(scope, "keeper", "two", new WatchedSink());
+  await s.harness.talk!(scope, "keeper", "two", second);
+  const ordinary = (await s.harness.talks!.read(scope)).entries;
   await s.harness.close();
   const before = await sample();
   const selected = await select();
@@ -83,7 +102,24 @@ for (const chat of [CHAT, undefined]) test(`earlier talk comparison requires the
   const tasks = spyOn(SqliteStorage.prototype, "scanTasks");
   const commits = spyOn(SqliteStorage.prototype, "commit");
   try {
-    expect(await compare(selected)).toBe("consistent");
+    const result = await compare(selected);
+    if (initial === "unavailable" || result === "unavailable") throw new Error("unavailable");
+    expect(result).toEqual({ kind: "unverified", observation: expect.stringMatching(/^[a-f0-9]{64}$/), exchanges: [
+      { question: "  one\nline", answer: first.text }, { question: "two", answer: second.text },
+    ] });
+    expect(initial.observation).not.toBe(result.observation);
+    expect(result.exchanges.flatMap(e => [e.question, e.answer])).toEqual(ordinary.map(e => e.kind === "tool" ? "" : e.text));
+    const inspect = (verify: typeof accepts) => inspectEarlierTalk(s.env, { current: () => selected, accepts: verify }, new AbortController().signal);
+    expect(await inspect(call => accepts({ ...call, definition: "other" }))).toBe("unavailable");
+    expect(await inspect(call => accepts({ ...call, usage: { ...call.usage, output: call.usage.output + 1 } }))).toBe("unavailable");
+    let checked = 0;
+    expect(await inspect(call => ++checked === 1 && accepts(call))).toBe("unavailable");
+    expect(checked).toBe(2);
+    const moved = { ...selected };
+    expect(await inspectEarlierTalk(s.env, { current: () => moved, accepts(call) {
+      moved.session = "other";
+      return accepts(call);
+    } }, new AbortController().signal)).toBe("unavailable");
     expect(await compare({ ...selected, user: "other" })).toBe("unavailable");
     expect(await compare({ ...selected, session: "other" })).toBe("unavailable");
     expect(await compare({ ...selected, limits: { ...selected.limits, scan: 4 } })).toBe("unavailable");
@@ -97,22 +133,66 @@ for (const chat of [CHAT, undefined]) test(`earlier talk comparison requires the
       return value;
     };
     try {
-      expect(await compareEarlierTalk(s.env, { current: () => current ? selected : undefined }, new AbortController().signal)).toBe("unavailable");
+      expect(await inspectEarlierTalk(s.env, { current: () => current ? selected : undefined, accepts }, new AbortController().signal)).toBe("unavailable");
       expect(current).toBe(false);
     } finally { store.get = read; }
     const root = rootKey(chat, session);
     await store.set({ user }, root, "other");
     expect(await compare(selected)).toBe("unavailable");
     await store.set({ user }, root, session);
+    const talk = `talks/${chatSegment(chat)}/${keySegment(session)}`;
+    const record = await read({ user }, talk);
+    if (!record || typeof record !== "object" || Array.isArray(record)) throw new Error("missing");
+    await store.set({ user }, talk, { ...record, parked: null });
+    expect(await compare(selected)).toBe("unavailable");
+    await store.set({ user }, talk, record);
+    const pending = `durable/runs/${chatSegment(chat)}/${chat ? "_" : keySegment(session)}`;
+    await store.set({ user }, pending, [{}]);
+    expect(await compare(selected)).toBe("unavailable");
+    await store.delete({ user }, pending);
     const runs = await store.list({ user }, "usage/runs/");
     expect(runs).toHaveLength(2);
     const usage = await read({ user }, runs[0]!);
     await store.delete({ user }, runs[0]!);
     expect(await compare(selected)).toBe("unavailable");
     await store.set({ user }, runs[0]!, usage!);
-    expect(await compare(selected)).toBe("consistent");
+    expect(await compare(selected)).toEqual(result);
     expect(await sample()).toEqual(before);
     for (const suffix of ["-wal", "-shm", "-journal"]) expect(await Bun.file(path + suffix).exists()).toBe(false);
+    const displaced = join(s.dir, "moved.sqlite");
+    expect(await inspect(call => {
+      renameSync(path, displaced);
+      return accepts(call);
+    })).toBe("unavailable");
+    await rename(displaced, path);
+    // Change only the last stored answer. Earlier pairs may not escape
+    // when the remainder disagrees with the completed call or was hidden.
+    const source = new DatabaseSync(pathToFileURL(path).href + "?mode=ro&immutable=1", { readOnly: true });
+    let last;
+    try {
+      last = source.prepare("SELECT id, record FROM entries WHERE json_extract(record, '$.kind') = 'pi.assistant' ORDER BY id DESC LIMIT 1").get();
+    } finally { source.close(); }
+    if (!last || typeof last.record !== "string" || typeof last.id !== "number") throw new Error("missing");
+    const { id } = last;
+    const original = JSON.parse(last.record);
+    const reply = original.model[0];
+    const replace = (record: string) => {
+      const db = new DatabaseSync(path);
+      try { db.prepare("UPDATE entries SET record = ? WHERE id = ?").run(record, id); }
+      finally { db.close(); }
+    };
+    for (const change of [
+      { content: [{ type: "text", text: "C" }] },
+      { content: [{ type: "thinking", thinking: "C" }, ...reply.content] },
+      { content: [{ type: "toolCall" }, ...reply.content] },
+      { content: [...reply.content, { type: "image" }] },
+      { stopReason: "length" }, { stopReason: "aborted" }, { errorMessage: "C" },
+    ]) {
+      replace(JSON.stringify({ ...original, model: [{ ...reply, ...change }] }));
+      expect(await compare(selected)).toBe("unavailable");
+    }
+    replace(last.record);
+    expect(await compare(selected)).toMatchObject({ kind: "unverified", exchanges: result.exchanges });
     // Remove just the run-to-conversation join. The conversation key,
     // placement, host keys, turns, submissions and answers still agree.
     const db = new DatabaseSync(path);
@@ -130,6 +210,74 @@ for (const chat of [CHAT, undefined]) test(`earlier talk comparison requires the
     expect(tasks).not.toHaveBeenCalled();
     expect(commits).not.toHaveBeenCalled();
   } finally { opened.mockRestore(); tasks.mockRestore(); commits.mockRestore(); }
+});
+
+for (const chat of [CHAT, undefined]) test(`earlier talk comparison excludes serving writers until explicit release (${chat ?? "chatless"})`, async () => {
+  const s = open = await stage({ durable: true, files: { ".agents/keeper.md": KEEPER }, answers: [{ pieces: [{ text: "A" }] }] });
+  const { user, session } = THREAD;
+  const scope = { user, session, ...(chat ? { chat } : {}) };
+  await s.harness.talk!(scope, "keeper", "one", new WatchedSink());
+  const port = s.env.durable!;
+  const path = await port.file(chat ? { user, chat } : { user, session });
+  const { dev, ino } = await stat(path, { bigint: true });
+  const selection = { user, chat, session, file: { dev, ino }, limits: { scan: 192, bytes: 524288 } };
+  let live = true, redirect = false;
+  const env = { durable: { ...port, file: async (owner: Parameters<typeof port.file>[0]) =>
+    redirect ? join(s.dir, "other.sqlite") : port.file(owner) } };
+  const reserve = (signal = new AbortController().signal) =>
+    reserveEarlierTalk(env, { current: () => live ? selection : undefined }, signal);
+  expect(await reserve()).toBeUndefined();
+  await s.harness.close();
+  expect(await reserveEarlierTalk(env, { current: () => ({ ...selection, file: { dev, ino: ino + 1n } }) },
+    new AbortController().signal)).toBeUndefined();
+  const seats = new Seats(port, s.env.log, DEFAULT_SETTINGS.durable);
+  const openWriter = () => seats.hold(chat ? { user, chat, session: "other" } : scope, seats.latest);
+  try {
+    const abort = new AbortController();
+    const held = await reserve(abort.signal);
+    if (!held) throw new Error("unavailable");
+    try {
+      expect(Object.keys(held).sort()).toEqual(["current", "recheck", "release"]);
+      expect(await held.recheck()).toBe(true);
+      await expect(openWriter()).rejects.toMatchObject({ code: "seat_held" });
+      abort.abort();
+      expect(held.current()).toBe(false);
+      expect(await held.recheck()).toBe(false);
+      await expect(openWriter()).rejects.toMatchObject({ code: "seat_held" });
+      expect(await reserve()).toBeUndefined();
+    } finally { held.release(); }
+    const successor = await reserve();
+    if (!successor) throw new Error("unavailable");
+    try {
+      held.release();
+      expect(successor.current()).toBe(true);
+      redirect = true;
+      expect(await successor.recheck()).toBe(false);
+      redirect = false;
+      expect(successor.current()).toBe(false);
+      await expect(openWriter()).rejects.toMatchObject({ code: "seat_held" });
+    } finally { successor.release(); }
+    const withdrawn = await reserve();
+    if (!withdrawn) throw new Error("unavailable");
+    try {
+      live = false;
+      expect(withdrawn.current()).toBe(false);
+      live = true;
+      expect(await withdrawn.recheck()).toBe(false);
+      await expect(openWriter()).rejects.toMatchObject({ code: "seat_held" });
+    } finally { withdrawn.release(); }
+    const changed = await reserve();
+    if (!changed) throw new Error("unavailable");
+    try {
+      await Bun.write(path + "-journal", "");
+      expect(changed.current()).toBe(false);
+      await unlink(path + "-journal");
+      expect(await changed.recheck()).toBe(false);
+    } finally { changed.release(); }
+    const writer = await openWriter();
+    try { expect(await reserve()).toBeUndefined(); }
+    finally { await writer.letGo(); }
+  } finally { await seats.close(); }
 });
 
 test("a talk runs the agent in its thread: its answer streams to the sink, a message while it works joins its work, and the next message goes on from the thread, after a restart too", async () => {

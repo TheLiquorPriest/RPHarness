@@ -6,3 +6,4 @@
 export type * from "./contract/index";
 export { createHarness, type CreateHarnessOptions } from "./harness/index";
 export { initializeWriter, observeWriter, type WriterHold } from "./durable/inventory";
+export { inspectEarlierTalk, reserveEarlierTalk, type EarlierTalkHold, type EarlierTalkCall } from "./durable/earlier-talk";

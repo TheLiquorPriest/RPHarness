@@ -191,9 +191,9 @@ const OPEN = new Map<string, Open>();
 type Closing = Promise<void> & { initializing?: true; inspection?: Pick<Open, "port" | "identity" | "instance" | "fileId" | "history"> };
 const CLOSING = new Map<string, Closing>();
 
-// A reservation is not yet enrolled. It cannot wait for or hand off to
-// a Seat or a copy, even if the host later publishes the same file.
-export function reserveEmpty(file: string) {
+// Unenrolled files under creation or historical comparison cannot wait
+// for or hand off to a Seat or a copy.
+export function reserveClosed(file: string) {
   if (OPEN.has(file) || CLOSING.has(file)) throw new SeatHeld(file);
   const { promise, resolve } = Promise.withResolvers<void>();
   const held: Closing = promise;

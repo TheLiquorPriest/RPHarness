@@ -19,7 +19,7 @@ import type { Operation } from "../evidence/operations";
 import { bounded, effect, isRef, key, sequence } from "../evidence/storage";
 import type { Effect } from "../evidence/transaction";
 import { openSeatStore, type Seat } from "./seat";
-import { placeOf, reserveEmpty, writerAt } from "./seats";
+import { placeOf, reserveClosed, writerAt } from "./seats";
 import { requireBunFloor } from "./sqlite";
 import { coldWork, type Comparison } from "./work-observation";
 
@@ -86,7 +86,7 @@ export async function initializeWriter(port: DurablePort, hold: Pick<WriterHold,
   const path = await placeOf(port, owner);
   held();
   requireProof(isAbsolute(path) && realpathSync.native(path) === path);
-  const release = reserveEmpty(path);
+  const release = reserveClosed(path);
   try {
     const birth = lstatSync(path, { bigint: true });
     function check(empty: boolean) {

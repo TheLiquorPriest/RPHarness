@@ -11,7 +11,7 @@ export const SESSION_LINES = "rph.session";
 /** Where the store keeps each session's root, by its chat (`_` for none). */
 const ROOTS = "durable/roots";
 
-function rootKey(chat: string | undefined, session: string): string {
+export function rootKey(chat: string | undefined, session: string): string {
   return `${ROOTS}/${chatSegment(chat)}/${keySegment(session)}`;
 }
 

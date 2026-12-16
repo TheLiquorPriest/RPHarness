@@ -112,7 +112,7 @@ type TalkRecord = {
 const RECORDS = "talks";
 
 /** A thread's record's key: its chat (`_` for none) and its session, each a key segment (`keySegment`), so a host's ids of any shape make a key its store takes. */
-function recordKey(scope: RunScope): string {
+export function recordKey(scope: RunScope): string {
   return `${RECORDS}/${chatSegment(scope.chat)}/${keySegment(scope.session)}`;
 }
 
@@ -134,7 +134,7 @@ function threadKey(scope: RunScope): string {
 }
 
 /** A thread's record as the store keeps it; undefined where there is none, or what is there is not one. */
-function recordOf(value: JsonValue | undefined, strict = false): TalkRecord | undefined {
+export function recordOf(value: JsonValue | undefined, strict = false): TalkRecord | undefined {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
   const { agent, agents, opened, last, state, first, rules, openings } = value;
   if (typeof agent !== "string" || !Array.isArray(agents) || typeof opened !== "number" || typeof last !== "number" || (state !== "open" && state !== "closed") || typeof first !== "string") return undefined;
@@ -163,7 +163,7 @@ function threadScope(user: string, chat: string | undefined, session: string): R
 }
 
 /** The first line of a message, as a list of threads shows it. */
-function firstLine(message: string): string {
+export function firstLine(message: string): string {
   return message.trimStart().split("\n", 1)[0]?.trimEnd() ?? "";
 }
 
@@ -831,7 +831,7 @@ export class Talks {
  * agent, since a chat's talks share it; in the thread's own database, for a talk of no chat, by the
  * agent alone, as it has been kept there since build 2.
  */
-function talkKey(scope: { chat?: string; session: string }, agent: string): string {
+export function talkKey(scope: { chat?: string; session: string }, agent: string): string {
   return scope.chat !== undefined ? `talk:${scope.session}:${agent}` : `talk:${agent}`;
 }
 

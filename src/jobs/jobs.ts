@@ -1246,7 +1246,11 @@ export class Jobs implements JobsApi, JobsWork {
     }
     const view = live.view;
     const kept = this.#keep(view);
-    live.prepared.trace.event(live.prepared.agent, undefined, { kind: "job", job: snapshot(view, "watch") });
+    // Queue and view changes belong to Jobs. They can precede enrollment or
+    // follow withdrawal and cannot take positions in the authenticated run.
+    if (!(live.prepared.control && live.prepared.madeUp && this.#core.jobTrace)) {
+      live.prepared.trace.event(live.prepared.agent, undefined, { kind: "job", job: snapshot(view, "watch") });
+    }
     this.#tell(view);
     return kept;
   }

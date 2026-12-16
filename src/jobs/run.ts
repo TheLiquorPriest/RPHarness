@@ -375,6 +375,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     delta(delta) { if (delta.agent === firstAt.id) env.trace.delta(delta); },
     flush: () => env.trace.flush(),
   } : env.trace;
+  const producer = !ask.by && !ask.talk && !ask.owner && core.controlProducer?.job ? core.controlProducer : undefined;
   let publication: JobTrace | undefined;
   const tee = core.hub.tee(sink, scope, () => settings.liveBacklog);
   const trace = new RunTrace(
@@ -383,6 +384,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     ask.id,
     env.clock,
     core.hub.holds.of(ask.id, extraHolds),
+    !!producer && !!core.jobTrace,
   );
   /** Where the job's first agent runs, once it is made: its handle, and the key of the session whose stretch it is where its agent stands. A stretch's own run has neither. */
   const firstAt: { id?: string; key?: SessionKey } = {};
@@ -711,7 +713,6 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     },
     stretches: ownShared.stretches,
   };
-  const producer = !ask.by && !ask.talk && !ask.owner && core.controlProducer?.job ? core.controlProducer : undefined;
   let assignment: Awaited<ReturnType<typeof assignJob>> | undefined;
   let opening: JobOpening | undefined;
   const retireJob = () => {
@@ -1230,6 +1231,13 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
         core.usage.begin(ask.id);
         const end = await execute(signal, hearing, startedAt);
         if (publication) {
+          if (!left && publication.current()) {
+            const { status } = end.outcome;
+            trace.event(end.outcome.agent, undefined, { kind: "run_ended", outcome: {
+              status: status === "done" || status === "asked" ? "no-reply" : status,
+              released: false, usage: end.usage,
+            } });
+          }
           const failure = await publication.finish(end.outcome);
           if (failure) await writeSpent(failure);
         }

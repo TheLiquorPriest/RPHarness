@@ -6,7 +6,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { normalizeContext } from "@earendil-works/pi-ai";
 import { expect, onTestFinished, spyOn, test } from "bun:test";
 import type {
-  AgentRef, ApprovalAsk, ApprovalSettled, ApprovalTarget, AuthorityLease, AuthorityUse, Control, Environment, LiveCommand, LiveObservation, LiveSelection, OwnerCandidate,
+  AgentRef, ApprovalAsk, ApprovalSettled, ApprovalTarget, AuthorityLease, AuthorityUse, Control, Environment, JobView, LiveCommand, LiveObservation, LiveSelection, OwnerCandidate,
   OwnerScope, PageRequest, ProducerJob, ProducerJobStart, StockTraceRecord, TrustedRunScope,
 } from "../../src/contract";
 import { PLAYER_SIGNAL } from "../../src/agents/say";
@@ -158,8 +158,21 @@ async function mounted(answers: Answer[], enabled = true, confirm = false, files
   const owner = (op: string): OwnerScope & TrustedRunScope => ({ ...scope, intent: { ...ref, kind: "intent", id: op } });
   const approved = (c: OwnerCandidate) => state.allowed && !state.lost && approvals.get(c.control.op) === c.argsDigest &&
     c.argsDigest === digest({ scope: c.scope, variant: c.variant, control: c.control });
+  const ended: JobView[] = [];
+  let completion = gate();
+  async function finished(match: (job: JobView) => boolean) {
+    while (!ended.some(match)) await completion.opened;
+  }
   const env: Environment = {
     ...s.env,
+    events: { ...s.env.events, async job(at, job) {
+      if (job.ended !== undefined) {
+        ended.push(job);
+        completion.open();
+        completion = gate();
+      }
+      await s.env.events.job?.(at, job);
+    } },
     authority: {
       inventory: at => !state.allowed || state.active.signal.aborted || at.host !== scope.host || at.user !== state.account ||
         at.principal !== scope.principal || digest(at.grant) !== digest(ref) ? "forbidden" :
@@ -284,7 +297,10 @@ async function mounted(answers: Answer[], enabled = true, confirm = false, files
       } : undefined,
     },
     trace: { event: r => s.trace.event(r), delta: d => s.trace.delta(d), flush: () => s.trace.flush(),
-      record: r => envTrace.push(r), stream() {} },
+      record(r) {
+        if (r.agent?.job && (assigned.getStore()?.agent.job !== r.run || !producing.getStore())) throw Error("forbidden");
+        envTrace.push(r);
+      }, stream() {} },
     approvals: {
       permission: async () => confirm ? "confirm" : "auto",
       asked: async (_, ask) => { questions.push(ask); return undefined; },
@@ -311,7 +327,7 @@ async function mounted(answers: Answer[], enabled = true, confirm = false, files
   }
   async function start() {
     const job = await launch();
-    await s.trace.seen(r => r.event.kind === "job" && ["done", "failed", "cancelled", "interrupted"].includes(r.event.job.state));
+    await finished(view => view.id === job.id && ["done", "failed", "cancelled", "interrupted"].includes(view.state));
     return h.jobs!.get(user, job.id);
   }
   function press(op: string, variant: LiveCommand, attempt = scope.path.attempt, rev = ref.rev, other = h) {
@@ -362,7 +378,7 @@ async function mounted(answers: Answer[], enabled = true, confirm = false, files
       digest: digest(["waits", branch, scope.generation, null, null]) } };
     return other.live.waitRecords!(scope, { signal });
   }
-  return { s, h, env, state, owner, start, launch, issue, restore, retained, roots, observed, openings, press, jobPress, approve, questions, settlements, approvedCalls, writes, open, opened, reopened, destination, waits, envTrace, first, second, scope };
+  return { s, h, env, state, owner, start, finished, launch, issue, restore, retained, roots, observed, openings, press, jobPress, approve, questions, settlements, approvedCalls, writes, open, opened, reopened, destination, waits, envTrace, first, second, scope };
 }
 
 // Drain the factory's existing trace queue deterministically without a public
@@ -413,7 +429,7 @@ test("a registered stretch remains active after its SQLite seat is released unti
 });
 
 test("authenticated activity follows job recovery, queue, reopen, cancellation and outstanding writes without triggering a search", async () => {
-  const { h, env, scope, state, open, s, jobPress, issue, restore } = await mounted([]);
+  const { h, env, scope, state, open, s, jobPress, issue, restore, envTrace } = await mounted([]);
   const { user, chat } = scope;
   const jobs = env.store.jobs;
   const list = jobs.list.bind(jobs);
@@ -430,7 +446,6 @@ test("authenticated activity follows job recovery, queue, reopen, cancellation a
     await find.opened;
     return list(...args);
   };
-  const trace = observeTrace();
   let current = h;
   const snapshot = () => current.activity!(scope);
   try {
@@ -490,7 +505,8 @@ test("authenticated activity follows job recovery, queue, reopen, cancellation a
     persist.open();
     expect(await cancelling).toMatchObject({ receipt: { state: "effective" }, value: { state: "cancelled" } });
     expect((await current.jobs!.get(user, job.id))?.state).toBe("cancelled");
-    await trace.drain();
+    expect(envTrace).toEqual([]);
+    expect(s.trace.records.filter(record => record.run === job.id)).toEqual([]);
     await s.clock.idle();
     expect(snapshot().state).toBe("busy");
     told.open();
@@ -504,7 +520,6 @@ test("authenticated activity follows job recovery, queue, reopen, cancellation a
     state.active.abort();
     expect(snapshot().state).toBe("unknown");
   } finally {
-    trace.restore();
     find.open(); persist.open(); told.open();
     await current.close();
   }
@@ -581,7 +596,7 @@ test("a running job parked in SQLite rejoins behind its saved hold and stays cou
     expect(x.openings[1]).toEqual({ ...x.openings[0]!, resumed: true });
     expect(h.activity!(scope)).toMatchObject({ state: "busy" });
     await h.jobs!.setSwitches(scope.user, { held: false });
-    await s.trace.seen(r => r.event.kind === "job" && ["done", "failed", "interrupted"].includes(r.event.job.state));
+    await x.finished(job => ["done", "failed", "interrupted"].includes(job.state));
     expect((await h.jobs!.get(scope.user, job.id))?.state).toBe("done");
     await trace.drain();
     await (h.usage as UsageBook).settled();
@@ -692,7 +707,7 @@ test("failed job evidence survives the enrolled writer and SQLite reopen", async
   expect(state.actors).toBe(0);
   expect(state.leases).toBe(0);
   expect(s.trace.of("call_ended")).toHaveLength(1);
-  expect(envTrace.map(r => r.event.kind)).toEqual(["run_started", "call_started", "call_ended", "call_failed", "agent_ended"]);
+  expect(envTrace.map(r => r.event.kind)).toEqual(["run_started", "agent_started", "call_started", "call_ended", "call_failed", "agent_ended", "run_ended"]);
   expect(JSON.stringify(envTrace)).not.toContain("hidden-");
   const run = job!.id;
   const generation = x.scope.generation;
@@ -764,7 +779,7 @@ test("two identical owner starts keep separate assignments when registration com
     state.withdrawn.add("first");
     await h.jobs!.setSwitches(scope.user, { held: false });
     for (const job of [first, second]) {
-      await s.trace.seen(r => r.event.kind === "job" && r.event.job.id === job.id && r.event.job.ended !== undefined);
+      await x.finished(view => view.id === job.id);
     }
     expect((await h.jobs!.get(scope.user, first.id))?.state).toBe("failed");
     expect((await h.jobs!.get(scope.user, second.id))?.state).toBe("done");
@@ -793,8 +808,7 @@ test("a kept job opens each new execution on its own placement and confirms only
         state.use = undefined;
         const result = await x.restore(run, () => h.jobs!.resume(scope.user, run), { agent: "lead", brief: "7", previous: last.target, resume: {} });
         expect(result).toMatchObject({ id: run, state: "running" });
-        await s.trace.seen(r => r.event.kind === "job" && r.event.job.state === "failed" &&
-          r.event.job.target?.rev !== old && r.event.job.target?.rev !== first!.target!.rev);
+        await x.finished(job => job.state === "failed" && job.target?.rev !== old && job.target?.rev !== first!.target!.rev);
         await h.close();
         h = x.open();
       }
@@ -809,8 +823,11 @@ test("a kept job opens each new execution on its own placement and confirms only
       expect(x.observed.has(placed.scope.session)).toBe(true);
       expect(openings.slice(0, index).every(o => o.conversation !== placed.conversation && o.task !== placed.task)).toBe(true);
       const rows = envTrace.filter(row => row.seq > high);
-      expect(rows.map(row => row.event.kind)).toEqual(["run_started", "call_started", "call_ended", "call_failed", "agent_ended"]);
-      const failed = rows[3]!;
+      expect(rows.map(row => row.event.kind)).toEqual([
+        "run_started", ...(index ? ["resumed" as const] : []), "agent_started", "call_started", "call_ended", "call_failed", "agent_ended", "run_ended",
+      ]);
+      expect(rows.map(r => r.seq)).toEqual(rows.map((_, i) => high + i + 1));
+      const failed = rows.at(-3)!;
       if (failed.event.kind !== "call_failed") throw new Error("call_failed");
       const execution = failed.revision;
       expect(execution).not.toBe(previous);
@@ -819,7 +836,7 @@ test("a kept job opens each new execution on its own placement and confirms only
       const { generation, path } = scope;
       state.use = readUse(path.space, "run-heads", run, generation);
       const heads = await h.watches.runHeads!(scope, run, { limit: 1 });
-      high = rows[4]!.seq;
+      high = rows.at(-1)!.seq;
       expect(heads.items).toMatchObject([{ state: "ended", high }]);
       const terminal = { seq: high, rev: heads.items[0]!.rev };
       const agent = placed.agent.id;
@@ -833,7 +850,7 @@ test("a kept job opens each new execution on its own placement and confirms only
         return { seq, rev: page.items[0]!.detail!.rev };
       }
       const proof = { run, generation, path, execution, member: state.member!.id, agent, call: failed.event.call,
-        attempt: failed.attempt, error, terminal, ended: await read(rows[2]!), failed: await read(failed) };
+        attempt: failed.attempt, error, terminal, ended: await read(rows.at(-4)!), failed: await read(failed) };
       expect(last.target!.rev).toBe(digest(proof));
       if (index) {
         expect(last.target!.rev).not.toBe(first!.target!.rev);
@@ -891,7 +908,7 @@ test("withdrawal after admission prevents a queued job's first request and relea
     expect(state.released).toBe(0);
     state.withdraw = true;
     await h.jobs!.setSwitches(scope.user, { held: false });
-    await x.s.trace.seen(r => r.event.kind === "job" && r.event.job.state === "failed");
+    await x.finished(view => view.id === job.id && view.state === "failed");
     expect((await h.jobs!.get(scope.user, job.id))?.state).toBe("failed");
     expect(x.first.requests).toHaveLength(0);
     expect(x.envTrace).toEqual([]);
@@ -950,6 +967,12 @@ test("a missing trace commit cannot confirm failed job evidence", async () => {
     expect(job?.state).toBe("failed");
     expect(x.envTrace.filter(r => r.event.kind === "call_failed")).toHaveLength(1);
     expect(await storedFailure(x, job!.id)).toBeUndefined();
+    const { scope, state } = x;
+    const { seq, run, generation } = x.envTrace.find(row => row.event.kind === "call_failed")!;
+    state.use = readUse(scope.path.space, "trace-page", run, generation);
+    const page = await x.h.watches.tracePage!({ scope, run, generation }, { after: seq - 1, limit: 2, fields: "none" });
+    expect(page.gaps).toEqual([{ from: seq, to: seq + 1, reason: "unknown" }]);
+    expect(page.items.map(row => row.kind)).toEqual(["agent_ended", "run_ended"]);
     expect(x.state.leases).toBe(0);
   } finally { drop.mockRestore(); await x.h.close(); }
 });
@@ -962,14 +985,14 @@ test("a replaced activation cannot seal failed job evidence after a call starts"
     const done = x.start();
     await s.trace.seen(r => r.event.kind === "call_started");
     await x.first.received(1);
-    expect(x.envTrace.map(r => r.event.kind)).toEqual(["run_started", "call_started"]);
+    expect(x.envTrace.map(r => r.event.kind)).toEqual(["run_started", "agent_started", "call_started"]);
     state.active.abort();
     state.active = new AbortController();
     held.open();
     const job = await done;
     expect(job?.state).toBe("failed");
     expect(await storedFailure(x, job!.id)).toBeUndefined();
-    expect(x.envTrace.map(r => r.event.kind)).toEqual(["run_started", "call_started"]);
+    expect(x.envTrace.map(r => r.event.kind)).toEqual(["run_started", "agent_started", "call_started"]);
     expect(state.leases).toBe(0);
   } finally { held.open(); await h.close(); }
 });
@@ -1057,7 +1080,7 @@ test("a mounted owner's exact retry uses the newly approved stream once and the 
     const calls = x.envTrace.filter(r => r.event.kind === "call_started");
     expect(calls).toHaveLength(2);
     expect(x.envTrace.filter(r => r.revision).map(r => r.event.kind)).toEqual([
-      "run_started", "call_started", "call_ended", "call_failed", "call_started", "call_ended", "agent_ended",
+      "run_started", "agent_started", "call_started", "call_ended", "call_failed", "call_started", "call_ended", "agent_ended", "run_ended",
     ]);
     expect(calls[0]!.revision).toBeDefined();
     expect(calls[1]!.revision).toBe(calls[0]!.revision);
@@ -1066,11 +1089,19 @@ test("a mounted owner's exact retry uses the newly approved stream once and the 
     expect(controls.map(r => r.event.kind)).toEqual(["tried_again", "runs_on"]);
     const sequence = [...s.trace.records.filter(r => r.run === run), ...controls].map(r => r.seq).sort((a,b) => a-b);
     expect(sequence).toEqual(sequence.map((_, i) => i + 1));
+    expect(x.envTrace.map(row => row.seq)).toEqual(sequence);
     expect(state.actors).toBe(0);
     expect(state.leases).toBe(0);
     await h.close();
     const reopened = x.open();
     try {
+      state.use = readUse(x.scope.path.space, "trace-page", run, x.scope.generation);
+      for (const { seq, event } of controls) {
+        const page = await reopened.watches.tracePage!({ run, scope: x.scope, generation: x.scope.generation },
+          { after: seq - 1, at: seq, limit: 1, scan: 1 });
+        expect(page.gaps).toEqual([]);
+        expect(page.items).toMatchObject([{ seq, kind: event.kind, agent }]);
+      }
       expect((await retry.read(reopened))?.state).toBe("effective");
       expect((await change.read(reopened))?.state).toBe("effective");
       state.allowed = false;
@@ -1211,7 +1242,8 @@ test("losing the mandate after Run On returns prevents the deferred request", as
     await done;
     expect(x.first.requests).toHaveLength(1);
     expect(x.second.requests).toHaveLength(0);
-    expect(x.envTrace.map(r => r.event.kind)).toEqual(["run_started", "call_started", "call_ended", "agent_ended"]);
+    expect(x.envTrace.map(r => r.event.kind)).toEqual(["run_started", "agent_started", "call_started", "call_ended",
+      "tool_started", "todo", "tool_ended", "agent_ended", "run_ended"]);
     expect(await change.read()).toBeUndefined();
     state.lost = false;
     expect((await change.read())?.state).toBe("refused");
@@ -1394,8 +1426,37 @@ test("loss after a committed press returns uncertain and permits only the origin
 });
 
 for (const go of [false, true]) test(`the paired approvals writer delivers go=${go} once to the original parked task`, async () => {
-  const x = await mounted([{ pieces: [{ call: "ledger_open", args: {}, id: "write" }] }, reply], true, true);
-  const { s, h, questions, settlements } = x;
+  const x = await mounted([{ pieces: [{ call: "ledger_open", args: { value: "hidden-argument" }, id: "write" }] }, reply], true, true);
+  const { s, h, questions, settlements, scope, state, envTrace } = x;
+  const pending: StockTraceRecord["event"]["kind"][] = ["run_started", "agent_started", "call_started", "call_ended", "tool_started", "approval_asked"];
+  async function compare(reader: typeof h, kinds: StockTraceRecord["event"]["kind"][], phase: "active" | "ended") {
+    const { run, agent } = state.member!;
+    const { generation, path } = scope;
+    const expected = kinds.map((kind, i) => ({ seq: i + 1, kind }));
+    expect(envTrace.map(({ seq, event }) => ({ seq, kind: event.kind }))).toEqual(expected);
+    expect(envTrace[0]?.revision).toBeDefined();
+    expect(envTrace.every(row => row.run === run && row.agent?.id === agent.id && row.revision === envTrace[0]?.revision)).toBe(true);
+    expect(envTrace.map(row => row.seq)).toEqual(s.trace.records.filter(row => row.run === run).map(row => row.seq));
+    expect(JSON.stringify(envTrace)).not.toContain("hidden-");
+    const previous = state.use;
+    state.use = readUse(path.space, "run-heads", run, generation);
+    const heads = await reader.watches.runHeads!(scope, run, { limit: 1 });
+    expect(heads.items).toMatchObject([{ run, generation, state: phase, high: kinds.length }]);
+    state.use = readUse(path.space, "trace-page", run, generation);
+    for (let after = 0; after < kinds.length; after += 6) {
+      const page = await reader.watches.tracePage!({ scope, run, generation }, { after, limit: 6, scan: 6, fields: "none" });
+      expect(page.gaps).toEqual([]);
+      expect(page.high).toBe(kinds.length);
+      expect(page.items.map(({ seq, kind }) => ({ seq, kind }))).toEqual(expected.slice(after, after + 6));
+      for (const item of page.items) {
+        const row = envTrace[item.seq - 1]!;
+        expect(item.agent).toEqual(row.agent);
+        expect(item.at).toBe(row.at);
+        expect(item.attempt).toBe(row.attempt);
+      }
+    }
+    state.use = previous;
+  }
   try {
     const done = x.start();
     await Promise.race([s.trace.seen(r => r.event.kind === "approval_asked"),
@@ -1403,6 +1464,18 @@ for (const go of [false, true]) test(`the paired approvals writer delivers go=${
     await s.clock.idle();
     const ask = questions[0]!;
     const target = ask.target!;
+    const { run } = state.member!;
+    const previous = state.use;
+    state.use = readUse(scope.path.space, "trace-page", run, scope.generation);
+    state.allowed = false;
+    expect((await h.watches.tracePage!({ scope, run, generation: scope.generation }, { limit: 1 })).unavailable).toBe("forbidden");
+    state.allowed = true;
+    state.use = previous;
+    await compare(h, pending, "active");
+    expect(scope.chat).toBeDefined();
+    expect(envTrace[1]?.event).toMatchObject({ kind: "agent_started", operation: "job" });
+    expect(ask.agent).toEqual(state.member!.agent);
+    expect(envTrace.at(-1)?.event).toMatchObject({ question: ask.id, callId: ask.callId });
     expect(target).toMatchObject({ id: ask.id, tool: "ledger_open", callId: ask.callId, lane: "engine", argsDigest: digest(ask.args) });
     expect((await h.approvals.answer(x.scope.user, ask.id, { go: true })).answered).toBe(false);
     const wrong = x.approve("wrong", { ...target, lane: "other" });
@@ -1428,6 +1501,9 @@ for (const go of [false, true]) test(`the paired approvals writer delivers go=${
     await h.close();
     const reopened = x.open();
     try {
+      await compare(reopened, [...pending, "approval_answered", "tool_ended", "call_started", "call_ended",
+        "agent_ended", "run_ended"], "ended");
+      expect(envTrace[pending.length]!.event).toMatchObject({ question: ask.id, callId: ask.callId, answer: { go } });
       expect(await reopened.live.receipt!(x.owner("grant"), "grant")).toEqual(result.receipt);
       x.state.commandActor = "other";
       expect(await reopened.live.receipt!(x.owner("grant"), "grant")).toBeUndefined();
@@ -1468,7 +1544,7 @@ test("answerJob binds the exact asking revision and resumes the same job once", 
     expect(checked).toBe(true);
     expect(result).toMatchObject({ receipt: { state: "effective" }, value: { state: "running" } });
     expect(await send()).toEqual(result);
-    await s.trace.seen(r => r.event.kind === "job" && r.event.job.state === "done");
+    await x.finished(job => job.id === view.id && job.state === "done");
     expect(x.first.requests).toHaveLength(2);
     expect(await send()).toEqual(result);
     expect((await h.jobs!.get(x.scope.user, view.id))?.state).toBe("done");
@@ -1734,11 +1810,12 @@ test(`the stock job speaker settles the original player question on ${dispositio
     if (disposition === "live") {
       await seat.harness.signal(task, PLAYER_SIGNAL, "other", { id: wait!.id, rev: wait!.rev }, seat.own);
       expect((await seat.harness.commit(tx => tx.task(task), seat.own))?.state.status).toBe("sleeping");
-      expect((await x.press("yes", { ...command, text: "result" }, scope.path.attempt, wait!.rev).send()).receipt.state).toBe("effective");
+      expect((await x.press("yes", { ...command, text: "amber-decision" }, scope.path.attempt, wait!.rev).send()).receipt.state).toBe("effective");
       await done;
       expect(x.envTrace.filter(r => r.event.kind === "player_answered").map(r => r.event))
-        .toEqual([{ kind: "player_answered", call: "question", text: "result" }]);
+        .toEqual([{ kind: "player_answered", call: "question", text: "" }]);
       expect(s.trace.of("tool_ended")).toMatchObject([{ event: { clean: true } }]);
+      expect(JSON.stringify(x.first.requests.at(-1))).toContain("amber-decision");
       return;
     }
     if (disposition === "cancel") {
@@ -1790,7 +1867,7 @@ test(`the stock job speaker settles the original player question on ${dispositio
     if (disposition === "unconfirmed") state.confirmed = false;
     const denied = state.revoked || disposition === "changed-right" || disposition === "stale-actor" || !state.confirmed;
     if (disposition !== "repark") expect((await x.restore(run, () => reopened!.jobs!.get(scope.user, run)))?.state).toBe("running");
-    await s.trace.seen(r => r.event.kind === "job" && ["done", "failed", "interrupted"].includes(r.event.job.state));
+    await x.finished(job => ["done", "failed", "interrupted"].includes(job.state));
     expect((await reopened.jobs!.get(scope.user, run))?.state).toBe("done");
     expect(x.envTrace.filter(r => r.event.kind === "player_answered").map(r => r.event))
       .toEqual(denied ? [] : [{ kind: "player_answered", call: "question", text: "" }]);

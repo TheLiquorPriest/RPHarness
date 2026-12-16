@@ -38,6 +38,7 @@ export type ParentCall = NonNullable<TraceRecord["parent"]>;
 
 /** A record of an agent's work: every record a run's writer makes names its agent. */
 export type AgentRecord = TraceRecord & { agent: AgentRef };
+type PublishControl = (record: Omit<AgentRecord, "event"> & { event: ControlEvent }) => void;
 
 /** How an agent of a run is counted, as its runner keeps it: its terms, and the connection its calls go on now, by its name. It holds nothing of the runner, so keeping it keeps no agent's work alive. */
 export interface Counting {
@@ -56,6 +57,8 @@ export class RunTrace {
   readonly #thinkers: ((agent: AgentRef, call: number, thinking: string) => void)[] = [];
   readonly #writers: ((agent: AgentRef, call: number, text: string) => void)[] = [];
   #seq = 0;
+  readonly #waitForStart: boolean;
+  #controls?: PublishControl;
   /** How each agent of the run is counted, by its handle, as its runner keeps it (`AgentRunner`). */
   readonly #counts = new Map<string, Counting>();
   /** What the run is, from its start record: its span's kind. */
@@ -65,7 +68,8 @@ export class RunTrace {
   /** The run has ended: work after it (a sub-agent kept past its turn) is spanned on its own. */
   #ended = false;
 
-  constructor(port: TracePort, scope: RunScope, run: string, clock: LoopClock, hold?: RunHold) {
+  constructor(port: TracePort, scope: RunScope, run: string, clock: LoopClock, hold?: RunHold, waitForStart = false) {
+    this.#waitForStart = waitForStart;
     this.port = port;
     this.scope = scope;
     this.run = run;
@@ -100,16 +104,21 @@ export class RunTrace {
   }
 
   /** Keep a resumed job's events above its authenticated prefix. */
-  continueAfter(high: number) {
+  continueAfter(high: number, controls: PublishControl) {
+    this.#controls = controls;
     this.#seq = Math.max(this.#seq, high);
   }
 
   /** Stock control events share this run's sequence with ordinary events. */
-  control(agent: AgentRef, event: ControlEvent, publish: (record: Omit<AgentRecord, "event"> & { event: ControlEvent }) => void) {
-    publish({ seq: ++this.#seq, run: this.run, scope: this.scope, at: this.clock.now(), agent, event });
+  control(agent: AgentRef, event: ControlEvent, publish: PublishControl) {
+    if (this.#waitForStart && !this.#kind) return;
+    (this.#controls ?? publish)({ seq: ++this.#seq, run: this.run, scope: this.scope, at: this.clock.now(), agent, event });
   }
 
   event(agent: AgentRef, parent: ParentCall | undefined, event: TraceEvent): void {
+    // A kept job prepares hooks, the store and attachments before there is
+    // any enrolled runner. None belongs to the run that will start later.
+    if (this.#waitForStart && !this.#kind && event.kind !== "run_started" && event.kind !== "job") return;
     if (event.kind === "run_started") this.#kind ??= event.run;
     else if (event.kind === "run_ended") {
       this.#ended = true;

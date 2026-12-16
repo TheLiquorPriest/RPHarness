@@ -97,6 +97,7 @@ export const TRACE_TURN = defineDocFamily<JsonObject, null>({
 type Writable = (scope: TrustedRunScope, seat: Seat) => boolean;
 export type Projection = TraceInput & { writable?: Writable };
 type PendingItem = { writable?: Writable; binding?: string; cost?: number; written?: () => void } & (
+  | { kind: "control"; run: string; scope: TrustedRunScope; indexed: TraceInput }
   | { kind: "stream"; run: string; scope: TrustedRunScope; piece: StreamPiece; limits: ReadLimits }
   | { kind: "record"; record: TraceRecord; order: number; indexed?: TraceInput }
   | { kind: "agent"; run: string; scope: RunScope; agent: AgentRef; conversation: number; issuer?: TrustedRunScope });
@@ -393,6 +394,20 @@ export class TraceRecorder {
     queue.pending.push({ kind: "record", record: admitted ? plain(record) : record, order: ++this.#nextOrder,
       indexed: admitted, writable: indexed?.writable, cost, binding: admitted && key(admitted.scope),
       written: this.#seats.activity?.begin(queue.owner.user, "pendingWrites") });
+    this.#schedule(queue, !!indexed?.jobTask && record.event.kind === "approval_asked");
+  }
+
+  /** A Stock-only control has no legacy TraceEvent. Keep its position in the same writer batch. */
+  control(input: Projection): void {
+    const { scope, record, limits, writable } = input;
+    if (this.#seats.readOnly || this.#closed || this.#seats.ended) throw new Error("trace-closed");
+    if (!input.jobTask || !writable || !matches(scope, record)) throw new Error("trace-authority");
+    const max = capacity(limits);
+    const cost = max - charge(record, max);
+    if (cost > max) throw new RangeError("trace-budget");
+    const queue = this.#queue(seatOwnerOf(scope));
+    queue.pending.push({ kind: "control", run: record.run, scope, writable, binding: key(scope), cost,
+      indexed: { ...input, record: plain(record) }, written: this.#seats.activity?.begin(scope.user, "pendingWrites") });
     this.#schedule(queue);
   }
 
@@ -751,8 +766,8 @@ export class TraceRecorder {
     queue.scheduled = false;
   }
 
-  #schedule(queue: SeatQueue): void {
-    if (queue.pending.length >= FLUSH_IMMEDIATE_COUNT) {
+  #schedule(queue: SeatQueue, immediate = false): void {
+    if (immediate || queue.pending.length >= FLUSH_IMMEDIATE_COUNT) {
       this.#clearTimer(queue);
       const batch = queue.pending.splice(0);
       if (batch.length > 0) queue.chain = queue.chain.then(() => this.#commitBatch(queue, batch));
@@ -849,7 +864,7 @@ export class TraceRecorder {
         const item = batch[end]!;
         // A revoked operation cannot roll back another operation sharing this seat.
         if (item.writable !== batch[start]!.writable) break;
-        const limits = item.kind === "stream" ? item.limits : item.kind === "record" ? item.indexed?.limits : undefined;
+        const limits = item.kind === "stream" ? item.limits : item.kind !== "agent" ? item.indexed?.limits : undefined;
         if (limits) {
           max = Math.min(max, capacity(limits));
           rows = Math.min(rows, limits.scan);
@@ -877,7 +892,7 @@ export class TraceRecorder {
       set.add(run);
     };
     for (const item of batch) {
-      if (item.kind === "stream") continue;
+      if (item.kind === "stream" || item.kind === "control") continue;
       if (item.kind === "record") {
         const { record, order } = item;
         let group = byRun.get(record.run);
@@ -907,7 +922,7 @@ export class TraceRecorder {
       }
     }
     const verify = (item: PendingItem) => {
-      const scope = item.kind === "stream" ? item.scope : item.kind === "record" ? item.indexed?.scope : item.issuer;
+      const scope = item.kind === "stream" ? item.scope : item.kind !== "agent" ? item.indexed?.scope : item.issuer;
       if (scope && (seat.readOnly || !this.#writable?.(scope, seat, item.writable) || item.binding !== key(scope))) throw new Error("trace-authority");
     };
     try {
@@ -916,7 +931,7 @@ export class TraceRecorder {
           verify(item);
           if (item.kind === "stream") await appendStream(tx, item.scope, item.piece, item.limits, seat.own.abortSignal);
         }
-        await appendTraces(tx, batch.flatMap(item => item.kind === "record" && item.indexed ? [item.indexed] : []), seat.own.abortSignal);
+        await appendTraces(tx, batch.flatMap(item => "indexed" in item && item.indexed ? [item.indexed] : []), seat.own.abortSignal);
         for (const [run, group] of byRun) {
           const doc = (await tx.doc(TRACE_RUN, run, null)) as unknown as StoredRunTrace;
           doc.v = 1;

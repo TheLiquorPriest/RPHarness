@@ -116,18 +116,18 @@ export async function appendTraces(tx: Tx, records: readonly TraceInput[], signa
         row = { ...summary, kind: event.kind };
     }
     const fields: Record<string, string> = { event: JSON.stringify(event) };
-    if (event.kind === "call_ended") {
+    if (!jobTask && event.kind === "call_ended") {
       fields.text = event.text;
       if (event.thinking !== undefined) fields.thinking = event.thinking;
       // A job summary does not establish a text or thinking stream.
-      if (!jobTask && agent && attempt !== undefined) {
+      if (agent && attempt !== undefined) {
         for (const field of ["text", "thinking"] as const) {
           const text = event[field];
           if (text !== undefined) await writeField(tx, key(name, agent.id, event.call, attempt, field), text, limits.chunk, 0, true, signal);
         }
       }
-    } else if (event.kind === "tool_started") fields.arguments = JSON.stringify(event.args);
-    else if (event.kind === "tool_ended") fields.result = JSON.stringify(event.result);
+    } else if (!jobTask && event.kind === "tool_started") fields.arguments = JSON.stringify(event.args);
+    else if (!jobTask && event.kind === "tool_ended") fields.result = JSON.stringify(event.result);
     for (const [field, text] of Object.entries(fields)) {
       await writeField(tx, key(name, id, rev, field), text, limits.chunk, 0, true, signal);
       truncated.push({ field, size: text.length, ref: detail });
@@ -148,7 +148,7 @@ export async function appendTraces(tx: Tx, records: readonly TraceInput[], signa
       head.start = seq;
       if (jobTask) delete head.terminal;
       if (!head.terminal) head.state = "active";
-    } else if (event.kind === "run_ended" || (jobTask && event.kind === "agent_ended")) {
+    } else if (event.kind === "run_ended") {
       head.terminal = seq;
       head.state = "ended";
     }

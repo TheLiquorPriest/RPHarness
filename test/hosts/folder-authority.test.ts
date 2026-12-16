@@ -103,6 +103,25 @@ test("admission is private, validates depth, revision and actor, and cannot esca
     }
     await expect(withAuthority(host, s, { kind: "detail", target }, async () => true)).rejects.toThrow();
     await expect(withAuthority(host, s, { kind: "summary", target: { ...target, rev: "v2" } }, async () => true)).rejects.toThrow();
+    const requested = structuredClone(use);
+    const caller = structuredClone(s);
+    await withAuthority(host, caller, requested, async binding => {
+      expect(binding.current()).toBe(true);
+      requested.target.rev = "v2";
+      expect(binding.current()).toBe(false);
+      requested.target.rev = target.rev;
+      caller.grant.rev = "other";
+      expect(binding.current()).toBe(false);
+      caller.grant.rev = s.grant.rev;
+      expect(binding.current()).toBe(true);
+      const { lease } = binding;
+      if (lease.use.kind !== "summary") throw Error("summary");
+      lease.use.target.rev = "v2";
+      expect(binding.current()).toBe(false);
+      lease.use.target.rev = target.rev;
+      lease.scope.grant.rev = "other";
+      expect(binding.current()).toBe(false);
+    });
     const captured = await host.authority!.acquire();
     await withAuthority(host, s, use, async binding => {
       expect(binding.current()).toBe(true);

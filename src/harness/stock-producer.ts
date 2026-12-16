@@ -326,7 +326,10 @@ export function stockProducer(env: Environment, closing: () => boolean,
           refs: new Set(issuer.proofs?.map(ref => key(ref))) };
       }
       const visible = (ref: Ref) => grants.has(key(ref)) || use.kind === "effect" && local?.approved?.(ref) === true;
-      const live = () => ready() && binding.current() && enrolled(lease, record?.lead);
+      // Stock evidence surrounds allows and current with the operation's
+      // binding. Only the independent producer enrollment remains there.
+      const registered = () => ready() && enrolled(lease, record?.lead);
+      const live = () => binding.current() && registered();
       const installed = () => live() && env.work === workPort && workPort?.assignments === assignments &&
         assignments?.member === member && authority.seat === observe && env.evidence?.connectOutbox === outbox;
 
@@ -832,7 +835,7 @@ export function stockProducer(env: Environment, closing: () => boolean,
           return current;
         },
         allows(_, access) {
-          if (!live() || (replay && recordOf !== port?.record) || (mapped.length && !sourceCurrent()) || (prepared && (!installed() || prepared.expires <= env.clock.now())) ||
+          if (!registered() || (replay && recordOf !== port?.record) || (mapped.length && !sourceCurrent()) || (prepared && (!installed() || prepared.expires <= env.clock.now())) ||
             (supervisorRecord && supervisorRecord.expires <= env.clock.now()) || (generationOwned && !generationOwned())) return false;
           if (use.kind === "recover") return access.action === "recover" && access.op === use.op;
           if (use.kind === "effect") return access.action === "recover" ? access.op === use.intent.op :
@@ -884,7 +887,7 @@ export function stockProducer(env: Environment, closing: () => boolean,
           }
         },
         current(_, value) {
-          return live() && validBasis(scope, value) && refsOf(value).every(visible) &&
+          return registered() && validBasis(scope, value) && refsOf(value).every(visible) &&
             value.reads.every(r => reads.has(key(r)));
         },
         confirms(requested, proof, tx) {
@@ -1039,10 +1042,11 @@ export function stockProducer(env: Environment, closing: () => boolean,
       const { scope, origin, use, limits } = prior;
       const stamp = custody(prior);
       const permission = key(prior.use, limits);
-      const current = () => !closed && !signal.aborted && ready() && port?.turn === handoff && !!facet &&
+      const turnCurrent = () => !closed && !signal.aborted && ready() && port?.turn === handoff && !!facet &&
         port?.contractTools === facet && same(registration, facet.registration) && seat.kept && !seat.readOnly && !seat.closing && seat.chat === chat &&
         prior.current() && stamp === custody(prior) && permission === key(prior.use, limits) &&
-        env.owner?.live === live && (!ticket || ticket.current()) && (!writer || writer.current());
+        env.owner?.live === live && (!ticket || ticket.current());
+      const current = () => turnCurrent() && (!writer || writer.current());
       signal.throwIfAborted();
       check(current() && scope.chat && scope.user === user && scope.chat === chat && scope.session === session &&
         scope.turn === turn && prior.root === session && use.kind === "evidence" && use.action === "record" &&
@@ -1109,7 +1113,9 @@ export function stockProducer(env: Environment, closing: () => boolean,
               check(expected === custody(binding.lease) && heldSeat.seat === seat, "forbidden");
               heldSeat.release();
               await verify();
-              const valid = () => current() && lease.current() && binding.current();
+              // This is the same lease installed as writer below. The
+              // separately acquired binding must remain current as well.
+              const valid = () => turnCurrent() && (!writer || writer === lease) && lease.current() && binding.current();
               const grant = facet?.current();
               check(grant && grant.current() && valid() && same(grant.use, lease.use) &&
                 same(grant.scope, lease.scope) && same(grant.origin, work) && same(grant.agent, agent) &&

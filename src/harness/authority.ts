@@ -115,13 +115,18 @@ export async function withAuthority<T>(env: Environment, scope: TrustedScope, ex
     const stamp = () => digest([lease.scope, lease.use, lease.root, lease.store, lease.actor, lease.checkpoint, lease.basis,
       lease.origin, lease.agent ?? null, lease.run ?? null, lease.limits, lease.catalog ?? null,
       lease.catalog ? Object.hasOwn(lease.catalog.scope, "chat") : false]);
+    // The stamp pins the lease's scope and use together with its custody.
+    // Still compare any independently supplied objects on every observation.
+    if (identity !== digest(lease.scope) || !same(use, lease.use) ||
+      (typeof expected !== "function" && requested !== digest(use))) denied();
     const snapshot = stamp();
     const current = () => {
       try {
         return live && env.authority === authority && env.durable === durable && !durable.readOnly && env.evidence === evidence &&
-          lease.current() && sameScope(lease.scope, scope) && same(lease.use, use) &&
-          identity === digest(lease.scope) && stamp() === snapshot &&
-          (typeof expected === "function" || requested === digest(expected) && same(use, expected));
+          lease.current() && Object.hasOwn(scope, "chat") && Object.hasOwn(lease.scope, "chat") &&
+          (lease.scope === scope || identity === digest(scope)) &&
+          (typeof expected === "function" || lease.use === expected || requested === digest(expected)) &&
+          stamp() === snapshot;
       } catch { return false; }
     };
     if (!current() || !complete(lease)) denied();

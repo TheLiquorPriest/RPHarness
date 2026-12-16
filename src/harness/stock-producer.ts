@@ -2,13 +2,13 @@
 // generation, submission and (when present) tool checkpoint on its seat.
 import { LiveDoc, ResetEntry, type ConversationId, type EntryId, type TaskId, type ToolTaskCheckpoint, type ToolTaskInput, type Tx } from "@earendil-works/pi-durable";
 import type { ExecutorScope } from "../contract/executor";
-import type { AssignmentMember, AuthorityLease, Environment, Ref, SourceMaterial, ToolAdmission, TrustedScope } from "../contract";
+import type { AgentRef, AssignmentMember, AuthorityLease, Environment, Ref, SourceMaterial, ToolAdmission, TrustedScope } from "../contract";
 import type { ProducerCall, ProducerLeadSession, ProducerPart, ProducerTurn, ProducerTurnAdmission } from "../contract/producer";
 import type { TraceRecorder } from "../durable/trace";
 import { KEYS, type Seat } from "../durable/seat";
 import type { Seats, SeatSettings } from "../durable/seats";
 import { isStoredSessionDoc, SESSION_DOC, type PiSessionStore } from "../durable/session-record";
-import { charge, get, key as indexKey, source } from "../durable/read-index";
+import { charge, current as indexed, get, key as indexKey, source } from "../durable/read-index";
 import { attempts, decode, digest as workDigest, heads, locate, materials } from "../work/records";
 import { ownedInput } from "../work/pi";
 import { INPUT } from "../durable/view";
@@ -137,6 +137,7 @@ export function stockProducer(env: Environment, closing: () => boolean,
     owns(operation: Operation): boolean }>();
   const workPort = env.work;
   const assignments = workPort?.assignments;
+  const enroll = assignments?.child;
   const member = assignments?.member;
   const material = assignments?.material;
   const recordOf = port?.record;
@@ -405,24 +406,83 @@ export function stockProducer(env: Environment, closing: () => boolean,
         check(op && (op.phase === "dispatched" || op.phase === "closed"), "forbidden");
         const { admission, fact } = op;
         const issued = admission.scope;
+        const talk = admission.work.talk === scope.session && admission.work.session === scope.session &&
+          !scope.turn && !issued.turn && !admission.work.job && role === "task" && !admission.parent && !fact.parent;
         check(admission.op === link.op && admission.invocation === link.invocation &&
           link.invocation === key(issued, parent, task) && fact.task === task && fact.call === call &&
           fact.tool === (role === "task" ? "task" : "delegate") && fact.conversation === parent &&
-          named(fact.custody) && admission.work.run === lease.run && admission.work.conversation === String(parent) &&
-          sameScope(issued, { ...scope, principal: issued.principal, grant: issued.grant }) &&
-          !same(issued.grant, scope.grant), "forbidden");
+          named(fact.custody) && admission.work.run === lease.run &&
+          (admission.work.conversation === String(parent) || talk && admission.work.conversation === undefined) &&
+          sameScope(scope.chat === undefined ? { ...issued, chat: undefined } : issued, { ...scope, principal: issued.principal, grant: issued.grant }) &&
+          issued.chat === scope.chat && !same(issued.grant, scope.grant), "forbidden");
         return op;
       }
       const seal = (pin: unknown, op: Operation) => key(pin, op.admission, op.fact);
       const initial = (pin: unknown, task: number, input: number, proof?: string) =>
         proof === undefined ? key("launch", pin, task, input) : key("launch", pin, task, input, proof);
 
+      async function verifyTalkTask(tx: Tx, budget: Budget, launch: import("../work/children").ChildPin, op: Operation,
+        reporter: NonNullable<Awaited<ReturnType<Tx["task"]>>>, placed: NonNullable<Awaited<ReturnType<Tx["submission"]>>>,
+        saved: { parent?: unknown; task?: unknown }, index: number) {
+        const { admission, fact } = op;
+        const issued = admission.scope;
+        // The Talk account admitted the parent. The parked caller
+        // identifies the acting Assistant and the exact admitted
+        // helper, whose position need not be the requested slot.
+        const state = reporter.state;
+        check(state.status === "sleeping" && placed.notify, "forbidden");
+        const cp = state.checkpoint as ToolTaskCheckpoint;
+        budget.consume(cp);
+        check(cp.phase === "parked" && cp.checkpoint &&
+          !admission.parent && !fact.parent && op.phase === "dispatched" &&
+          reporter.memos?.["rph.effect.op"] === admission.op && reporter.memos?.["rph.effect.identity"] === fact.identity &&
+          op.parked && "checkpoint" in op.parked && op.parked.checkpoint === key(cp.checkpoint) &&
+          key(cp.arguments) === fact.argsDigest, "forbidden");
+        const parked = cp.checkpoint as unknown as {
+          rphHelper: number; tool: string; kind: string; callId: string; caller: AgentRef;
+          parent: { run: string; agent: string; call: string }; pieces: { helper?: number }[];
+          helpers: { key: string; requestId: string; conversation: number; agent: AgentRef; session: string;
+            kept: boolean; task: string; operation: string; pieceIndex: number; fork?: boolean }[];
+        };
+        budget.visit();
+        const slots = (await tx.doc(LiveDoc, reporter.conversationId)).tools;
+        check(slots && slots.length <= lease.limits.scan, "forbidden");
+        budget.visit(slots.length);
+        const slot = slots.find(s => s.taskId === reporter.id);
+        check(slot?.status === "sleeping" && !slot.unoffered && slot.callId === fact.call &&
+          (cp.tool ?? slot.name) === fact.tool && !op.parked.timer && state.until === undefined &&
+          state.signals?.length === op.parked.signals.length &&
+          same(state.signals.map(s => key(s.signal, s.key)), op.parked.signals), "forbidden");
+        const { caller, helpers, pieces } = parked;
+        const helper = helpers?.[index];
+        check(parked.rphHelper === 1 && parked.tool === "task" && parked.kind === "task" &&
+          parked.callId === launch.call && caller?.id === launch.agent.parent && !caller.parent && !caller.job &&
+          same(parked.parent, { run: launch.run, agent: caller.id, call: launch.call }) &&
+          same(saved.parent, parked.parent) && Array.isArray(helpers) && Array.isArray(pieces) &&
+          pieces[launch.slot]?.helper === index && helper?.pieceIndex === launch.slot &&
+          helper.key === placed.notify.key && helper.requestId === placed.requestId && helper.conversation === launch.conversation &&
+          same(helper.agent, launch.agent) && helper.session === launch.session && helper.kept === true &&
+          helper.task === saved.task && helper.operation === launch.role && !!helper.fork === launch.fork &&
+          admission.work.session === scope.session && admission.work.attempt === scope.path.attempt &&
+          issued.principal !== actor && !admission.work.job && !issued.turn, "forbidden");
+        const name = scope.chat === undefined ? `talk:${caller.definition}` : `talk:${scope.session}:${caller.definition}`;
+        budget.visit(2);
+        const checkpoint = await indexed<string>(tx, indexKey("talk-admission", source(issued), launch.run));
+        check(named(checkpoint) && (await tx.doc(KEYS, name, 0)).id === launch.parent &&
+          fact.custody === key(issued, lease.store, lease.root, caller, launch.run, caller.id, checkpoint,
+            admission.work, admission.basis) && installed(), "forbidden");
+      }
+
       async function verifiedLaunch(read: Read, route: AssignmentMember, pin: unknown,
         task: number, slot: number, call: string, role: string, tx?: Tx) {
         const { parent, supervisor } = route;
         const proof = await read<string>(effect, launchId(parent, task, slot));
         if (proof === undefined) {
-          check(!supervisorRecord && (!route.run || leads.get(route.run)?.agent !== lease.agent?.parent), "forbidden");
+          // Only the same principal and grant can use a historical unsealed
+          // invocation. A different Talk account must have a live seal.
+          const row = await read<{ invocation: string }>(effect, key(lease.store, "invocation", parent, task));
+          check(!supervisorRecord && (!route.run || leads.get(route.run)?.agent !== lease.agent?.parent) &&
+            row?.invocation === key({ ...supervisor, path: scope.path }, parent, task), "forbidden");
           return;
         }
         const op = await original(read, parent, task, call, role);
@@ -651,6 +711,16 @@ export function stockProducer(env: Environment, closing: () => boolean,
               proof = seal(launch, op);
               await docs.put(effect, launchId(launch.parent, launch.task, launch.slot), proof);
               check(lead.owns(op) && installed(), "forbidden");
+            } else if (!scope.turn && !launch.agent.job && launch.role === "task" && tool.kind === "model") {
+              const docs = new Documents(tx, budget);
+              const op = await original(docs.read, launch.parent, launch.task, launch.call, launch.role);
+              if (op.admission.work.talk === scope.session && op.admission.scope.principal !== launch.agent.parent) {
+                check(!tool.unoffered, "forbidden");
+                await verifyTalkTask(tx, budget, launch, op, reporter, placed, saved, Number(index));
+                proof = seal(launch, op);
+                await docs.put(effect, launchId(launch.parent, launch.task, launch.slot), proof);
+                check(installed(), "forbidden");
+              }
             }
             return initial(launch, task, input, proof);
           }
@@ -726,7 +796,7 @@ export function stockProducer(env: Environment, closing: () => boolean,
           };
           check(owned(), "forbidden");
           const route = enrollment(budget, conversation);
-          const { parent, supervisor, scope: executor, expires } = route;
+          const { parent, scope: executor, expires } = route;
           const current = () => owned() && env.clock.now() < expires &&
             (!supervisorRecord || env.clock.now() < supervisorRecord.expires);
           check(current(), "forbidden");
@@ -741,12 +811,6 @@ export function stockProducer(env: Environment, closing: () => boolean,
               Number(child.slot) >= 0, "forbidden");
             proof = await verifiedLaunch(read, route, child, Number(child.task), Number(child.slot),
               call, operation, tx);
-            if (proof === undefined) {
-              // A Talk root may omit only the original attempt. No unbound
-              // request may use a different principal or grant for replay.
-              const row = await read<{ invocation: string }>(effect, key(lease.store, "invocation", parent, child.task));
-              check(row?.invocation === key({ ...supervisor, path: scope.path }, parent, child.task), "forbidden");
-            }
           }
           const first = child && placement === initial(child, task, input, proof);
           if (!first) check(placement === placementKey(route, identity, task, input, proof), "forbidden");
@@ -850,6 +914,8 @@ export function stockProducer(env: Environment, closing: () => boolean,
         const { fact, ids: observed } = actual();
         check(observed.invocation === ids.invocation && observed.parent === ids.parent, "forbidden");
         const { identity, argsDigest } = fact;
+        const task = !fact.parent && fact.tool === "task" && call.tool.from === "rph" && !!enroll;
+        const taskCurrent = () => !task || env.work === workPort && workPort?.assignments === assignments && assignments?.child === enroll;
         const verify = () => seat.harness.commit(async tx => {
           const { task, checkpoint } = await toolCheckpoint(tx, fact.conversation, fact.task, fact.tool, fact.call, limits.scan, fact.parent);
           check(task.memos?.["rph.effect.op"] === op && task.memos?.["rph.effect.identity"] === identity &&
@@ -861,11 +927,11 @@ export function stockProducer(env: Environment, closing: () => boolean,
           check(binding.current() && ready() && same(actual().fact, fact), "forbidden");
         }, seat.own);
         await verify();
-        check(binding.current() && ready(), "forbidden");
+        check(binding.current() && ready() && taskCurrent(), "forbidden");
         // The host gets a detached comparison, never a handle to the recorded fact.
         const plan = await port.authorize(input(call, op, observed), admitted && structuredClone(admitted.admission),
-          { identity, argsDigest });
-        check(plan && binding.current() && ready(), "forbidden");
+          { identity, argsDigest, ...(task && { call: fact.call }) });
+        check(plan && binding.current() && ready() && taskCurrent(), "forbidden");
         bounded(plan, limits.bytes);
         check(plan.units.length <= limits.scan && plan.approvals.length <= limits.scan &&
           plan.approvals.every(r => reference(r, scope.path.space)) && plan.units.every(u => named(u.kind) &&
@@ -873,7 +939,7 @@ export function stockProducer(env: Environment, closing: () => boolean,
             (!u.bindingRev || typeof u.local === "boolean")), "forbidden");
         const saved = structuredClone(plan);
         await verify();
-        check(binding.current() && ready(), "forbidden");
+        check(binding.current() && ready() && taskCurrent(), "forbidden");
         return { plan: saved, identity, argsDigest };
       };
       return {

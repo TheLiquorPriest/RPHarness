@@ -89,7 +89,8 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded" | "history" |
   await s.harness.close();
   const supervisor: TrustedRunScope = { ...thread, host: s.env.id, principal: lead.id, generation: "stable",
     grant: ref("grant"), path: { space: "room", epoch: "one", branch: "blue" } };
-  const scope = { ...supervisor, path: { ...supervisor.path, attempt: "first" } };
+  const signed = mode === "history" && !fault;
+  const scope = { ...supervisor, ...(signed && { principal: "reader", grant: ref("account") }), path: { ...supervisor.path, attempt: "first" } };
   const ticket: Pin = { use: talkUse("room", thread.session, run, lead.definition, "Beacon"), checkpoint: "talk",
     agent: lead, origin: { assignment: "thread", attempt: "first", session: thread.session, talk: thread.session, run }, scope };
   const storage = new AsyncLocalStorage<Pin>();
@@ -145,6 +146,7 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded" | "history" |
   let retained: DeliveryPacket | undefined;
   let revoked = false, lost = false, revokeOnAck = false, deny = false, replaceOnAck = false;
   let captures = 0;
+  const decisions: { admitted: boolean; call?: string }[] = [];
   const origin = () => {
     if (!helper?.origin.assignment) throw Error("origin");
     return helper.origin;
@@ -162,7 +164,7 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded" | "history" |
       await (await create(file, "wx", 0o600)).close();
     }
     const { dev, ino } = await stat(file, { bigint: true });
-    const { host, user, principal, generation, grant, session } = supervisor;
+    const { host, user, principal, generation, grant, session } = scope;
     const signal = new AbortController().signal;
     let barred = true;
     const hold = { current: () => ({ scope: { host, user, principal, generation, grant }, chat: CHAT, session,
@@ -224,7 +226,8 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded" | "history" |
             parts: [], withdrawn: [], proofs: pin.child && later && approved ?
               pin.use.kind === "evidence" && pin.use.action === "record" ? proof() : [assigned, attachment, extra] : [] };
         },
-        async authorize(call, admission) {
+        async authorize(call, admission, comparison) {
+          if (call.name !== "task" && comparison?.call !== undefined) throw Error("call");
           if (round && helper && storage.getStore() === helper && later && call.name === "color_read" &&
             call.requiredRight === "records.world" && call.right === "yes" && same(call.args, {})) {
             sponsoredOp ??= call.op;
@@ -235,6 +238,7 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded" | "history" |
             if (call.op === childOp) return { approvals: [], units: [] };
           }
           if (storage.getStore() !== ticket || call.name !== "task" || !same(call.args, args)) return;
+          decisions.push({ admitted: !!admission, call: comparison?.call });
           operation ??= call.op;
           if (operation !== call.op) return;
           if (admission) invocation = call.invocation;
@@ -432,6 +436,17 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded" | "history" |
   member = { ...enrolled, supervisor: { ...scope, path: { ...scope.path, attempt: "other" } } };
   await expect(pending()).rejects.toThrow("forbidden");
   member = enrolled;
+  if (signed) {
+    const owner = parent!;
+    parent = undefined;
+    await expect(pending()).rejects.toThrow("forbidden");
+    parent = { ...owner, run: "substitute" };
+    await expect(pending()).rejects.toThrow("forbidden");
+    parent = owner;
+    member = { ...enrolled, scope: { ...enrolled.scope, grant: scope.grant } };
+    await expect(pending()).rejects.toThrow("forbidden");
+    member = enrolled;
+  }
   deny = true;
   await expect(flush(packet)).rejects.toThrow("forbidden");
   deny = false;
@@ -451,6 +466,32 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded" | "history" |
   await corrupt({ task: producer.child!.task + 1 });
   await corrupt({ slot: 1 });
   await corrupt({ brief: null });
+  if (inspect) {
+    await storage.run(producer, () => inspect().record(producer.scope, ref("child"), async ({ seat }) => {
+      const child = producer.child!;
+      const seal = key("store", "child-launch", child.parent, child.task, child.slot);
+      const id = key("store", "operation", operation);
+      const saved = await seat.harness.commit(async tx => {
+        const row = await tx.doc(effect, seal, null);
+        const value = row.value;
+        row.value = "";
+        return value;
+      }, seat.own);
+      expect(saved).toBeTruthy();
+      try { await expect(pending()).rejects.toThrow("forbidden"); }
+      finally { await seat.harness.commit(async tx => { (await tx.doc(effect, seal, null)).value = saved; }, seat.own); }
+      const prior = await seat.harness.commit(async tx => {
+        const doc = await tx.doc(effect, id, null);
+        const value = doc.value;
+        const row: Operation = JSON.parse(value);
+        row.fact.custody = "other";
+        doc.value = JSON.stringify(row);
+        return value;
+      }, seat.own);
+      try { await expect(pending()).rejects.toThrow("forbidden"); }
+      finally { await seat.harness.commit(async tx => { (await tx.doc(effect, id, null)).value = prior; }, seat.own); }
+    }));
+  }
   expect(published).toEqual([]);
   expect(await pending()).toEqual(packet);
   for (const status of ["offered", "admitted", "request-visible"] as const) {
@@ -615,9 +656,13 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded" | "history" |
   await talk;
   await h.close();
   if (physical) {
+    expect(decisions).toContainEqual({ admitted: false, call: "t-1" });
+    expect(decisions).toContainEqual({ admitted: true, call: "t-1" });
+    expect(decisions.every(d => d.call === "t-1")).toBe(true);
     const { writer } = physical;
     const delivery = { kind: "delivery" as const, scope: producer.scope, packet: placed };
     expect(writer.work(delivery)).toBe("completed");
+    expect(writer.work({ ...delivery, packet })).toBe("completed");
     expect(writer.work({ ...delivery, scope: changedGrant(producer.scope) })).toBe("unknown");
     expect(writer.work({ ...delivery, packet: { ...placed, event: { ...placed.event, seq: "1" } } })).toBe("unknown");
     expect(writer.work({ ...delivery, packet: { ...placed, task: packet.task } })).toBe("unknown");
@@ -737,6 +782,9 @@ async function exercise(mode?: "ambiguous" | "changed" | "bounded" | "history" |
   try {
     const read = snapshot(held.seat, new Budget({ scan: 8, bytes: 65536 }));
     const rows = await Promise.all([operation, childOp, sponsoredOp].map(op => read<Operation>(effect, key("store", "operation", op))));
+    expect(rows[0]?.admission.scope).toEqual(ticket.scope);
+    expect(rows[0]?.fact.call).toBe("t-1");
+    expect(new Set([ticket.scope.grant, supervisor.grant, producer.scope.grant, enrolled.scope.grant].map(digest)).size).toBe(4);
     expect(rows.map(row => [row?.phase, row?.fact.tool])).toEqual([["closed", "task"], ["closed", "todo"], ["closed", "color_read"]]);
     const root = partition(producer.scope, "store");
     const claims = await Promise.all(requests.map(request => {

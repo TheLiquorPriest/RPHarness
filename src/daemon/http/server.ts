@@ -1,0 +1,113 @@
+// PLAN §§2.1,4. Chord handles loopback admission, Origin checks, RPC links and
+// the HTTP listener. Both transports call the same catalog and lifecycle operations.
+import { constant, defineFacet, type Host, type Static } from "@earendil-works/chord";
+import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { Authenticators, createHttp, Http, HttpFailure } from "@earendil-works/chord/http";
+import { compile } from "@earendil-works/pi-schema";
+import { CatalogContract, ConfigContract, sessionCreate, sessionList, type MigrationReport,
+  type SessionSummary } from "rp-harness/contracts";
+import type { SessionCatalog } from "../catalog/index.ts";
+import { Cell, type WorkerSupervisor } from "../workers/supervisor.ts";
+
+const create = compile(sessionCreate);
+const list = compile(sessionList);
+type Services = {
+  host: Host;
+  catalog: SessionCatalog;
+  workers: WorkerSupervisor;
+  ready: Cell<boolean>;
+  status(): { ok: boolean };
+  migrateLegacy(): Promise<MigrationReport>;
+  remove(id: string): Promise<boolean>;
+  retry(id: string): Promise<boolean>;
+  providers: string[];
+  guidanceLayers: string[];
+  onError(error: unknown): void;
+};
+
+export async function serve(services: Services, listen: { host: string; port: number }) {
+  const { host, workers, catalog, ready, status, migrateLegacy, remove, retry, onError } = services;
+  const settings = new Cell(await catalog.settings());
+  const sessions = new Cell<SessionSummary[]>(await catalog.listSessions());
+  let updating: Promise<void> | undefined, again = false;
+  const detach = catalog.onChange(() => {
+    if (updating) { again = true; return; }
+    updating = (async () => {
+      try {
+        do {
+          again = false;
+          sessions.set(await catalog.listSessions());
+        } while (again);
+      } catch (error) { onError(error); }
+      finally { updating = undefined; }
+    })();
+  });
+
+  const facet = defineFacet((server, plugin) => {
+    plugin.contribute(Authenticators, request => request.provenance.kind === "local" ? { kind: "owner" } : undefined);
+    server.serve(CatalogContract, (_params, _principal, self) => ({
+      sessions: self.follow(sessions.follow), workers: self.follow(workers.changes.follow), ready: self.follow(ready.follow),
+      listSessions: query => catalog.listSessions(query),
+      getSession: async ({ id }) => (await catalog.getSession(id)) ?? null,
+      createSession: input => catalog.createSession(input),
+      updateSession: ({ id, ...patch }) => catalog.updateSession(id, patch),
+      archiveSession: ({ id, archived }) => catalog.archiveSession(id, archived),
+      deleteSession: ({ id }) => remove(id),
+      retryWorker: ({ id }) => retry(id),
+      migrateLegacy,
+    }));
+    server.serve(ConfigContract, (_params, _principal, self) => ({
+      settings: self.follow(settings.follow),
+      providers: constant(services.providers), guidanceLayers: constant(services.guidanceLayers),
+      getSettings: async () => settings.value,
+      async updateSettings(input) {
+        await catalog.updateSettings(input.settings);
+        settings.set(input.settings);
+        return settings.value;
+      },
+      listProviders: async () => services.providers, listGuidance: async () => services.guidanceLayers,
+    }));
+    plugin.contribute(Http, {
+      routes: {
+        "GET /api/v2/health": async () => ({ kind: "json", value: status() }),
+        "GET /api/v2/sessions": async ({ query }) => {
+          const input = Object.fromEntries(query) as Record<string, unknown>;
+          if ("limit" in input) input.limit = Number(input.limit);
+          if (input.archived === "true" || input.archived === "false") input.archived = input.archived === "true";
+          if (!list.check(input)) throw new HttpFailure(400, "invalid_query");
+          return { kind: "json", value: await catalog.listSessions(input as Static<typeof sessionList>) };
+        },
+        "POST /api/v2/sessions": async request => {
+          const input = await request.json();
+          if (!create.check(input)) throw new HttpFailure(400, "invalid_session");
+          return { kind: "json", status: 201, value: await catalog.createSession(input as Static<typeof sessionCreate>) };
+        },
+        "POST /api/v2/sessions/:id/archive": async ({ params }) => {
+          if (!await catalog.getSession(params.id)) throw new HttpFailure(404, "session_missing");
+          return { kind: "json", value: await catalog.archiveSession(params.id) };
+        },
+        "DELETE /api/v2/sessions/:id": async ({ params }) => {
+          const ok = await remove(params.id);
+          return { kind: "json", status: ok ? 200 : 404, value: { ok } };
+        },
+        "POST /api/v2/sessions/:id/retry": async ({ params }) => {
+          const ok = await retry(params.id);
+          return { kind: "json", status: ok ? 200 : 404, value: { ok } };
+        },
+      },
+    });
+  });
+  const http = createHttp(host, { listen, links: { path: "/chord" }, closeTimeout: 1500, onError }, ctx);
+  async function close() {
+    detach();
+    await http.close(ctx);
+    await updating;
+  }
+  try {
+    await workers.load([{ name: "rph.server", facet }, { name: "chord.http", facet: http.facet }], ctx);
+    return { ...await http.listening(ctx), close };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}

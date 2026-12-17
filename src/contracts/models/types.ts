@@ -1,0 +1,89 @@
+// PLAN §§3–4,6. Shared API for headless clients and host slots. Chord schemas define
+// RPC inputs and Pi Durable owns transcript gaps, live views, entries and task graphs.
+import type { Implementation, Static } from "@earendil-works/chord";
+import type { ConversationView, EntryRecord, TaskGraph, TranscriptItem, TranscriptView,
+  UsageState } from "@earendil-works/pi-durable";
+import type { ComponentChildren } from "preact";
+import type { CatalogContract, SessionContract, sendInput, windowOperation } from "../chord.ts";
+
+type Catalog = Implementation<typeof CatalogContract>;
+type Session = Implementation<typeof SessionContract>;
+export type SessionSummary = Catalog["sessions"]["value"][number];
+export type SessionKindType = SessionSummary["kind"];
+export type WorkerStatusRecord = Catalog["workers"]["value"][string];
+export type WorkerStateStatus = WorkerStatusRecord["status"];
+export type ActorSummary = { id: string; name: string; conversationId: number };
+export type RoomSummary = { id: string; members: string[]; parts: Record<string, string>;
+  revision: number; messageCount: number };
+export type RoomMessage = { id: number; roomId: string; actorId: string; text: string; at: number };
+export type PendingApproval = { taskId: number; key: string; digest: string; tool: string; args: unknown };
+export type PendingQuestion = { taskId: number; key: string; question: string; choices?: string[] };
+export type AttachmentFidelityState = "required_read" | "required_outlined" | "reference" | "missing";
+export type ContextWindowItem = { entryId: number; tokens?: number; omitted: boolean;
+  attachment?: AttachmentFidelityState };
+export type ContextInventory = { items: ContextWindowItem[]; tokens?: number; capacity?: number };
+
+export type LegacySessionCandidate = SessionSummary & { dbPath: string; meta: Record<string, unknown> };
+export type MigrationReport = { discovered: number; indexed: number; errors: { path: string; code: string }[] };
+export type SendInput = Static<typeof sendInput>;
+export type WindowOperation = Static<typeof windowOperation>;
+export type SubmissionHandle = Awaited<ReturnType<Session["submit"]>>;
+export type TranscriptGap = Extract<TranscriptItem, { kind: "gap" }>;
+export interface RphTranscriptHandle {
+  getSnapshot(): TranscriptView;
+  subscribe(listener: () => void): () => void;
+  loadEarlier(): Promise<TranscriptView>;
+  fillGap(gap: TranscriptGap): Promise<TranscriptView>;
+}
+export type SessionSnapshot = {
+  id: string;
+  pid: number;
+  view: ConversationView;
+  taskGraph: TaskGraph;
+  actors: ActorSummary[];
+  rooms: RoomSummary[];
+  pendingApprovals: PendingApproval[];
+  pendingQuestions: PendingQuestion[];
+  contextInventory: ContextInventory;
+  status: "connecting" | "live" | "disconnected" | "failed";
+};
+
+// Clients supply their own Chord context and own the lifetime of their watches.
+type Methods<T> = { [K in keyof T as T[K] extends (...args: never[]) => unknown ? K : never]:
+  T[K] extends (args: infer A, ctx: infer _C) => infer R ? (args: A) => R : never };
+export interface RphSessionClient extends Methods<Session> {
+  readonly transcript: RphTranscriptHandle;
+  getSnapshot(): SessionSnapshot;
+  subscribe(listener: () => void): () => void;
+  openChild(conversationId: number): Promise<RphSessionClient>;
+  close(): Promise<void>;
+}
+export interface RphCatalogClient extends Methods<Catalog> {
+  getSnapshot(): { sessions: SessionSummary[]; workers: Record<string, WorkerStatusRecord>; ready: boolean };
+  subscribe(listener: () => void): () => void;
+  openSession(id: string): Promise<RphSessionClient>;
+  close(): Promise<void>;
+}
+export interface RphUiSlots {
+  renderToolCard?(entry: EntryRecord, session: SessionSnapshot): ComponentChildren;
+  renderApprovalPreview?(approval: PendingApproval, session: SessionSnapshot): ComponentChildren;
+  renderHeaderBadges?(session: SessionSnapshot): ComponentChildren;
+  renderRoomStage?(room: RoomSummary, session: SessionSnapshot): ComponentChildren;
+}
+export interface RphChatMountOptions {
+  client: RphSessionClient;
+  theme?: string | Record<string, string>;
+  slots?: RphUiSlots;
+}
+
+export type RphExecEvent =
+  | { type: "session_started"; sessionId: string }
+  | { type: "delta"; text: string }
+  | { type: "tool_start"; taskId: number; tool: string; args: unknown }
+  | { type: "tool_end"; taskId: number; result: unknown }
+  | { type: "task_graph"; graph: TaskGraph }
+  | { type: "approval_required"; approval: PendingApproval }
+  | { type: "usage"; usage: UsageState }
+  | { type: "done"; text: string }
+  | { type: "error"; code: string; data?: unknown };
+export const RPH_EXEC_EXIT = { DONE: 0, PARKED: 2, FAILED: 3 } as const;

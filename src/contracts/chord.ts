@@ -1,0 +1,106 @@
+// PLAN §§2–4. Chord routes each versioned RPC to the host that owns its state.
+// Pi Durable owns the shapes of the conversation, task graph and paged history.
+import { arr, bool, hostKind, int, map, method, nul, num, obj, oneOf, opt, remote,
+  str, union, unknown, type Schema } from "@earendil-works/chord";
+import type { ConversationView, Cursor, EntryRecord, Page, TaskGraph } from "@earendil-works/pi-durable";
+import type { ActorSummary, ContextInventory, MigrationReport, PendingApproval, PendingQuestion,
+  RoomMessage, RoomSummary } from "./models/types.ts";
+
+export const ServerKind = hostKind("rph.server", {});
+export const SessionKind = hostKind("rph.session", { id: str() });
+const server = { version: 1, params: {}, hostAddress: () => ServerKind({}) } as const;
+const worker = ({ id }: { id: string }) => SessionKind({ id });
+const empty = obj({});
+const byId = obj({ id: str() });
+const kind = oneOf("chat", "assistant", "job", "story", "standing");
+const scope = map(str());
+const fields = { kind, title: str(), scope, archived: bool() };
+const summary = obj({ id: str(), ...fields, createdAt: num(), updatedAt: num(), conversationId: opt(int()) });
+const status = obj({ status: oneOf("starting", "running", "failed", "stopped"),
+  pid: opt(int()), startedAt: opt(num()), error: opt(str()) });
+const limit = opt(int({ min: 1 }));
+export const sessionList = obj({ kind: opt(kind), archived: opt(bool()), limit,
+  before: opt(obj({ updatedAt: num(), id: str() })) });
+export const sessionCreate = obj({ kind: opt(kind), title: opt(str()), scope: opt(scope) });
+export const sessionUpdate = obj({ id: str(), title: opt(str()), scope: opt(scope), archived: opt(bool()) });
+
+export const CatalogContract = remote("rph.catalog", {
+  ...server,
+  state: { sessions: arr(summary), workers: map(status), ready: bool() },
+  methods: {
+    listSessions: method(sessionList, arr(summary)),
+    getSession: method(byId, union([summary, nul()])),
+    createSession: method(sessionCreate, summary),
+    updateSession: method(sessionUpdate, summary),
+    archiveSession: method(obj({ id: str(), archived: opt(bool()) }), summary),
+    deleteSession: method(byId, bool()),
+    retryWorker: method(byId, bool()),
+    migrateLegacy: method(empty, unknown() as Schema<MigrationReport>),
+  },
+});
+
+const target = { conversationId: opt(int({ min: 1 })) };
+const entryIds = arr(int({ min: 1 }));
+const receipt = obj({ id: int(), conversationId: int() });
+const model = obj({ provider: str(), modelId: str() });
+export const windowOperation = obj({ ...target, action: oneOf("let_go", "bring_back", "handoff"),
+  entryIds: opt(entryIds), text: opt(str()) });
+export const sendInput = obj({ ...target, text: str(), requestId: opt(str()),
+  whenBusy: opt(oneOf("steer", "followUp", "reject")), onAbort: opt(oneOf("keep", "withdraw")) });
+export const approvalAnswer = obj({ taskId: int(), key: str(), digest: str(), approved: bool() });
+export const questionAnswer = obj({ taskId: int(), key: str(), answer: str() });
+export const sessionConfiguration = obj({ ...target, model: opt(union([model, nul()])),
+  thinkingLevel: opt(oneOf("off", "minimal", "low", "medium", "high", "xhigh", "max")) });
+export const SessionContract = remote("rph.session", {
+  version: 1, params: { id: str() }, hostAddress: worker,
+  state: {
+    pid: num(),
+    view: unknown() as Schema<ConversationView>,
+    taskGraph: unknown() as Schema<TaskGraph>,
+    actors: unknown() as Schema<ActorSummary[]>,
+    rooms: unknown() as Schema<RoomSummary[]>,
+    pendingApprovals: unknown() as Schema<PendingApproval[]>,
+    pendingQuestions: unknown() as Schema<PendingQuestion[]>,
+    contextInventory: unknown() as Schema<ContextInventory>,
+  },
+  methods: {
+    ping: method(empty, obj({ pid: int(), id: str(), conversationId: int() })),
+    submit: method(sendInput, receipt),
+    continueRun: method(obj({ ...target, requestId: opt(str()) }), receipt),
+    abort: method(obj({ ...target, submissionId: opt(int()) }), bool()),
+    entries: method(obj({ ...target, minEntryId: opt(int()), maxEntryId: opt(int()), limit,
+      order: opt(oneOf("ascending", "descending")), cursor: opt(map(unknown())) }),
+      unknown() as Schema<Page<EntryRecord, Cursor>>),
+    configure: method(sessionConfiguration, bool()),
+    fork: method(obj({ ...target, entryId: int() }), obj({ conversationId: int() })),
+    compact: method(obj({ ...target, instructions: opt(str()) }), obj({ taskId: int() })),
+    windowOp: method(windowOperation, bool()),
+    answerApproval: method(approvalAnswer, bool()),
+    answerQuestion: method(questionAnswer, bool()),
+    excise: method(obj({ ...target, actorId: str(), entryIds, replacement: opt(str()) }), bool()),
+  },
+});
+
+const member = obj({ actorId: str() });
+export const RoomContract = remote("rph.room", {
+  version: 1, params: { id: str(), roomId: str() }, hostAddress: worker,
+  state: { room: unknown() as Schema<RoomSummary> },
+  methods: {
+    postMessage: method(obj({ actorId: str(), text: str() }), unknown() as Schema<RoomMessage>),
+    listMessages: method(obj({ before: opt(int()), limit }), unknown() as Schema<RoomMessage[]>),
+    updatePart: method(obj({ part: str(), text: str(), revision: int() }), bool()),
+    addMember: method(member, bool()),
+    removeMember: method(member, bool()),
+  },
+});
+
+export const ConfigContract = remote("rph.config", {
+  ...server,
+  state: { settings: unknown(), guidanceLayers: unknown(), providers: unknown() },
+  methods: {
+    getSettings: method(empty, map(unknown())),
+    updateSettings: method(obj({ settings: map(unknown()) }), map(unknown())),
+    listProviders: method(empty, arr(str())),
+    listGuidance: method(empty, arr(str())),
+  },
+});

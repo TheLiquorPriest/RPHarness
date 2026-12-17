@@ -3,7 +3,6 @@
 import type { Implementation, Static } from "@earendil-works/chord";
 import type { ConversationView, EntryRecord, TaskGraph, TranscriptItem, TranscriptView,
   UsageState } from "@earendil-works/pi-durable";
-import type { ComponentChildren } from "preact";
 import type { CatalogContract, SessionContract, sendInput, windowOperation } from "../chord.ts";
 
 type Catalog = Implementation<typeof CatalogContract>;
@@ -64,16 +63,16 @@ export interface RphCatalogClient extends Methods<Catalog> {
   openSession(id: string): Promise<RphSessionClient>;
   close(): Promise<void>;
 }
-export interface RphUiSlots {
-  renderToolCard?(entry: EntryRecord, session: SessionSnapshot): ComponentChildren;
-  renderApprovalPreview?(approval: PendingApproval, session: SessionSnapshot): ComponentChildren;
-  renderHeaderBadges?(session: SessionSnapshot): ComponentChildren;
-  renderRoomStage?(room: RoomSummary, session: SessionSnapshot): ComponentChildren;
+export interface RphUiSlots<TNode = unknown> {
+  renderToolCard?(entry: EntryRecord, session: SessionSnapshot): TNode;
+  renderApprovalPreview?(approval: PendingApproval, session: SessionSnapshot): TNode;
+  renderHeaderBadges?(session: SessionSnapshot): TNode;
+  renderRoomStage?(room: RoomSummary, session: SessionSnapshot): TNode;
 }
-export interface RphChatMountOptions {
+export interface RphChatMountOptions<TNode = unknown> {
   client: RphSessionClient;
   theme?: string | Record<string, string>;
-  slots?: RphUiSlots;
+  slots?: RphUiSlots<TNode>;
 }
 
 export type RphExecEvent =

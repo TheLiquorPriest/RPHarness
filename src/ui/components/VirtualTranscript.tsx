@@ -1,0 +1,247 @@
+// PLAN §4. Render just the measured slice of Pi's transcript. Keep the entry at
+// the reader's eye in place when a page arrives or a card above it changes height.
+import { useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import type { EntryRecord, TranscriptItem } from "rp-harness/client";
+import { useAction, useChildSession, useSessionSnapshot, useTranscript, type ChatProps } from "../hooks/useClient.ts";
+import { EntryRow, Streaming, liveState } from "./EntryRow.tsx";
+import { computeVisibleRange, findEntry, HeightCache, isPinned, itemKey } from "./virtualizer.ts";
+
+function InlineChild({ client, slots }: Pick<ChatProps, "client" | "slots">) {
+  const session = useSessionSnapshot(client);
+  return <VirtualTranscript client={client} session={session} slots={slots} nested />;
+}
+
+export function TaskGraphCard({ conversationId, label, ...props }: ChatProps & { conversationId: number; label?: string }) {
+  const { client, session, slots } = props;
+  const [expanded, setExpanded] = useState(false);
+  const child = useChildSession(client, expanded ? conversationId : undefined);
+  const actor = session.actors.find(a => a.conversationId === conversationId);
+  const steps = Object.values(session.taskGraph.tasks).filter(t => t.conversationId === conversationId);
+  const status = steps.find(t => t.state.status === "running")?.state.status ?? steps[0]?.state.status ?? "Idle";
+  return <div class="task">
+    <button aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+      <span>{expanded ? "⌄" : "›"} {actor?.name ?? label ?? "Conversation " + conversationId}</span>
+      <small>{status} · {steps.length} {steps.length === 1 ? "step" : "steps"}</small>
+    </button>
+    {expanded && (child?.value ? <InlineChild client={child.value} slots={slots} />
+      : <p role="status">{child?.error ?? "Opening conversation…"}</p>)}
+  </div>;
+}
+
+// Task-owned conversations need not be listed actors. Pi carries the delegate
+// receipt first in a live tool slot and then in the committed tool result.
+function job(value: unknown) {
+  if (!value || typeof value !== "object") return;
+  const { conversationId, agent } = value as { conversationId?: unknown; agent?: unknown };
+  if (typeof conversationId === "number" && Number.isSafeInteger(conversationId) && conversationId > 0)
+    return { conversationId, label: typeof agent === "string" ? agent : undefined };
+}
+
+function delegate(entry: EntryRecord) {
+  const msg = entry.model?.[0];
+  if (msg?.role !== "toolResult" || msg.toolName !== "delegate" || msg.isError) return;
+  const block = msg.content[0];
+  if (block?.type !== "text") return;
+  try { return job(JSON.parse(block.text)); }
+  catch { /* Plain text or a truncated result has no usable address. */ }
+}
+
+export function TaskGraph({ activeOnly, ...props }: ChatProps & { activeOnly?: boolean }) {
+  const { actors, taskGraph, view } = props.session;
+  const tools = liveState(props.session).tools;
+  const cards = useMemo(() => {
+    const active = new Map<number, string | undefined>();
+    for (const task of Object.values(taskGraph.tasks)) {
+      if (task.conversationId === view.conversation.id)
+        for (const id of task.conversations) active.set(id, undefined);
+    }
+    for (const tool of tools ?? []) {
+      const child = tool.name === "delegate" && job(tool.details);
+      if (child) active.set(child.conversationId, child.label);
+    }
+    const running = new Set<number>(Object.values(taskGraph.tasks).map(t => t.conversationId));
+    for (const actor of actors)
+      if (actor.id.startsWith("helper:") && (!activeOnly || running.has(actor.conversationId)))
+        active.set(actor.conversationId, actor.name);
+    if (!activeOnly) {
+      // Only the worker's bounded current window, never the loaded scrollback.
+      for (const entry of view.entries) {
+        const child = delegate(entry);
+        if (child) active.set(child.conversationId, child.label);
+      }
+    }
+    active.delete(view.conversation.id);
+    return Array.from(active);
+  }, [taskGraph, tools, actors, view.conversation.id, view.entries, activeOnly]);
+  if (!cards.length) return activeOnly ? null : <p class="subtle">No delegated tasks</p>;
+  return <div class="tasks">{cards.map(([id, label]) =>
+    <TaskGraphCard key={id} {...props} conversationId={id} label={label} />)}</div>;
+}
+
+function useWindow(items: readonly TranscriptItem[], nested: boolean) {
+  const viewport = useRef<HTMLDivElement>(null);
+  const cache = useRef(new HeightCache());
+  const previous = useRef(items);
+  const pinned = useRef(true);
+  const animation = useRef(0);
+  const [position, setPosition] = useState({ top: 0, height: nested ? 240 : 700, pinned: true });
+  const [, redraw] = useState(0);
+  const top = useRef(0);
+  const width = useRef(0);
+  const adjust = useRef(false);
+  const restored = useRef<number | undefined>(undefined);
+
+  function move(next: number) {
+    top.current = Math.max(0, next);
+    adjust.current = true;
+  }
+  const old = previous.current;
+  if (items !== old && old.length && items[old.length - 1] !== old.at(-1)) {
+    const index = Math.min(old.length - 1, cache.current.indexAt(top.current, old.length));
+    const anchor = old[index].kind === "entry" ? index : index + 1;
+    const row = old[anchor];
+    const distance = top.current - cache.current.offset(anchor);
+    const added = items.length - old.length;
+    if (old[0]?.kind === "earlier" && items[1 + added] === old[1]) {
+      cache.current.prepend(added);
+      // The old "earlier" control is now occupied by a newly loaded entry.
+      cache.current.measure(added, cache.current.estimate);
+    } else cache.current = new HeightCache();
+    if (row?.kind === "entry") {
+      restored.current = findEntry(items, row.entry.id);
+      move(cache.current.offset(restored.current) + distance);
+    }
+  }
+  previous.current = items;
+  const heights = cache.current;
+  const offset = pinned.current
+    ? Math.max(0, heights.offset(items.length) - position.height) : top.current;
+  const range = computeVisibleRange(items.length, offset, position.height, heights);
+
+  function sync() {
+    const el = viewport.current!;
+    const up = el.scrollTop < top.current - 1;
+    top.current = el.scrollTop;
+    const near = isPinned(el.scrollTop, el.scrollHeight, el.clientHeight);
+    pinned.current = !!animation.current || near || (pinned.current && !up);
+    if (position.top !== el.scrollTop || position.height !== el.clientHeight || position.pinned !== pinned.current)
+      setPosition({ top: el.scrollTop, height: el.clientHeight, pinned: pinned.current });
+  }
+
+  useLayoutEffect(() => {
+    const el = viewport.current!;
+    if (adjust.current && !pinned.current) el.scrollTop = top.current;
+    adjust.current = false;
+  });
+
+  useLayoutEffect(() => {
+    const el = viewport.current!;
+    const body = el.firstElementChild!;
+    function measure() {
+      if (!el.clientWidth) return;
+      const first = restored.current ?? heights.indexAt(el.scrollTop, items.length);
+      restored.current = undefined;
+      let change = 0, dirty = false;
+      if (width.current && width.current !== el.clientWidth) {
+        const fresh = new HeightCache();
+        change = fresh.offset(first) - heights.offset(first);
+        cache.current = fresh;
+        dirty = true;
+      }
+      width.current = el.clientWidth;
+      for (const row of body.children) {
+        const index = row.getAttribute("data-index");
+        if (index === null) continue;
+        const delta = cache.current.measure(Number(index), row.getBoundingClientRect().height);
+        if (delta) dirty = true;
+        if (Number(index) < first) change += delta;
+      }
+      if (dirty) {
+        if (!pinned.current && change) move(el.scrollTop + change);
+        redraw(n => n + 1);
+      }
+      if (pinned.current && !animation.current) {
+        const distance = el.scrollHeight - el.clientHeight - el.scrollTop;
+        if (distance > 0 && distance < 100 && !matchMedia("(prefers-reduced-motion: reduce)").matches)
+          el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+        else if (distance > 0) el.scrollTop = el.scrollHeight;
+        top.current = el.scrollTop;
+      }
+      if (!adjust.current && position.height !== el.clientHeight) sync();
+    }
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    observer.observe(body);
+    for (const row of body.children) if (row.hasAttribute("data-index")) observer.observe(row);
+    return () => observer.disconnect();
+  }, [items, range.start, range.end, range.before, range.after, position.height, heights]);
+
+  function interrupt() {
+    cancelAnimationFrame(animation.current);
+    animation.current = 0;
+  }
+  useLayoutEffect(() => interrupt, []);
+  function jump() {
+    interrupt();
+    const el = viewport.current!;
+    // Animate only the final viewport. Measuring every intervening page would
+    // chase a moving target and do work proportional to the distance travelled.
+    const distance = Math.min(el.scrollHeight - el.clientHeight - el.scrollTop, el.clientHeight);
+    const start = performance.now();
+    const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    function step(time: number) {
+      const remaining = reduced ? 0 : Math.max(0, 1 - (time - start) / 240);
+      el.scrollTop = el.scrollHeight - el.clientHeight - distance * remaining ** 3;
+      animation.current = remaining ? requestAnimationFrame(step) : 0;
+      sync();
+    }
+    pinned.current = true;
+    animation.current = requestAnimationFrame(step);
+    redraw(n => n + 1);
+  }
+  return { viewport, range, sync, jump, pinned: position.pinned, interrupt };
+}
+
+export function VirtualTranscript({ nested = false, ...props }: ChatProps & { nested?: boolean }) {
+  const { session, client } = props;
+  const { items } = useTranscript(client);
+  const { viewport, range, sync, jump, pinned, interrupt } = useWindow(items, nested);
+  const { busy, run, error } = useAction();
+  const earlier = () => run(() => client.transcript.loadEarlier());
+  const previousTop = useRef(0);
+  function scroll() {
+    const top = viewport.current!.scrollTop;
+    if (top < 100 && top < previousTop.current && items[0]?.kind === "earlier" && !busy) void earlier();
+    previousTop.current = top;
+    sync();
+  }
+
+  return <div class={nested ? "reader nested" : "reader"}>
+    <div class="transcript" ref={viewport} onScroll={scroll} onWheel={interrupt} onTouchStart={interrupt}
+      data-rph="transcript" role="region" aria-label={nested ? "Task transcript" : "Transcript"} tabIndex={0}>
+      <div class="pages">
+        <div style={{ height: range.before + "px" }} />
+        {items.slice(range.start, range.end).map((item, i) => {
+          const child = !nested && item.kind === "entry" && delegate(item.entry);
+          return <div key={itemKey(item)} data-index={range.start + i} data-rph={item.kind}>
+            {item.kind === "entry" ? <EntryRow {...props} entry={item.entry}>
+              {child && <TaskGraphCard {...props} {...child} />}
+            </EntryRow> : <button class="more" disabled={busy} onClick={() =>
+              item.kind === "earlier" ? earlier() : run(() => client.transcript.fillGap(item))}>
+              {item.kind === "earlier" ? "Load earlier" : "Load missing entries"}</button>}
+          </div>;
+        })}
+        <div style={{ height: range.after + "px" }} />
+        {!items.length && !liveState(session).run && <div class="empty">
+          <span class="ornament">✧</span><h2>{nested ? "No entries yet" : "A blank page"}</h2>
+          {!nested && <p>Write the first line below.</p>}
+        </div>}
+        <Streaming session={session} />
+        {!nested && <TaskGraph {...props} activeOnly />}
+      </div>
+    </div>
+    {error && <div role="alert">{error}</div>}
+    {!pinned && <button class="jump" data-rph="jump-latest" onClick={jump}>↓ &nbsp;Jump to latest</button>}
+  </div>;
+}

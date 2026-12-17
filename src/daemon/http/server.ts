@@ -1,5 +1,6 @@
 // PLAN §§2.1,4. Chord handles loopback admission, Origin checks, RPC links and
 // the HTTP listener. Both transports call the same catalog and lifecycle operations.
+import { readFile } from "node:fs/promises";
 import { constant, defineFacet, type Host, type Static } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { Authenticators, createHttp, Http, HttpFailure } from "@earendil-works/chord/http";
@@ -8,8 +9,13 @@ import { CatalogContract, ConfigContract, sessionCreate, sessionList, type Migra
   type SessionSummary } from "rp-harness/contracts";
 import { createMcpHttpHandler, McpActionRegistry, McpDispatcher, mcpResult,
   type McpDomainAction, type McpServerBackend } from "../../protocols/index.ts";
+import { renderStandaloneHtml } from "../../ui/standalone/html.ts";
 import type { SessionCatalog } from "../catalog/index.ts";
 import { Cell, type WorkerSupervisor } from "../workers/supervisor.ts";
+
+const UI_CSP = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+  "connect-src 'self' ws: wss:; img-src 'self' data: blob:; font-src 'self' data:; " +
+  "base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 const create = compile(sessionCreate);
 const list = compile(sessionList);
@@ -25,8 +31,16 @@ type Services = {
   providers: string[];
   guidanceLayers: string[];
   mcp?: { backend?: McpServerBackend; namespace?: string; actions?: readonly McpDomainAction[] };
+  uiBundlePath?: string;
   onError(error: unknown): void;
 };
+
+async function loadStandaloneBundle(bundlePath?: string): Promise<Uint8Array> {
+  if (bundlePath) return new Uint8Array(await readFile(bundlePath));
+  const url = new URL("./ui-bundle.ts", import.meta.url);
+  const mod: typeof import("./ui-bundle.ts") = await import(url.href);
+  return mod.buildStandaloneBundle();
+}
 
 export async function serve(services: Services, listen: { host: string; port: number }) {
   const { host, workers, catalog, ready, status, migrateLegacy, remove, retry, onError } = services;
@@ -87,6 +101,21 @@ export async function serve(services: Services, listen: { host: string; port: nu
     }));
     plugin.contribute(Http, {
       routes: {
+        "GET /": async () => ({
+          kind: "html",
+          body: renderStandaloneHtml(),
+          headers: { "content-security-policy": UI_CSP },
+        }),
+        "GET /assets/rph-app.js": async () => {
+          const bytes = await loadStandaloneBundle(services.uiBundlePath);
+          return {
+            kind: "bytes",
+            mime: "text/javascript; charset=utf-8",
+            size: bytes.byteLength,
+            headers: { "cache-control": "no-cache" },
+            read: async (offset, length) => bytes.subarray(offset, offset + length),
+          };
+        },
         "GET /api/v2/health": async () => ({ kind: "json", value: status() }),
         "GET /api/v2/sessions": async ({ query }) => {
           const input = Object.fromEntries(query) as Record<string, unknown>;

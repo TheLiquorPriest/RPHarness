@@ -19,6 +19,15 @@ test("the default REST and Chord catalog starts no workers until explicitly requ
     const client = createHost<Principal>({ compression: nodeCompression, onError: console.error });
     try {
       const api = daemon.url + "/api/v2";
+      const page = await fetch(daemon.url + "/");
+      assert.equal(page.status, 200);
+      const html = await page.text();
+      assert.match(html, /\/assets\/rph-app\.js/);
+      assert.match(page.headers.get("content-security-policy") ?? "", /style-src 'self' 'unsafe-inline'/);
+      const asset = await fetch(daemon.url + "/assets/rph-app.js");
+      assert.equal(asset.status, 200);
+      assert.match(asset.headers.get("content-type") ?? "", /javascript/);
+      assert.ok((await asset.text()).length > 1000);
       const health = await fetch(api + "/health");
       assert.equal(health.status, 200);
       assert.equal((await health.json()).ok, true);

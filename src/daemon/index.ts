@@ -20,6 +20,7 @@ export type RphDaemonOptions = {
   workerMode?: "plugins" | "prebuilt";
   workerBundlePath?: string;
   workerEntry?: string;
+  uiBundlePath?: string;
   pluginRoots?: string[];
   idleMs?: number;
   faux?: Start["faux"];
@@ -126,7 +127,7 @@ export async function createRphDaemon(options: RphDaemonOptions) {
     await workers.build();
     http = await serve({ host: hostInstance, workers, catalog, ready, status, migrateLegacy, remove, retry,
       providers: options.providers ?? (options.faux ? ["faux"] : []),
-      guidanceLayers: options.guidanceLayers ?? [], mcp: options.mcp, onError,
+      guidanceLayers: options.guidanceLayers ?? [], mcp: options.mcp, uiBundlePath: options.uiBundlePath, onError,
     }, { host: options.host ?? "127.0.0.1", port: options.port ?? 0 });
     const { host, port } = http;
     const address = (host.includes(":") ? "[" + host + "]" : host) + ":" + port;

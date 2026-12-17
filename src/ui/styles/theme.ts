@@ -159,7 +159,7 @@ export const RPH_UI_CSS = `
   & textarea:focus-visible { outline:none }
   & .toolbar,& .send-controls,& .modes,& .queued { display:flex; gap:5px; flex-wrap:wrap; align-items:center }
   & .toolbar { margin-top:8px; color:var(--rph-muted) }
-  & .toolbar button:not(.primary),& .toolbar select { font-size:12px; padding-inline:6px }
+  & .toolbar button:not(.primary),& .toolbar select { font-size:12px; padding-inline:6px; width:auto }
   & .toolbar button:not(.primary):hover { background:var(--rph-bg) }
   & .model { max-width:min(100%,20ch); text-align:left }
   & .send-controls { margin-left:auto }
@@ -179,7 +179,9 @@ export const RPH_UI_CSS = `
   & .gate { margin:8px 0; padding:14px; border:var(--border); border-left:3px solid var(--rph-gold);
     background:var(--rph-panel); border-radius:10px }
   & .gate > * + * { margin-top:8px }
-  & .gate form { display:flex; gap:5px }
+  & .gate form { display:flex; gap:8px; align-items:center }
+  & .gate form input { flex:1; min-width:0 }
+  & .gate form button { flex:none; white-space:nowrap; padding-inline:14px }
   & .tabs { display:flex; gap:3px; align-items:center; position:sticky; top:0; background:var(--rph-panel);
     z-index:1; min-height:60px; border-bottom:var(--border); margin-bottom:15px }
   & .tabs button { flex:1; color:var(--rph-muted) }

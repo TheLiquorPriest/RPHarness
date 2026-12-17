@@ -6,7 +6,8 @@ What each published build of RPH added, changed and mended, newest first, in the
 
 **Mended**
 
-- A host can show which call started a helper, even when the same helper returns for another task. It can do this while the parent is still working.
+- A host can show which call started a helper, even when the same helper returns for another task. The live view picks up the next model call and waiting questions sooner.
+- A conversation can return to the same approval after a restart. The harness checks the original task, tool, arguments and permissions again before it allows the write.
 
 **For a host**
 

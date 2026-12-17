@@ -10,7 +10,7 @@
 import { afterEach, expect, test } from "bun:test";
 import type { ApprovalAnswer, ApprovalAsk, ApprovalSettled, ApprovalsPort, CallLane, CallPermission, JsonValue, LanePermission, ToolCtx } from "../../src/contract";
 import { loadGuidance } from "../../src/files";
-import { gate, type HostToolFixture, request, said, type Stage, stage, textOf } from "./support";
+import { gate, type HostToolFixture, request, said, type Stage, stage, textOf, WatchedSink } from "./support";
 
 let open: Stage | undefined;
 afterEach(async () => {
@@ -59,6 +59,54 @@ function tools(ran: { tool: string; permissions?: Readonly<Record<string, CallPe
 }
 
 const OPEN_LEDGER = { pieces: [{ call: "ledger_open", args: { holder: "Mira" }, id: "w-1" }] };
+
+for (const revoke of [false, true]) {
+  test(`a talk's pending write after a restart requires its original grant (revoked: ${revoke})`, async () => {
+    let retold = Promise.withResolvers<void>();
+    const port = host({ engine: "confirm" }, () => {
+      if (port.told.length > 1) retold.resolve();
+      return undefined;
+    });
+    const ran: { tool: string }[] = [];
+    const path = ".agents/warden/permissions.yml";
+    const s = open = await stage({
+      durable: true, approvals: port,
+      files: {
+        ".agents/warden/agent.yml": 'description: "Fixture lead."\n',
+        ".agents/warden/system-prompt.md": "Fixture lead: you run the turn.\n",
+        ".agents/warden/tools.yml": 'tools:\n  tool_search: "held"\n  tool_use: "held"\n',
+        [path]: 'records:\n  world: "merge"\n',
+      },
+      tools: { ledger_open: { ...tools(ran).ledger_open!, right: "records.world", rightStates: ["merge"] } },
+      answers: [{ pieces: [{ call: "tool_use", args: { name: "ledger_open", args: { holder: "Mira" } } }] }, REPLY],
+    });
+    const { user, chat, session } = request("t1").scope;
+    const talk = () => s.harness.talk!({ user, chat, session }, "warden", "Check the ledger.", new WatchedSink());
+    const first = talk();
+    await s.trace.seen(record => record.event.kind === "approval_asked");
+    await s.clock.idle();
+    if (revoke) await Bun.write(`${s.dir}/files/${path}`, 'records:\n  world: "no"\n');
+    await s.restart(true);
+    await first;
+    let resumed = talk();
+    await Promise.race([resumed, retold.promise]);
+    expect(ran).toEqual([]);
+    if (!revoke) {
+      expect(port.told[1]).toEqual(port.told[0]);
+      await s.clock.idle();
+      await s.restart(true);
+      await resumed;
+      retold = Promise.withResolvers<void>();
+      resumed = talk();
+      await Promise.race([resumed, retold.promise]);
+      expect(port.told[2]).toEqual(port.told[0]);
+      expect(await s.harness.approvals.answer(user, port.told[0]!.id, { go: true })).toEqual({ answered: true });
+    }
+    await resumed;
+    expect(port.told).toHaveLength(revoke ? 1 : 3);
+    expect(ran).toEqual(revoke ? [] : [{ tool: "ledger_open" }]);
+  });
+}
 
 for (const next of ["merge", "yes", "no", "withdrawn", "restart", "repurposed"]) {
   test(`a pending merge approval stays bound to its original grant and purpose: ${next}`, async () => {

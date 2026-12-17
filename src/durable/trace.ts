@@ -394,7 +394,14 @@ export class TraceRecorder {
     queue.pending.push({ kind: "record", record: admitted ? plain(record) : record, order: ++this.#nextOrder,
       indexed: admitted, writable: indexed?.writable, cost, binding: admitted && key(admitted.scope),
       written: this.#seats.activity?.begin(queue.owner.user, "pendingWrites") });
-    this.#schedule(queue, !!indexed?.jobTask && record.event.kind === "approval_asked");
+    // A local host can open Work as soon as the model starts or a question
+    // arrives. Queue that prefix on Pi's writer now, before a reader can
+    // observe the new state with the previous call's summary. Keep streaming
+    // deltas on the ordinary coalesced path.
+    const local = indexed?.scope.grant.kind === "local" && record.scope.turn === undefined && !record.agent?.job;
+    const kind = record.event.kind;
+    this.#schedule(queue, (local && (kind === "call_started" || kind === "run_ended")) ||
+      ((local || !!indexed?.jobTask) && kind === "approval_asked"));
   }
 
   /** A Stock-only control has no legacy TraceEvent. Keep its position in the same writer batch. */

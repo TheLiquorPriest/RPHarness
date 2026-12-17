@@ -150,6 +150,7 @@ export interface GateDeps {
 // Keep the digest beside Pi's lane/answer memos. The seat still needs the original
 // lane array to take down outstanding questions.
 const WRITE_BINDING = "rph.writeBinding";
+const TALK_ORIGIN = "rph.writeTalkOrigin";
 
 function registration(tool: HostTool | HeldTool): string {
   // Compare the host schema before session wording or harness arguments.
@@ -219,7 +220,7 @@ export class TurnGate implements ToolGate {
 
   /** Bind the exact scenario and write to the live grant, including an unrestricted grant
    * on a tool that can also write under a restricted one. Never upgrade a waiting call. */
-  async #writeBinding(tool: HeldTool, call: GateCall, right: string): Promise<string | undefined> {
+  async #writeBinding(tool: HeldTool, call: GateCall, right: string, prior?: string): Promise<string | undefined> {
     const d = this.#d;
     if (!d.runAs || !d.hostTools || !tool.right) return;
     const scenario = d.runAs();
@@ -238,8 +239,21 @@ export class TurnGate implements ToolGate {
     // A resumed lead gets a new run and handle. The same Pi conversation/task,
     // scoped session key and definition identify it across a restart.
     const task = call.pass?.question(QUESTION);
-    const caller = task && d.agent.key && d.agent.parent === undefined ? { ...d.agent, id: undefined } : [d.trace.run, d.agent];
-    return key(d.scope, caller, task, stamp, call.callId, registered, !!d.approvals, right, call.args);
+    const binding = (run: string) => {
+      const caller = task && d.agent.key && d.agent.parent === undefined ? { ...d.agent, id: undefined } : [run, d.agent];
+      return key(d.scope, caller, task, stamp, call.callId, registered, !!d.approvals, right, call.args);
+    };
+    const currentBinding = binding(d.trace.run);
+    if (!prior || prior === currentBinding || !d.trace.previousTalk || !task || !call.pass ||
+        d.agent.parent !== undefined || d.agent.key !== undefined || d.parent) return currentBinding;
+    // A talk changes its run id on restart. Match the original digest on this
+    // very Pi task, including the grant, tool schema, caller and arguments.
+    // Keep the first verified origin if the same question parks a second time.
+    const kept = await call.pass.kept<string>(TALK_ORIGIN);
+    const origin = kept ?? d.trace.previousTalk;
+    if (binding(origin) !== prior) return;
+    if (kept === undefined) await call.pass.keep(TALK_ORIGIN, origin);
+    return prior;
   }
 
   async before(call: GateCall, signal: AbortSignal): Promise<GateBefore> {
@@ -268,7 +282,7 @@ export class TurnGate implements ToolGate {
     if (prior !== undefined || (tool?.from === "host" && tool.tier === "write" && tool.right === "records.world")) {
       const closed = (): GateBefore => ({ refuse: answer(d.words("not_held", { tool: call.tool }), true), refused: { by: "right", right: "records.world" }, remind: [] });
       if (tool?.from !== "host" || tool.tier !== "write" || tool.right !== "records.world" || !call.pass || right === undefined) return closed();
-      const binding = await this.#writeBinding(tool, call, right).catch(() => undefined);
+      const binding = await this.#writeBinding(tool, call, right, prior).catch(() => undefined);
       if (!binding || (prior !== undefined && prior !== binding)) return closed();
       if (prior === undefined) {
         // Older previews and questions have no proof of their original grant.
@@ -281,7 +295,7 @@ export class TurnGate implements ToolGate {
         if (!ctx.pi || await ctx.pi.api.memo<string>(WRITE_BINDING, ctx.pi.context) !== binding) return false;
         if (thing && await d.switches?.state(d.scope.user, thing) !== "on") return false;
         if (await d.resolveRight?.(tool) !== right) return false;
-        return await this.#writeBinding(tool, { ...call, agent: ctx.agent, callId: ctx.callId, args }, right) === binding;
+        return await this.#writeBinding(tool, { ...call, agent: ctx.agent, callId: ctx.callId, args }, right, binding) === binding;
       };
     }
     let permission: CallPermission | undefined;

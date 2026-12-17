@@ -63,6 +63,12 @@ export class RunTrace {
   readonly #counts = new Map<string, Counting>();
   /** What the run is, from its start record: its span's kind. */
   #kind: string | undefined;
+  #previousTalk?: string;
+
+  /** Only the seat's first claim on a surviving Pi input identifies a restart. */
+  get previousTalk(): string | undefined {
+    return this.#previousTalk;
+  }
   /** The run's span (`rph.run`), on the telemetry of the seat its first agent's work ran on, held open until the run ends. */
   #span: { on: TelemetryContext; span: Promise<TelemetrySpan>; end(outcome: RunOutcome): void } | undefined;
   /** The run has ended: work after it (a sub-agent kept past its turn) is spanned on its own. */
@@ -120,7 +126,10 @@ export class RunTrace {
     // any enrolled runner. None belongs to the run that will start later.
     if (this.#waitForStart && !this.#kind && event.kind !== "run_started" && event.kind !== "job") return;
     if (event.kind === "run_started") this.#kind ??= event.run;
-    else if (event.kind === "run_ended") {
+    else if (this.#kind === "talk" && event.kind === "resumed" && "run" in event &&
+        event.run === "talk" && event.after === "restart" && agent.parent === undefined && !parent) {
+      this.#previousTalk ??= event.previousRun;
+    } else if (event.kind === "run_ended") {
       this.#ended = true;
       this.#span?.end(event.outcome);
     }

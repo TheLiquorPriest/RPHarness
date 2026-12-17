@@ -12,7 +12,7 @@ import { createHost, type Principal } from "@earendil-works/chord";
 import { nodeCompression } from "@earendil-works/chord/compression";
 import { LATEST_PROTOCOL_VERSION } from "@earendil-works/pi-mcp";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import { SessionContract, SessionKind } from "rp-harness/contracts";
+import { ConversationContract, SessionContract, SessionKind } from "rp-harness/contracts";
 import { createRphDaemon } from "../../src/daemon/index.ts";
 import { createRphModels } from "../../src/models/index.ts";
 import { openSessionWorker } from "../../src/daemon/workers/session-runtime.ts";
@@ -125,6 +125,26 @@ test("shipped guidance covers W4 tools/gates and session-runtime mounts W3+W4 li
       }
       assert.match(JSON.stringify(ref.view.value.entries.at(-1)?.model ?? []), /heading north/);
       assert.equal(ref.pendingQuestions.value.length, 0);
+
+      // Verify ConversationContract streams live child/fork views without polling entries().
+      const lastEntryId = ref.view.value.entries.at(-1)!.id;
+      const forked = await ref.fork({ entryId: lastEntryId }, ctx);
+      const childRef = await host.get(ConversationContract, { id: "int-1", conversationId: forked.conversationId }, ctx);
+      const watch = await childRef.view.watch(ctx);
+      let sawForkReply = false;
+      watch.start(async call => {
+        if (call.kind === "value" && JSON.stringify(call.value.entries).includes("forked trail")) sawForkReply = true;
+      });
+      try {
+        faux.appendResponses([fauxAssistantMessage("forked trail")]);
+        await ref.submit({ conversationId: forked.conversationId, text: "take the ridge" }, ctx);
+        for (let i = 0; i < 200 && !sawForkReply; i++) await delay(10);
+        assert.equal(sawForkReply, true);
+        assert.ok((childRef.contextInventory.value.tokens ?? 0) > 0);
+      } finally {
+        await watch.stop();
+        childRef.release();
+      }
       ref.release();
     } finally {
       await host.close(ctx);

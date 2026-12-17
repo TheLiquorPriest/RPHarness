@@ -81,6 +81,15 @@ export const SessionContract = remote("rph.session", {
   },
 });
 
+export const ConversationContract = remote("rph.conversation", {
+  version: 1, params: { id: str(), conversationId: int({ min: 1 }) }, hostAddress: worker,
+  state: {
+    view: unknown() as Schema<ConversationView>,
+    contextInventory: unknown() as Schema<ContextInventory>,
+  },
+  methods: {},
+});
+
 const member = obj({ actorId: str() });
 export const RoomContract = remote("rph.room", {
   version: 1, params: { id: str(), roomId: str() }, hostAddress: worker,

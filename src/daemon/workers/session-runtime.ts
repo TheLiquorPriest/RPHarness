@@ -13,7 +13,7 @@ import { defineSignal, Harness, type ConversationId,
   type Cursor, type EntryId, type HarnessOptions, type SubmissionId, type TaskId } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { bool, obj, str } from "@earendil-works/pi-schema";
-import { RoomContract, SessionContract } from "rp-harness/contracts";
+import { ConversationContract, RoomContract, SessionContract } from "rp-harness/contracts";
 import { pendingViews } from "../../tools/room/gates.ts";
 import { createRphToolsExtensions, type RphToolsOptions } from "../../tools/window/tools.ts";
 import { prepareLegacySeat } from "../migrate/sqlite-migrator.ts";
@@ -124,6 +124,14 @@ export function createSessionWorkerFacet(runtime: Runtime, extensions: SessionEx
           return await harness.signal(taskId as TaskId, QuestionSignal, key, answer, ctx) === "delivered";
         },
         ...extensions.session?.(runtime, self),
+      };
+    });
+    host.serve(ConversationContract, ({ conversationId }, _principal, self) => {
+      const view = self.follow((observer, ctx) =>
+        harness.observeConversation(conversationId as ConversationId, observer, ctx));
+      return {
+        view,
+        contextInventory: self.derive([view], ([v]) => contextInventory(v, models)),
       };
     });
     host.serve(RoomContract, ({ roomId }, _principal, self) =>

@@ -1,0 +1,69 @@
+// PLAN §§2–3. One registry per session, bound before scheduling. Pi owns
+// generation, compaction, recovery, cancellation, and child task lifetimes.
+import type { Context } from "@earendil-works/chord/context";
+import { createRegistry, defineExtension, section, type Conversation, type Extension, type Harness,
+  type HarnessOptions, type HarnessSettings, type Registry } from "@earendil-works/pi-durable";
+import { createContextExtension, type ContextOptions, type AttachmentLimits } from "../../context/index.ts";
+import { createGuidanceResolver, renderTemplate, type GuidanceResolver, type Selector } from "../../guidance/index.ts";
+import { createRetryExtension, createRphModels, type RetryPolicy, type RphModels } from "../../models/index.ts";
+import { ActorState, createActorRegistry, type Actor } from "../actors/registry.ts";
+import { createDelegationManager, DelegationTask } from "../delegation/manager.ts";
+import { createRoomEngine, RoomDelivery, Rooms } from "../rooms/engine.ts";
+
+export type CoreDependencies = Pick<ContextOptions, "compactionModel" | "promptMap"> & {
+  guidance?: GuidanceResolver;
+  models?: RphModels;
+  retry?: RetryPolicy;
+  attachments?: AttachmentLimits;
+  settings?: HarnessSettings;
+  actors?: Actor[];
+  extensions?: Extension[];
+  registry?: Registry;
+};
+export function createCoreSessionExtensions(deps: CoreDependencies = {}) {
+  const models = deps.models ?? createRphModels();
+  const guidance = deps.guidance ?? createGuidanceResolver();
+  const registry = deps.registry ?? createRegistry();
+  let current: Harness | undefined;
+  const getHarness = () => {
+    if (!current) throw new Error("session_unbound");
+    return current;
+  };
+  const context = createContextExtension({ guidance, getHarness, compactionModel: deps.compactionModel,
+    promptMap: deps.promptMap });
+  const retry = createRetryExtension(getHarness, deps.retry);
+  const core = defineExtension({ name: "rph.core", tasks: [RoomDelivery, DelegationTask], sections: [
+    section("rph.actor", async ({ read, conversationId }, ctx) => {
+      const actor = await read.snapshot(ActorState, conversationId, ctx);
+      if (!actor?.id) return;
+      const selector: Selector = { agent: actor.name };
+      const meta = await guidance.resolve("agent.yml", selector);
+      if (meta?.disabled) return;
+      for (const key of ["tier", "lane", "profile"] as const) {
+        const value = meta?.header[key];
+        if (typeof value === "string") selector[key] = value;
+      }
+      const definition = await guidance.resolve("PROMPT.md", selector);
+      if (!definition || definition.disabled) return;
+      const config = await guidance.resolve("config.yml", selector);
+      return renderTemplate(definition.body, { ...definition.header, actor, config: config?.header }).trim() || undefined;
+    }, { tag: false }),
+  ] });
+  for (const extension of [context, retry, core, ...deps.extensions ?? []]) registry.install(extension);
+  const options: HarnessOptions = { models, registry, settings: () => ({
+    ...deps.settings, compaction: models.calibration.policy(deps.settings?.compaction),
+    ...(deps.settings?.extensions ? { extensions: [context, retry, core, ...deps.settings.extensions] } : {}),
+  }) };
+  async function bind(harness: Harness, root: Conversation, ctx: Context) {
+    current = harness;
+    const actors = createActorRegistry(harness, root);
+    await actors.ensure(deps.actors?.find(actor => actor.id === "lead") ?? { id: "lead" }, ctx);
+    for (const actor of deps.actors ?? []) if (actor.id !== "lead") await actors.ensure(actor, ctx);
+    await harness.commit(async tx => { await tx.doc(Rooms); }, ctx);
+    const rooms = createRoomEngine(harness, actors, guidance, deps.attachments);
+    const delegation = createDelegationManager(harness);
+    return { harness, root, models, guidance, actors, rooms, delegation };
+  }
+  return { options, bind, registry, models, guidance, close: () => { if (!deps.guidance) guidance.close(); } };
+}
+export type CoreSession = Awaited<ReturnType<ReturnType<typeof createCoreSessionExtensions>["bind"]>>;

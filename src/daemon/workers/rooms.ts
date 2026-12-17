@@ -1,66 +1,21 @@
-// PLAN §§3–4. Pi Durable commits membership, revisioned parts and the room
-// summary with each keyed message. Chord follows summaries without paging history.
+// PLAN §§3–4. Chord's owner endpoint views private rooms as lead. Actor
+// tools use the same Pi room engine with their own conversation identity.
 import type { Implementation, Self } from "@earendil-works/chord";
-import type { Context } from "@earendil-works/chord/context";
-import { defineDoc, defineDocFamily, type Harness, type Tx } from "@earendil-works/pi-durable";
-import type { RoomContract, RoomSummary, RoomMessage } from "rp-harness/contracts";
+import type { RoomContract } from "rp-harness/contracts";
+import { emptyRoom, Rooms, visibleRoom, type CoreSession } from "../../core/index.ts";
 
-export const Rooms = defineDoc<{ byId: Record<string, RoomSummary> }>({
-  kind: "rph.rooms", version: 1, scope: "session", checkpointWhen: () => true, initial: () => ({ byId: {} }),
-});
-const Message = defineDocFamily<RoomMessage, RoomMessage>({
-  kind: "rph.room.message", version: 1, scope: "session", checkpointWhen: () => true, family: true, initial: seed => seed,
-});
-
-export function createRoom(harness: Harness, id: string, self: Self): Implementation<typeof RoomContract> {
-  const key = "room:" + id;
-  const seed = (): RoomSummary => ({ id, members: [], parts: {}, revision: 0, messageCount: 0 });
-  const rooms = self.follow((observer, ctx) => harness.observeDoc(Rooms, observer, ctx));
-  const room = self.derive([rooms], ([all]) => all.byId[key] ?? seed());
-  function update<T>(ctx: Context, fn: (doc: RoomSummary, tx: Tx) => Promise<T>) {
-    return harness.commit(async tx => {
-      const all = await tx.doc(Rooms);
-      all.byId[key] ??= seed();
-      const doc = all.byId[key];
-      const result = await fn(doc, tx);
-      if (result) doc.revision++;
-      return result;
-    }, ctx);
-  }
+export function createRoom({ harness, rooms }: CoreSession, id: string, self: Self): Implementation<typeof RoomContract> {
+  const index = self.follow((observer, ctx) => harness.observeDoc(Rooms, observer, ctx));
+  const room = self.derive([index], ([all]) => {
+    const found = all.byId["room:" + id];
+    return found && visibleRoom(found, "lead") ? found : emptyRoom(id);
+  });
   return {
     room,
-    postMessage: ({ actorId, text }, ctx) => update(ctx, async (doc, tx) => {
-      if (!doc.members.includes(actorId)) throw new Error("room_member_required");
-      const message = { id: ++doc.messageCount, roomId: id, actorId, text, at: Date.now() };
-      await tx.doc(Message, key + ":" + message.id, message);
-      return message;
-    }),
-    async listMessages({ before, limit = 50 }, ctx) {
-      const end = Math.min(room.value.messageCount + 1, before ?? Infinity);
-      const start = Math.max(1, end - limit);
-      const messages: RoomMessage[] = [];
-      for (let i = start; i < end; i++) {
-        const message = await harness.snapshot(Message, key + ":" + i, ctx);
-        if (!message) throw new Error("room_message_missing");
-        messages.push(message);
-      }
-      return messages;
-    },
-    updatePart: ({ part, text, revision }, ctx) => update(ctx, async doc => {
-      if (doc.revision !== revision || Object.hasOwn(Object.prototype, part)) return false;
-      doc.parts[part] = text;
-      return true;
-    }),
-    addMember: ({ actorId }, ctx) => update(ctx, async doc => {
-      if (doc.members.includes(actorId)) return false;
-      doc.members.push(actorId);
-      return true;
-    }),
-    removeMember: ({ actorId }, ctx) => update(ctx, async doc => {
-      const index = doc.members.indexOf(actorId);
-      if (index < 0) return false;
-      doc.members.splice(index, 1);
-      return true;
-    }),
+    postMessage: ({ actorId, text }, ctx) => rooms.say(actorId, { room: id, text, to: "*", wake: false }, ctx),
+    listMessages: ({ before, limit }, ctx) => rooms.messages(id, "lead", ctx, before, limit),
+    updatePart: ({ part, text, revision }, ctx) => rooms.updatePart(id, "lead", part, text, revision, ctx),
+    addMember: ({ actorId }, ctx) => rooms.addMember(id, actorId, ctx),
+    removeMember: ({ actorId }, ctx) => rooms.removeMember(id, actorId, ctx),
   };
 }

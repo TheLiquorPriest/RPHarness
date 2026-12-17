@@ -42,8 +42,13 @@ function Question({ item, client }: ChatProps & { item: PendingQuestion }) {
 
 export function GateCards(props: ChatProps) {
   const { pendingApprovals, pendingQuestions, status } = props.session;
-  if (!pendingApprovals.length && !pendingQuestions.length) return null;
+  const total = pendingApprovals.length + pendingQuestions.length;
+  if (!total) return null;
   return <fieldset class="gates" disabled={status !== "live"}>
+    {total > 1 && <div class="gates-summary" role="status">
+      <span>{total} pending decisions</span>
+      <small>Scroll to review all</small>
+    </div>}
     {pendingApprovals.map(a => <Approval key={JSON.stringify([a.taskId, a.key, a.digest])} item={a} {...props} />)}
     {pendingQuestions.map(q => <Question key={JSON.stringify([q.taskId, q.key])} item={q} {...props} />)}
   </fieldset>;

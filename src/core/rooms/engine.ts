@@ -46,7 +46,7 @@ export const RoomDelivery = defineTask<Delivery, Phase, null>({
           delete inbox.waiters[key];
           return [waiter.taskId];
         });
-        const data = { roomId, id, actorId, urgent, evidence,
+        const data = { roomId, id, actorId, text: message.text, urgent, evidence,
           ...(evidence.length ? { attachment: evidence[0].state } : {}) };
         const entry = { kind: "rph.room.speech", data };
         const receipt = await conversation.admit(tx, wake

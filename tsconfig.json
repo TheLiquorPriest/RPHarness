@@ -14,34 +14,5 @@
     "resolveJsonModule": true,
     "skipLibCheck": true
   },
-  "include": [
-    "scripts/check-limits.ts",
-    "src/contracts",
-    "src/daemon",
-    "src/core",
-    "src/context",
-    "src/guidance",
-    "src/models",
-    "src/tools/codemode",
-    "src/tools/delegate",
-    "src/tools/files",
-    "src/tools/images",
-    "src/tools/room",
-    "src/tools/window",
-    "src/protocols",
-    "src/client",
-    "src/ui",
-    "src/cli",
-    "test/contracts",
-    "test/daemon",
-    "test/core",
-    "test/context",
-    "test/guidance",
-    "test/models",
-    "test/tools-v2",
-    "test/protocols",
-    "test/client",
-    "test/ui",
-    "test/cli"
-  ]
+  "include": ["scripts", "src", "test"]
 }

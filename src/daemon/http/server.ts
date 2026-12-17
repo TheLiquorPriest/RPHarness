@@ -1,6 +1,8 @@
 // PLAN §§2.1,4. Chord handles loopback admission, Origin checks, RPC links and
 // the HTTP listener. Both transports call the same catalog and lifecycle operations.
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 import { constant, defineFacet, type Host, type Static } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { Authenticators, createHttp, Http, HttpFailure } from "@earendil-works/chord/http";
@@ -35,8 +37,21 @@ type Services = {
   onError(error: unknown): void;
 };
 
+const cachedBundles = new Map<string, Promise<Uint8Array>>();
 async function loadStandaloneBundle(bundlePath?: string): Promise<Uint8Array> {
-  if (bundlePath) return new Uint8Array(await readFile(bundlePath));
+  const sibling = fileURLToPath(new URL("./rph-app.js", import.meta.url));
+  const resolved = bundlePath ?? (existsSync(sibling) ? sibling : undefined);
+  if (resolved) {
+    let pending = cachedBundles.get(resolved);
+    if (!pending) {
+      pending = readFile(resolved).then(buf => new Uint8Array(buf)).catch(err => {
+        cachedBundles.delete(resolved);
+        throw err;
+      });
+      cachedBundles.set(resolved, pending);
+    }
+    return pending;
+  }
   const url = new URL("./ui-bundle.ts", import.meta.url);
   const mod: typeof import("./ui-bundle.ts") = await import(url.href);
   return mod.buildStandaloneBundle();

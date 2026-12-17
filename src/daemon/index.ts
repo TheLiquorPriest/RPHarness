@@ -1,7 +1,9 @@
 // PLAN §§2.1,4,6. Embeddable Chord HTTP and WebSocket daemon. Only the catalog
 // lives here. Pi storage, model calls and even legacy inspection run out of process.
+import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createHost, type Principal } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { nodeCompression } from "@earendil-works/chord/compression";
@@ -113,9 +115,11 @@ export async function createRphDaemon(options: RphDaemonOptions) {
   }
 
   try {
+    const siblingWorker = fileURLToPath(new URL("./rph-worker.js", import.meta.url));
+    const workerBundlePath = options.workerBundlePath ?? (workerMode === "prebuilt" && existsSync(siblingWorker) ? siblingWorker : undefined);
     workers = await supervisor(workerMode, {
       host: hostInstance, catalog, onError, idleMs: options.idleMs, pluginRoots: options.pluginRoots,
-      workerEntry: options.workerEntry, workerBundlePath: options.workerBundlePath,
+      workerEntry: options.workerEntry, workerBundlePath,
       async start(id) {
         const { dbPath, meta } = await catalog.location(id);
         if (deleting.has(id) || controller.signal.aborted) throw new Error("session_unavailable");

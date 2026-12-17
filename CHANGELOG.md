@@ -2,6 +2,27 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 2.1.1.1.00 "Bywater" (alpha), 17 Dec 2026
+
+**Added**
+
+- Standalone `RPH 2.1.1` daemon (`createRphDaemon` / `rph serve`) built on Chord and Pi Durable with per-session worker isolation (`plugins` mode via `createWorkers` and zero-`esbuild` `prebuilt` mode via `bun run build` emitting `dist/rph-server.js`, `dist/rph-worker.js`, and `dist/rph-app.js`), `index.sqlite` `O(1)` session catalog, and automatic `1.2.2 -> 2.1.1` pre-open `VACUUM INTO` backup + `pi.generation` `v4 -> v3` SQLite forward migration.
+- Unified Pi-Durable session, actor, and shared-room core (`src/core/`, `src/context/`, `src/guidance/`, `src/models/`): private per-actor conversations with structural epistemic walls, `say`/`listen` rooms and private knots, `O(1)` `asOf` forks, zoomable `window` (`ContextEdit` `let_go`/`bring_back`/`handoff`) + pre-wake `excise()`, 4-state attachment fidelity (`required_read`, `required_outlined`, `reference`, `missing`), guidance-framed native `CompactionTask`, learned `Model.estimate` calibration, and `D43` refusal fallback routing.
+- Tool suite (`src/tools/`): layered file tools (`unreached` wall + CAS), `tool_search`, `codemode` on `pi-codemode`, bundled `pi-images` `ImageProcessor`, foreground and `{ background: true }` `delegate`, canonical `ApprovalSignal` & `QuestionSignal` gates, and declarative YAML workflow artifact obligations.
+- Framework-agnostic headless client (`rp-harness/client`, `rp-harness/sdk`) with zero-polling `ConversationContract` `openChild(conversationId)` and embeddable Preact `11.0.1` virtualized Web Chat UI Kit (`rp-harness/ui`: `mountRphChat`, `O(visible)` virtualized transcript, 100 ms `pi.live` streaming, sticky `"Jump to latest"`, collapsible subagent `TaskGraph`, writer-grade composer with full-screen drafting sheet and withdrawable Steer/Follow-up inbox pills, inline multi-decision Approval/Question cards, zoomable Context Drawer, and divergent `440px` mobile/drawer + `>= 1024px` 3-pane desktop studio) served directly at `GET /` on default daemon startup.
+- `rph` CLI (`serve`, `tui` & `connect` on `@earendil-works/chord/tui`, `run`, `exec --json` deterministic NDJSON + `--faux` with exit codes `0`/`2`/`3`, `migrate`, `mcp-serve`, `acp-serve`).
+- Full MCP client (`pi-mcp`, OAuth 2.1, SHA-256 `OwnerGate` drift gate) and MCP server (`2025-11-25` & `2026-07-28` over stdio and `/mcp` Streamable HTTP with pluggable host domain action registry), plus ACP client (including unmodified `agy acp`) and ACP server (`rph acp-serve`).
+
+**Changed**
+
+- Burned `patches/` down by `93.9%` (`401,202 B -> 24,633 B`, `< 25 KB` hard cap enforced by `bun run check:limits`) to only 7 minimal upstreamable Pi hooks (`D1a`, `D2`, `C1`, `A1`, `A2`, `M1`, `M2`), and removed legacy `1.2.2` silos and shims (~282,000 lines deleted across retired `src/` and `test/` modules; all remaining `src/` files `<= 800 LOC`).
+
+**For a host**
+
+- Import the new standalone `2.1.1` package subpaths: `.` (`createRphDaemon`, core/tools/protocols), `./contracts` (`CatalogContract`, `SessionContract`, `ConversationContract`, `RoomContract`, `ConfigContract`), `./client` / `./sdk` (`connectRphDaemon`), and `./ui` (`mountRphChat`, `RphUiSlots`).
+- Retired `1.2.2` exports (`./contract`, `./helpers`, `./pi`, `./hosts/folder`, `./testing/rig`, `./testing/kit`, and `rph-folder`) are removed on `2.1.1`; `release/1.2.2` remains frozen for legacy hosts.
+- Prebuilt hosts run `bun run build` and ship `dist/rph-server.js`, `dist/rph-worker.js`, and `dist/rph-app.js` together with `guidance/` (zero runtime `esbuild`).
+
 ## 1.2.2.5.06 "Stock" (alpha), 17 Dec 2026
 
 **Mended**

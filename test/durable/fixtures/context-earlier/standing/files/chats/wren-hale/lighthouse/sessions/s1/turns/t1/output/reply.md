@@ -1,1 +1,0 @@
-Fixture reply 1.

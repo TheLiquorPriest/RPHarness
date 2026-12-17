@@ -83,11 +83,25 @@ export function entryText(entry: EntryRecord) {
   ).join("\n") ?? "";
 }
 
+function speechProse(entry: EntryRecord, raw: string) {
+  const data = entry.data as { text?: unknown } | undefined;
+  if (typeof data?.text === "string" && data.text.trim()) return data.text;
+  // Strip LLM-only delivery wrapper lines (# Said to you... / ## From ..., at <epoch>) on legacy or unannotated speech.
+  const lines = raw.split(/\r?\n/);
+  let i = 0;
+  while (i < lines.length && (!lines[i].trim() || /^#{1,3}\s+(Said to you|From\s+)/i.test(lines[i]))) i++;
+  const body = lines.slice(i).join("\n").trim();
+  return body || raw;
+}
+
 export function EntryRow({ entry, session, slots, children }: ChatProps & {
   entry: EntryRecord; children?: ComponentChildren;
 }) {
   const kind = classifyEntry(entry);
-  const text = useMemo(() => entryText(entry), [entry]);
+  const text = useMemo(() => {
+    const raw = entryText(entry);
+    return kind === "speech" ? speechProse(entry, raw) : raw;
+  }, [entry, kind]);
   const timestamp = entry.model?.[0]?.timestamp;
   const clock = useMemo(() => timestamp ? new Date(timestamp).toLocaleTimeString([], {
     hour: "numeric", minute: "2-digit",

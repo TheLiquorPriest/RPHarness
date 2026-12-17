@@ -1,10 +1,57 @@
-// RPH's front door: the contract, re-exported whole, and `createHarness`, which builds a harness over a
-// host's environment (CONTRACT condition 4). A host reads the chat's layered parts through the
-// harness's `parts` member; where RPH's shipped files are, and the one template renderer, come from the
-// helpers module (`rp-harness/helpers`).
-
-export type * from "./contract/index";
-export { localScope } from "./harness/local-host";
-export { createHarness, type CreateHarnessOptions } from "./harness/index";
-export { initializeWriter, observeWriter, type WriterHold } from "./durable/inventory";
-export { inspectEarlierTalk, reserveEarlierTalk, type EarlierTalkHold, type EarlierTalkCall } from "./durable/earlier-talk";
+// PLAN §§1–4. Public RPH 2.1.1 package entry re-exporting the daemon, frozen
+// Chord contracts, headless client/SDK, core session engine, zoomable context,
+// layered guidance, calibrated models, tools, and MCP/ACP protocol bridges.
+export * from "./contracts/index.ts";
+export * from "./daemon/index.ts";
+export {
+  connectRphDaemon,
+  createCatalogClient,
+  createRphClient,
+  createTranscriptHandle,
+  openRoomClient,
+  openSessionClient,
+  type CatalogClient,
+  type ConnectionStatus,
+  type RoomClient,
+  type RphConnectOptions,
+  type SessionClient,
+} from "./client/index.ts";
+export * from "./core/index.ts";
+export * from "./context/index.ts";
+export * from "./guidance/index.ts";
+export * from "./models/index.ts";
+export {
+  approvalDigest,
+  Artifacts,
+  catalogOf,
+  createApprovalGateExtension,
+  createAskUserTool,
+  createBundledPiImages,
+  createCodemodeExtension,
+  createDelegateExtension,
+  createLayeredFileTools,
+  createRoomTools,
+  createRphToolsExtensions,
+  createToolSearchTool,
+  createWindowTool,
+  createWorkflowObligationsExtension,
+  DelegateTask,
+  failure,
+  fill,
+  guidanceText,
+  PendingApprovals,
+  PendingQuestions,
+  pendingViews,
+  result,
+  type ApprovalOptions,
+  type BundledImagesOptions,
+  type CodemodeOptions,
+  type DelegateOptions,
+  type FileOptions,
+  type ImageRequest,
+  type RoomRouter,
+  type RphToolsOptions,
+  type TextProvider,
+  type WorkflowOptions,
+} from "./tools/index.ts";
+export * from "./protocols/index.ts";

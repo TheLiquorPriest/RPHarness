@@ -136,8 +136,10 @@ export const RPH_UI_CSS = `
   & .task { margin:8px 0; padding:4px }
   & .task > button { width:100%; justify-content:space-between; flex-wrap:wrap }
   & .task small { color:var(--rph-live) }
-  & .reader.nested { height:260px; background:var(--rph-bg); border-radius:8px }
-  & .nested .transcript { padding:0 12px }
+  & .reader.nested { height:280px; background:var(--rph-bg); border-radius:8px; overflow:hidden }
+  & .nested .transcript { padding:10px 12px; scroll-padding-block:10px }
+  & .nested .pages { padding:6px 0 12px }
+  & .nested .turn { padding:10px 0 }
   & .nested .prose,& .nested .bubble { font-size:15px }
   & .jump,& .banner { position:absolute; z-index:2; bottom:14px; left:50%; transform:translateX(-50%);
     border:var(--border); background:var(--rph-surface); box-shadow:0 5px 18px var(--rph-shadow);
@@ -175,7 +177,11 @@ export const RPH_UI_CSS = `
   & .queued strong { color:var(--rph-accent); padding-right:6px }
   & .queued span { flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
   & .queued button { font-size:14px }
-  & .gates { max-height:29dvh; overflow:auto; flex-shrink:1 }
+  & .gates { max-height:42dvh; overflow:auto; flex-shrink:1 }
+  & .gates-summary { position:sticky; top:0; z-index:1; display:flex; justify-content:space-between; align-items:center;
+    gap:8px; padding:6px 10px; margin-bottom:6px; border-radius:8px; background:var(--rph-surface);
+    border:var(--border); font-size:12px; font-weight:600; color:var(--rph-accent) }
+  & .gates-summary small { font-weight:400; color:var(--rph-muted) }
   & .gate { margin:8px 0; padding:14px; border:var(--border); border-left:3px solid var(--rph-gold);
     background:var(--rph-panel); border-radius:10px }
   & .gate > * + * { margin-top:8px }

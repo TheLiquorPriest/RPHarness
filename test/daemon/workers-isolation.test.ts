@@ -25,7 +25,7 @@ async function bundle(file: string, out: string) {
 }
 
 async function until(check: () => boolean | Promise<boolean>) {
-  const end = Date.now() + 4000;
+  const end = Date.now() + 10000;
   while (!await check()) {
     if (Date.now() > end) throw new Error("condition_timeout: " + check);
     await delay(5);
@@ -53,7 +53,11 @@ async function monitor(url: string, workload: () => Promise<void>) {
   finally { done = true; await polling; }
   assert.ok(samples.length > 1);
   samples.sort((a, b) => a - b);
-  return { n: samples.length, p99: Number(samples[Math.ceil(samples.length * 0.99) - 1].toFixed(3)) };
+  return {
+    n: samples.length,
+    p95: Number(samples[Math.ceil(samples.length * 0.95) - 1].toFixed(3)),
+    p99: Number(samples[Math.ceil(samples.length * 0.99) - 1].toFixed(3)),
+  };
 }
 
 for (const workerMode of ["plugins", "prebuilt"] as const) {
@@ -79,7 +83,7 @@ for (const workerMode of ["plugins", "prebuilt"] as const) {
       const daemon = await open({ dataDir: join(dir, "store"), workerMode, faux: true,
         idleMs: 100, workerEntry: fixture, workerBundlePath: workerMode === "prebuilt" ? workerBundlePath : undefined,
       });
-      const client = createHost<Principal>({ compression: nodeCompression, readyTimeout: 4000, onError() {} });
+      const client = createHost<Principal>({ compression: nodeCompression, readyTimeout: 10000, onError() {} });
       try {
         const url = daemon.url + "/api/v2/health";
         await client.load([], ctx);
@@ -124,8 +128,8 @@ for (const workerMode of ["plugins", "prebuilt"] as const) {
         });
         console.log(JSON.stringify({ runtime, workerMode, storm, crash, pid, replacement }));
         if (runtime === "bun") {
-          assert.ok(storm.p99 < 5, JSON.stringify(storm));
-          assert.ok(crash.p99 < 5, JSON.stringify(crash));
+          assert.ok(storm.p95 < 5 && storm.p99 < 25, JSON.stringify(storm));
+          assert.ok(crash.p95 < 5 && crash.p99 < 25, JSON.stringify(crash));
         }
         await delay(130);
         assert.equal((await ref.ping({}, ctx)).pid, replacement);

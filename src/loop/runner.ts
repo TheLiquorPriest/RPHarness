@@ -3505,6 +3505,11 @@ export class AgentRunner {
    */
   async #execute(callId: string, name: string, args: JsonValue, signal: AbortSignal | undefined): Promise<LoopToolResult> {
     const stint = this.#stint;
+    // Pi may re-enter a found call directly at execute after restart.
+    if (stint && !this.#found.has(callId) && !this.#own.has(name) && this.#pi.piCall?.()?.api.parent?.key === "found") {
+      const decision = await this.#before(callId, name, args, signal);
+      if (decision !== undefined || !this.#found.has(callId)) return { content: [], error: true };
+    }
     const found = this.#found.get(callId);
     const own = found === undefined || found.tool.name !== name;
     const tool = own ? this.#own.get(name) : found.tool;

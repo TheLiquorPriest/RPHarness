@@ -52,6 +52,22 @@ export async function threadHead(seat: Seat, scope: TrustedRunScope) {
   return (await get<ThreadState>(seat, thread(scope)))?.head;
 }
 
+/** Local takeover must match the current writer's complete open member,
+ * including the trace named by ABOUT or its still-unclaimed successor. */
+export async function interruptedHead(tx: Tx, scope: TrustedRunScope, conversation: ConversationId, agent: string, run: string, claiming?: string) {
+  const state = await current<ThreadState>(tx, thread(scope));
+  if (!state || state.closing || state.writer || state.order !== "entry" || state.activeAgent !== agent ||
+      !state.members.some(m => m.agent === agent && m.conversation === conversation && m.state === "ready")) return;
+  const { head, latest } = state;
+  if (!latest || latest.generation !== scope.generation || head.generation !== latest.generation ||
+      head.latestRun !== latest.run || state.ended === latest.run || state.ended === run ||
+      head.view.state !== "open" || head.view.session !== scope.session || head.view.chat !== scope.chat ||
+      head.indexState !== "ready" || (claiming ? latest.run !== claiming :
+        head.stoppable?.run !== latest.run || head.stoppable.generation !== latest.generation) ||
+      (latest.run !== run && head.previousRun !== run)) return;
+  return head;
+}
+
 // A chatless aggregate has its own independent grant and place. Never
 // expose the local thread's one-item tree as the user's catalog.
 export async function mirrorHead(tx: Tx, scope: TrustedRunScope, store: string, origin: string, head: TalkHead) {
@@ -122,7 +138,7 @@ async function save(tx: Tx, scope: TrustedRunScope, state: ThreadState, edits = 
 // an incomplete catch-up from advertising a ready thread.
 export async function beginTalk(tx: Tx, scope: TrustedRunScope, view: TalkView, limits: ReadLimits, run?: string,
   agents: readonly string[] = [view.agent], active = view.agent, arrival?: { writer: string; sessions: PiSessionStore; existing: boolean },
-  historyOwner?: string) {
+  historyOwner?: string, predecessor?: string) {
   if (!trusted(scope) || !identifier(scope.session) || scope.session !== view.session || scope.chat !== view.chat) throw new Error("talk-scope");
   const max = capacity(limits);
   if (charge([view, agents], max) < 0) throw new RangeError("talk-budget");
@@ -177,7 +193,7 @@ export async function beginTalk(tx: Tx, scope: TrustedRunScope, view: TalkView, 
   state.head.view = { ...summary, ...(state.head.view.run ? { run: state.head.view.run } : {}),
     ...(state.closing && { state: "closed" as const, last: Math.max(summary.last, state.head.view.last) }) };
   if (run && (state.latest?.run !== run || state.latest.generation !== scope.generation)) {
-    if (state.head.latestRun !== run) state.head.previousRun = state.head.latestRun;
+    if (state.head.latestRun !== run) state.head.previousRun = predecessor ?? state.head.latestRun;
     state.latest = { run, generation: scope.generation };
     state.activeAgent = active;
     state.head.latestRun = run;

@@ -21,8 +21,8 @@
 // session's lines: the work holds the thinking, each call's arguments whole and how each message
 // given at work joined it, which the lines do not.
 import type { CarryProgress, AgentRef, Harness, JsonObject, JsonValue, ReplySink, RunScope, StorePort, TalkEntry, TalksApi, TalkView, Usage, UserScope } from "../contract";
-import { backfillTalk, beginTalk, noteRun, TalkIndex, talkPosition, talkReads, type TalkWriter } from "../durable/talk-index";
-import { parkRun } from "../durable/trace-index";
+import { backfillTalk, beginTalk, interruptedHead, noteRun, TalkIndex, talkPosition, talkReads, type TalkWriter } from "../durable/talk-index";
+import { interruptedTrace, parkRun } from "../durable/trace-index";
 import { capacity, charge, position, source, type ReadHost } from "../durable/read-index";
 import { stockControls } from "./stock-controls";
 import { terminalPort } from "./controls/talk";
@@ -60,8 +60,16 @@ export interface TalksDeps {
 
 type TalkOptions = Parameters<NonNullable<Harness["talk"]>>[5];
 
-/** A thread at work: a message for its run's first agent once it is made, the run's end, and its stop. */
+interface Recovery {
+  run: string;
+  conversation: number;
+  current(): boolean;
+  pin?: NonNullable<Awaited<ReturnType<Seat["pendingTalk"]>>> & { latest?: string };
+}
+
+/** A thread at work, its delivery gate and its stop. */
 interface Thread {
+  recovery?: Recovery;
   producer?: TalkProducer;
   tell?(text: string, as: Joins): boolean;
   /** Settles once every message given to its agent at work is stored, so a crash after cannot lose it. */
@@ -173,6 +181,7 @@ export class Talks {
   readonly #threads = new Map<string, Thread>();
   /** Order arrivals before any asynchronous store or settings read, without serializing replies. */
   readonly #admissions = new Map<string, Promise<void>>();
+  readonly #recovering = new Map<string, symbol>();
   #closing = false;
   /** The threads RPH's close left, by their keys: a stop of one during the close is kept for the next open. */
   readonly #leftThreads = new Map<string, Thread>();
@@ -293,8 +302,8 @@ export class Talks {
     }
   }
 
-  async #admit(key: string, scope: RunScope, agent: string, message: string, sink: ReplySink, settled: Promise<void>, signal?: AbortSignal, options?: TalkOptions, producer?: TalkProducer): Promise<{ run?: Promise<void> }> {
-    if (!this.#closing && !producer) await this.#written(scope, agent, message);
+  async #admit(key: string, scope: RunScope, agent: string, message: string | Recovery, sink: ReplySink, settled: Promise<void>, signal?: AbortSignal, options?: TalkOptions, producer?: TalkProducer): Promise<{ run?: Promise<void> }> {
+    if (typeof message === "string" && !this.#closing && !producer) await this.#written(scope, agent, message);
     for (;;) {
       if (this.#closing) {
         sink.error({ code: "closed", agent });
@@ -302,6 +311,7 @@ export class Talks {
       }
       const thread = this.#threads.get(key);
       if (thread === undefined) break;
+      if (typeof message !== "string") return {};
       // A separate enrolled run cannot steer or continue an earlier grant.
       if (producer) {
         await thread.done;
@@ -329,7 +339,7 @@ export class Talks {
       if (signal.aborted) stop.abort(signal.reason);
       else signal.addEventListener("abort", () => stop.abort(signal.reason), { once: true });
     }
-    const thread: Thread = { producer, made: made.promise, done: done.promise, settled, stop };
+    const thread: Thread = { producer, recovery: typeof message === "string" ? undefined : message, made: made.promise, done: done.promise, settled, stop };
     this.#threads.set(key, thread);
     const run = this.#run(scope, agent, message, sink, thread, made.resolve, options).finally(() => {
       made.resolve();
@@ -397,7 +407,7 @@ export class Talks {
     } finally { held?.release(); }
   }
 
-  async #run(scope: RunScope, agent: string, message: string, sink: ReplySink, thread: Thread, made: () => void, options?: TalkOptions): Promise<void> {
+  async #run(scope: RunScope, agent: string, message: string | Recovery, sink: ReplySink, thread: Thread, made: () => void, options?: TalkOptions): Promise<void> {
     const { producer } = thread;
     const purpose = options?.purpose;
     const { core, seats } = this.#d;
@@ -417,7 +427,7 @@ export class Talks {
       const notices = lines(await guidance.part("tool-notices").catch(() => undefined));
       const said = seatFailureWords(error, (name, fields) => notices?.line(name, fields));
       // Its session's database could not be opened, so no run of the talk began: one is told on its own trace, which began, said why and ended so.
-      if (!producer && failedOpen(error) !== undefined) {
+      if (!producer && !thread.recovery && failedOpen(error) !== undefined) {
         const run = core.ids();
         const trace = new RunTrace(core.hub.tee(env.trace, scope, () => settings.liveBacklog), scope, run, env.clock);
         const as: AgentRef = { id: agent, definition: agent };
@@ -474,7 +484,9 @@ export class Talks {
       const context = seat.own;
       // Its agent's one conversation in the thread, its work as the conversation keeps it.
       producer?.check();
-      const conversation = await seat.conversation(talkKey(scope, agent), context);
+      const recovery = thread.recovery;
+      const conversation = recovery ? await seat.find(talkKey(scope, agent), context) : await seat.conversation(talkKey(scope, agent), context);
+      if (conversation === undefined || recovery && (conversation !== recovery.conversation || !recovery.current())) return;
       thread.conversation = conversation;
       let existing = false;
       if (producer) {
@@ -484,6 +496,7 @@ export class Talks {
           sink.error({ code: "closed", agent });
           return;
         }
+        if (typeof message !== "string") throw new Error("talk-authority");
         existing = await this.#written(scope, agent, message, producer);
       }
       const writer = thread.producer?.writer ?? this.#d.index?.writer;
@@ -491,7 +504,19 @@ export class Talks {
         const bound = writer.scope(scope);
         const record = await this.#record(scope);
         if (!record || seat.readOnly || !writer.writable(bound, seat)) throw new Error("talk-authority");
-        const { publish, follow } = await seat.harness.commit(async tx => {
+        if (recovery) {
+          if (record.state !== "open" || !record.agents.includes(agent) || !seat.hasParkedRun(recovery.run)) return;
+          const pin = await seat.harness.commit(async tx => {
+            const head = await interruptedHead(tx, bound, conversation, agent, recovery.run);
+            if (!head || !await interruptedTrace(tx, bound, recovery.run, agent, false) ||
+                head.latestRun !== recovery.run && !await interruptedTrace(tx, bound, head.latestRun!, agent, true)) return;
+            const input = await seat.pendingTalk(tx, conversation, scope, agent, recovery.run, writer.limits(bound).scan);
+            return input && { ...input, latest: head.latestRun };
+          }, context);
+          if (!pin || !recovery.current() || thread.stop.signal.aborted || thread.left) return;
+          recovery.pin = pin;
+        }
+        const { publish, follow } = recovery ? { publish: undefined, follow: true } : await seat.harness.commit(async tx => {
           if (seat.readOnly || !writer.writable(bound, seat)) throw new Error("talk-authority");
           const reopened = await beginTalk(tx, bound, this.#view(scope, record), writer.limits(bound), producer?.run,
             record.agents, producer && agent, producer && { writer: producer.owner, sessions: this.#d.core.sessions, existing });
@@ -513,8 +538,10 @@ export class Talks {
       thread.stored = () => seat.queued(conversation, context, true);
       // The message is the thread's before anything runs: a stop, a failure or a crash before a run takes it leaves it there, read as unanswered, and the thread's next run takes it first.
       producer?.check();
-      await seat.give(conversation, userMessage(message, env.clock.now()), context);
-      options?.stored?.();
+      if (typeof message === "string") {
+        await seat.give(conversation, userMessage(message, env.clock.now()), context);
+        options?.stored?.();
+      }
       if ((await guidance.definition(agent, { ways: ["talk"], ...(purpose !== undefined ? { purpose } : {}) })) === undefined) {
         sink.error({ code: "no-definition", agent });
         return;
@@ -526,6 +553,7 @@ export class Talks {
       const goesOn = (): boolean => !thread.stop.signal.aborted && thread.left !== true;
       while (answer !== undefined && goesOn()) {
         const worked = await this.#once(scope, agent, answer, thread, seat, conversation, made, untold.splice(0), carried.splice(0), purpose);
+        thread.recovery = undefined;
         answer = !producer && worked && goesOn() && (await seat.owed(conversation, context)) ? (thread.late ?? answer) : undefined;
         thread.late = undefined;
       }
@@ -552,8 +580,24 @@ export class Talks {
       get: (env, name) => name === "trace" ? producer.trace : Reflect.get(env, name, env),
     }) } : base;
     const id = producer?.run ?? core.ids();
+    const recovery = thread.recovery;
+    const check = () => !this.#closing && !thread.left && !thread.stop.signal.aborted &&
+      this.#threads.get(threadKey(scope)) === thread && !!recovery?.current();
+    const compare = async (tx: import("@earendil-works/pi-durable").Tx, promote = false) => {
+      if (!recovery) return;
+      const writer = this.#d.index!.writer;
+      const bound = writer.scope(scope);
+      const pin = await seat.pendingTalk(tx, conversation, scope, agent, recovery.run, writer.limits(bound).scan, promote);
+      if (!pin || pin.input !== recovery.pin?.input || pin.task !== recovery.pin.task || pin.queued !== recovery.pin.queued ||
+          !writer.writable(bound, seat) || !check()) throw new Error("talk-authority");
+    };
     const loop = await seat.loop(conversation, {
       fresh: false,
+      claimTalk: recovery && (async tx => {
+        const head = await interruptedHead(tx, this.#d.index!.writer.scope(scope), conversation, agent, recovery.run, id);
+        if (!head || head.latestRun !== id || head.previousRun !== recovery.run) throw new Error("talk-authority");
+        await compare(tx, true);
+      }),
       readyTalk: producer && (async tx => {
         const check = () => {
           if (this.#threads.get(threadKey(scope)) !== thread || thread.left || thread.stop.signal.aborted ||
@@ -568,6 +612,10 @@ export class Talks {
       }),
       resumedTalk(previousRun) {
         trace.event(lead, undefined, { kind: "resumed", run: "talk", after: "restart", agents: [lead.id], previousRun });
+        if (recovery) {
+          thread.recovery = undefined;
+          made();
+        }
       },
     }, seat.own, () => ({ run: id, what: "talk", scope, agent: { id: agent, definition: agent } }));
     // Its rules go on from what they remembered after the thread's last message, this message one more turn of it.
@@ -576,9 +624,19 @@ export class Talks {
     if (writer && record) {
       const bound = writer.scope(scope, id);
       if (seat.readOnly || !writer.writable(bound, seat)) throw new Error("talk-authority");
+      const old = !producer && await seat.fromRestart(conversation, seat.own) ? await seat.about(conversation, seat.own) : undefined;
+      if (recovery && (!check() || record.state !== "open" || old?.run !== recovery.run)) return false;
       await seat.harness.commit(async tx => {
         if (seat.readOnly || !writer.writable(bound, seat)) throw new Error("talk-authority");
-        await beginTalk(tx, bound, this.#view(scope, record), writer.limits(bound), id, record.agents, agent);
+        const head = old?.what === "talk" && await interruptedHead(tx, bound, conversation, agent, old.run);
+        if (recovery && (!head || recovery.pin?.latest !== head.latestRun)) throw new Error("talk-authority");
+        let predecessor: string | undefined;
+        if (old && head && head.latestRun !== old.run && await interruptedTrace(tx, bound, head.latestRun!, agent, true)) {
+          await parkRun(tx, bound, head.latestRun!);
+          predecessor = old.run;
+        } else if (recovery && head && head.latestRun !== recovery.run) throw new Error("talk-authority");
+        await compare(tx);
+        await beginTalk(tx, bound, this.#view(scope, record), writer.limits(bound), id, record.agents, agent, undefined, undefined, predecessor);
         producer?.check();
       }, seat.own);
     }
@@ -628,7 +686,7 @@ export class Talks {
     trace.watch((record) => {
       through = record.seq;
       if (producer && record.event.kind === "call_started" && record.agent.id === lead.id) called = true;
-      if (record.event.kind === "agent_started" && record.agent.id === lead.id) made();
+      if (!recovery && record.event.kind === "agent_started" && record.agent.id === lead.id) made();
     });
     // Its answer and its thinking reach the sink as they are written; a stretch of thinking is headed again after a piece of answer came between.
     let thinking: { call: number } | undefined;
@@ -719,6 +777,38 @@ export class Talks {
 
   /** The user's threads, as the host pages through them. */
   readonly api: TalksApi = {
+    recover: async ({ user, chat, session, turn }, run, agent, sink, current) => {
+      const { index, seats, core } = this.#d;
+      if (!index || !seats.records || seats.readOnly || this.#closing || turn !== undefined || !current()) return;
+      const scope = threadScope(user, chat, session);
+      const key = threadKey(scope);
+      if (this.#threads.has(key) || this.#admissions.has(key)) return;
+      const next = Promise.withResolvers<void>();
+      this.#admissions.set(key, next.promise);
+      const token = Symbol();
+      this.#recovering.set(key, token);
+      const release = () => {
+        if (this.#admissions.get(key) === next.promise) this.#admissions.delete(key);
+        next.resolve();
+      };
+      try {
+        const record = await this.#record(scope);
+        if (record?.state !== "open" || !record.agents.includes(agent)) return;
+        const conversation = await seats.records.interruptedTalk(scope, run, agent, index.writer.limits(index.writer.scope(scope)).scan);
+        const recovery = { run, current: () => this.#recovering.get(key) === token && current() && core.hub.holds.reasonOf(run) !== "paused" };
+        if (!conversation || this.#closing || !recovery.current()) return;
+        const admitted = await this.#admit(key, scope, agent, { ...recovery, conversation }, sink, next.promise);
+        if (!admitted.run) return;
+        const thread = this.#threads.get(key);
+        release();
+        try { await admitted.run; }
+        finally { this.#running.delete(admitted.run); }
+        if (thread?.begun && !this.#closing) await this.#worked(scope);
+      } finally {
+        if (this.#recovering.get(key) === token) this.#recovering.delete(key);
+        release();
+      }
+    },
     list: async (user, where, page) => {
       const chat = where.chat ?? undefined;
       const prefix = `${RECORDS}/${chatSegment(chat)}/`;
@@ -773,13 +863,15 @@ export class Talks {
       if (this.#d.stock) return false;
       if (this.#d.seats.readOnly) return false;
       const owner = { user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session };
+      this.#recovering.delete(threadKey(scope));
       const thread = this.#threads.get(threadKey(scope)) ?? this.#leftThreads.get(threadKey(scope));
       // One RPH's close is leaving, or left, parked: the stop is kept for the next open, which ends the run before anything can take it up. One whose agent never got to its conversation had no run to keep; one the close is done with is stopped in its database, below.
       const kept = thread?.left === true && thread.conversation !== undefined && thread.begun !== undefined && (await this.#d.seats.records?.stopAtOpen(owner, thread.conversation, thread.begun)) === true;
       if (thread !== undefined && (thread.left !== true || kept)) {
         thread.stop.abort(new Error("Stopped."));
+        const unclaimed = thread.recovery && !thread.left;
         await thread.done;
-        return true;
+        if (!unclaimed) return true;
       }
       if (thread?.left === true && thread.conversation === undefined) return false;
       // Once the harness has closed nothing is at work, and no database is opened to look.
@@ -804,6 +896,7 @@ export class Talks {
     close: async (scope) => {
       if (this.#d.stock) throw new Error("forbidden");
       if (this.#d.seats.readOnly || this.#closing) throw new Error("closed");
+      this.#recovering.delete(threadKey(scope));
       const now = this.#d.core.env.clock.now();
       const closed = recordOf(
         await this.#d.core.env.store.update({ user: scope.user }, recordKey(scope), (current) => {

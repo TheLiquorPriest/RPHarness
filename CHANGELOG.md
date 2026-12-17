@@ -2,6 +2,17 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 1.2.2.5.05 "Stock" (alpha), 17 Dec 2026
+
+**Mended**
+
+- A conversation interrupted while waiting for helpers can continue after a restart. It keeps the answers already delivered and resumes the unfinished helper, even when that helper was reading several things at once.
+- A second interruption before the conversation takes up your message keeps the link to the original work.
+
+**For a host**
+
+- On startup, a local host can call `talks.recover` for an interrupted thread with a message already stored. Pass the original scope, run and agent, the reply sink and a check that the owner and thread are still current. Track the returned promise through shutdown. Settings and shipped guidance are unchanged.
+
 ## 1.2.2.5.04 "Stock" (alpha), 16 Dec 2026
 
 **Mended**

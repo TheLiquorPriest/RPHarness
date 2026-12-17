@@ -567,6 +567,7 @@ export class SeatWork implements AgentWork {
 
   /** A found tool's call nested under the carrier's call `parent` (Pi's `execute`): its tool, in the carrier's place. */
   async executeFound(parent: string, tool: string, args: JsonObject, signal: AbortSignal | undefined): Promise<ToolExecutionResult | ToolPark> {
+    await this.#running.promise;
     const ran = await this.#calls.execute(parent, tool, args, signal);
     if (ran.park !== undefined) return ran.park;
     return { output: ran.content, ...(ran.error === true ? { isError: true } : {}), ...(ran.data !== undefined ? { structuredOutput: ran.data } : {}), ...(ran.usage !== undefined ? { usage: ran.usage } : {}) };
@@ -911,11 +912,12 @@ export class SeatWork implements AgentWork {
    * queued for the next run's start is given to it as steers instead, so that it goes in at its
    * next request, as a run's own start would have placed it, after what the run is given now.
    */
-  async steerQueued(): Promise<void> {
+  async steerQueued(promoted = false): Promise<void> {
     for (const one of this.#given) {
       const admitted = await one.id;
       if (admitted === undefined || !admitted.passive) continue;
-      if ((await this.#seat.withdraw(admitted.id)) === "aborted") one.id = this.#seat.input(this, one.message, one.as, false);
+      if (promoted && one.kind === "queued") one.id = Promise.resolve({ id: admitted.id, passive: false });
+      else if ((await this.#seat.withdraw(admitted.id)) === "aborted") one.id = this.#seat.input(this, one.message, one.as, false);
     }
   }
 

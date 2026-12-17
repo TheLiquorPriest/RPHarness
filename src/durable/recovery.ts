@@ -1,7 +1,7 @@
 // A task number is only meaningful on the Session whose current records prove its links.
 // Recovery runs on that writer, before handing out the seat or after claiming a run.
 import { InboxDoc, LiveDoc, SubmissionSettled, type ConversationId, type Cursor, type Harness,
-  type SubmissionId, type TaskId, type Tx } from "@earendil-works/pi-durable";
+  type SubmissionId, type TaskId, type ToolTaskInput, type Tx } from "@earendil-works/pi-durable";
 import type { Context } from "@earendil-works/chord/context";
 import { HELPER, HELPER_OUTCOME, type HelperReporterInput } from "./helpers";
 import { HEARD_SIGNAL, isParkedListenCheckpoint } from "./said";
@@ -145,7 +145,10 @@ export async function reconcileListen(tx: Tx, key: RecoveryKey, claimed: Submiss
   const cp = task.state.checkpoint as { phase?: string; checkpoint?: unknown };
   const checkpoint = cp?.checkpoint;
   const signal = `heard:${sequence}`;
-  if (cp?.phase !== "parked" || !isParkedListenCheckpoint(checkpoint) || checkpoint.callId !== call ||
+  // A found listener speaks under its carrier's call but sleeps in its own Pi slot.
+  const tool = task.input as ToolTaskInput;
+  const caller = tool?.kind === "nested" && tool.key === "found" ? tool.parentCallId : call;
+  if (cp?.phase !== "parked" || !isParkedListenCheckpoint(checkpoint) || checkpoint.callId !== caller ||
       checkpoint.seq !== sequence || !exactSleep(task, HEARD_SIGNAL.name, signal)) return "unknown";
   const live = await tx.doc(LiveDoc, key.conversation);
   if (live.run?.taskId !== expected || live.run.inputs[0] !== claimed) return "unknown";
@@ -156,6 +159,8 @@ export async function reconcileListen(tx: Tx, key: RecoveryKey, claimed: Submiss
       input?.conversationId !== key.conversation || input.status !== "placed") return "unknown";
   const slot = live.tools?.find(t => t.taskId === task.id) ?? live.nestedTools?.find(t => t.taskId === task.id);
   if (!slot || slot.callId !== call || slot.name !== "listen" || slot.status !== "sleeping") return "unknown";
+  if (caller !== call && (tool.kind !== "nested" || task.owner !== tool.parent || tool.call.id !== call ||
+      !("parentTaskId" in slot) || slot.parentTaskId !== tool.parent || slot.parentCallId !== caller)) return "unknown";
   const authority = check();
   if (authority !== "owned") return authority;
   // Poll through the original tool. Its normal poll owns delivery, matching,

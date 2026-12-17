@@ -120,6 +120,23 @@ export class RunRecords {
     }
   }
 
+  /** The host nominates an interrupted run. Only the original store key,
+   * scope and conversation can identify it, and a stop or pause wins. */
+  async interruptedTalk(owner: SeatOwner, run: string, agent: string, limit: number) {
+    if (!this.#port || this.#port.readOnly || this.#closed || !existsSync(await placeOf(this.#port, owner))) return;
+    const key = runsKey(owner);
+    await this.#chains.get(JSON.stringify([owner.user, key]));
+    const kept = await this.#store.get({ user: owner.user }, key);
+    if (!Array.isArray(kept) || kept.length > limit) return;
+    const matches = (kept as unknown as RunEntry[]).filter(e => e?.scope?.session === owner.session && e.what === "talk");
+    const entry = matches[0];
+    if (!entry || matches.length !== 1 || entry.scope.user !== owner.user || entry.scope.chat !== owner.chat ||
+        entry.scope.turn !== undefined || entry.run !== run || entry.agent?.definition !== agent ||
+        !Number.isSafeInteger(entry.conversation) || (entry.wait && entry.wait.on !== "taken-up") ||
+        await this.#heldBy?.(owner.user, entry) || (await this.stopsOf(owner)).has(entry.conversation)) return;
+    return entry.conversation;
+  }
+
   /** Keeps the list of the database of `owner`'s seat as it stands now, after any write of it before: none at work or waiting removes it. Answers whether the store kept it; one it refused is logged, and is the seat's to write again. */
   keep(owner: SeatOwner, entries: readonly RunEntry[]): Promise<boolean> {
     const key = runsKey(owner);

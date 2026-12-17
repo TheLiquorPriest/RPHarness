@@ -1748,6 +1748,10 @@ export type TalkEntry = { id: string; at: number } & (
 );
 
 export interface TalksApi {
+  /** Local host startup only. Take up one exact interrupted Talk with a stored,
+   * undelivered message. Recheck the owner's selection through claim. The
+   * promise covers the run and final save, even after storage. */
+  recover?(scope: RunScope, run: string, agent: string, sink: ReplySink, current: () => boolean): Promise<void>;
   /** One owner-authorized history batch outside the read path. Resume while indexing. */
   backfill?(scope: TrustedRunScope, signal?: AbortSignal): Promise<"ready" | Unavailable>;
   /** Authenticated owner press against the observed head. Leave any reply running. */

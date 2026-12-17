@@ -54,6 +54,23 @@ export interface TraceInput {
   jobTask?: (tx: Tx) => Promise<boolean>;
 }
 
+/** Verify a surviving talk or a successor interrupted before the Pi claim.
+ * The latter may have published only the two opening events. */
+export async function interruptedTrace(tx: Tx, scope: TrustedRunScope, run: string, agent: string, opening: boolean) {
+  const name = traceKey({ scope, run, generation: scope.generation });
+  const head = await current<Head>(tx, key(name, "head"));
+  if (!head?.talk || head.terminal || head.run !== run || head.generation !== scope.generation ||
+      (head.state !== "active" && head.state !== "parked") || !head.high || (opening && head.high !== 2)) return false;
+  for (const seq of [1, 2]) {
+    const marker = key(name, seq);
+    const rev = await current<string>(tx, marker);
+    const row = rev && await current<TraceSummary>(tx, key(marker, rev));
+    if (!row || row.run !== run || row.seq !== seq || row.agent?.definition !== agent ||
+        row.kind !== (seq === 1 ? "run_started" : "agent_started")) return false;
+  }
+  return true;
+}
+
 export async function jobHigh(tx: Tx, target: Target) {
   return (await current<Head>(tx, key(traceKey(target), "head")))?.high ?? 0;
 }

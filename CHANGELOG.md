@@ -2,6 +2,19 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 1.2.2.5.06 "Stock" (alpha), 17 Dec 2026
+
+**Mended**
+
+- Starting several helpers together in a long conversation no longer reads the entire conversation for each helper. A change in the size of a window item saves just the size change. Earlier windows still open.
+- When a session list needs rebuilding, the work runs a page at a time. A conversation that repeatedly stops at the same point during recovery pauses at the configured restart limit. You can continue it or stop it without losing the waiting message or the replies already received.
+
+**For a host**
+
+- RPE 3.2.2.5.12 uses the optional work facts on trace summaries and the restart failure count on a paused conversation. Older traces still have their full details.
+- Honor `after` on file listings and the optional ordered page on `StorePort.list`. Follow `sessions.list` through an empty page with `next` while the index rebuilds.
+- The durable settings now include `contextReads`, `contextBytes` and `contextRetentionMs` for simultaneous reads, their estimated size and how long Pi keeps idle contexts. Shipped guidance is unchanged.
+
 ## 1.2.2.5.05 "Stock" (alpha), 17 Dec 2026
 
 **Mended**

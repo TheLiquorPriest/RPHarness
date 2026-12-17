@@ -16,7 +16,7 @@ const files = {
   ".agents/scribe.md": "---\nname: scribe\ndescription: Fixture scribe.\nmodel: default\ntools: [tool_use, tool_search]\n---\nFixture scribe: inspect the lamp.\n",
 };
 
-for (const mode of ["finish", "stop", "reopen"]) test(`startup claims the surviving listener across an unclaimed opening (${mode})`, async () => {
+for (const mode of ["finish", "stop", "reopen", "limit", "retry"]) test(`startup claims the surviving listener across an unclaimed opening (${mode})`, async () => {
   let parent = 0, complete = false, recut = mode === "reopen";
   const claimed = Promise.withResolvers<void>();
   const asked: string[] = [], started: string[] = [], checked: string[] = [];
@@ -50,7 +50,7 @@ for (const mode of ["finish", "stop", "reopen"]) test(`startup claims the surviv
       return { content: [{ type: "text", text: "Light." }] };
     },
   });
-  const s = await stage({ durable: true, files, tools: Object.fromEntries(reads.map(n => [n, reader(n)])), answers: Array(16).fill(answer) });
+  const s = await stage({ durable: true, config: (mode === "limit" || mode === "retry") ? "durable:\n  restartLimit: 1\n" : "", files, tools: Object.fromEntries(reads.map(n => [n, reader(n)])), answers: Array(16).fill(answer) });
   let seat: Seat | undefined, conversation: ConversationId;
   const give = Seat.prototype.give;
   const observe = spyOn(Seat.prototype, "give").mockImplementation(function (this: Seat, ...args: Parameters<typeof give>) {
@@ -74,6 +74,12 @@ for (const mode of ["finish", "stop", "reopen"]) test(`startup claims the surviv
     expect(await mail()).toEqual(["rph.said", "rph.said"]);
     const run = s.trace.of("run_started")[0]!.run;
     const bound = localScope(s.env.id, scope);
+    const page = await s.harness.watches!.tracePage!({ scope: bound, run, generation: bound.generation }, {});
+    expect(page.items.find(i => i.kind === "call_started")?.work).toMatchObject({ kind: "call_started" });
+    expect(page.items.find(i => i.kind === "tool_started" && i.callId === "launch")).toMatchObject({
+      invocation: null, work: { operation: "task", tool: "task" },
+    });
+    expect(JSON.stringify(page.items.map(i => i.work))).not.toContain("Examine the");
     await s.restart(true);
     await first;
     const sink = new WatchedSink();
@@ -99,6 +105,38 @@ for (const mode of ["finish", "stop", "reopen"]) test(`startup claims the surviv
     await recover(abandoned);
     await recover(run, false);
     expect(s.trace.of("run_started")).toHaveLength(2);
+    if ((mode === "limit" || mode === "retry")) {
+      const opening = spyOn(Seat.prototype, "loop").mockImplementationOnce(async function (this: Seat) {
+        claimed.resolve();
+        await new Promise(resolve => this.own.abortSignal!.addEventListener("abort", resolve, { once: true }));
+        throw new Error("Fixture shutdown");
+      });
+      try {
+        const attempt = recover().catch(error => expect(error.message).toBe("Fixture shutdown"));
+        await claimed.promise;
+        await s.restart(true);
+        await attempt;
+        await recover();
+        expect(await s.harness.talks!.head!(bound)).toMatchObject({ latestRun: run, restartFailures: 1, stoppable: { run } });
+        expect(opening).toHaveBeenCalledTimes(1);
+        if (mode === "retry") {
+          complete = true;
+          held.open();
+          await s.harness.talk!(scope, "keeper", "Continue the survey.", sink);
+          expect(sink.text).toBe("Found the lamps.");
+          const words = all(s.model.requests.at(-1)!);
+          expect(words.split("Check again.")).toHaveLength(2);
+          expect(words.indexOf("Check again.")).toBeLessThan(words.indexOf("Continue the survey."));
+          expect(await s.harness.talks!.head!(bound)).not.toHaveProperty("restartFailures");
+          return;
+        }
+        expect(await s.harness.talks!.stop(scope)).toBe(true);
+        await recover();
+        expect(s.trace.of("run_started")).toHaveLength(2);
+        expect((await s.harness.talks!.read(scope)).entries.filter(e => e.kind === "user" && e.text === "Check again.")).toHaveLength(1);
+      } finally { opening.mockRestore(); }
+      return;
+    }
     complete = true;
     let predecessor = run;
     let recovered = recover();

@@ -15,7 +15,10 @@ export const DURABLE = worded(
   {
     // Ten minutes: a scene played at its usual pace keeps its database open between turns.
     idle: { key: "durable.idleSeconds", takes: { type: "whole", least: 0 }, default: 600, orNone: true, none: "kept open while RPH runs", perConnection: false, levels: PROCESS, at: "durable.idle", ms: true },
-    // pi durable's own: a task that kills the process each time it is resumed would otherwise keep the host from ever starting.
+    contextRetention: { key: "durable.contextRetentionMs", takes: { type: "whole", least: 0 }, default: 0, perConnection: false, levels: PROCESS, at: "durable.contextRetentionMs" },
+    contextBytes: { key: "durable.contextBytes", takes: { type: "whole", least: 1 }, default: 33554432, perConnection: false, levels: PROCESS, at: "durable.contextBytes" },
+    contextReads: { key: "durable.contextReads", takes: { type: "whole", least: 1 }, default: 2, perConnection: false, levels: PROCESS, at: "durable.contextReads" },
+    // A task interrupted repeatedly during startup must not prevent the next start.
     restartLimit: { key: "durable.restartLimit", takes: { type: "whole", least: 1 }, default: 5, orNone: true, none: "no limit", perConnection: false, levels: PROCESS, at: "durable.restartLimit" },
     // A read or a write of a database takes milliseconds; ten seconds is long past any that is only slow, and a close of the application should not wait longer on one.
     closeStep: { key: "durable.closeStepSeconds", takes: { type: "whole", least: 1 }, default: 10, perConnection: false, levels: PROCESS, at: "durable.closeStepMs", ms: true },

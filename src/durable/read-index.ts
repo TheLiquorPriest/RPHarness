@@ -446,10 +446,20 @@ export class Read {
         if (at < limit || used >= this.bytes) break;
       }
       if (/[\uD800-\uDBFF]$/.test(text)) { at--; text = text.slice(0, -1); }
-      while (text && size(result()) > this.bytes) {
-        const shorter = preview(text, Math.floor(text.length / 2));
-        at -= text.length - shorter.length;
-        text = shorter;
+      // Offsets are UTF-16, the envelope is UTF-8 JSON (including escapes
+      // and a cursor when partial). Keep the largest complete scalar prefix.
+      if (text && size(result()) > this.bytes) {
+        const original = text;
+        let low = 0, high = original.length;
+        while (low + 1 < high) {
+          const mid = Math.floor((low + high) / 2);
+          text = preview(original, mid);
+          at = from + text.length;
+          if (size(result()) <= this.bytes) low = mid;
+          else high = mid;
+        }
+        text = preview(original, low);
+        at = from + text.length;
       }
       if (at === from && end > from) return fail("overloaded");
       return checked();

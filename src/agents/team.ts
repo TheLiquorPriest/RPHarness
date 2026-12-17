@@ -4418,6 +4418,11 @@ export class Team implements TeamWork {
     this.#children.delete(member.ref.id);
     member.over = true;
     member.ending = false;
+    if (member.async && !member.kept && !member.runner.asking) {
+      member.runner.releaseContext();
+      member.again.clear();
+      member.texts?.clear();
+    }
     this.#unkeptTasks.delete(member.ref.id);
     if (member.conversation !== undefined) this.#loopsOf(member.parent.agent).evict?.(member.conversation);
     this.#d.end?.(member.ref);

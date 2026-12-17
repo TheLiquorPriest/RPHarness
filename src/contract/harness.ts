@@ -484,7 +484,8 @@ export interface SessionsApi {
   /**
    * A page of the chat's sessions, in the order opened (S-7): `sessions.page` of them unless `limit`
    * asks for fewer or more, from after the session `after` names; `next`, where the next page starts,
-   * while more are left. Listed from the chat's index of its sessions: no session file is read.
+   * while more are left. The index needs no session files. While restoring a lost index, an
+   * empty slice with a continuation advances the repair before the first ordered results.
    */
   list(user: string, chat: string, page?: { after?: string; limit?: number }): Promise<{ sessions: SessionView[]; next?: string }>;
   /** What the session's next turn would carry in mode `carry` (S-8, §14 Sessions): block 3 as it would go, laid out by the carried part; empty where it would carry nothing. */

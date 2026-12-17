@@ -83,6 +83,9 @@ export interface SeatSettings {
   idle?: number;
   /** Times in a row a task may be cut off by a crash before it ends; absent: no limit. */
   restartLimit?: number;
+  contextBytes?: number;
+  contextReads?: number;
+  contextRetentionMs?: number;
   progressMs: number;
   persistWithinMs: number;
   /** The page size of a chat's database made now; absent: SQLite's own. */
@@ -1269,6 +1272,9 @@ export class Seats {
         ...this.#questionsOf(owner),
         recovery: this.recovery?.(owner),
         restartLimit: settings.restartLimit ?? Number.POSITIVE_INFINITY,
+        contextRetentionMs: settings.contextRetentionMs,
+        contextBytes: settings.contextBytes,
+        contextReads: settings.contextReads,
         progressMs: settings.progressMs,
         persistWithinMs: settings.persistWithinMs,
         ...(this.clock !== undefined ? { clock: this.clock } : {}),
@@ -1405,6 +1411,9 @@ export class Seats {
           beforeResume: (seat: Seat) => this.beforeStandingResume!(seat, owner, file),
         } : {}),
         restartLimit: settings.restartLimit ?? Number.POSITIVE_INFINITY,
+        contextRetentionMs: settings.contextRetentionMs,
+        contextBytes: settings.contextBytes,
+        contextReads: settings.contextReads,
         progressMs: settings.progressMs,
         persistWithinMs: settings.persistWithinMs,
         ...(this.clock !== undefined ? { clock: this.clock } : {}),

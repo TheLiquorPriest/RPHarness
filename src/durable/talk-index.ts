@@ -33,6 +33,7 @@ interface ThreadState {
   closing?: string;
   seq: number;
   latest?: { run: string; generation: string };
+  beforePrevious?: string;
   activeAgent?: string;
   ended?: string;
   members: Member[];
@@ -66,6 +67,22 @@ export async function interruptedHead(tx: Tx, scope: TrustedRunScope, conversati
         head.stoppable?.run !== latest.run || head.stoppable.generation !== latest.generation) ||
       (latest.run !== run && head.previousRun !== run)) return;
   return head;
+}
+
+/** The abandoned opening never owned the placement. Keep Stop aimed at
+ * the actual run even if the trace never reached a first resumed event. */
+export async function pauseTakeover(tx: Tx, scope: TrustedRunScope, run: string, failures: number) {
+  const state = (await current<ThreadState>(tx, thread(scope)))!;
+  const { head } = state;
+  if (head.latestRun !== run) {
+    head.previousRun = state.beforePrevious;
+    head.latestRun = run;
+    state.latest = { run, generation: scope.generation };
+  }
+  head.stoppable = state.latest;
+  delete head.view.run;
+  head.restartFailures = failures;
+  await save(tx, scope, state);
 }
 
 // A chatless aggregate has its own independent grant and place. Never
@@ -193,7 +210,11 @@ export async function beginTalk(tx: Tx, scope: TrustedRunScope, view: TalkView, 
   state.head.view = { ...summary, ...(state.head.view.run ? { run: state.head.view.run } : {}),
     ...(state.closing && { state: "closed" as const, last: Math.max(summary.last, state.head.view.last) }) };
   if (run && (state.latest?.run !== run || state.latest.generation !== scope.generation)) {
-    if (state.head.latestRun !== run) state.head.previousRun = predecessor ?? state.head.latestRun;
+    if (state.head.latestRun !== run) {
+      if (!predecessor) state.beforePrevious = state.head.previousRun;
+      state.head.previousRun = predecessor ?? state.head.latestRun;
+    }
+    delete state.head.restartFailures;
     state.latest = { run, generation: scope.generation };
     state.activeAgent = active;
     state.head.latestRun = run;
@@ -264,6 +285,7 @@ export async function noteRun(tx: Tx, scope: TrustedRunScope, run: RunHead | Tal
   } else if (run.state === "ended") {
     state.ended = run.run;
     delete head.stoppable;
+    delete head.restartFailures;
     delete head.view.run;
   }
   await save(tx, scope, state);
@@ -636,6 +658,13 @@ export function talkReads(host: ReadHost, live: (scope: TrustedRunScope, run: st
         const state = await get<ThreadState>(seat, thread(scope));
         if (!state) return { unavailable: "unknown" };
         const head = present(scope, state.head);
+        const target = state.head.stoppable;
+        if (scope.grant.kind === "local" && head.restartFailures) {
+          const conversation = state.members.find(m => m.agent === state.activeAgent)?.conversation;
+          if (conversation !== undefined && target?.run && target.run === head.latestRun &&
+              target.generation === scope.generation && seat.parkedTalk(conversation, scope, target.run)) head.stoppable = target;
+          else delete head.restartFailures;
+        }
         if (!state.order) head.indexState = "indexing";
         return head;
       });

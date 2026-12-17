@@ -1077,6 +1077,42 @@ export class PiSessionStore {
     );
   }
 
+  /** Candidates for a lost listing. The slice reader verifies existence,
+   * and no physical writer stays held while waiting for the next page. */
+  async *candidatePages(user: string, chat: string, limit: number) {
+    const prefix = `${ROOTS}/${chatSegment(chat)}/`;
+    let after: string | undefined;
+    for (;;) {
+      const keys = await this.#d.store.list({ user }, prefix, { after, limit });
+      if (keys.length) yield keys.map(key => idOfSegment(key.slice(prefix.length)));
+      if (keys.length < limit || keys.at(-1) === after) break;
+      after = keys.at(-1);
+    }
+    const owner = { user, chat, session: "" };
+    if (!await this.#d.seats.stored(owner)) return;
+    try {
+      let cursor: import("@earendil-works/pi-durable").Cursor | undefined;
+      do {
+        const held = await this.#d.seats.hold(owner, this.#d.settings());
+        const page = await held.seat.docPage(SESSION_DOC.definition.kind, limit, cursor).finally(() => held.release());
+        if (page.items.length) yield page.items.flatMap(item => item.key ? [item.key] : []);
+        cursor = page.next;
+      } while (cursor);
+      for (const record of (await this.#d.seats.carried(user, chat, this.#d.settings())).values()) {
+        const sessions = record.carried?.sessions;
+        let chunk: string[] = [];
+        for (const key in sessions) {
+          chunk.push(key);
+          if (chunk.length >= limit) { yield chunk; chunk = []; }
+        }
+        if (chunk.length) yield chunk;
+      }
+    } catch (error) {
+      if (!this.#d.seats.heldElsewhere(error)) throw error;
+      throw new Error("The session index cannot be rebuilt while its database is held.", { cause: error });
+    }
+  }
+
   /** Lists all session ids present in the chat's seat (both Pi `SESSION_DOC` and legacy `durable/roots` / carried DBs). */
   async seatedIds(user: string, chat: string | undefined): Promise<string[]> {
     const out = new Set<string>();

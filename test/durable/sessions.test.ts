@@ -3,14 +3,14 @@
 // later one; the session's first new line carries it into the database whole, once, with its path,
 // size and hash; the session goes on there, its earlier turns among its own, and a harness started
 // again finds it there. Every text is invented.
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createHarness } from "../../src/harness";
 import { Seat } from "../../src/durable/seat";
-import { SESSION_DOC } from "../../src/durable/session-record";
+import { PiSessionStore, SESSION_DOC } from "../../src/durable/session-record";
 import { lineOf } from "../../src/sessions/file";
 import { CHARACTER, CHAT, request, type Stage, stage, USER } from "../harness/support";
 
@@ -18,6 +18,32 @@ let open: Stage | undefined;
 afterEach(async () => {
   await open?.close();
   open = undefined;
+});
+
+test("a missing index reads one bounded batch per page and orders the completed catalog by opening time", async () => {
+  const s = (open = await stage({ durable: true, answers: [] }));
+  for (let i = 1; i <= 5; i++) {
+    const id = "pier" + i;
+    const file = join(s.dir, "files", "chats", CHARACTER, CHAT, "sessions", id, id + ".jsonl");
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, lineOf({ type: "session", version: 1, id, user: USER, chat: CHAT, at: 1000 - i }));
+  }
+  const reads = spyOn(PiSessionStore.prototype, "read");
+  try {
+    const list = (after?: string) => s.harness.sessions.list(USER, CHAT, { limit: 2, after });
+    let page = await list();
+    expect(reads.mock.calls.length).toBeLessThanOrEqual(2);
+    expect(page.next).toBeTruthy();
+    const ids = page.sessions.map(v => v.id);
+    for (let n = 0; page.next && n < 10; n++) {
+      page = await list(page.next);
+      ids.push(...page.sessions.map(v => v.id));
+    }
+    expect(ids).toEqual(["pier5", "pier4", "pier3", "pier2", "pier1"]);
+    expect(reads).toHaveBeenCalledTimes(5);
+  } finally {
+    reads.mockRestore();
+  }
 });
 
 test("an earlier build's open session plays its next turns on the seat, its file byte for byte as it was, carried into the database once", async () => {

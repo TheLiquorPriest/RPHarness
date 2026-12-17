@@ -191,7 +191,7 @@ export type FileRead = FileText | FileMissing | Refused;
  * in the chat's own level only; under a mount, a find looks in that level only.
  */
 export type FileQuery =
-  | { by: "list"; path?: string; /** How many folders deep to list; 1 when absent. */ depth?: number; limit?: number }
+  | { by: "list"; path?: string; /** How many folders deep to list; 1 when absent. */ depth?: number; limit?: number; /** Resume below this path (folder paths end in /). */ after?: string }
   | { by: "glob"; /** A glob over paths below `path`: `**\/*.md`. */ pattern: string; path?: string; limit?: number }
   | {
       by: "grep";

@@ -84,6 +84,40 @@ export async function jobRecorded(tx: Tx, target: Target, marks: readonly { seq:
   return true;
 }
 
+function workOf(record: StockTraceRecord, previewBytes: number): TraceSummary["work"] {
+  const { event } = record;
+  switch (event.kind) {
+    case "call_started": return { kind: event.kind, model: event.model };
+    case "call_failed": return { kind: event.kind, failure: event.failure };
+    case "call_ended":
+      // The explicit provider summary and a helper's reply belong to the
+      // detail reader. No inference from truncated text or private thinking.
+      if (event.thinkingSummary || record.parent && !event.toolCalls.length && event.text) return;
+      return { kind: event.kind, stop: event.stop, failed: event.error !== undefined,
+        hasTools: !!event.toolCalls.length, cutShort: event.cutShort };
+    case "tool_started": {
+      let operation = event.tool;
+      let args = event.args;
+      while (operation === "tool_use" && args && typeof args === "object" && !Array.isArray(args) && typeof args.name === "string") {
+        operation = args.name;
+        args = args.args ?? null;
+      }
+      const input = args && typeof args === "object" && !Array.isArray(args) ? args : {};
+      const addresses = (operation === "listen" ? [input.from, input.until].flat() :
+        operation.startsWith("job_") || operation === "owner_job_read" ? [input.job] : [])
+        .filter((v): v is string => typeof v === "string" && !!v);
+      if (size([operation, addresses]) > previewBytes) return;
+      return { kind: event.kind, tool: event.tool, operation, addresses };
+    }
+    case "tool_ended": return { kind: event.kind, tool: event.tool, failed: !!event.result.error };
+    case "approval_asked": case "approval_answered": {
+      const { callId, tool, lane, question } = event;
+      const facts = { callId, tool, lane, question };
+      return event.kind === "approval_asked" ? { ...facts, kind: event.kind } : { ...facts, kind: event.kind, go: event.answer.go };
+    }
+  }
+}
+
 export async function appendTraces(tx: Tx, records: readonly TraceInput[], signal?: AbortSignal): Promise<void> {
   const trees = new Map<string, Map<string, string>>();
   const insert = (name: string, pos: string, id: string) => {
@@ -117,8 +151,10 @@ export async function appendTraces(tx: Tx, records: readonly TraceInput[], signa
     if (scope.grant.kind === "local") await put(tx, key("trace-run", scope.grant, id), run);
     const truncated: { field: string; size: number; ref: Ref }[] = [];
     const data = "call" in event && typeof event.call === "number" ? { call: event.call } : {};
+    const work = scope.grant.kind === "local" ? workOf(record, limits.preview) : undefined;
     const summary = {
       run, seq, at, agent, attempt, ...data, lifecycle: lifecycle(event), detail, truncated,
+      ...(work && size(work) <= limits.preview && { work }),
       ...(record.parent && { parent: record.parent }),
       ...(event.kind === "call_ended" ? { usage: event.usage, gist: preview(event.text, limits.preview) } : {}),
     };
@@ -218,6 +254,7 @@ export function traceReads(host: ReadHost): Required<Pick<WatchesApi, "runHeads"
             delete copy.detail;
             delete copy.truncated;
             delete copy.gist;
+            delete copy.work;
           }
           return copy;
         },

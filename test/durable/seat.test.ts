@@ -16,7 +16,7 @@ import type { ConversationRecord } from "@earendil-works/pi-durable";
 import type { WorkMaker } from "../../src/loop";
 import type { RequestPoint } from "../../src/loop/types";
 import { LiveDoc } from "@earendil-works/pi-durable";
-import { outsideCall, Seat } from "../../src/durable/seat";
+import { keptData, outsideCall, Seat, windowChange } from "../../src/durable/seat";
 import { Seats } from "../../src/durable/seats";
 import { fired, gate, rigAgent, said, scriptedModel, tool, user } from "../loop/support";
 import { memorySeat } from "../../src/testing/rig";
@@ -64,6 +64,58 @@ if (process.env.SEAT_CHILD !== undefined) {
     opened = undefined;
     seat = undefined;
     dir = undefined;
+  });
+
+  test("size deltas and cold text pointers follow the selected checkpoint across a reset", async () => {
+    dir = await mkdtemp(join(tmpdir(), "rph-seat-"));
+    const file = join(dir, "seat.sqlite");
+    seat = await open(file);
+    const id = await seat.conversation("lamp", seat.own);
+    const held = { state: { things: [{ name: "lamp", text: "Blue glass" }], sizes: { before: 7 } }, at: 1, sizesOnly: false };
+    const known = new Set<string>();
+    await seat.harness.commit(async tx => {
+      await tx.appendEntry(id, { kind: "rph.window", data: keptData(held, known)! });
+      await tx.appendEntry(id, { kind: "pi.reset", head: "self" });
+      const base = await tx.appendEntry(id, { kind: "rph.window", data: keptData(held, known)! });
+      const data = windowChange({ ...held, state: { ...held.state, sizes: { after: 8 } }, at: 2, sizesOnly: true }, [base]);
+      expect(data).toMatchObject({ base: base.id, sized: { before: null, after: 8 } });
+      expect(data.kept).toBeUndefined();
+      await tx.appendEntry(id, { kind: "rph.window", data });
+    }, seat.own);
+    for (const point of [undefined, 1]) {
+      await seat.close();
+      seat = await open(file);
+      const kept = await seat.windowKept(id, point, seat.own);
+      expect(kept?.things[0]?.text).toBe("Blue glass");
+      expect(kept?.sizes).toEqual(point === undefined ? { after: 8 } : { before: 7, after: 8 });
+    }
+  });
+
+  test("asynchronous forks share the issuing answer and keep distinct reporter slots", async () => {
+    dir = await mkdtemp(join(tmpdir(), "rph-seat-"));
+    const local = seat = await open(join(dir, "seat.sqlite"));
+    const id = await local.conversation("lead", local.own);
+    const loop = await local.loop(id, { fresh: true }, local.own);
+    const launch = tool("task", async (_, ctx) => {
+      const specs = [0, 1].map(i => ({
+        callerConversation: id, callerKey: "lead", caller: { id: "lead", definition: "lead" }, turn: "turn", session: "thread",
+        callId: ctx.callId, tool: "task", parent: { run: "run", agent: "lead", call: ctx.callId },
+        agent: { id: "helper-" + i, definition: "lead", parent: "lead" }, helperSession: "piece-" + i, level: 1, kept: false,
+        task: "Inspect the pier.", operation: "task", fork: true, signalKey: "signal-" + i, requestId: "request-" + i,
+        answerLine: "Result", failedTemplate: "Failed", wakeStarter: false,
+      } as const));
+      const fork = () => Promise.all(specs.map((spec, slot) => local.asyncFork(ctx.callId, spec, slot)));
+      const made = await fork();
+      expect(made.every(Boolean)).toBe(true);
+      expect(new Set(made.map(m => m!.reporterTaskId)).size).toBe(2);
+      expect(await fork()).toEqual(made);
+      expect(await local.asyncFork(ctx.callId, specs[1]!, 0)).toBeUndefined();
+      return said("Done");
+    });
+    const rig = await rigAgent({ id: "lead", definition: "lead" }, [{ pieces: [{ call: "task", args: { note: "Launch" }, id: "launch" }] },
+      { pieces: [{ text: "Done" }] }], { tools: [launch], context: [user("Inspect the river.")], loop });
+    expect((await rig.runner.start({ messages: [user("Proceed")] }).done).status).toBe("done");
+    expect((await local.activeHelpers()).length).toBe(2);
   });
 
   const LEAD = definition("lead", { model: "lead-model", tools: ["task", "file_read"] }, "Fixture lead: you run the turn.");

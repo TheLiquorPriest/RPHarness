@@ -63,7 +63,7 @@
 // Pi's compaction is off: the run's point compacts (4.86). Everything of pi durable that RPH reaches
 // is in this folder.
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { awaitWithContext, BACKGROUND_CONTEXT, type Context, withCancel, withTelemetry } from "@earendil-works/chord/context";
 import type { NodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 import type { TelemetryContext, TelemetryStore } from "@earendil-works/pi-telemetry";
@@ -144,6 +144,9 @@ interface SeatRunOptions {
   settled?(scope: RunScope, id: string, how: ApprovalSettled): Promise<void>;
   /** How many times in a row a task may be cut off by a crash before it ends (`durable.restartLimit`); `Infinity` for none. */
   restartLimit: number;
+  contextBytes?: number;
+  contextReads?: number;
+  contextRetentionMs?: number;
   /** The least pause between two stored pieces of an answer being written or of a tool's output (`durable.progressMs`). */
   progressMs: number;
   /** How long such pieces may wait in memory before they are stored (`durable.persistWithinMs`): what a crash may lose of an answer. */
@@ -456,6 +459,14 @@ const HOLD = defineSignal({ name: "rph.hold", version: 1, schema: obj({}) });
 /** Raised to a helper's gate when its place among the agents at once (`limits.turn.agentsAtOnce` / `limits.chat.agentsAtOnce`) is granted. */
 const PLACE = defineSignal({ name: "rph.place", version: 1, schema: obj({}) });
 
+// Immutable entry ids, scoped like the history they index. Forks see only
+// the prefix through their own cutoff and never inherit a parent's later map.
+const WINDOW_TEXTS = defineDoc<{ through: number; locations: Record<string, number> }>({
+  kind: "rph.window-locations", version: 1, scope: "conversation",
+  history: "latest", fork: "initial", checkpointWhen: () => true,
+  initial: () => ({ through: 0, locations: {} }),
+});
+
 /** Started sub-agent members of a caller's conversation, by handle, so a restart keeps handles reachable for `agent_message` and `agent_drop`. */
 const MEMBERS = defineDoc<{ members: Record<string, JsonObject> }>({
   kind: "rph.members",
@@ -484,6 +495,8 @@ const END = defineTask<null, { phase: "end" }, AfterToolsDecision>({
 
 /** The tool call being run, for what a call starts beneath itself (a sub-agent, an instance, a fork), and the call's own context. */
 interface Call {
+  /** Only the current Pi tool execution shares this promise, never a later attempt. */
+  fork?: Promise<{ at: EntryId; work: Message[] } | undefined>;
   seat: Seat;
   api: ToolExecutionApi;
   loop: SeatWork;
@@ -601,8 +614,7 @@ export class Seat {
   readonly #carryAtGate = new WeakMap<SeatWork, Extract<Begin, { from: "carry" | "carry-view" }>>();
   /** What a run taken up was started with, which its gate writes as the work's own inputs. */
   readonly #written = new WeakSet<Message>();
-  /** The hashes of the texts each conversation's record holds for its windows' states (`keptData`), by the conversation, as read and written here. */
-  readonly #texts = new Map<ConversationId, Set<string>>();
+  readonly #locating = new Map<ConversationId, Promise<void>>();
   /** Each tool by its name, registered in `rph` as it is declared to every agent of the run (`LoopTool.general`). */
   readonly #tools = new Map<string, ToolRegistration>();
   /** The questions this process told its host, at their first pass here: a wake tells none again. */
@@ -688,6 +700,42 @@ export class Seat {
   #listed = 0;
   /** How many times in a row RPH stopping may cut a run off before the open ends it (`durable.restartLimit`). */
   #restartLimit = Number.POSITIVE_INFINITY;
+  #contextBytes: number = DEFAULT_SETTINGS.durable.contextBytes;
+  #contextReads: number = DEFAULT_SETTINGS.durable.contextReads;
+  #reading = 0;
+  #decoding = 0;
+  readonly #readers = new Set<() => void>();
+  // Charge Pi's storage reads for both opening a fork and preparing
+  // later requests. Release before any hook can start a child.
+  async #readPage<T>(bytes: number, context: Context, read: () => Promise<T>) {
+    const signal = context.abortSignal;
+    while (this.#reading && (this.#reading >= this.#contextReads || this.#decoding + bytes > this.#contextBytes)) {
+      signal?.throwIfAborted();
+      await new Promise<void>(resolve => {
+        const wake = () => {
+          this.#readers.delete(wake);
+          signal?.removeEventListener("abort", wake);
+          resolve();
+        };
+        this.#readers.add(wake);
+        signal?.addEventListener("abort", wake, { once: true });
+      });
+    }
+    signal?.throwIfAborted();
+    this.#reading++;
+    this.#decoding += bytes;
+    try {
+      if (this.#readers.size || bytes >= this.#contextBytes / this.#contextReads)
+        await new Promise<void>(resolve => setImmediate(resolve));
+      signal?.throwIfAborted();
+      return await read();
+    }
+    finally {
+      this.#reading--;
+      this.#decoding -= bytes;
+      for (const wake of this.#readers) wake();
+    }
+  }
   /** The conversations whose run the open ended because the owner stopped it while a close left it: their questions are taken down as stopped. */
   readonly #stoppedAtOpen = new Set<ConversationId>();
   /** Conversations whose earlier-build generation was ended at open so their job/session resumes from its record on the real model. */
@@ -828,6 +876,7 @@ export class Seat {
           // Pi Durable compaction (`4.86`): per-conversation `AgentDoc.compaction` enables it with `keepRecentShare` overrides for compacted runs and sets `{ enabled: false }` on uncompacted runs (`Q9`).
           compaction: compactionPolicyOf(options.compaction?.()),
           restartLimit: options.restartLimit,
+          contextRetentionMs: options.contextRetentionMs ?? DEFAULT_SETTINGS.durable.contextRetentionMs,
           progress: { partialIntervalMs: options.progressMs, outputIntervalMs: options.progressMs, persistWithinMs: options.persistWithinMs },
           steeringMode: "all",
           followUpMode: "all",
@@ -857,6 +906,24 @@ export class Seat {
       seat.#recovery = options.recovery;
     }
     seat.#restartLimit = options.restartLimit;
+    seat.#contextBytes = options.contextBytes ?? DEFAULT_SETTINGS.durable.contextBytes;
+    seat.#contextReads = options.contextReads ?? DEFAULT_SETTINGS.durable.contextReads;
+    if (db && !readOnly && storage instanceof SqliteStorage) {
+      const source = db;
+      const sqlite = storage;
+      sqlite.scanEntries = async (query, limit, cursor, context) => {
+        // Estimate from bounded record lengths including non-model entries.
+        // Unknown inherited offsets run alone. Never parse Pi's cursor.
+        const sample = cursor ? undefined : await source.get<{ bytes: number | null }>(
+          "SELECT CASE WHEN json_extract(record, '$.parent') IS NULL THEN (SELECT sum(n) FROM " +
+          "(SELECT octet_length(record) AS n FROM entries WHERE conversation_id=? AND id BETWEEN ? AND ? ORDER BY id " +
+          (query.order === "ascending" ? "ASC" : "DESC") + " LIMIT ?)) END AS bytes FROM conversations WHERE id=?",
+          query.conversationId, query.minEntryId ?? 0, query.maxEntryId ?? Number.MAX_SAFE_INTEGER,
+          Math.min(limit + 1, Number.MAX_SAFE_INTEGER), query.conversationId);
+        const bytes = sample?.bytes ? 4 * sample.bytes : seat.#contextBytes;
+        return seat.#readPage(bytes, context, () => SqliteStorage.prototype.scanEntries.call(sqlite, query, limit, cursor, context));
+      };
+    }
     seat.#misfit = options.misfit;
     holder.dropped = (task) => seat.#dropped.delete(task);
     seat.#unkept = options.unkept;
@@ -1070,7 +1137,9 @@ export class Seat {
         // Cut off by RPH stopping while it ran (pi durable counts that at its open, its model call or a tool call under way): counted with the run, and ended at the limit. A job's ends by pi durable's own count.
         const cut = kind !== "rph.job" && cuts.has(conversation);
         const times = cut ? await this.#counted(conversation, generation.record.id, context) : 0;
-        if (times < this.#restartLimit) {
+        const pendingTalk = cut && times >= this.#restartLimit && (about as unknown as RunAbout).what === "talk" &&
+          (await this.harness.snapshot(InboxDoc, conversation, context))?.items.some(i => i.mode !== "write" && i.entry?.kind === INPUT && i.onAbort === "keep");
+        if (times < this.#restartLimit || pendingTalk) {
           const entryAbout = about as unknown as RunAbout;
           this.#entries.set(conversation, { ...entryAbout, conversation, since: now, wait: { on: "taken-up" } });
           surviving.add(conversation);
@@ -1435,7 +1504,22 @@ export class Seat {
       item.mode = "steer";
       delete item.startsRun;
     }
-    return { task: live.taskId, input, queued: item.id };
+    const cp = task.state.checkpoint as { phase?: string; assistant?: number; tools?: number[] } | undefined;
+    if (!cp?.phase) return;
+    const phase = JSON.stringify([live.taskId, input, item.id, cp.phase, cp.assistant, cp.tools, inbox.map(i => i.id)]);
+    return { task: live.taskId, input, queued: item.id, phase };
+  }
+
+  /** Called inside the original placement check, before opening the loop.
+   * A new Pi round, placement or reporter delivery starts a new count. */
+  async takeover(tx: Tx, conversation: ConversationId, generation: string, phase: string) {
+    const doc = await tx.doc(CUTS, String(conversation), { times: 0 });
+    const previous = doc.generation === generation && doc.phase === phase && typeof doc.takeovers === "number"
+      ? doc.takeovers : 0;
+    if (previous >= this.#restartLimit) return previous;
+    Object.assign(doc, { generation, phase, takeovers: previous + 1 });
+    this.#cut.add(conversation);
+    return 0;
   }
 
   /** Live generation run info on `conversation` (`pi.live.run`), if any. */
@@ -2517,7 +2601,8 @@ export class Seat {
     }
     const { record, wanted } = this.#compared(view, loop);
     const spans = spansBetween(record.messages, wanted);
-    const kept = keptData(loop.keptWindow(), await this.#textsKept(loop.conversation, handle));
+    const held = loop.keptWindow();
+    const kept = held && this.#windowChange(loop, held, view.entries);
     const placed = spans.length > 0 ? editsOf(view, record, spans) : { edits: [], appended: [] };
     const fixed = loop.laidNow().fixed.filter(sent).length;
     const data: JsonObject = { ...kept, ...(spans.length > 0 || fixed !== fixedCount(view, record) ? { fixed } : {}) };
@@ -2527,22 +2612,103 @@ export class Seat {
     return wroteBaseline || wrote || placed.appended.length > 0;
   }
 
-  /** What a loop's window kept since the gate last wrote, kept alone in its conversation's record (a change after its last request, as its run ends). */
-  async #keepWindow(loop: SeatWork): Promise<void> {
-    const handle = await this.#conversation(loop.conversation, this.own);
-    const kept = keptData(loop.keptWindow(), await this.#textsKept(loop.conversation, handle));
-    if (kept === undefined) return;
-    await handle.submit({ type: "write", entry: { kind: WINDOW, data: kept } }, this.own);
+  readonly #windows = new WeakMap<SeatWork, { revision: string; sizes: JsonObject }>();
+
+  #windowChange(loop: SeatWork, held: KeptHeld, entries: readonly EntryRecord[]) {
+    const known = this.#windows.get(loop);
+    const prior = held.sizesOnly && known && entries.findLast(isWindowState);
+    const sizes = windowObject(held.state.sizes) ? held.state.sizes : {};
+    const revision = randomUUID();
+    // Only the exact preceding write of this loop can justify the fast
+    // path. A branch, reset, undo or interrupted write misses the fence.
+    const change = prior && known && prior.data.revision === known.revision
+      ? { ...(held.at !== undefined && { at: held.at }), sizesOnly: true, base: prior.id, sized: sizeDelta(known.sizes, sizes) }
+      : windowChange(held, entries);
+    this.#windows.set(loop, { revision, sizes: { ...sizes } });
+    return { ...change, revision };
   }
 
-  /** The hashes of the texts its windows' states keep that the conversation's record holds (`WINDOW`'s `texts`), read once a seat, and each one written since. */
-  async #textsKept(conversation: ConversationId, handle: Conversation): Promise<Set<string>> {
-    let known = this.#texts.get(conversation);
-    if (known === undefined) {
-      known = new Set(textsIn(await entriesOf(handle, this.own)).keys());
-      this.#texts.set(conversation, known);
+  /** What a loop's window kept since the gate last wrote, kept alone in its conversation's record (a change after its last request, as its run ends). */
+  async #keepWindow(loop: SeatWork): Promise<void> {
+    const held = loop.keptWindow();
+    if (!held) return;
+    const handle = await this.#conversation(loop.conversation, this.own);
+    const data = this.#windowChange(loop, held, (await handle.context(this.own)).entries);
+    await handle.submit({ type: "write", entry: { kind: WINDOW, data } }, this.own);
+  }
+
+  // A legacy text may predate the active head. Walk the immutable prefix in
+  // small pages, checkpointing offsets even for stretches with no new texts.
+  // Only pointers survive the page. A cancelled reader never cancels a peer.
+  async #locate(handle: Conversation, high: EntryId, needed: Set<string>, context: Context) {
+    const id = handle.id;
+    const before = await this.harness.snapshot(WINDOW_TEXTS, id, context);
+    let through = before?.through ?? 0;
+    const locations = { ...before?.locations };
+    let dirty = new Map<string, number>();
+    let slices = 0;
+    while (through < high && [...needed].some(hash => !locations[hash])) {
+      context.abortSignal?.throwIfAborted();
+      const page = await handle.entries({ order: "ascending", minEntryId: (through + 1) as EntryId, maxEntryId: high }, 4, undefined, context);
+      for (const entry of page.items) {
+        for (const [hash, text] of textsIn([entry])) {
+          if (locations[hash] || createHash("sha256").update(text).digest("hex") !== hash) continue;
+          locations[hash] = entry.id;
+          dirty.set(hash, entry.id);
+        }
+      }
+      through = page.next ? page.items.at(-1)!.id : high;
+      if (!this.readOnly && (++slices >= 16 || through >= high || [...needed].every(hash => locations[hash]))) {
+        await this.harness.commit(async tx => {
+          const doc = await tx.doc(WINDOW_TEXTS, id);
+          for (const [hash, at] of dirty) doc.locations[hash] = at;
+          doc.through = Math.max(through, doc.through);
+        }, context);
+        dirty.clear();
+        slices = 0;
+      }
+      await new Promise<void>(resolve => setImmediate(resolve));
     }
-    return known;
+    return locations;
+  }
+
+  async #selectedTexts(handle: Conversation, entries: readonly EntryRecord[], state: JsonObject, high: EntryId, context: Context) {
+    const needed = new Set<string>();
+    for (const item of Array.isArray(state.things) ? state.things : []) {
+      if (windowObject(item) && typeof item.textHash === "string") needed.add(item.textHash);
+    }
+    const texts = new Map<string, string>();
+    const take = (entry: EntryRecord) => {
+      for (const [hash, text] of textsIn([entry])) {
+        if (needed.has(hash) && createHash("sha256").update(text).digest("hex") === hash) {
+          texts.set(hash, text);
+          needed.delete(hash);
+        }
+      }
+    };
+    for (let i = entries.length - 1; i >= 0 && needed.size; i--) if (entries[i]!.id <= high) take(entries[i]!);
+    if (!needed.size) return texts;
+    const id = handle.id;
+    let locations: Record<string, number>;
+    if (this.readOnly) locations = await this.#locate(handle, high, needed, context);
+    else {
+      for (;;) {
+        context.abortSignal?.throwIfAborted();
+        const other = this.#locating.get(id);
+        if (other) { await other; continue; }
+        const scan = this.#locate(handle, high, needed, this.own);
+        const waiting = scan.then(() => {});
+        this.#locating.set(id, waiting);
+        try { await waiting; locations = await scan; } finally { this.#locating.delete(id); }
+        break;
+      }
+    }
+    for (const at of new Set([...needed].map(hash => locations[hash]))) {
+      if (!at || at > high) continue;
+      const entry = (await handle.entries({ minEntryId: at as EntryId, maxEntryId: at as EntryId }, 1, undefined, context)).items[0];
+      if (entry) take(entry);
+    }
+    return texts;
   }
 
   /**
@@ -2555,22 +2721,30 @@ export class Seat {
   async windowKept(conversation: ConversationId, upTo: number | undefined, context: Context): Promise<KeptWindow | undefined> {
     const handle = await this.#conversation(conversation, context);
     const view = await handle.context(context);
-    // Each state as the window kept it (`keptData`), its texts read only for the one given.
-    const kept: { data: JsonObject; at: number | undefined; sizesOnly: boolean }[] = [];
-    for (const entry of view.entries) {
-      const data = entry.kind === WINDOW ? entry.data : undefined;
-      if (typeof data === "object" && data !== null && !Array.isArray(data) && typeof data.kept === "object" && data.kept !== null && !Array.isArray(data.kept)) kept.push({ data, at: typeof data.at === "number" ? data.at : undefined, sizesOnly: data.sizesOnly === true });
+    const entries = view.entries;
+    const newest = entries.findLast(isWindowState);
+    if (!newest) return;
+    // A compaction can put the checkpoint just outside the active head.
+    // Follow only the named, strictly older links visible on this branch.
+    const byId = new Map(entries.map(entry => [Number(entry.id), entry]));
+    let first = newest;
+    while (windowObject(first.data) && typeof first.data.base === "number") {
+      const at = first.data.base as EntryId;
+      if (at >= first.id) throw new Error("Invalid window checkpoint order");
+      const prior = byId.get(at) ?? (await handle.entries({ minEntryId: at, maxEntryId: at }, 1, undefined, context)).items[0];
+      if (!prior || !isWindowState(prior)) throw new Error(`Missing window checkpoint ${at}`);
+      byId.set(at, prior);
+      first = prior;
     }
-    const newest = kept.at(-1);
-    if (newest === undefined) return undefined;
-    const texts = textsIn(await entriesOf(handle, context));
-    const last = keptState(newest.data, texts);
-    if (upTo === undefined || (newest.at ?? 0) <= upTo) return last;
-    const sizes = last.sizes;
-    const stood = kept.findLast((one) => !one.sizesOnly && (one.at ?? 0) <= upTo);
-    if (stood === undefined) return sizes !== undefined ? { things: [], sizes } : undefined;
-    const state = keptState(stood.data, texts);
-    return { ...state, ...(sizes !== undefined || state.sizes !== undefined ? { sizes: { ...sizes, ...state.sizes } } : {}) };
+    const last = windowState(newest, byId);
+    const sizes = last.sizes as KeptWindow["sizes"];
+    const selected = upTo === undefined || (Number(newest.data.at) || 0) <= upTo ? newest :
+      entries.findLast(entry => isWindowState(entry) && !entry.data.sizesOnly && (Number(entry.data.at) || 0) <= upTo);
+    if (!selected) return sizes ? { things: [], sizes } : undefined;
+    const state = selected === newest ? last : windowState(selected, byId);
+    const texts = await this.#selectedTexts(handle, entries, state, newest.id, context);
+    const restored = keptState({ kept: state }, texts);
+    return selected === newest || !sizes ? restored : { ...restored, sizes: { ...sizes, ...restored.sizes } };
   }
 
   /**
@@ -2657,6 +2831,37 @@ export class Seat {
     return id;
   }
 
+  async #forkPoint(call: Call, callId: string, memo?: { conversation: number; reporter?: number }) {
+    const caller = call.loop.conversation;
+    const input = await call.api.commit(async tx => {
+      const task = await tx.task(call.api.taskId);
+      if (task?.kind !== "pi.tool" || task.conversationId !== caller) return;
+      const source = task.input as unknown as ToolTaskInput;
+      if (source.kind !== "model" || source.callId !== callId) return;
+      if (memo) {
+        const child = await tx.conversation(memo.conversation as ConversationId);
+        if (child?.parent?.conversationId !== caller || child.parent.at !== source.assistant ||
+            child.owner?.conversationId !== caller || child.owner.taskId !== (memo.reporter ?? task.id)) return;
+      }
+      return source;
+    }, call.context);
+    if (!input) return;
+    return call.fork ??= (async () => {
+      const issued = (message: Message) => message.role === "assistant" &&
+        message.content.some(part => part.type === "toolCall" && part.id === callId);
+      const messages = call.loop.state.messages.filter(message => !isEmptyAnswer(message));
+      const index = messages.findLastIndex(issued);
+      if (index < 0) return;
+      // A matching durable fork already witnesses the cutoff. Otherwise verify Pi's
+      // exact submission, without searching inherited history by a reusable call id.
+      if (!memo) {
+        const entry = await call.api.commit(tx => tx.entry(input.assistant), call.context);
+        if (entry?.conversationId !== caller || entry.kind !== "pi.assistant" || !entry.model?.some(issued)) return;
+      }
+      return { at: input.assistant, work: messages.slice(0, index + 1) };
+    })();
+  }
+
   /**
    * A fork of the caller of the tool being run, at the answer that made the call `callId`, owned by
    * that call: it sees the caller's entries up to that answer without a copy of them. With the
@@ -2667,19 +2872,13 @@ export class Seat {
     const call = this.#call();
     if (call === undefined) return undefined;
     const caller = call.loop;
-    const entries = await entriesOf(await this.#conversation(caller.conversation, call.context), call.context);
-    const answer = entries.findLast((entry) => entry.kind === "pi.assistant" && (entry.model?.[0]?.role === "assistant" ? entry.model[0].content.some((part) => part.type === "toolCall" && part.id === callId) : false));
-    if (answer === undefined) return undefined;
-    const work = caller.state.messages.filter((message) => !isEmptyAnswer(message));
-    const at = work.findIndex((message) => message.role === "assistant" && message.content.some((part) => part.type === "toolCall" && part.id === callId));
-    if (at < 0) return undefined;
-    if (slot !== undefined) {
-      const known = await call.api.memo<number>(`rph.child.${slot}`, call.context);
-      if (known !== undefined) return { conversation: known as ConversationId, work: work.slice(0, at + 1) };
-    }
-    const conversation = await call.api.commit(async (tx) => (await tx.forkConversation(caller.conversation, answer.id, { ownership: { kind: "task", taskId: call.api.taskId } })).id, call.context);
+    const known = slot === undefined ? undefined : await call.api.memo<number>(`rph.child.${slot}`, call.context);
+    const point = await this.#forkPoint(call, callId, known === undefined ? undefined : { conversation: known });
+    if (!point) return;
+    if (known !== undefined) return { conversation: known as ConversationId, work: point.work.slice() };
+    const conversation = await call.api.commit(async (tx) => (await tx.forkConversation(caller.conversation, point.at, { ownership: { kind: "task", taskId: call.api.taskId } })).id, call.context);
     const kept = slot !== undefined ? ((await call.api.memo<number>(`rph.child.${slot}`, conversation as number, call.context)) as ConversationId) : conversation;
-    return { conversation: kept, work: work.slice(0, at + 1) };
+    return { conversation: kept, work: point.work.slice() };
   }
 
   async #sameHelper(memo: { conversation: number; reporter: number }, input: HelperReporterInput, context: Context) {
@@ -2735,24 +2934,18 @@ export class Seat {
     const call = this.#call();
     if (call === undefined || call.loop.conversation !== input.callerConversation || input.callId !== callId) return undefined;
     const caller = call.loop;
-    const entries = await entriesOf(await this.#conversation(caller.conversation, call.context), call.context);
-    const answer = entries.findLast((entry) => entry.kind === "pi.assistant" && (entry.model?.[0]?.role === "assistant" ? entry.model[0].content.some((part) => part.type === "toolCall" && part.id === callId) : false));
-    if (answer === undefined) return undefined;
-    const work = caller.state.messages.filter((message) => !isEmptyAnswer(message));
-    const at = work.findIndex((message) => message.role === "assistant" && message.content.some((part) => part.type === "toolCall" && part.id === callId));
-    if (at < 0) return undefined;
-    if (slot !== undefined) {
-      const known = await call.api.memo<{ conversation: number; reporter: number }>(`rph.async.${slot}`, call.context);
-      if (known !== undefined && !(await this.#sameHelper(known, input, call.context))) return;
-      if (known !== undefined) return { conversation: known.conversation as ConversationId, reporterTaskId: known.reporter as TaskId, work: work.slice(0, at + 1) };
-    }
+    const known = slot === undefined ? undefined : await call.api.memo<{ conversation: number; reporter: number }>(`rph.async.${slot}`, call.context);
+    if (known && !await this.#sameHelper(known, input, call.context)) return;
+    const point = await this.#forkPoint(call, callId, known);
+    if (!point) return;
+    if (known) return { conversation: known.conversation as ConversationId, reporterTaskId: known.reporter as TaskId, work: point.work.slice() };
     const made = await call.api.commit(async (tx) => {
       const reporterTaskId = await tx.createTask(HELPER_REPORTER, input, {
         ownership: { kind: "conversation" },
         background: true,
         abandonOnRestart: false,
       });
-      const owned = await tx.forkConversation(caller.conversation, answer.id, { ownership: { kind: "task", taskId: reporterTaskId } });
+      const owned = await tx.forkConversation(caller.conversation, point.at, { ownership: { kind: "task", taskId: reporterTaskId } });
       return { conversation: owned.id, reporterTaskId };
     }, call.context);
     if (slot !== undefined) {
@@ -2761,9 +2954,9 @@ export class Seat {
         { conversation: made.conversation as number, reporter: made.reporterTaskId as number },
         call.context,
       );
-      return { conversation: kept.conversation as ConversationId, reporterTaskId: kept.reporter as TaskId, work: work.slice(0, at + 1) };
+      return { conversation: kept.conversation as ConversationId, reporterTaskId: kept.reporter as TaskId, work: point.work.slice() };
     }
-    return { ...made, work: work.slice(0, at + 1) };
+    return { ...made, work: point.work.slice() };
   }
 
   /** Whether a run of this process currently holds `conversation` taken up. */
@@ -2951,7 +3144,7 @@ export class Seat {
   evictLoop(conversation: ConversationId): void {
     if (this.#taken.has(conversation)) return;
     this.#loops.delete(conversation);
-    this.#texts.delete(conversation);
+    this.#locating.delete(conversation);
     this.#takenRun.delete(conversation);
     const entry = this.#entries.get(conversation);
     if (entry === undefined || entry.wait?.on !== "taken-up") {
@@ -2963,7 +3156,7 @@ export class Seat {
   /** Lets go of every agent's loop and per-work caches: nothing holds the seat, so no agent's work on it goes on. */
   forget(): void {
     this.#loops.clear();
-    this.#texts.clear();
+    this.#locating.clear();
     this.#wraps.clear();
     this.#sections.clear();
     this.#told.clear();
@@ -2991,6 +3184,10 @@ export class Seat {
     if (this.#db === undefined) return [];
     const rows = await this.#db.all<{ key_value: string }>(`SELECT key_value FROM documents WHERE kind = ? AND scope_kind = 'session'${all ? "" : " AND retired_at IS NULL"} GROUP BY key_value ORDER BY MIN(id)`, kind);
     return rows.map((row) => row.key_value);
+  }
+
+  docPage(kind: string, limit: number, cursor?: Cursor) {
+    return this.#storage.scanDocuments({ scope: { kind: "session" }, at: "current", kind }, limit, cursor, this.own);
   }
 
   /** Keys of live session-scoped documents of `kind` across both SQLite and in-memory storage. */
@@ -3132,6 +3329,13 @@ export class Seat {
   hasParkedRun(run: string): boolean {
     for (const entry of this.#entries.values()) if (entry.wait?.on === "taken-up" && entry.run === run) return true;
     return false;
+  }
+
+  parkedTalk(conversation: ConversationId, scope: RunScope, run: string) {
+    const entry = this.#entries.get(conversation);
+    return entry?.what === "talk" && entry.wait?.on === "taken-up" && entry.run === run &&
+      entry.scope.user === scope.user && entry.scope.chat === scope.chat && entry.scope.session === scope.session &&
+      !this.#taken.has(conversation) && !this.#stopping.has(conversation);
   }
 
   /** Settles a parked conversation's dead run once before take-up or resume (`Turn`, `Talk`), without aborting it. */
@@ -4644,7 +4848,7 @@ export class Seat {
               this.#cut.delete(conversation);
               await this.harness.commit(async (tx) => {
                 const doc = await tx.doc(CUTS, String(conversation), { times: 0 });
-                Object.assign(doc, { times: 0 });
+                Object.assign(doc, { times: 0, takeovers: 0 });
               }, this.own);
             },
             afterTools: async (_assistant, results, api, hookContext) => {
@@ -4974,6 +5178,73 @@ export function keptData(held: KeptHeld | undefined, known: Set<string>): JsonOb
     return { ...rest, textHash: hash };
   });
   return { kept: { ...held.state, things }, ...(Object.keys(texts).length > 0 ? { texts } : {}), ...(held.at !== undefined ? { at: held.at } : {}), ...(held.sizesOnly ? { sizesOnly: true } : {}) };
+}
+
+function windowObject(value: unknown): value is JsonObject {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isWindowState(entry: EntryRecord): entry is EntryRecord & { data: JsonObject } {
+  return entry.kind === WINDOW && windowObject(entry.data) &&
+    (windowObject(entry.data.kept) || (typeof entry.data.base === "number" && windowObject(entry.data.sized)));
+}
+
+export function windowState(entry: EntryRecord, byId: ReadonlyMap<number, EntryRecord>): JsonObject {
+  const deltas: JsonObject[] = [];
+  let at: EntryRecord | undefined = entry;
+  while (at && isWindowState(at)) {
+    const data: JsonObject = at.data;
+    if (windowObject(data.kept)) {
+      if (!deltas.length) return data.kept;
+      const sizes: JsonObject = windowObject(data.kept.sizes) ? { ...data.kept.sizes } : {};
+      for (const patch of deltas.reverse()) for (const [key, value] of Object.entries(patch)) {
+        if (value === null) delete sizes[key];
+        else sizes[key] = value;
+      }
+      const { sizes: _, ...rest } = data.kept;
+      return Object.keys(sizes).length ? { ...rest, sizes } : rest;
+    }
+    deltas.push(data.sized as JsonObject);
+    at = typeof data.base === "number" && data.base < at.id ? byId.get(data.base) : undefined;
+  }
+  throw new Error(`Broken window checkpoint for entry ${entry.id}`);
+}
+
+function sizeDelta(a: JsonObject, b: JsonObject) {
+  return Object.fromEntries([...new Set([...Object.keys(a), ...Object.keys(b)])]
+    .filter(key => a[key] !== b[key]).map(key => [key, b[key] ?? null]));
+}
+
+// Every structural edit is a new checkpoint. Size changes link to the
+// preceding revision only within the active head, never across a reset.
+export function windowChange(held: KeptHeld, entries: readonly EntryRecord[]): JsonObject {
+  const prior = held.sizesOnly && entries.findLast(isWindowState);
+  const known = new Set<string>();
+  for (const entry of entries) if (entry.kind === WINDOW && windowObject(entry.data) && windowObject(entry.data.texts)) {
+    for (const hash of Object.keys(entry.data.texts)) known.add(hash);
+  }
+  const data = keptData(held, known)!;
+  if (!prior) return data;
+  const byId = new Map(entries.map(entry => [Number(entry.id), entry]));
+  let base = prior;
+  while (typeof base.data.base === "number") {
+    const parent = byId.get(base.data.base);
+    if (!parent || parent.id >= base.id || !isWindowState(parent)) return data;
+    base = parent;
+  }
+  const { sizes: old, ...before } = windowState(prior, byId);
+  const { sizes: current, ...next } = data.kept as JsonObject;
+  if (!isDeepStrictEqual(before, next)) return data;
+  const a = windowObject(old) ? old : {};
+  const b = windowObject(current) ? current : {};
+  const sized = sizeDelta(a, b);
+  const { kept: _, ...meta } = data;
+  return { ...meta, base: prior.id, sized };
+}
+
+export function standingWindow(entries: readonly EntryRecord[], texts: ReadonlyMap<string, string>, from = -1, last = Infinity) {
+  const latest = entries.findLast(entry => entry.id > from && entry.id <= last && isWindowState(entry));
+  return latest && keptState({ kept: windowState(latest, new Map(entries.map(entry => [Number(entry.id), entry]))) }, texts);
 }
 
 /** Every text the record's kept windows name, by its hash (`WINDOW`'s `texts`). */

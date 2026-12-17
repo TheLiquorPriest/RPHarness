@@ -78,6 +78,50 @@ export interface SessionsDeps {
 }
 
 export function sessionsApi(store: PiSessionStore, d: SessionsDeps): SessionsApi {
+  // Source order is not opening order. Never advertise a partial rebuild
+  // as a complete catalog or guess a boundary by sorting just the first slice.
+  async function* candidates(scope: Scope, limit: number) {
+    const folder = (await d.files.places(scope)).session.replace(/[^/]+\/$/, "");
+    let after: string | undefined;
+    for (;;) {
+      const found = await d.files.find(scope, { by: "list", depth: 1, limit, after, ...(folder && { path: folder }) });
+      if (found.status !== "found" || found.stopped?.time) throw new Error("Could not list the session folders.");
+      const last = found.hits.at(-1);
+      const next = last && last.path + (last.type === "folder" ? "/" : "");
+      if (next && next === after) throw new Error("The session listing did not advance.");
+      if (found.hits.length) yield found.hits.flatMap(hit => hit.type === "folder" ? [hit.path.slice(folder.length)] : []);
+      if (!found.stopped?.limit || !next) break;
+      after = next;
+    }
+    yield* store.candidatePages(scope.user, scope.chat, limit);
+  }
+  type Repair = { seen: Set<string>; made: { view: SessionView; left: string[] }[]; step?: Promise<boolean>; cursor?: string; after?: string;
+    source: AsyncGenerator<string[]>; batch?: string[] };
+  const repairs = new Map<string, Repair>();
+  const rebuild = async (scope: Scope, limit: number, repair: Repair) => {
+    const { user, chat } = scope;
+    let left = limit;
+    while (left > 0) {
+      repair.batch ??= (await repair.source.next()).value;
+      if (!repair.batch) {
+        await d.listing.rebuild(user, chat, repair.made.filter(item => !store.gone({ user, chat, session: item.view.id })));
+        return true;
+      }
+      const batch = repair.batch;
+      for (const session of batch.slice(0, left)) {
+        if (repair.seen.has(session)) continue;
+        const at = { user, chat, session };
+        const loaded = await store.read(at);
+        if (loaded.exists) repair.made.push({ view: sessionViewOf(loaded.log, loaded.header, at, d.now()), left: loaded.log.leftTurns() });
+        repair.seen.add(session);
+        await new Promise<void>(resolve => setImmediate(resolve));
+      }
+      repair.batch = batch.length > left ? batch.slice(left) : undefined;
+      left -= Math.max(1, batch.length);
+    }
+    repair.cursor = crypto.randomUUID();
+    return false;
+  };
   const turnOf = (scope: Scope): { turn?: string } => (scope.turn !== undefined ? { turn: scope.turn } : {});
   const lived = async (seen: SessionView): Promise<SessionView> => {
     const scope = { user: seen.user, chat: seen.chat, session: seen.id };
@@ -172,27 +216,22 @@ export function sessionsApi(store: PiSessionStore, d: SessionsDeps): SessionsApi
     async list(user, chat, page) {
       const scope: Scope = { user, chat, session: ANY_SESSION };
       const limit = page?.limit ?? (await d.pageSize(scope));
-      const indexed = await d.listing.all(user, chat);
-      if (indexed !== undefined) return livedPage(pageOf(indexed, page?.after, limit));
-      const { files } = d;
-      const folder = (await files.places(scope)).session.replace(/[^/]+\/$/, "");
-      const found = await files.find(scope, { by: "glob", pattern: "*/*.jsonl", limit: Number.MAX_SAFE_INTEGER, ...(folder !== "" ? { path: folder } : {}) });
-      const onDisk =
-        found.status === "refused"
-          ? []
-          : found.hits.flatMap((hit) => {
-              const [session, name] = hit.path.slice(folder.length).split("/");
-              return hit.type === "file" && session !== undefined && name === `${session}.jsonl` ? [session] : [];
-            });
-      const ids = [...new Set([...onDisk, ...(await store.seatedIds(user, chat))])];
-      const made: { view: SessionView; left: string[] }[] = [];
-      for (const session of ids) {
-        const loaded = await store.read({ user, chat, session });
-        if (!loaded.exists) continue;
-        made.push({ view: sessionViewOf(loaded.log, loaded.header, { user, chat, session }, d.now()), left: loaded.log.leftTurns() });
+      const key = JSON.stringify([user, chat]);
+      let repair = repairs.get(key);
+      if (!repair) {
+        const indexed = await d.listing.all(user, chat);
+        if (indexed !== undefined) return livedPage(pageOf(indexed, page?.after, limit));
+        repair = repairs.get(key) ?? { seen: new Set(), made: [], source: candidates(scope, Math.max(1, limit)), after: page?.after };
+        repairs.set(key, repair);
       }
-      await d.listing.rebuild(user, chat, made);
-      return livedPage(pageOf((await d.listing.all(user, chat)) ?? [], page?.after, limit));
+      repair.step ??= rebuild(scope, Math.max(1, limit), repair).catch(error => {
+        repairs.delete(key);
+        throw error;
+      }).finally(() => { delete repair.step; });
+      if (!await repair.step) return { sessions: [], next: repair.cursor };
+      repairs.delete(key);
+      const after = page?.after === repair.cursor ? repair.after : page?.after;
+      return livedPage(pageOf((await d.listing.all(user, chat)) ?? [], after, limit));
     },
 
     async carried(scope, carry) {

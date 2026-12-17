@@ -63,6 +63,7 @@ export interface TalkHead {
   first: { preview: string; size: number; detail: Ref } | null;
   rev: Revision;
   /** Exact live or parked execution eligible for Stop, when proven. */
+  restartFailures?: number;
   stoppable?: { run: Id; generation: Id };
   latestRun?: Id;
   previousRun?: Id;
@@ -121,6 +122,18 @@ export type TraceLifecycle =
   | { kind: "run_ended"; status: RunStatus; released: boolean };
 
 export type StreamField = "text" | "thinking";
+// Display facts from the same authenticated trace commit. Never a result,
+// a grant, tool arguments, model reasoning or authority to answer a question.
+type EventOf<K extends StockTraceKind> = Extract<StockTraceRecord["event"], { kind: K }>;
+export type TraceWork =
+  | Pick<EventOf<"call_started">, "kind" | "model">
+  | Pick<EventOf<"call_failed">, "kind" | "failure">
+  | { kind: "call_ended"; stop: string; failed: boolean; hasTools: boolean; cutShort?: true }
+  | { kind: "tool_started"; tool: string; operation?: string; addresses?: string[] }
+  | { kind: "tool_ended"; tool: string; failed: boolean }
+  | Pick<EventOf<"approval_asked">, "kind" | "callId" | "tool" | "lane" | "question">
+  | (Pick<EventOf<"approval_answered">, "kind" | "callId" | "tool" | "lane" | "question"> & { go: boolean });
+
 export type TraceSummary = {
   run: Id;
   seq: number;
@@ -132,6 +145,7 @@ export type TraceSummary = {
   attempt?: number;
   usage?: Usage;
   lifecycle?: TraceLifecycle;
+  work?: TraceWork;
   gist?: string;
   detail?: Ref;
   truncated?: { field: string; size: number; ref: Ref }[];

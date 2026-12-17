@@ -1174,7 +1174,7 @@ export class Window {
       return;
     }
     const at = this.#d.at?.();
-    this.#toKeep = { state: JSON.parse(JSON.stringify(state)) as JsonObject, sizesOnly: sizesOnly && (this.#toKeep?.sizesOnly ?? true), ...(at !== undefined ? { at } : {}) };
+    this.#toKeep = { state: structuredClone(state) as unknown as JsonObject, sizesOnly: sizesOnly && (this.#toKeep?.sizesOnly ?? true), ...(at !== undefined ? { at } : {}) };
   }
 
   /** What the window kept since it was last taken, taken out. */

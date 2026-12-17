@@ -22,10 +22,13 @@ export function folderStore(site: Site): StorePort {
     return `${join(await site.userFolder(scope), "store", ...segments)}.json`;
   }
 
-  async function keys(folder: string, prefix: string): Promise<string[]> {
+  async function keys(folder: string, prefix: string, wanted = ""): Promise<string[]> {
     const out: string[] = [];
     for (const d of (await disk.list(folder)) ?? []) {
-      if (d.kind === "directory") out.push(...(await keys(join(folder, d.name), `${prefix}${d.name}/`)));
+      if (d.kind === "directory") {
+        const path = `${prefix}${d.name}/`;
+        if (path.startsWith(wanted) || wanted.startsWith(path)) out.push(...await keys(join(folder, d.name), path, wanted));
+      }
       else if (d.kind === "file" && d.name.endsWith(".json") && SEGMENT.test(d.name)) out.push(`${prefix}${d.name.slice(0, -".json".length)}`);
     }
     return out;
@@ -59,7 +62,12 @@ export function folderStore(site: Site): StorePort {
         await place.one(file, () => disk.remove(file, true));
       }),
 
-    list: async (scope, prefix) => (await keys(join(await site.userFolder(scope), "store"), "")).filter((k) => k.startsWith(prefix)),
+    list: async (scope, prefix, page) => {
+      const root = join(await site.userFolder(scope), "store");
+      const values = (await keys(root, "", prefix))
+        .filter(k => k.startsWith(prefix) && (!page?.after || k > page.after));
+      return page ? values.sort().slice(0, page.limit) : values;
+    },
 
     // The job records are a typed part, kept in a folder of their own beside `store/`, so no plain key reaches them.
     jobs: folderJobs(site),

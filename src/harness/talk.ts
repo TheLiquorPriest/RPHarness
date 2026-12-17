@@ -21,7 +21,7 @@
 // session's lines: the work holds the thinking, each call's arguments whole and how each message
 // given at work joined it, which the lines do not.
 import type { CarryProgress, AgentRef, Harness, JsonObject, JsonValue, ReplySink, RunScope, StorePort, TalkEntry, TalksApi, TalkView, Usage, UserScope } from "../contract";
-import { backfillTalk, beginTalk, interruptedHead, noteRun, TalkIndex, talkPosition, talkReads, type TalkWriter } from "../durable/talk-index";
+import { backfillTalk, beginTalk, interruptedHead, pauseTakeover, noteRun, TalkIndex, talkPosition, talkReads, type TalkWriter } from "../durable/talk-index";
 import { interruptedTrace, parkRun } from "../durable/trace-index";
 import { capacity, charge, position, source, type ReadHost } from "../durable/read-index";
 import { stockControls } from "./stock-controls";
@@ -511,7 +511,14 @@ export class Talks {
             if (!head || !await interruptedTrace(tx, bound, recovery.run, agent, false) ||
                 head.latestRun !== recovery.run && !await interruptedTrace(tx, bound, head.latestRun!, agent, true)) return;
             const input = await seat.pendingTalk(tx, conversation, scope, agent, recovery.run, writer.limits(bound).scan);
-            return input && { ...input, latest: head.latestRun };
+            if (!input || !recovery.current() || thread.stop.signal.aborted || thread.left) return;
+            const failures = await seat.takeover(tx, conversation, bound.generation, input.phase);
+            if (failures) {
+              if (head.latestRun !== recovery.run) await parkRun(tx, bound, head.latestRun!);
+              await pauseTakeover(tx, bound, recovery.run, failures);
+              return;
+            }
+            return { ...input, latest: head.latestRun };
           }, context);
           if (!pin || !recovery.current() || thread.stop.signal.aborted || thread.left) return;
           recovery.pin = pin;

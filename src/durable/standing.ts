@@ -55,7 +55,7 @@ import type { HandNotice } from "../standing/inbox";
 import { inboxItemOf, SAID, SAID_UPDATE, type SaidData, saidDataOf } from "./said";
 import type { HelperReporterInput } from "./helpers";
 import type { TeamLoops } from "../agents/team";
-import { itemsOf, keptData, keptState, KEYS, laidWork, type RunAbout, type Seat, textsIn, workItems, workLaid } from "./seat";
+import { itemsOf, keptData, standingWindow, KEYS, laidWork, type RunAbout, type Seat, textsIn, workItems, workLaid } from "./seat";
 import { type HeldSeat, type HoldFor, placeOf, type SeatOwner, type SeatSettings, type Seats } from "./seats";
 import type { Message } from "@earendil-works/pi-ai";
 import { entriesOf, INPUT, type Item, messageOf, natural, ownInput, QUEUED, VIEW } from "./view";
@@ -2629,12 +2629,8 @@ class StandingRecord implements SessionRecord {
    * work (`rph.window`), or, where it kept none there, the document an earlier build kept it in.
    */
   async #kept(seat: Seat, stretch: StoredStretch, entries: readonly EntryRecord[]): Promise<KeptWindow | undefined> {
-    const { from, last } = stretch;
-    for (const entry of entries.toReversed()) {
-      if (entry.id <= from || (last !== undefined && entry.id > last) || entry.kind !== WINDOW_KEPT) continue;
-      const kept = isObject(entry.data) ? entry.data["kept"] : undefined;
-      if (isObject(kept) && isObject(entry.data)) return keptState(entry.data as JsonObject, textsIn(entries));
-    }
+    const state = standingWindow(entries, textsIn(entries), stretch.from, stretch.last);
+    if (state) return state;
     return readEarlierStretchKept(seat, stretch.id, this.#log, this.session);
   }
 
@@ -3423,13 +3419,7 @@ function replaceUserMessageText(message: Extract<Message, { role: "user" }>, nex
 }
 
 function latestKeptOf(entries: readonly EntryRecord[], texts?: ReadonlyMap<string, string>): KeptWindow | undefined {
-  const knownTexts = texts ?? textsIn(entries);
-  for (let i = entries.length - 1; i >= 0; i -= 1) {
-    const entry = entries[i]!;
-    if (entry.kind !== WINDOW_KEPT || !isObject(entry.data) || !isObject(entry.data["kept"])) continue;
-    return keptState(entry.data as JsonObject, knownTexts);
-  }
-  return undefined;
+  return standingWindow(entries, texts ?? textsIn(entries));
 }
 
 /** Reads an earlier build's `rph.stretch-window` document and resolves each `textHash` from `rph.window-text`. */

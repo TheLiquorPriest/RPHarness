@@ -81,10 +81,12 @@ export function localEvidence(local: LocalHost, talks: () => TalksApi) {
           (field === "text" || field === "thinking" || field === "arguments" || field === "answer"))
         return entryRange(s, ref.id, field, ref.rev, q.from, q.to, q);
       if (ref.kind === "trace") {
+        if (ref.rev !== ref.digest || ref.part !== undefined || !named(field)) return missing(s, ref, field, q, "forbidden");
         const run = await new Read(local.reads, s, q).run("detail", () => undefined,
           seat => get<string>(seat, key("trace-run", s.grant, ref.id)));
         if (!run) return missing(s, ref, field, q, q.signal?.aborted ? "cancelled" : "unknown");
-        return traceDetail(local.reads, { scope: s, run, generation: s.generation }, ref, field, q);
+        const detail = await traceDetail(local.reads, { scope: s, run, generation: s.generation }, ref, field, q);
+        return local.current(s) ? detail : missing(s, ref, field, q, "stale");
       }
       return service.api.range(s, ref, field, q);
     },

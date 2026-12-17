@@ -87,7 +87,10 @@ export class SessionListing {
       const { offPath: _offPath, ...stands } = view;
       index[view.id] = { view: stands, left };
     }
-    await this.#store.set({ user }, indexKey(chat), index as unknown as JsonValue);
+    const done = this.#writing.then(() => this.#store.update({ user }, indexKey(chat), current =>
+      ({ ...index, ...indexOf(current) }) as unknown as JsonValue));
+    this.#writing = done.catch(() => undefined);
+    await done;
   }
 }
 

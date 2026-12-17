@@ -870,6 +870,14 @@ export class AgentRunner {
     return this.#asked !== undefined;
   }
 
+  /** A disposable helper is terminal and its reporter has the reply. Keep
+   * the handle for drop and ended checks without retaining its transcript. */
+  releaseContext(): void {
+    if (this.working || this.asking) return;
+    this.#pi.state.messages = [];
+    this.#context.length = 0;
+  }
+
   /** Its own work as it stands: pi's transcript, which holds neither the opening block nor the run's fixed context. */
   get transcript(): readonly Message[] {
     return this.#pi.state.messages;
@@ -882,7 +890,7 @@ export class AgentRunner {
    */
   forkOf(callId: string): ForkSource | undefined {
     const work = this.#pi.state.messages;
-    const at = work.findIndex((message) => message.role === "assistant" && message.content.some((part) => part.type === "toolCall" && part.id === callId));
+    const at = work.findLastIndex((message) => message.role === "assistant" && message.content.some((part) => part.type === "toolCall" && part.id === callId));
     const answer = work[at];
     if (answer?.role !== "assistant") return undefined;
     // What it was made with, its model and connection as they stand now: a fork of an agent that moved to the connection for refusals goes on there too.

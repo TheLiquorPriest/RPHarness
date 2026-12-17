@@ -356,6 +356,7 @@ export function folderFiles(site: Site, log: Log): FilesPort {
       if (at.is === "file") return found([fileHit(at.level, at.rest, at.size ?? 0)]);
       for await (const e of walk(d, at.level, at.rest, at.disk, query.depth ?? limits.listDepth, top)) {
         if (hits.length >= room) break;
+        if (query.after && viewPath(at.level, e.rest) + (e.folder ? "/" : "") <= query.after) continue;
         hits.push(e.folder ? { path: viewPath(at.level, e.rest), type: "folder", level: at.level, kind: kindOf(at.level, e.rest) } : fileHit(at.level, e.rest, e.bytes));
       }
       // The root shows where the other levels are mounted; listing a mount shows what is in it.

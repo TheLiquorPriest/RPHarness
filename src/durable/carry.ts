@@ -443,7 +443,9 @@ class Places {
 
 /** An entry of an earlier conversation as a draft of the new one, its places kept. */
 function draftOf(entry: EntryRecord, places: Places): EntryDraft {
-  const data = entry.kind === VIEW && isObject(entry.data) && Array.isArray(entry.data["items"]) ? { ...entry.data, items: (entry.data["items"] as Item[]).map((item) => ("e" in item ? { e: places.get(item.e) ?? item.e, i: item.i } : item)) } : entry.data;
+  const data = entry.kind === "rph.window" && isObject(entry.data) && typeof entry.data.base === "number"
+    ? { ...entry.data, base: places.get(entry.data.base) ?? entry.data.base }
+    : entry.kind === VIEW && isObject(entry.data) && Array.isArray(entry.data["items"]) ? { ...entry.data, items: (entry.data["items"] as Item[]).map((item) => ("e" in item ? { e: places.get(item.e) ?? item.e, i: item.i } : item)) } : entry.data;
   return {
     kind: entry.kind,
     ...(entry.model !== undefined ? { model: entry.model } : {}),

@@ -35,8 +35,8 @@ export interface StorePort {
   update(scope: UserScope, key: StoreKey, change: (current: JsonValue | undefined) => JsonValue | undefined): Promise<JsonValue | undefined>;
   /** Removes the user's value under `key`; a key with none is passed over. */
   delete(scope: UserScope, key: StoreKey): Promise<void>;
-  /** Every key of the user's that starts with `prefix`, in no set order: never another user's. */
-  list(scope: UserScope, prefix: string): Promise<StoreKey[]>;
+  /** Keys with the prefix for this user alone. A page asks for key order, strictly after its last key. */
+  list(scope: UserScope, prefix: string, page?: { after?: string; limit: number }): Promise<StoreKey[]>;
   /** The user's job records, a typed part of the store beside its plain keys (Appendix B: the `job` table). */
   jobs: JobRecords;
 }

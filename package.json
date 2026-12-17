@@ -1,19 +1,25 @@
 {
   "name": "rp-harness",
-  "version": "1.2.2",
+  "version": "2.1.1",
   "private": true,
   "type": "module",
-  "description": "RPH: a harness for roleplay and creative writing on pi's agent loop. A host hands it an environment; it runs a lead agent with tools, sub-agents, sessions, rules and one reply per generation.",
+  "description": "RPH: a standalone harness for roleplay and creative writing built on Pi and Chord with per-session worker isolation, zoomable context, Preact 11 web chat UI kit, TUI, MCP and ACP.",
   "license": "SEE LICENSE IN LICENSE",
   "repository": "github:TheLiquorPriest/RPHarness",
   "engines": {
-    "bun": ">=1.4.4"
+    "bun": ">=1.4.5",
+    "node": ">=22.23.0"
   },
   "bin": {
+    "rph": "./src/cli/index.ts",
     "rph-folder": "./src/hosts/folder/cli.ts"
   },
   "exports": {
     ".": "./src/index.ts",
+    "./contracts": "./src/contracts/index.ts",
+    "./sdk": "./src/client/index.ts",
+    "./client": "./src/client/index.ts",
+    "./ui": "./src/ui/index.ts",
     "./contract": "./src/contract/index.ts",
     "./helpers": "./src/helpers.ts",
     "./pi": "./src/pi.ts",
@@ -24,6 +30,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit -p .",
+    "check:limits": "bun scripts/check-limits.ts",
     "test": "\"$npm_execpath\" scripts/test-all.ts",
     "test:timings": "\"$npm_execpath\" scripts/test-all.ts --record"
   },
@@ -35,7 +42,8 @@
     "@earendil-works/pi-images": "0.1.1",
     "@earendil-works/pi-mcp": "1.10.0",
     "@earendil-works/pi-schema": "1.10.0",
-    "@earendil-works/pi-telemetry": "1.10.0"
+    "@earendil-works/pi-telemetry": "1.10.0",
+    "preact": "11.0.1"
   },
   "devDependencies": {
     "bun-types": "^1.4.2",

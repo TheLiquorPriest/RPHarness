@@ -6,6 +6,7 @@ import { createHost, type Principal } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { nodeCompression } from "@earendil-works/chord/compression";
 import { ServerKind, SessionContract, type MigrationReport } from "rp-harness/contracts";
+import type { McpDomainAction, McpServerBackend } from "../protocols/index.ts";
 import { SessionCatalog } from "./catalog/index.ts";
 import { serve } from "./http/server.ts";
 import { discoverAndIndexLegacy } from "./migrate/sqlite-migrator.ts";
@@ -25,6 +26,7 @@ export type RphDaemonOptions = {
   model?: Start["model"];
   providers?: string[];
   guidanceLayers?: string[];
+  mcp?: { backend?: McpServerBackend; namespace?: string; actions?: readonly McpDomainAction[] };
   onError?(error: unknown): void;
 };
 export type RphDaemonHandle = Awaited<ReturnType<typeof createRphDaemon>>;
@@ -124,7 +126,7 @@ export async function createRphDaemon(options: RphDaemonOptions) {
     await workers.build();
     http = await serve({ host: hostInstance, workers, catalog, ready, status, migrateLegacy, remove, retry,
       providers: options.providers ?? (options.faux ? ["faux"] : []),
-      guidanceLayers: options.guidanceLayers ?? [], onError,
+      guidanceLayers: options.guidanceLayers ?? [], mcp: options.mcp, onError,
     }, { host: options.host ?? "127.0.0.1", port: options.port ?? 0 });
     const { host, port } = http;
     const address = (host.includes(":") ? "[" + host + "]" : host) + ":" + port;

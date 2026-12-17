@@ -44,7 +44,9 @@ test("the worker follows actors, scoped rooms and inventory and excises the addr
       assert.equal(edited.edits?.[0].action, "replace");
       await session.configure({ thinkingLevel: "low" }, ctx);
       await session.submit({ text: "open" }, ctx);
-      await until(async () => session.contextInventory.value.items.length >= 2);
+      await until(async () =>
+        session.view.value.entries.some(entry => entry.kind === "pi.assistant")
+        && session.contextInventory.value.items.length >= 2);
       assert.ok(session.contextInventory.value.tokens! > 0);
       assert.equal(session.view.value.docs["pi.agent"].thinkingLevel, "low");
       assert.doesNotMatch(JSON.stringify(session.view.value.entries), /old line|new line/);

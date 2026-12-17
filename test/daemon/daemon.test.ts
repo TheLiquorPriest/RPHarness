@@ -91,9 +91,11 @@ test("WS follows Pi deltas and room commits before stopping and deleting the sea
         for (let i = 0; i < 200 && !updates.includes("pi.assistant"); i++) await delay(10);
         assert.ok(updates.includes("pi.assistant"));
         const page = await ref.entries({ order: "ascending" }, ctx);
-        assert.equal(page.items.length, 2);
-        assert.match(JSON.stringify(page.items[1].model), /Riverside/);
-        const entryId = page.items[1].id;
+        const assistant = page.items.find(e => e.kind === "pi.assistant");
+        assert.ok(assistant, "expected assistant entry");
+        assert.ok(page.items.some(e => e.kind === "pi.system"), "expected system tool entry");
+        assert.match(JSON.stringify(assistant.model), /Riverside/);
+        const entryId = assistant.id;
         const branch = await ref.fork({ entryId }, ctx);
         assert.deepEqual((await ref.entries({ ...branch, order: "ascending" }, ctx)).items, page.items);
         assert.ok(await ref.windowOp({ action: "let_go", entryIds: [entryId] }, ctx));

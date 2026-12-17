@@ -45,7 +45,7 @@ test("approval binds canonical arguments, blocks stale answers and removes cance
       await s.root.waitForIdle(ctx);
       assert.equal(count, id === "stale" ? 0 : 1);
       assert.equal(await pending(), undefined);
-      if (id === "stale") assert.match(await output(s.root, "press"), /digest_mismatch/);
+      if (id === "stale") assert.match(await output(s.root, "press"), /did not match|digest_mismatch/);
     }
   } finally { await s.close(); }
 });
@@ -141,7 +141,7 @@ test("YAML requires a locked revision before yield and before selected calls", a
     const index = await s.harness.snapshot(Artifacts, s.root.id, ctx);
     assert.deepEqual(index?.items["artifact:page"], { id, kind: "draft", revision: 2, locked: true });
     assert.equal((await messages(s.root)).filter(m => m.role === "user" &&
-      JSON.stringify(m.content).includes("required_artifacts")).length, 2);
+      /still incomplete|required_artifacts/.test(JSON.stringify(m.content))).length, 2);
     assert.equal(JSON.parse(await s.invoke("artifact_read", { id, revision: 1 })).text, "first");
     assert.equal(JSON.parse(await s.invoke("artifact_read", { id })).text, "second");
     assert.equal(JSON.parse(await s.invoke("artifact_revise", { id, revision: 2, text: "third" })).code, "locked");

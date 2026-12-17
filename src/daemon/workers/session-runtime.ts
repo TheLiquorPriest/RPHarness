@@ -4,15 +4,18 @@
 import { basename, dirname, join } from "node:path";
 import { constant, defineFacet, type Implementation, type Self } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import { Actors, Rooms, createCoreSessionExtensions, visibleRoom, type CoreSession, type CoreDependencies } from "../../core/index.ts";
+import { Actors, ActorState, Rooms, createCoreSessionExtensions, registerActor, visibleRoom,
+  type CoreSession, type CoreDependencies } from "../../core/index.ts";
 import { contextInventory, exciseActorEntries, windowOp } from "../../context/index.ts";
-import { createGuidanceResolver, mapping, type GuidanceResolver } from "../../guidance/index.ts";
+import { createGuidanceResolver, mapping, resolveShippedGuidanceDir, type GuidanceResolver } from "../../guidance/index.ts";
 import { fauxAssistantMessage, fauxProvider, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 import { defineSignal, Harness, type ConversationId,
   type Cursor, type EntryId, type HarnessOptions, type SubmissionId, type TaskId } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { bool, obj, str } from "@earendil-works/pi-schema";
 import { RoomContract, SessionContract } from "rp-harness/contracts";
+import { pendingViews } from "../../tools/room/gates.ts";
+import { createRphToolsExtensions, type RphToolsOptions } from "../../tools/window/tools.ts";
 import { prepareLegacySeat } from "../migrate/sqlite-migrator.ts";
 import { createRoom } from "./rooms.ts";
 import { Cell, type Start } from "./supervisor.ts";
@@ -24,6 +27,7 @@ export const QuestionSignal = defineSignal({ name: "rph.question", version: 1, s
 type Runtime = CoreSession & { start: Start };
 export interface SessionExtensions {
   core?: CoreDependencies;
+  tools?: Partial<Omit<RphToolsOptions, "harness">>;
   options?(start: Start, defaults: HarnessOptions): HarnessOptions;
   session?(runtime: Runtime, self: Self): Partial<Implementation<typeof SessionContract>>;
   room?(runtime: Runtime, roomId: string, self: Self): Implementation<typeof RoomContract>;
@@ -66,11 +70,12 @@ export function createSessionWorkerFacet(runtime: Runtime, extensions: SessionEx
       const taskGraph = self.follow((observer, ctx) => harness.observeTaskGraph(observer, ctx));
       const roster = self.follow((observer, ctx) => harness.observeDoc(Actors, observer, ctx));
       const index = self.follow((observer, ctx) => harness.observeDoc(Rooms, observer, ctx));
+      const pending = pendingViews(harness, self);
       return {
         pid: constant(process.pid), view, taskGraph,
         actors: self.derive([roster], ([actors]) => Object.values(actors.byId)),
         rooms: self.derive([index], ([rooms]) => Object.values(rooms.byId).filter(room => visibleRoom(room, "lead"))),
-        pendingApprovals: constant([]), pendingQuestions: constant([]),
+        pendingApprovals: pending.pendingApprovals, pendingQuestions: pending.pendingQuestions,
         contextInventory: self.derive([view], ([v]) => contextInventory(v, models)),
         ping: async () => ({ pid: process.pid, id, conversationId: root.id }),
         async submit({ text, conversationId, ...options }, ctx) {
@@ -138,8 +143,43 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
     retry: { ...initial.retry, ...deps?.retry },
     attachments: { ...initial.attachments, ...deps?.attachments },
   };
-  const core = createCoreSessionExtensions({ ...deps, guidance, retry: loaded.retry, attachments: loaded.attachments,
-    settings: { ...deps?.settings, compaction: loaded.compaction } });
+  let boundSession: CoreSession | undefined;
+  const toolExtensions = createRphToolsExtensions({
+    harness: () => {
+      if (!boundSession) throw new Error("session_unbound");
+      return boundSession.harness;
+    },
+    windowOp: (conversation, op, callCtx) => windowOp(conversation, op, callCtx),
+    registerActor: (tx, id, actor) => registerActor(tx, id, actor, false),
+    room: {
+      actorId: async (api, callCtx) => (await api.snapshot(ActorState, api.conversationId, callCtx))?.id,
+      say: (actor, args, callCtx) => {
+        if (!boundSession) throw new Error("session_unbound");
+        return boundSession.rooms.say(actor, args, callCtx);
+      },
+      listen: (args, api, callCtx) => {
+        if (!boundSession) throw new Error("session_unbound");
+        return boundSession.rooms.listen(args, api, callCtx);
+      },
+    },
+    files: {
+      roots: {
+        shipped: resolveShippedGuidanceDir(),
+        user: join(start.dataDir, "guidance"),
+        chat: join(dirname(start.dbPath), "guidance"),
+      },
+    },
+    codemode: {},
+    ...extensions.tools,
+  });
+  const core = createCoreSessionExtensions({
+    ...deps,
+    guidance,
+    retry: loaded.retry,
+    attachments: loaded.attachments,
+    extensions: [...toolExtensions, ...(deps?.extensions ?? [])],
+    settings: { ...deps?.settings, compaction: loaded.compaction },
+  });
   const { models } = core;
   let model = start.model;
   if (start.faux) {
@@ -169,6 +209,7 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
       : await harness.conversation(start.conversationId as ConversationId, ctx);
     if (!root) throw new Error("conversation_missing");
     const session = await core.bind(harness, root, ctx);
+    boundSession = session;
     let generation = 0;
     stopWatching = guidance.watch(() => {
       const version = ++generation;

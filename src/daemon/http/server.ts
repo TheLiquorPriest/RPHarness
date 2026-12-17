@@ -6,6 +6,8 @@ import { Authenticators, createHttp, Http, HttpFailure } from "@earendil-works/c
 import { compile } from "@earendil-works/pi-schema";
 import { CatalogContract, ConfigContract, sessionCreate, sessionList, type MigrationReport,
   type SessionSummary } from "rp-harness/contracts";
+import { createMcpHttpHandler, McpActionRegistry, McpDispatcher, mcpResult,
+  type McpDomainAction, type McpServerBackend } from "../../protocols/index.ts";
 import type { SessionCatalog } from "../catalog/index.ts";
 import { Cell, type WorkerSupervisor } from "../workers/supervisor.ts";
 
@@ -22,6 +24,7 @@ type Services = {
   retry(id: string): Promise<boolean>;
   providers: string[];
   guidanceLayers: string[];
+  mcp?: { backend?: McpServerBackend; namespace?: string; actions?: readonly McpDomainAction[] };
   onError(error: unknown): void;
 };
 
@@ -42,6 +45,21 @@ export async function serve(services: Services, listen: { host: string; port: nu
       finally { updating = undefined; }
     })();
   });
+
+  const mcpBackend: McpServerBackend = services.mcp?.backend ?? {
+    bootstrap: async () => mcpResult({ version: "2.1.1", status: status(), sessions: await catalog.listSessions() }),
+    guidance: async () => mcpResult({ layers: services.guidanceLayers }),
+    resume: async () => mcpResult({ status: status() }),
+    approvalStatus: async () => mcpResult({ workers: workers.state() }),
+    listResources: async () => ({ resources: [] }),
+    readResource: async () => undefined,
+  };
+  const mcpRegistry = new McpActionRegistry(mcpBackend);
+  if (services.mcp?.actions?.length) {
+    mcpRegistry.registerDomainActions(services.mcp.namespace ?? "host", services.mcp.actions);
+  }
+  const mcpHttp = createMcpHttpHandler(new McpDispatcher(mcpRegistry));
+  const mcpRoutes = mcpHttp.chord(principal => principal.kind === "owner" ? "owner" : "");
 
   const facet = defineFacet((server, plugin) => {
     plugin.contribute(Authenticators, request => request.provenance.kind === "local" ? { kind: "owner" } : undefined);
@@ -94,12 +112,14 @@ export async function serve(services: Services, listen: { host: string; port: nu
           const ok = await retry(params.id);
           return { kind: "json", status: ok ? 200 : 404, value: { ok } };
         },
+        ...mcpRoutes,
       },
     });
   });
   const http = createHttp(host, { listen, links: { path: "/chord" }, closeTimeout: 1500, onError }, ctx);
   async function close() {
     detach();
+    mcpHttp.close();
     await http.close(ctx);
     await updating;
   }

@@ -1,55 +1,59 @@
 // PLAN §§2–4,6. Both worker entries use this Pi Durable Harness and the same
 // Chord facet. The registry, observations and method overrides belong together
 // so actor, tool and guidance extensions can be installed before scheduling.
-import { basename } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { constant, defineFacet, type Implementation, type Self } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import { createModels } from "@earendil-works/pi-ai/models";
+import { Actors, Rooms, createCoreSessionExtensions, visibleRoom, type CoreSession, type CoreDependencies } from "../../core/index.ts";
+import { contextInventory, exciseActorEntries, windowOp } from "../../context/index.ts";
+import { createGuidanceResolver, mapping, type GuidanceResolver } from "../../guidance/index.ts";
 import { fauxAssistantMessage, fauxProvider, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
-import { createRegistry, defineSignal, Harness, type ContextEdit, type Conversation, type ConversationId,
+import { defineSignal, Harness, type ConversationId,
   type Cursor, type EntryId, type HarnessOptions, type SubmissionId, type TaskId } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { bool, obj, str } from "@earendil-works/pi-schema";
-import { RoomContract, SessionContract, type WindowOperation } from "rp-harness/contracts";
+import { RoomContract, SessionContract } from "rp-harness/contracts";
 import { prepareLegacySeat } from "../migrate/sqlite-migrator.ts";
-import { createRoom, Rooms } from "./rooms.ts";
+import { createRoom } from "./rooms.ts";
 import { Cell, type Start } from "./supervisor.ts";
 
 export const ApprovalSignal = defineSignal({ name: "rph.approval", version: 1,
   schema: obj({ digest: str(), approved: bool() }) });
 export const QuestionSignal = defineSignal({ name: "rph.question", version: 1, schema: obj({ answer: str() }) });
 
-type Runtime = { start: Start; harness: Harness; root: Conversation };
+type Runtime = CoreSession & { start: Start };
 export interface SessionExtensions {
+  core?: CoreDependencies;
   options?(start: Start, defaults: HarnessOptions): HarnessOptions;
   session?(runtime: Runtime, self: Self): Partial<Implementation<typeof SessionContract>>;
   room?(runtime: Runtime, roomId: string, self: Self): Implementation<typeof RoomContract>;
 }
 
-async function edit(conversation: Conversation, op: WindowOperation, ctx: Context) {
-  if (op.action === "handoff") {
-    await conversation.reset(op.text, ctx);
-    return true;
-  }
-  if (!op.entryIds?.length) return false;
-  return conversation.commit(async tx => {
-    const edits: ContextEdit[] = [];
-    for (const id of op.entryIds!) {
-      const target = id as EntryId;
-      const page = await tx.scanEntries({ conversationId: conversation.id, minEntryId: target, maxEntryId: target }, 1);
-      const entry = page.items[0];
-      if (!entry) throw new Error("entry_missing");
-      const messages = op.action === "bring_back" ? entry.model
-        : op.text === undefined ? undefined : [{ role: "user" as const, content: op.text, timestamp: Date.now() }];
-      edits.push(messages ? { target, action: "replace", messages } : { target, action: "omit" });
-    }
-    await tx.appendEntry(conversation.id, { kind: "rph.window", edits });
-    return true;
-  }, ctx);
+// Only project the settings used by the core. The settings document
+// itself, particularly any unrelated host configuration, stays off the wire.
+async function workerSettings(guidance: GuidanceResolver) {
+  const config = (await guidance.resolve("config.yml"))?.header;
+  const compaction = mapping(config?.compaction) ? config.compaction : {};
+  const results = mapping(config?.results) ? config.results : {};
+  const calls = mapping(config?.calls) ? config.calls : {};
+  const natural = (value: unknown): value is number => typeof value === "number" && Number.isInteger(value) && value >= 0;
+  const fallback = calls.refusalFallback;
+  return {
+    compaction: Object.fromEntries(["reserveTokens", "keepRecentTokens", "backgroundTokens"]
+      .filter(key => natural(compaction[key])).map(key => [key, compaction[key] as number])),
+    attachments: natural(results.doorTokens) ? { doorTokens: results.doorTokens } : {},
+    retry: {
+      ...(natural(calls.retries) ? { retries: calls.retries } : {}),
+      ...(natural(calls.refusalRetries) ? { refusalRetries: calls.refusalRetries } : {}),
+      ...(natural(calls.retryWaitSeconds) ? { delayMs: calls.retryWaitSeconds * 1000 } : {}),
+      ...(mapping(fallback) && typeof fallback.provider === "string" && typeof fallback.modelId === "string"
+        ? { fallback: { provider: fallback.provider, modelId: fallback.modelId } } : {}),
+    },
+  };
 }
 
 export function createSessionWorkerFacet(runtime: Runtime, extensions: SessionExtensions = {}) {
-  const { start, harness, root } = runtime;
+  const { harness, root, models, actors } = runtime;
   async function target(id: number | undefined, ctx: Context) {
     if (id === undefined || id === root.id) return root;
     const conversation = await harness.conversation(id as ConversationId, ctx);
@@ -60,20 +64,14 @@ export function createSessionWorkerFacet(runtime: Runtime, extensions: SessionEx
     host.serve(SessionContract, ({ id }, _principal, self) => {
       const view = self.follow((observer, ctx) => harness.observeConversation(root.id, observer, ctx));
       const taskGraph = self.follow((observer, ctx) => harness.observeTaskGraph(observer, ctx));
+      const roster = self.follow((observer, ctx) => harness.observeDoc(Actors, observer, ctx));
       const index = self.follow((observer, ctx) => harness.observeDoc(Rooms, observer, ctx));
       return {
         pid: constant(process.pid), view, taskGraph,
-        actors: constant([{ id: "lead", name: "lead", conversationId: root.id }]),
-        rooms: self.derive([index], ([rooms]) => Object.values(rooms.byId)),
+        actors: self.derive([roster], ([actors]) => Object.values(actors.byId)),
+        rooms: self.derive([index], ([rooms]) => Object.values(rooms.byId).filter(room => visibleRoom(room, "lead"))),
         pendingApprovals: constant([]), pendingQuestions: constant([]),
-        contextInventory: self.derive([view], ([v]) => {
-          const omitted = new Set<number>();
-          for (const entry of v.entries) for (const change of entry.edits ?? []) {
-            if (change.action === "omit") omitted.add(change.target);
-            else omitted.delete(change.target);
-          }
-          return { items: v.entries.map(e => ({ entryId: e.id, omitted: omitted.has(e.id) })) };
-        }),
+        contextInventory: self.derive([view], ([v]) => contextInventory(v, models)),
         ping: async () => ({ pid: process.pid, id, conversationId: root.id }),
         async submit({ text, conversationId, ...options }, ctx) {
           const conversation = await target(conversationId, ctx);
@@ -102,17 +100,17 @@ export function createSessionWorkerFacet(runtime: Runtime, extensions: SessionEx
           return true;
         },
         async fork({ conversationId, entryId }, ctx) {
-          const fork = await (await target(conversationId, ctx)).fork(entryId as EntryId,
-            { ownership: { kind: "ownerless" } }, ctx);
+          const fork = await actors.fork(await target(conversationId, ctx), entryId as EntryId, ctx);
           return { conversationId: fork.id };
         },
         async compact({ conversationId, instructions }, ctx) {
           return { taskId: await (await target(conversationId, ctx)).compact(instructions, ctx) };
         },
-        async windowOp(op, ctx) { return edit(await target(op.conversationId, ctx), op, ctx); },
+        async windowOp(op, ctx) { return windowOp(await target(op.conversationId, ctx), op, ctx); },
         async excise({ actorId, entryIds, replacement, conversationId }, ctx) {
-          if (actorId !== "lead" || (conversationId !== undefined && conversationId !== root.id)) return false;
-          return edit(root, { action: "let_go", entryIds, text: replacement }, ctx);
+          const actor = await actors.find(actorId, ctx);
+          if (!actor || conversationId !== undefined && conversationId !== actor.id) return false;
+          return exciseActorEntries(harness, actor.id, entryIds, replacement, ctx);
         },
         async answerApproval({ taskId, key, ...answer }, ctx) {
           return await harness.signal(taskId as TaskId, ApprovalSignal, key, answer, ctx) === "delivered";
@@ -124,14 +122,25 @@ export function createSessionWorkerFacet(runtime: Runtime, extensions: SessionEx
       };
     });
     host.serve(RoomContract, ({ roomId }, _principal, self) =>
-      extensions.room?.(runtime, roomId, self) ?? createRoom(harness, roomId, self));
+      extensions.room?.(runtime, roomId, self) ?? createRoom(runtime, roomId, self));
   });
 }
 
 export async function openSessionWorker(start: Start, ctx: Context, extensions: SessionExtensions = {}) {
   if (basename(start.dbPath) === "rph.sqlite")
     await prepareLegacySeat(start.dbPath, start.dataDir);
-  const models = createModels();
+  const deps = extensions.core;
+  const guidance = deps?.guidance ?? createGuidanceResolver({ user: join(start.dataDir, "guidance"),
+    chat: join(dirname(start.dbPath), "guidance") });
+  const initial = await workerSettings(guidance);
+  const loaded = {
+    compaction: { ...initial.compaction, ...deps?.settings?.compaction },
+    retry: { ...initial.retry, ...deps?.retry },
+    attachments: { ...initial.attachments, ...deps?.attachments },
+  };
+  const core = createCoreSessionExtensions({ ...deps, guidance, retry: loaded.retry, attachments: loaded.attachments,
+    settings: { ...deps?.settings, compaction: loaded.compaction } });
+  const { models } = core;
   let model = start.model;
   if (start.faux) {
     const faux = fauxProvider({ tokensPerSecond: 100000 });
@@ -145,16 +154,32 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
     faux.setResponses(start.faux === true ? [echo] : start.faux.map(text => fauxAssistantMessage(text)));
   }
 
+  if (!deps?.models && !start.faux) {
+    const { builtinProviders } = await import("@earendil-works/pi-ai/providers/all");
+    for (const provider of builtinProviders()) models.setProvider(provider);
+  }
   const storage = await openNodeSqliteStorage(start.dbPath);
-  const defaults = { registry: createRegistry(), models };
+  const defaults = core.options;
   let harness: Harness | undefined;
+  let stopWatching: (() => void) | undefined;
   try {
     harness = await Harness.open(storage, extensions.options?.(start, defaults) ?? defaults, ctx);
     const primary = await harness.root(ctx, { agent: { model } });
     const root = start.conversationId === undefined ? primary
       : await harness.conversation(start.conversationId as ConversationId, ctx);
     if (!root) throw new Error("conversation_missing");
-    await harness.commit(async tx => { await tx.doc(Rooms); }, ctx);
+    const session = await core.bind(harness, root, ctx);
+    let generation = 0;
+    stopWatching = guidance.watch(() => {
+      const version = ++generation;
+      void workerSettings(guidance).then(next => {
+        if (generation !== version) return;
+        for (const target of Object.values(loaded)) for (const key of Object.keys(target)) Reflect.deleteProperty(target, key);
+        Object.assign(loaded.compaction, next.compaction, deps?.settings?.compaction);
+        Object.assign(loaded.retry, next.retry, deps?.retry);
+        Object.assign(loaded.attachments, next.attachments, deps?.attachments);
+      }).catch(() => { /* Keep the last settled settings through an incomplete edit. */ });
+    });
     const busy = new Cell({ tasks: 0 });
     const graph = await harness.observeTaskGraph({
       advance(call) {
@@ -163,10 +188,11 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
       end() {},
     }, ctx);
     busy.set({ tasks: Object.keys(graph.value.tasks).length });
-    const facet = createSessionWorkerFacet({ start, root, harness }, extensions);
+    const facet = createSessionWorkerFacet({ start, ...session }, extensions);
     harness.resume();
-    return { facet, busy, async close(context: Context) { graph.detach(); await harness!.close(context); } };
+    return { facet, busy, async close(context: Context) { graph.detach(); stopWatching?.(); await harness!.close(context); } };
   } catch (error) {
+    stopWatching?.();
     if (harness) await harness.close(BACKGROUND_CONTEXT);
     else await storage.close(BACKGROUND_CONTEXT);
     throw error;

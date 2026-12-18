@@ -2,6 +2,24 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 2.1.1.9.00 "Woodhall" (alpha), 18 Dec 2026
+
+**Added**
+
+- Added `requiresApproval?: boolean` and `approvalPreview` metadata on `HostToolSpec`, plus `approved?: boolean` on `HostToolCall` (`rp-harness/contracts`), wiring confirm-lane host tools natively into Pi Durable's `createApprovalGateExtension` (`ApprovalSignal` and `PendingApprovals`) so approvals park durably across worker restarts.
+- Added SQLite `WHERE` scope filtering (`chat`, `chatNone`, `user`, `keyPrefix`) to `SessionCatalog.listSessions` and `CatalogContract.listSessions` so chat-scoped queries never truncate older Assistant or standing sessions behind newer job sessions.
+- Exported `formatChordError` so hosts format structured Chord failure objects cleanly without lossy `"[object Object]"` log output.
+
+**Mended**
+
+- Eliminated `env.RPH_START` from prebuilt worker spawning (`prebuilt-supervisor.ts`, `prebuilt-worker-entry.ts`), delivering `Start` payloads (`hostTools` and `hostModels`) over V8 IPC so hosts with large tool catalogs never hit Linux's `128 KiB` `MAX_ARG_STRLEN` (`E2BIG`) limit, and attached the Chord IPC handshake before heavy SQLite hydration.
+- Multiplexed multiple sessions sharing the same canonical `realpath(dbPath)` inside one worker process (`busyTimeoutMs: 30_000`) with conversation-safe legacy binding (`SessionBindings.byConversation`), eliminating `processLock` / `SQLITE_BUSY` collisions and `actor_mismatch` failures on consolidated carried-forward databases while isolating `PendingApprovals` and `PendingQuestions` per owning session (including child actor/fork conversations across restarts).
+- Preserved explicit non-root WebSocket pathnames (such as `/api/v1/rph/chord-ws`) in `connectRphDaemon({ url })` instead of unconditionally appending `/chord`, and passed `core.models` directly to `createListWindow`.
+
+**For a host**
+
+- Pin `rp-harness` to tag `v2.1.1.9.00-alpha` (`2.1.1.9.00`), connect browser clients to an `/api/v1/*` Chord WebSocket path, pass `scope` directly to `SessionCatalog.listSessions`, and mark confirm-lane host tools with `requiresApproval: true` so approvals run natively on Pi Durable `ApprovalSignal`.
+
 ## 2.1.1.8.00 "Budgeford" (alpha), 18 Dec 2026
 
 **Mended**

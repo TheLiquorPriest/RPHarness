@@ -2,6 +2,25 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 2.1.1.2.00 "Tuckborough" (alpha), 18 Dec 2026
+
+**Added**
+
+- Host-embedding Chord IPC facets (`HostToolsContract`, `HostModelsContract`, `HostGuidanceContract`) bridging host-owned domain tools (callable directly and inside `codemode`, storing returned `{ receipt }` on durable Pi entries), live per-call provider credentials, and per-session 4-layer guidance roots between `createRphDaemon` and isolated `rph-worker.js` workers in both `plugins` and `prebuilt` modes.
+- Custom `Link` transport seam (`daemon.acceptLink(link, principal)`, pluggable `authenticator`, `daemon.handleMcp`, `daemon.stopSession`, and `connectRphDaemon({ url?, openLink?, subprotocols? })`) so embedded hosts run `rp-harness/client` and `rp-harness/ui` identically over authenticated WebSockets or relayed message pipes.
+- Pure zero-Pi host utility and protocol entries (`rp-harness/helpers` for settings, templates, definitions, and host disk operations; `rp-harness/mcp` for JSON-RPC 2.0 MCP types and parsing), plus release provenance (`buildIdentity` in `rp-harness/contracts`, `"2.1": "Melian"` and `"2.1.1": "Barad Eithel"` in `names.json`).
+- Multi-actor story and room RPCs on `SessionContract` and `RoomContract`: `ensureActor` (name, standing, system prompt, model), `fork` with `rebindActorId`, branch-aware `excise`, dual private whisper knot syntax (`play/<stage>/<a>+<b>` and `play/<a>/<b>`), actor-scoped `listRoomsForActor` / `listMessages` / `updatePart`, native `window` room creation (`make` / `members`) and `window_write` backed by `RoomEngine`, and bounded `setWorkflow` / `listArtifacts` / `readArtifact` / `mutateArtifact` RPCs.
+- Public legacy carry-forward readers (`prepareLegacySeat`, `openLegacyReader`, `readLegacyDoc`), provider catalog re-exports (`builtinProviders`, `getSupportedThinkingLevels`), bundled `RPH_CODEMODE_WORKER` / `RPH_CODEMODE_WASM` prebuilt worker asset resolution, and `BACKGROUND_CONTEXT` / `lifetime` host lifecycle exports.
+
+**Changed**
+
+- Aligned pure `FilesPort` and supporting host contract types in `rp-harness/contracts` with mounted layered host trees, allowed `identity.md` and `system-prompt.md` fallbacks alongside `PROMPT.md`, and buffered concurrent actor-routed faux response factories so parallel scripted actors never starve the response queue.
+
+**For a host**
+
+- Pin `rp-harness` to tag `v2.1.1.2.00-alpha` (`2.1.1.2.00`), embed `createRphDaemon` with `workerMode: "prebuilt"` pointing at your bundled `rph-worker.js` (and sibling `codemode-worker.js` / `quickjs.wasm`), and register domain tools, live model resolvers, and 4-layer guidance roots through `hostTools`, `hostModels`, and `hostGuidance`.
+- Import shared host types and provenance from `rp-harness/contracts`, pure host utilities from `rp-harness/helpers`, and MCP protocol helpers from `rp-harness/mcp`.
+
 ## 2.1.1.1.00 "Bywater" (alpha), 17 Dec 2026
 
 **Added**

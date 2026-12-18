@@ -560,3 +560,68 @@ test("Read Plane computes exact full-window tokens on >60-entry threads with 0 w
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("headless child-actor submit with 0 contextInventory subscribers persists immutable rph.provenance for Read Plane", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "rph-w1-headless-prov-"));
+  try {
+    const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+    const { createHost } = await import("@earendil-works/chord");
+    const { SessionContract, SessionKind } = await import("rp-harness/contracts");
+    const daemon = await createRphDaemon({
+      dataDir: dir,
+      listen: false,
+      workerMode: "prebuilt",
+      workerBundlePath,
+      faux: [{ actor: "actor-narrator", text: "The fog lifted above the south quay." }],
+    });
+    try {
+      const session = await daemon.catalog.createSession({ kind: "story", title: "South Quay" });
+      // Open SessionContract directly via Chord RPC WITHOUT observing contextInventory (pure headless turn).
+      const clientHost = createHost({ address: "rph.test-headless" as never, onError: console.error });
+      await clientHost.load([], BACKGROUND_CONTEXT);
+      const [c, s] = memoryLinkPair();
+      daemon.acceptLink(s, { kind: "owner" });
+      clientHost.connect(c, { principal: { kind: "owner" } }, BACKGROUND_CONTEXT);
+      let childConvId = 0;
+      try {
+        const ref = await clientHost.get(SessionContract, { id: session.id }, BACKGROUND_CONTEXT);
+        try {
+          const actor = await ref.ensureActor({ id: "actor-narrator", name: "Narrator", standing: true }, BACKGROUND_CONTEXT);
+          childConvId = actor.conversationId;
+          await ref.configure({ conversationId: childConvId, thinkingLevel: "high" }, BACKGROUND_CONTEXT);
+          await ref.submit({ conversationId: childConvId, text: "Describe the quay at dawn." }, BACKGROUND_CONTEXT);
+
+          // Wait for the assistant entry + rph.provenance doc to commit directly in PostgreSQL.
+          const deadline = Date.now() + 8000;
+          while (Date.now() < deadline) {
+            const recorded = await daemon.readPlane.readConversation({ id: session.id, conversationId: childConvId, limit: 20 }, BACKGROUND_CONTEXT);
+            const reply = recorded?.entries.find(e => e.kind === "pi.assistant");
+            if (reply && recorded?.provenance?.[String(reply.id)]?.effort === "high") break;
+            await new Promise(r => setTimeout(r, 40));
+          }
+
+          // Mutate thinkingLevel to "low" afterward — earlier turn's immutable provenance must stay "high"!
+          await ref.configure({ conversationId: childConvId, thinkingLevel: "low" }, BACKGROUND_CONTEXT);
+        } finally {
+          ref.release();
+        }
+      } finally {
+        await clientHost.close(BACKGROUND_CONTEXT);
+      }
+
+      const read = await daemon.readPlane.readConversation({ id: session.id, conversationId: childConvId, limit: 20 }, BACKGROUND_CONTEXT);
+      assert.ok(read);
+      const reply = read.entries.find(e => e.kind === "pi.assistant");
+      assert.ok(reply, "Expected assistant reply on child conversation");
+      const prov = read.provenance?.[String(reply.id)];
+      assert.ok(prov, "Expected immutable provenance recorded headlessly");
+      assert.equal(prov.actorName, "Narrator");
+      assert.equal(prov.effort, "high", "Immutable provenance must retain high after agent changed to low");
+      assert.ok(typeof prov.timestamp === "number");
+    } finally {
+      await daemon.close();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

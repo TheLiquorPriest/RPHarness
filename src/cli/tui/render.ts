@@ -2,7 +2,7 @@
 // viewport from Pi's paged transcript with human titles, semantic actor names,
 // compact provenance, humanized tool summaries, and full wrapped thinking blocks.
 import type { BridgeTerminal, TerminalTheme } from "@earendil-works/chord/tui";
-import type { AgentState } from "@earendil-works/pi-durable";
+import type { AgentState, EntryRecord } from "@earendil-works/pi-durable";
 import type { EntryProvenance, RphSessionClient, SessionSnapshot, SessionSummary, TranscriptItem } from "rp-harness/client";
 import { isRawMachineTitle } from "rp-harness/contracts";
 import {
@@ -71,6 +71,7 @@ function rowsFor(
   columns: number,
   state?: SessionSnapshot,
   provenance?: Record<string, EntryProvenance>,
+  pairedResults?: ReadonlyMap<string, EntryRecord>,
 ) {
   if (item.kind !== "entry") return [];
   const { entry } = item;
@@ -115,12 +116,16 @@ function rowsFor(
     const header = meta.metaLine ? `${meta.speaker} (${meta.metaLine})` : meta.speaker;
     if (body) lines.push(...wrap(header + "  " + body, columns));
     for (const call of calls) {
+      const resultEntry = pairedResults?.get(call.id);
       const step = summarizeToolStep({
         name: call.name,
         arguments: call.arguments as Record<string, unknown> | undefined,
+        resultEntry,
         isLiveRunning,
       });
-      lines.push(...wrap(`${body ? "" : header + "  "}[${step.title} · ${step.status}]`, columns));
+      const summaryLine = `${body ? "" : header + "  "}[${step.title} · ${step.status}]`;
+      lines.push(...wrap(summaryLine, columns));
+      if (step.resultText) lines.push(...wrap("  " + step.resultText, columns));
     }
     return lines;
   }
@@ -177,10 +182,31 @@ export function paint(screen: Screen) {
         for (const line of wrap("[Thinking] " + liveThought, cols).reverse()) lines.push(line);
       }
     }
+    const callIds = new Set<string>();
+    for (const item of items) {
+      if (item.kind !== "entry") continue;
+      const msg = item.entry.model?.[0];
+      if (msg?.role === "assistant") {
+        for (const block of msg.content) if (block.type === "toolCall") callIds.add(block.id);
+      }
+    }
+    const pairedResults = new Map<string, EntryRecord>();
+    const pairedResultIds = new Set<number>();
+    if (callIds.size > 0) {
+      for (const item of items) {
+        if (item.kind !== "entry") continue;
+        const msg = item.entry.model?.[0];
+        if (msg?.role === "toolResult" && callIds.has(msg.toolCallId)) {
+          pairedResults.set(msg.toolCallId, item.entry);
+          pairedResultIds.add(item.entry.id);
+        }
+      }
+    }
     for (let i = items.length - 1; i >= 0 && lines.length < screen.offset + count; i--) {
       const item = items[i];
       if (item.kind !== "entry") { page = item; break; }
-      const rows = rowsFor(item, cols, state, provenance);
+      if (pairedResultIds.has(item.entry.id)) continue;
+      const rows = rowsFor(item, cols, state, provenance, pairedResults);
       const take = screen.offset + count - lines.length;
       for (let j = rows.length - 1; j >= Math.max(0, rows.length - take); j--) lines.push(rows[j]);
     }

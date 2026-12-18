@@ -12,6 +12,7 @@ import { connectRphDaemon } from "rp-harness/client";
 import { createRphDaemon } from "../../src/daemon/index.ts";
 import { createTtyBridge } from "../../src/cli/tui/tty.ts";
 import { runRphTui } from "../../src/cli/tui/index.ts";
+import { paint } from "../../src/cli/tui/render.ts";
 
 test("BridgeTerminal paints immediately, edits, scrolls, resizes and switches live sessions", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "w6-tui-"));
@@ -94,4 +95,77 @@ test("BridgeTerminal paints immediately, edits, scrolls, resizes and switches li
       await catalog.close();
     }
   } finally { await daemon.close(); await rm(dataDir, { recursive: true, force: true }); }
+});
+
+test("rph tui pairs settled completed tool calls with their results without printing Interrupted", () => {
+  const input = new PassThrough();
+  const output = Object.assign(new PassThrough(), { rows: 16, columns: 96 });
+  let frame = "";
+  output.on("data", bytes => { frame = bytes.toString(); });
+  const bridge = createTtyBridge(input, output);
+  try {
+    const entries = [
+      {
+        id: 10,
+        conversationId: 1,
+        kind: "pi.assistant",
+        model: [{
+          role: "assistant",
+          provider: "anthropic",
+          model: "claude-sonnet-4-5",
+          stopReason: "toolUse",
+          timestamp: Date.UTC(2026, 6, 4, 15, 30, 0),
+          content: [{ type: "toolCall", id: "call_tui_1", name: "chronicle_lookup", arguments: { query: "north pier" } }],
+        }],
+      },
+      {
+        id: 11,
+        conversationId: 1,
+        kind: "pi.tool-result",
+        model: [{
+          role: "toolResult",
+          toolCallId: "call_tui_1",
+          toolName: "chronicle_lookup",
+          isError: false,
+          timestamp: Date.UTC(2026, 6, 4, 15, 30, 2),
+          content: [{ type: "text", text: "Chronicle #412 matched." }],
+        }],
+      },
+    ];
+    const mockClient = {
+      getSnapshot: () => ({
+        id: "sess-tui-1",
+        pid: 0,
+        status: "live",
+        view: { conversation: { id: 1 }, entries, docs: {} },
+        taskGraph: { tasks: {} },
+        actors: [{ id: "actor-sol", name: "Archivist Sol", conversationId: 1, standing: false }],
+        rooms: [],
+        pendingApprovals: [],
+        pendingQuestions: [],
+        contextInventory: { items: [], tokens: 120, capacity: 200_000 },
+      }),
+      transcript: {
+        getSnapshot: () => ({ items: entries.map(entry => ({ kind: "entry", entry })) }),
+      },
+    } as never;
+
+    paint({
+      terminal: bridge.terminal,
+      theme: bridge.theme,
+      client: mockClient,
+      title: "Harbor Watch",
+      notice: "",
+      offset: 0,
+      input: [],
+      cursor: 0,
+    });
+    const plain = frame.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, " ").replace(/\s+/g, " ");
+    assert.ok(plain.includes("Looked up chronicle: north pier · Completed"), plain);
+    assert.ok(plain.includes("Chronicle #412 matched."), plain);
+    assert.ok(!plain.includes("Interrupted"), "Completed tool call must never print Interrupted: " + plain);
+    assert.equal(plain.split("Completed").length - 1, 1, "Paired tool result must not render a duplicate Completed row");
+  } finally {
+    bridge.close();
+  }
 });

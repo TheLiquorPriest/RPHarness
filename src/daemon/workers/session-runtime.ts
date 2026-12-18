@@ -113,10 +113,98 @@ async function syncCatalogMetadata(
   } catch { /* catalog sync is best-effort */ }
 }
 
+function createProvenanceTracker(harness: Harness, start: Start) {
+  const watchers = new Map<number, () => void>();
+  const chains = new Map<number, Promise<void>>();
+  let closed = false;
+
+  function enqueue(convId: ConversationId, view: import("@earendil-works/pi-durable").ConversationView, minEntryId: number) {
+    if (closed) return;
+    const existing = ((view.docs["rph.provenance"] as { byEntryId?: Record<string, EntryProvenance> } | undefined)?.byEntryId) ?? {};
+    const fresh = view.entries.filter(
+      e => e.id > minEntryId && e.kind === "pi.assistant" && !existing[String(e.id)] && e.model?.[0]?.role === "assistant",
+    );
+    if (!fresh.length) return;
+    const agent = (view.docs["pi.agent"] ?? {}) as AgentState;
+    const prev = chains.get(convId) ?? Promise.resolve();
+    const next = prev.then(async () => {
+      if (closed) return;
+      const actorState = await harness.snapshot(ActorState, convId, BACKGROUND_CONTEXT).catch(() => undefined);
+      const rawActorName = actorState?.name?.trim();
+      const actorName = rawActorName && rawActorName.toLowerCase() !== "lead" ? rawActorName : undefined;
+      const modelList = start.hostModels ?? [];
+      await harness.commit(async tx => {
+        const doc = await tx.doc(ProvenanceDoc, convId);
+        for (const entry of fresh) {
+          const key = String(entry.id);
+          if (doc.byEntryId[key]) continue;
+          const msg = entry.model![0] as unknown as {
+            provider?: string;
+            model?: string;
+            responseModel?: string;
+            thinkingLevel?: string;
+            providerThinkingLevel?: string;
+            timestamp?: number;
+          };
+          const provider = msg.provider ?? agent.model?.provider;
+          const model = msg.responseModel ?? msg.model ?? agent.model?.modelId;
+          const info = modelList.find(m => m.modelId === model && (!provider || m.provider === provider || m.targetProvider === provider));
+          const connectionName = info?.connectionName ?? info?.name ?? (provider && provider !== "seat" ? provider : undefined);
+          const effort = msg.thinkingLevel ?? msg.providerThinkingLevel ?? agent.thinkingLevel;
+          doc.byEntryId[key] = {
+            ...(actorName ? { actorName } : {}),
+            ...(provider ? { provider } : {}),
+            ...(connectionName ? { connectionName } : {}),
+            ...(model ? { model } : {}),
+            ...(effort ? { effort } : {}),
+            ...(typeof msg.timestamp === "number" ? { timestamp: msg.timestamp } : {}),
+          };
+        }
+      }, BACKGROUND_CONTEXT).catch(() => {});
+    });
+    chains.set(convId, next);
+  }
+
+  async function track(convId: number, isFresh = false): Promise<void> {
+    if (closed || watchers.has(convId)) return;
+    watchers.set(convId, () => {});
+    try {
+      let initialMaxId = isFresh ? 0 : Number.MAX_SAFE_INTEGER;
+      const obs = await harness.observeConversation(convId as ConversationId, {
+        advance(call) {
+          if (call.kind === "value") enqueue(convId as ConversationId, call.value, initialMaxId);
+        },
+        end() {},
+      }, BACKGROUND_CONTEXT);
+      if (closed) {
+        obs.detach();
+        return;
+      }
+      initialMaxId = isFresh ? 0 : (obs.value.entries.at(-1)?.id ?? 0);
+      watchers.set(convId, () => obs.detach());
+      if (isFresh) enqueue(convId as ConversationId, obs.value, 0);
+    } catch {
+      watchers.delete(convId);
+    }
+  }
+
+  async function flush(): Promise<void> {
+    await Promise.allSettled([...chains.values()]);
+  }
+
+  function close(): void {
+    closed = true;
+    for (const detach of watchers.values()) detach();
+    watchers.clear();
+  }
+
+  return { track, flush, close };
+}
+
 export function createSessionWorkerFacet(
   runtime: Runtime,
   extensions: SessionExtensions = {},
-  onTrackConversation?: (conversationId: number, ctx: Context) => Promise<void> | void,
+  onTrackConversation?: (conversationId: number, ctx: Context, isFresh?: boolean) => Promise<void> | void,
 ) {
   const { harness, root, rootActorId, models, actors, hostModels, start, pgSql } = runtime;
   async function target(id: number | undefined, ctx: Context) {
@@ -131,50 +219,6 @@ export function createSessionWorkerFacet(
     if (agent?.model && !models.getModel(agent.model.provider, agent.model.modelId)) {
       await hostModels.hydrate(agent.model, ctx, start.id);
     }
-  }
-  async function recordAssistantProvenance(
-    convId: ConversationId,
-    view: import("@earendil-works/pi-durable").ConversationView,
-    minEntryId: number,
-  ) {
-    const existing = ((view.docs["rph.provenance"] as { byEntryId?: Record<string, EntryProvenance> } | undefined)?.byEntryId) ?? {};
-    const fresh = view.entries.filter(
-      e => e.id > minEntryId && e.kind === "pi.assistant" && !existing[String(e.id)] && e.model?.[0]?.role === "assistant",
-    );
-    if (!fresh.length) return;
-    const agent = (view.docs["pi.agent"] ?? {}) as AgentState;
-    const actorState = await harness.snapshot(ActorState, convId, BACKGROUND_CONTEXT).catch(() => undefined);
-    const rawActorName = actorState?.name?.trim();
-    const actorName = rawActorName && rawActorName.toLowerCase() !== "lead" ? rawActorName : undefined;
-    const modelList = start.hostModels ?? [];
-    await harness.commit(async tx => {
-      const doc = await tx.doc(ProvenanceDoc, convId);
-      for (const entry of fresh) {
-        const key = String(entry.id);
-        if (doc.byEntryId[key]) continue;
-        const msg = entry.model![0] as unknown as {
-          provider?: string;
-          model?: string;
-          responseModel?: string;
-          thinkingLevel?: string;
-          providerThinkingLevel?: string;
-          timestamp?: number;
-        };
-        const provider = msg.provider ?? agent.model?.provider;
-        const model = msg.responseModel ?? msg.model ?? agent.model?.modelId;
-        const info = modelList.find(m => m.modelId === model && (!provider || m.provider === provider || m.targetProvider === provider));
-        const connectionName = info?.connectionName ?? info?.name ?? (provider && provider !== "seat" ? provider : undefined);
-        const effort = msg.thinkingLevel ?? msg.providerThinkingLevel ?? agent.thinkingLevel;
-        doc.byEntryId[key] = {
-          ...(actorName ? { actorName } : {}),
-          ...(provider ? { provider } : {}),
-          ...(connectionName ? { connectionName } : {}),
-          ...(model ? { model } : {}),
-          ...(effort ? { effort } : {}),
-          ...(typeof msg.timestamp === "number" ? { timestamp: msg.timestamp } : {}),
-        };
-      }
-    }, BACKGROUND_CONTEXT).catch(() => {});
   }
 
   function makeInventoryCell(self: Self, convId: ConversationId, viewCell: ReturnType<Self["follow"]>) {
@@ -198,12 +242,10 @@ export function createSessionWorkerFacet(
         }
       };
       let refreshGen = 0;
-      let initialMaxId = 0;
       const invCell = new Cell(buildContextInventory([]));
       const viewObs = await harness.observeConversation(convId, {
         advance(call) {
           if (call.kind !== "value") return;
-          void recordAssistantProvenance(convId, call.value, initialMaxId);
           const gen = ++refreshGen;
           void computeFor(call.value).then(next => {
             if (gen === refreshGen) invCell.set(next);
@@ -211,7 +253,6 @@ export function createSessionWorkerFacet(
         },
         end() {},
       }, obsCtx);
-      initialMaxId = viewObs.value.entries.at(-1)?.id ?? 0;
       invCell.set(await computeFor(viewObs.value));
       const inner = await invCell.follow(observer);
       return {
@@ -243,6 +284,7 @@ export function createSessionWorkerFacet(
         ping: async () => ({ pid: process.pid, id, conversationId: root.id }),
         async submit({ text, conversationId, ...options }, ctx) {
           const conversation = await target(conversationId, ctx);
+          await onTrackConversation?.(conversation.id, ctx, false);
           await ensureHydrated(conversation.id, ctx);
           const sub = await conversation.submit({ type: "input", content: text, ...options }, ctx);
           if (conversation.id === root.id && text.trim()) {
@@ -256,6 +298,7 @@ export function createSessionWorkerFacet(
         },
         async continueRun({ conversationId, requestId }, ctx) {
           const conversation = await target(conversationId, ctx);
+          await onTrackConversation?.(conversation.id, ctx, false);
           await ensureHydrated(conversation.id, ctx);
           const sub = await conversation.submit({ type: "continue", requestId }, ctx);
           return { id: sub.id, conversationId: conversation.id };
@@ -292,7 +335,7 @@ export function createSessionWorkerFacet(
             ...(standing !== undefined ? { standing } : {}),
             ...(agent !== undefined ? { agent } : {}),
           }, ctx);
-          await onTrackConversation?.(conv.id, ctx);
+          await onTrackConversation?.(conv.id, ctx, true);
           const state = await harness.snapshot(ActorState, conv.id, ctx);
           return {
             id: state?.id || actorId,
@@ -310,7 +353,7 @@ export function createSessionWorkerFacet(
                 ...(standing !== undefined ? { standing } : {}),
               }, true)
             : await actors.fork(parent, entryId as EntryId, ctx);
-          await onTrackConversation?.(fork.id, ctx);
+          await onTrackConversation?.(fork.id, ctx, true);
           return { conversationId: fork.id };
         },
         async compact({ conversationId, instructions }, ctx) {
@@ -519,6 +562,8 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
   let harness: Harness | undefined;
   let stopWatching: (() => void) | undefined;
   let detachRootPreview: (() => void) | undefined;
+  let detachActorProv: (() => void) | undefined;
+  let provenanceTracker: ReturnType<typeof createProvenanceTracker> | undefined;
   let resumed = false;
   try {
     harness = await Harness.open(storage, extensions.options?.(start, defaults) ?? defaults, ctx);
@@ -538,13 +583,21 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
     });
 
     const busy = new Cell({ tasks: 0 });
+    provenanceTracker = createProvenanceTracker(harness, start);
+    const trackTaskGraph = (g: import("@earendil-works/pi-durable").TaskGraph) => {
+      busy.set({ tasks: Object.keys(g.tasks).length });
+      for (const task of Object.values(g.tasks)) {
+        void provenanceTracker!.track(task.conversationId, false);
+        for (const childId of task.conversations) void provenanceTracker!.track(childId, true);
+      }
+    };
     const graph = await harness.observeTaskGraph({
       advance(call) {
-        if (call.kind === "value") busy.set({ tasks: Object.keys(call.value.tasks).length });
+        if (call.kind === "value") trackTaskGraph(call.value);
       },
       end() {},
     }, ctx);
-    busy.set({ tasks: Object.keys(graph.value.tasks).length });
+    trackTaskGraph(graph.value);
 
     const effectiveModel = fauxModel ?? start.model;
     const initialAgent = {
@@ -570,6 +623,21 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
     const session = await core.bind(harness, root, ctx);
     boundSession = session;
 
+    // Headless provenance tracking across root, all actors, and delegated/background conversations
+    // regardless of UI contextInventory subscribers or storage backend.
+    await provenanceTracker.track(root.id, false);
+    const actorObs = await harness.observeDoc(Actors, {
+      advance(call) {
+        if (call.kind !== "value") return;
+        for (const a of Object.values(call.value.byId)) void provenanceTracker!.track(a.conversationId, false);
+      },
+      end() {},
+    }, ctx);
+    if (actorObs) {
+      for (const a of Object.values(actorObs.value.byId)) await provenanceTracker.track(a.conversationId, false);
+      detachActorProv = () => actorObs.detach();
+    }
+
     // Keep catalog preview & updated_at fresh as new entries commit to PostgreSQL.
     if (pgSql) {
       let lastPreviewEntryId = 0;
@@ -591,7 +659,11 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
       detachRootPreview = () => obs.detach();
     }
 
-    const facet = createSessionWorkerFacet({ start, hostModels: hostModelBridge, pgSql, ...session }, extensions);
+    const facet = createSessionWorkerFacet(
+      { start, hostModels: hostModelBridge, pgSql, ...session },
+      extensions,
+      (convId, _ctx, isFresh) => provenanceTracker!.track(convId, isFresh),
+    );
     const resume = () => {
       if (resumed) return;
       resumed = true;
@@ -605,8 +677,11 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
       resume,
       async close(context: Context) {
         detachRootPreview?.();
+        detachActorProv?.();
         graph.detach();
         stopWatching?.();
+        await provenanceTracker?.flush();
+        provenanceTracker?.close();
         try {
           await harness!.close(context);
         } finally {
@@ -616,6 +691,8 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
     };
   } catch (error) {
     detachRootPreview?.();
+    detachActorProv?.();
+    provenanceTracker?.close();
     stopWatching?.();
     if (harness) await harness.close(BACKGROUND_CONTEXT).catch(() => {});
     else await storage.close(BACKGROUND_CONTEXT).catch(() => {});

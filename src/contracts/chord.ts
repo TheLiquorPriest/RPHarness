@@ -3,8 +3,8 @@
 import { arr, bool, hostKind, int, map, method, nul, num, obj, oneOf, opt, remote,
   str, union, unknown, type Schema } from "@earendil-works/chord";
 import type { ConversationView, Cursor, EntryRecord, Page, TaskGraph } from "@earendil-works/pi-durable";
-import type { ActorSummary, ContextInventory, MigrationReport, PendingApproval, PendingQuestion,
-  RoomMessage, RoomSummary } from "./models/types.ts";
+import type { ActorSummary, ArtifactListView, ArtifactMutationResult, ArtifactReadView,
+  ContextInventory, MigrationReport, PendingApproval, PendingQuestion, RoomMessage, RoomSummary } from "./models/types.ts";
 import type { HostGuidanceRoots, HostModelResolved, HostToolResult, HostToolSpec } from "./host-types.ts";
 
 export const ServerKind = hostKind("rph.server", {});
@@ -94,6 +94,18 @@ export const SessionContract = remote("rph.session", {
       }))),
       facts: opt(map(union([num(), str(), bool()]))),
     }), bool()),
+    listArtifacts: method(obj({ ...target, limit }), unknown() as Schema<ArtifactListView>),
+    readArtifact: method(obj({ ...target, id: str(), revision: opt(int()), includeHistory: opt(bool()), historyLimit: opt(int({ min: 1 })) }),
+      union([unknown() as Schema<ArtifactReadView>, nul()])),
+    mutateArtifact: method(obj({
+      ...target,
+      action: oneOf("create", "revise", "lock", "amend"),
+      id: str(),
+      kind: opt(str()),
+      text: opt(str()),
+      revision: opt(int()),
+      reason: opt(str()),
+    }), unknown() as Schema<ArtifactMutationResult>),
   },
 });
 

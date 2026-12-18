@@ -157,6 +157,9 @@ async function bindSession(host: Host, id: string, scope: ReturnType<typeof life
     windowOp: args => ref.windowOp({ ...target, ...args }, context),
     excise: args => ref.excise({ ...target, ...args }, context),
     setWorkflow: args => ref.setWorkflow({ ...target, ...args }, context),
+    listArtifacts: args => ref.listArtifacts({ ...target, ...args }, context),
+    readArtifact: args => ref.readArtifact({ ...target, ...args }, context),
+    mutateArtifact: args => ref.mutateArtifact({ ...target, ...args }, context),
     answerApproval: args => ref.answerApproval(args, context),
     answerQuestion: args => ref.answerQuestion(args, context),
   };

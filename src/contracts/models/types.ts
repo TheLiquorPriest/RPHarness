@@ -21,6 +21,35 @@ export type AttachmentFidelityState = "required_read" | "required_outlined" | "r
 export type ContextWindowItem = { entryId: number; tokens?: number; omitted: boolean;
   attachment?: AttachmentFidelityState };
 export type ContextInventory = { items: ContextWindowItem[]; tokens?: number; capacity?: number };
+export type ArtifactMeta = { id: string; kind: string; revision: number; locked: boolean };
+export type EffectiveObligation = {
+  id: string;
+  kind: string;
+  mustLock?: boolean;
+  before?: string[];
+  when?: { field: string; op: "gt" | "gte" | "eq" | "lt" | "lte"; value: number | string | boolean };
+  active: boolean;
+  satisfied: boolean;
+  currentRevision?: number;
+  locked?: boolean;
+};
+export type ArtifactListView = {
+  items: ArtifactMeta[];
+  total: number;
+  workflow: string | null;
+  turnId: string | null;
+  facts: Record<string, number | string | boolean>;
+  obligations: EffectiveObligation[];
+};
+export type ArtifactReadView = ArtifactMeta & {
+  text: string;
+  history?: { revision: number; text: string }[];
+};
+export type ArtifactMutationResult = {
+  ok: boolean;
+  item?: ArtifactMeta;
+  error?: string;
+};
 
 export type LegacySessionCandidate = SessionSummary & { dbPath: string; meta: Record<string, unknown> };
 export type MigrationReport = { discovered: number; indexed: number; errors: { path: string; code: string }[] };

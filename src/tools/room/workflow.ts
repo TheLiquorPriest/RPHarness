@@ -2,9 +2,11 @@
 // immutable revisions. Guidance selects obligations, never a built-in track.
 import type { Context } from "@earendil-works/chord/context";
 import {
-  defineDoc, defineDocFamily, defineExtension, defineTool, GenerationTask, hook, ToolTask, type HookApi,
+  defineDoc, defineDocFamily, defineExtension, defineTool, GenerationTask, hook, ToolTask,
+  type ConversationId, type Harness, type HookApi,
 } from "@earendil-works/pi-durable";
 import { int, obj, opt, str } from "@earendil-works/pi-schema";
+import type { ArtifactListView, ArtifactMeta, ArtifactMutationResult, ArtifactReadView } from "rp-harness/contracts";
 import { failure, guidanceText, result, type TextProvider } from "../files/guidance-text.ts";
 
 type WhenRule = { field: string; op: "gt" | "gte" | "eq" | "lt" | "lte"; value: number | string | boolean };
@@ -15,7 +17,7 @@ export type WorkflowRequirement = {
   before?: string[];
   when?: WhenRule;
 };
-type Metadata = { id: string; kind: string; revision: number; locked: boolean };
+type Metadata = ArtifactMeta;
 export interface WorkflowOptions {
   yaml?: string;
   parseYaml?: (source: string) => unknown;
@@ -187,4 +189,111 @@ export function createWorkflowObligationsExtension(options: WorkflowOptions = {}
       } }),
     ],
   });
+}
+
+const artifactKey = (id: string) => "artifact:" + id;
+const artifactRevKey = (id: string, revision: number) => artifactKey(id) + ":" + revision;
+
+export async function listSessionArtifacts(
+  harness: Harness,
+  conversationId: ConversationId,
+  ctx: Context,
+  limit = 100,
+): Promise<ArtifactListView> {
+  const max = Math.max(1, Math.min(500, limit));
+  const index = await harness.snapshot(Artifacts, conversationId, ctx);
+  const dynamic = await harness.snapshot(WorkflowObligations, conversationId, ctx);
+  const all = Object.values(index?.items ?? {}).sort((a, b) => a.id.localeCompare(b.id));
+  const facts = dynamic?.facts ?? {};
+  const obligations = (dynamic?.required ?? []).map(req => {
+    const active = whenMatches(req.when, facts);
+    const item = index?.items[artifactKey(req.id)];
+    const satisfied = !active || (!!item && item.kind === req.kind && (!req.mustLock || item.locked));
+    return {
+      ...req,
+      active,
+      satisfied,
+      ...(item ? { currentRevision: item.revision, locked: item.locked } : {}),
+    };
+  });
+  return {
+    items: all.slice(0, max),
+    total: all.length,
+    workflow: dynamic?.workflow ?? null,
+    turnId: dynamic?.turnId ?? null,
+    facts,
+    obligations,
+  };
+}
+
+export async function readSessionArtifact(
+  harness: Harness,
+  conversationId: ConversationId,
+  id: string,
+  ctx: Context,
+  options: { revision?: number; includeHistory?: boolean; historyLimit?: number } = {},
+): Promise<ArtifactReadView | null> {
+  const meta = (await harness.snapshot(Artifacts, conversationId, ctx))?.items[artifactKey(id)];
+  if (!meta) return null;
+  const rev = options.revision ?? meta.revision;
+  const record = await harness.snapshot(Revision, conversationId, artifactRevKey(id, rev), ctx);
+  if (!record) return null;
+  let history: { revision: number; text: string }[] | undefined;
+  if (options.includeHistory) {
+    const cap = Math.max(1, Math.min(100, options.historyLimit ?? 25));
+    const start = Math.max(1, meta.revision - cap + 1);
+    const rows = await Promise.all(
+      Array.from({ length: meta.revision - start + 1 }, async (_, idx) => {
+        const r = start + idx;
+        const doc = await harness.snapshot(Revision, conversationId, artifactRevKey(id, r), ctx);
+        return doc ? { revision: r, text: doc.text } : undefined;
+      }),
+    );
+    history = rows.filter((row): row is { revision: number; text: string } => row !== undefined);
+  }
+  return {
+    ...meta,
+    revision: rev,
+    locked: meta.locked && rev === meta.revision,
+    text: record.text,
+    ...(history ? { history } : {}),
+  };
+}
+
+export async function mutateSessionArtifact(
+  harness: Harness,
+  conversationId: ConversationId,
+  op: { action: "create" | "revise" | "lock" | "amend"; id: string; kind?: string; text?: string; revision?: number; reason?: string },
+  ctx: Context,
+): Promise<ArtifactMutationResult> {
+  const conv = await harness.conversation(conversationId, ctx);
+  if (!conv) return { ok: false, error: "conversation_missing" };
+  return conv.commit(async tx => {
+    const index = await tx.doc(Artifacts, conversationId);
+    const dynamic = await tx.doc(WorkflowObligations, conversationId);
+    const k = artifactKey(op.id);
+    if (op.action === "create") {
+      if (!op.kind) return { ok: false, error: "kind_missing" };
+      if (op.text === undefined) return { ok: false, error: "text_missing" };
+      if (index.items[k]) return { ok: false, error: "artifact_exists" };
+      if (dynamic.required.some(rule => rule.id === op.id && rule.kind !== op.kind)) return { ok: false, error: "kind_mismatch" };
+      const meta: ArtifactMeta = { id: op.id, kind: op.kind, revision: 1, locked: false };
+      await tx.doc(Revision, conversationId, artifactRevKey(op.id, 1), op.text);
+      index.items[k] = meta;
+      return { ok: true, item: { ...meta } };
+    }
+    const meta = index.items[k];
+    if (!meta) return { ok: false, error: "missing" };
+    if (op.revision === undefined || meta.revision !== op.revision) return { ok: false, error: "revision_mismatch" };
+    if (op.action === "lock") {
+      if (meta.locked) return { ok: false, error: "locked" };
+      meta.locked = true;
+      return { ok: true, item: { ...meta } };
+    }
+    if (op.text === undefined) return { ok: false, error: "text_missing" };
+    if (op.action === "revise" && meta.locked) return { ok: false, error: "locked" };
+    meta.revision++;
+    await tx.doc(Revision, conversationId, artifactRevKey(op.id, meta.revision), op.text);
+    return { ok: true, item: { ...meta } };
+  }, ctx);
 }

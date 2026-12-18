@@ -19,7 +19,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { bool, obj, str } from "@earendil-works/pi-schema";
 import { ConversationContract, RoomContract, SessionContract } from "rp-harness/contracts";
 import { pendingViews } from "../../tools/room/gates.ts";
-import { WorkflowObligations } from "../../tools/room/workflow.ts";
+import { listSessionArtifacts, mutateSessionArtifact, readSessionArtifact, WorkflowObligations } from "../../tools/room/workflow.ts";
 import { createRphToolsExtensions, type RphToolsOptions } from "../../tools/window/tools.ts";
 import { prepareLegacySeat } from "../migrate/sqlite-migrator.ts";
 import { bindHostModels, createHostCredentialStore, createHostToolsExtension } from "./host-bridge.ts";
@@ -169,6 +169,18 @@ export function createSessionWorkerFacet(runtime: Runtime, extensions: SessionEx
             if (facts !== undefined) doc.facts = { ...doc.facts, ...facts };
           }, ctx);
           return true;
+        },
+        async listArtifacts({ conversationId, limit }, ctx) {
+          const conv = await target(conversationId, ctx);
+          return listSessionArtifacts(harness, conv.id, ctx, limit);
+        },
+        async readArtifact({ conversationId, id: artifactId, revision, includeHistory, historyLimit }, ctx) {
+          const conv = await target(conversationId, ctx);
+          return readSessionArtifact(harness, conv.id, artifactId, ctx, { revision, includeHistory, historyLimit });
+        },
+        async mutateArtifact({ conversationId, ...op }, ctx) {
+          const conv = await target(conversationId, ctx);
+          return mutateSessionArtifact(harness, conv.id, op, ctx);
         },
         async answerApproval({ taskId, key, ...answer }, ctx) {
           return await harness.signal(taskId as TaskId, ApprovalSignal, key, answer, ctx) === "delivered";

@@ -27,7 +27,8 @@ export const PendingQuestions = defineDoc<{ byTask: Record<string, PendingQuesti
 export function pendingViews(
   harness: Harness,
   self: Self,
-  belongs?: (item: { taskId: number; conversationId?: number }) => boolean,
+  belongs?: (item: { taskId: number; conversationId?: number }, depValues: readonly unknown[]) => boolean,
+  deps: readonly Parameters<Self["derive"]>[0][number][] = [],
 ) {
   const approvals = self.follow(async (observer, ctx) => {
     await harness.commit(async tx => { await tx.doc(PendingApprovals); }, ctx);
@@ -37,11 +38,11 @@ export function pendingViews(
     await harness.commit(async tx => { await tx.doc(PendingQuestions); }, ctx);
     return harness.observeDoc(PendingQuestions, observer, ctx);
   });
-  const filter = <T extends { taskId: number; conversationId?: number }>(items: T[]) =>
-    belongs ? items.filter(belongs) : items;
+  const filter = <T extends { taskId: number; conversationId?: number }>(items: T[], depValues: readonly unknown[]) =>
+    belongs ? items.filter(item => belongs(item, depValues)) : items;
   return {
-    pendingApprovals: self.derive([approvals], ([doc]) => filter(Object.values(doc.byTask))),
-    pendingQuestions: self.derive([questions], ([doc]) => filter(Object.values(doc.byTask))),
+    pendingApprovals: self.derive([approvals, ...deps] as const, ([doc, ...rest]) => filter(Object.values((doc as { byTask: Record<string, Approval> }).byTask), rest)),
+    pendingQuestions: self.derive([questions, ...deps] as const, ([doc, ...rest]) => filter(Object.values((doc as { byTask: Record<string, PendingQuestion> }).byTask), rest)),
   };
 }
 

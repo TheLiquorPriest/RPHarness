@@ -29,11 +29,14 @@ import { ApprovalSignal, Cell, QuestionSignal, type Start } from "./supervisor.t
 
 export { ApprovalSignal, QuestionSignal };
 
-export const SessionBindings = defineDoc<{ bySession: Record<string, number> }>({
+export const SessionBindings = defineDoc<{
+  bySession: Record<string, number>;
+  byConversation?: Record<string, string>;
+}>({
   kind: "rph.session.bindings",
   version: 1,
   scope: "session",
-  initial: () => ({ bySession: {} }),
+  initial: () => ({ bySession: {}, byConversation: {} }),
   checkpointWhen: () => true,
 });
 
@@ -71,7 +74,7 @@ async function workerSettings(guidance: GuidanceResolver) {
 export function createSessionWorkerFacet(
   runtime: Runtime,
   extensions: SessionExtensions = {},
-  onTrackConversation?: (conversationId: number) => void,
+  onTrackConversation?: (conversationId: number, ctx: Context) => Promise<void> | void,
   ownsConversation?: (conversationId?: number) => boolean,
 ) {
   const { harness, root, rootActorId, models, actors, hostModels, start } = runtime;
@@ -94,24 +97,37 @@ export function createSessionWorkerFacet(
       const taskGraph = self.follow((observer, ctx) => harness.observeTaskGraph(observer, ctx));
       const roster = self.follow((observer, ctx) => harness.observeDoc(Actors, observer, ctx));
       const index = self.follow((observer, ctx) => harness.observeDoc(Rooms, observer, ctx));
+      const bindings = ownsConversation
+        ? self.follow(async (observer, ctx) => {
+            await harness.commit(async tx => { await tx.doc(SessionBindings); }, ctx);
+            return harness.observeDoc(SessionBindings, observer, ctx);
+          })
+        : undefined;
       const pending = pendingViews(
         harness,
         self,
         ownsConversation
-          ? item => {
-              if (item.conversationId === undefined || item.conversationId === root.id) return true;
-              if (ownsConversation(item.conversationId)) return true;
-              const tasks = taskGraph.value?.tasks;
+          ? (item, depValues) => {
+              const graph = depValues[0] as { tasks?: Record<string, { id: number; conversationId?: number; owner?: number }> } | undefined;
+              const bound = depValues[1] as { bySession?: Record<string, number>; byConversation?: Record<string, string> } | undefined;
+              const owned = (convId?: number) =>
+                convId === undefined ||
+                convId === root.id ||
+                ownsConversation(convId) ||
+                bound?.byConversation?.[String(convId)] === start.id;
+              if (owned(item.conversationId)) return true;
+              const tasks = graph?.tasks;
               let cursor = tasks ? tasks[String(item.taskId)] : undefined;
               const visited = new Set<number>();
               while (cursor && !visited.has(cursor.id)) {
                 visited.add(cursor.id);
-                if (cursor.conversationId === root.id || ownsConversation(cursor.conversationId)) return true;
+                if (owned(cursor.conversationId)) return true;
                 cursor = cursor.owner !== undefined ? tasks?.[String(cursor.owner)] : undefined;
               }
               return false;
             }
           : undefined,
+        bindings ? [taskGraph, bindings] : [],
       );
       return {
         pid: constant(process.pid), view, taskGraph,
@@ -160,7 +176,7 @@ export function createSessionWorkerFacet(
             ...(standing !== undefined ? { standing } : {}),
             ...(agent !== undefined ? { agent } : {}),
           }, ctx);
-          onTrackConversation?.(conv.id);
+          await onTrackConversation?.(conv.id, ctx);
           const state = await harness.snapshot(ActorState, conv.id, ctx);
           return {
             id: state?.id || actorId,
@@ -178,7 +194,7 @@ export function createSessionWorkerFacet(
                 ...(standing !== undefined ? { standing } : {}),
               }, true)
             : await actors.fork(parent, entryId as EntryId, ctx);
-          onTrackConversation?.(fork.id);
+          await onTrackConversation?.(fork.id, ctx);
           return { conversationId: fork.id };
         },
         async compact({ conversationId, instructions }, ctx) {
@@ -514,7 +530,31 @@ export async function openDatabaseRuntime(
     const attachedSessions = new Set<string>();
     const activeConvBySession = new Map<string, number>();
     const isLegacySeat = basename(initialStart.dbPath) === "rph.sqlite";
+    const initialBindings = await harness.snapshot(SessionBindings, ctx);
+    if (initialBindings) {
+      for (const [sid, cid] of Object.entries(initialBindings.bySession)) {
+        conversationOwner.set(cid, sid);
+      }
+      for (const [cid, sid] of Object.entries(initialBindings.byConversation ?? {})) {
+        const numeric = Number(cid);
+        if (Number.isInteger(numeric)) conversationOwner.set(numeric, sid);
+      }
+    }
     let attachQueue: Promise<unknown> = Promise.resolve();
+
+    async function trackConversationOwnership(sessionId: string, convId: number, opCtx: Context) {
+      const prev = conversationOwner.get(convId);
+      conversationOwner.set(convId, sessionId);
+      if (prev === sessionId) {
+        const snap = await harness!.snapshot(SessionBindings, opCtx);
+        if (snap?.byConversation?.[String(convId)] === sessionId) return;
+      }
+      await harness!.commit(async tx => {
+        const doc = await tx.doc(SessionBindings);
+        doc.byConversation ??= {};
+        doc.byConversation[String(convId)] = sessionId;
+      }, opCtx);
+    }
 
     async function resolveRootConversation(start: Start, sessionCtx: Context): Promise<Conversation> {
       const effectiveModel = fauxModel ?? start.model;
@@ -576,7 +616,7 @@ export async function openDatabaseRuntime(
         }
         const root = await resolveRootConversation(start, sessionCtx);
         activeConvBySession.set(start.id, root.id);
-        conversationOwner.set(root.id, start.id);
+        await trackConversationOwnership(start.id, root.id, sessionCtx);
         attachedSessions.add(start.id);
         if (!hostsBySession.has(primarySessionId) && hostsBySession.has(start.id)) {
           primarySessionId = start.id;
@@ -587,7 +627,7 @@ export async function openDatabaseRuntime(
         const facet = createSessionWorkerFacet(
           { start, hostModels: hostModelBridge, ...session },
           mergedExt,
-          convId => { conversationOwner.set(convId, start.id); },
+          async (convId, opCtx) => { await trackConversationOwnership(start.id, convId, opCtx); },
           convId => convId === undefined || convId === root.id || conversationOwner.get(convId) === start.id,
         );
         return {

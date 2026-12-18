@@ -213,8 +213,68 @@ test("window lists entries and rooms on {}, action list, open, and let_go/bring_
 
     const bringBackRes = JSON.parse(await s.invoke("window", { bring_back: [String(first.entry)] }));
     assert.equal(bringBackRes.action, "bring_back");
-    assert.deepEqual(bringBackRes.entryIds, [first.entry]);
+    assert.deepEqual(bringBackRes.alreadyCarried, []);
+
+    const alreadyRes = JSON.parse(await s.invoke("window", { action: "bring_back", entryIds: [1, 9999] }));
+    assert.deepEqual(alreadyRes, { action: "bring_back", restored: [], alreadyCarried: [1] });
   } finally { await s.close(); }
+
+  // Verify real session-runtime listWindow excludes pi.system/rph.window, adds self-describing fields,
+  // and handles redundant bring_back without entry_retracted.
+  const dir = await mkdtemp(join(tmpdir(), "w4-window-list-"));
+  try {
+    const start = {
+      id: "win-list",
+      dbPath: join(dir, "session.sqlite"),
+      dataDir: dir,
+      faux: [
+        { calls: [{ name: "window", args: {} }] },
+        { calls: [{ name: "window", args: { action: "bring_back", entryIds: Array.from({ length: 30 }, (_, i) => i + 1) } }] },
+        "Done.",
+      ],
+    };
+    const worker = await openSessionWorker(start, ctx);
+    const host = createHost<Principal>({ address: SessionKind({ id: start.id }), principal: { kind: "worker" }, compression: nodeCompression, onError() {} });
+    try {
+      await host.load([{ name: "w", facet: worker.facet }], ctx);
+      worker.resume();
+      const ref = await host.get(SessionContract, { id: start.id }, ctx);
+      try {
+        await ref.submit({ text: "Check the harbor lantern." }, ctx);
+        const results = await eventually(async () => {
+          const page = await ref.entries({ limit: 40, order: "ascending" }, ctx);
+          const outs = page.items.flatMap(e => e.model ?? []).filter(
+            (m): m is Extract<typeof m, { role: "toolResult" }> => m.role === "toolResult" && m.toolName === "window",
+          );
+          return outs.length >= 2 ? outs : undefined;
+        });
+        const firstList = JSON.parse((results[0]!.content[0] as { text: string }).text) as {
+          entries: Array<{ entryId: number; name: string; kind: string; role: string; state: string; inContext: boolean; preview?: string }>;
+        };
+        assert.ok(firstList.entries.length >= 1);
+        assert.equal(firstList.entries.some(e => e.kind === "pi.system" || e.kind === "rph.window"), false);
+        assert.equal(firstList.entries[0]!.state, "carried");
+        assert.equal(firstList.entries[0]!.inContext, true);
+        assert.match(firstList.entries[0]!.name, /^(?:turn|work|call):\d+$/);
+        assert.match(firstList.entries[0]!.preview ?? "", /Check the harbor lantern/);
+
+        const redundant = JSON.parse((results[1]!.content[0] as { text: string }).text) as {
+          action: string; restored: number[]; alreadyCarried: number[];
+        };
+        assert.equal(results[1]!.isError, false);
+        assert.equal(redundant.action, "bring_back");
+        assert.deepEqual(redundant.restored, []);
+        assert.ok(redundant.alreadyCarried.includes(firstList.entries[0]!.entryId));
+      } finally {
+        ref.release();
+      }
+    } finally {
+      await host.close(ctx);
+      await worker.close(ctx);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("foreground delegate owns a child until its SubmissionSettled answer", async () => {

@@ -269,9 +269,45 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
       if (!boundSession) throw new Error("session_unbound");
       const obs = await boundSession.harness.observeConversation(conversationId, { advance() {}, end() {} }, callCtx);
       try {
-        const inv = contextInventory(obs.value, boundSession.models);
+        const view = obs.value;
+        const inv = contextInventory(view, boundSession.models);
+        const byId = new Map<number, (typeof view.entries)[number]>(view.entries.map(e => [e.id, e]));
+        const entries = inv.items.flatMap(item => {
+          const entry = byId.get(item.entryId);
+          if (!entry || !entry.model?.length || entry.kind === "pi.system" || entry.kind === "rph.window" || entry.kind === "rph.excise") {
+            return [];
+          }
+          const first = entry.model[0]!;
+          const role = first.role;
+          const tool = role === "toolResult" && "toolName" in first && typeof first.toolName === "string" ? first.toolName : undefined;
+          const name = role === "toolResult" ? `call:${item.entryId}` : role === "user" ? `turn:${item.entryId}` : `work:${item.entryId}`;
+          const rawPreview = (() => {
+            if (typeof first.content === "string") return first.content;
+            if (!Array.isArray(first.content)) return "";
+            const textBlock = first.content.find(b => b && typeof b === "object" && "text" in b && typeof b.text === "string") as { text: string } | undefined;
+            if (textBlock?.text.trim()) return textBlock.text;
+            const calls = first.content
+              .filter(b => b && typeof b === "object" && b.type === "toolCall" && "name" in b && typeof b.name === "string")
+              .map(b => (b as { name: string }).name);
+            return calls.length ? `calls: ${calls.join(", ")}` : "";
+          })();
+          const preview = rawPreview.replace(/\s+/g, " ").trim().slice(0, 120);
+          return [{
+            entryId: item.entryId,
+            name,
+            kind: entry.kind,
+            role,
+            ...(tool ? { tool } : {}),
+            state: item.omitted ? "let_go" as const : "carried" as const,
+            inContext: !item.omitted,
+            omitted: item.omitted,
+            tokens: item.tokens,
+            ...(preview ? { preview } : {}),
+            ...(item.attachment ? { attachment: item.attachment } : {}),
+          }];
+        });
         return {
-          entries: inv.items,
+          entries,
           ...(inv.tokens !== undefined ? { tokens: inv.tokens } : {}),
           ...(inv.capacity !== undefined ? { capacity: inv.capacity } : {}),
         };

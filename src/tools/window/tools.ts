@@ -182,6 +182,34 @@ export function createWindowTool({ harness, windowOp, listWindow, canRestore, ro
       if (shorthand && resolvedAction !== "handoff" && !resolvedIds?.length) {
         return result(await snapshot());
       }
+      if (resolvedAction === "bring_back" && resolvedIds?.length && listWindow) {
+        const current = await listWindow(api.conversationId, ctx);
+        const byId = new Map<number, { omitted?: boolean; inContext?: boolean }>();
+        for (const item of current.entries) {
+          if (item && typeof item === "object" && "entryId" in item && typeof (item as { entryId?: unknown }).entryId === "number") {
+            byId.set((item as { entryId: number }).entryId, item as { omitted?: boolean; inContext?: boolean });
+          }
+        }
+        const unique = [...new Set(resolvedIds)];
+        const alreadyCarried = unique.filter(id => {
+          const row = byId.get(id);
+          return row !== undefined && (row.omitted === false || row.inContext === true);
+        });
+        const toRestore = unique.filter(id => {
+          const row = byId.get(id);
+          return row !== undefined && row.omitted === true;
+        });
+        if (!toRestore.length) {
+          return result({ action: "bring_back", restored: [], alreadyCarried });
+        }
+        const conversation = await harness().conversation(api.conversationId, ctx);
+        if (!conversation) return failure("missing");
+        if (windowOp) {
+          const applied = await windowOp(conversation, { action: "bring_back", entryIds: toRestore, text: resolvedText }, ctx);
+          return applied ? result({ action: "bring_back", restored: toRestore, alreadyCarried }) : failure("entry_missing");
+        }
+        resolvedIds = toRestore;
+      }
       const conversation = await harness().conversation(api.conversationId, ctx);
       if (!conversation) return failure("missing");
       // Use the core's shared excision fence and compaction-aware restore

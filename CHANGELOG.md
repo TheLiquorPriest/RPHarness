@@ -2,6 +2,17 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 2.1.1.7.00 "Whitfurrows" (alpha), 18 Dec 2026
+
+**Mended**
+
+- Enriched `window({})` / `window({ action: "list" })` entries in `session-runtime.ts` with self-describing fields (`entryId`, `name`, `kind`, `role`, `tool`, `state: "carried" | "let_go"`, `inContext`, `tokens`, and a 1-line `preview`) while filtering out `pi.system`, `rph.window`, `rph.excise`, and non-model meta-entries per `guidance/.tools/window.md`.
+- Made `window({ action: "bring_back" })` partition requested IDs into `restored` vs `alreadyCarried` and skip no-op `windowOp` commits so calling `bring_back` on entries already in context returns `{ action: "bring_back", restored: [], alreadyCarried }` cleanly without `entry_retracted` errors.
+
+**For a host**
+
+- Pin `rp-harness` to tag `v2.1.1.7.00-alpha` (`2.1.1.7.00`) so standing agents calling `window({})` immediately recognize already-carried entries and avoid redundant `bring_back` loops.
+
 ## 2.1.1.6.00 "Frogmorton" (alpha), 18 Dec 2026
 
 **Mended**

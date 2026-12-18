@@ -12,7 +12,7 @@ import { ServerKind, SessionContract, type MigrationReport } from "rp-harness/co
 import type { McpDomainAction, McpServerBackend } from "../protocols/index.ts";
 import { SessionCatalog } from "./catalog/index.ts";
 import { serve, type HostGuidanceProvider, type HostModelsProvider, type HostToolsProvider } from "./http/server.ts";
-import { discoverAndIndexLegacy } from "./migrate/sqlite-migrator.ts";
+import { discoverAndIndexLegacy, openLegacyReader, prepareLegacySeat, readLegacyDoc } from "./migrate/sqlite-migrator.ts";
 import { prebuiltSupervisor } from "./workers/prebuilt-supervisor.ts";
 import { Cell, type Start, type SupervisorOptions, type WorkerSupervisor } from "./workers/supervisor.ts";
 
@@ -39,7 +39,7 @@ export type RphDaemonOptions = {
   onError?(error: unknown): void;
 };
 export type RphDaemonHandle = Awaited<ReturnType<typeof createRphDaemon>>;
-export { SessionCatalog, discoverAndIndexLegacy };
+export { SessionCatalog, discoverAndIndexLegacy, openLegacyReader, prepareLegacySeat, readLegacyDoc };
 export type { HostGuidanceProvider, HostModelsProvider, HostToolsProvider } from "./http/server.ts";
 export type { WorkerSupervisor } from "./workers/supervisor.ts";
 

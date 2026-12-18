@@ -2,6 +2,17 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 2.1.1.3.00 "Bucklebury" (alpha), 18 Dec 2026
+
+**Mended**
+
+- Resolved stamped relative `RPH_GUIDANCE_DIR` paths against `import.meta.url` instead of `process.cwd()` in `SHIPPED_GUIDANCE` (`rp-harness/helpers`), `resolveShippedGuidanceDir`, and `guidanceText`, and added `../guidance-harness`, `./guidance-harness`, `../guidance`, and `./guidance` module-relative fallbacks so bundled apps and `workers/rph-worker.js` start cleanly from any working directory.
+- Wired `createBundledPiImages` to resolve `RPH_IMAGES_WORKER` / sibling `pi-images-worker.js` and `RPH_IMAGES_WASM` / sibling `pi-images.wasm` relative to `import.meta.url` so bundled workers prepare images without `node_modules`.
+
+**For a host**
+
+- Pin `rp-harness` to tag `v2.1.1.3.00-alpha` (`2.1.1.3.00`), and bundle `node_modules/rp-harness/src/tools/images/worker.ts` as `workers/pi-images-worker.js` alongside `workers/pi-images.wasm`.
+
 ## 2.1.1.2.00 "Tuckborough" (alpha), 18 Dec 2026
 
 **Added**

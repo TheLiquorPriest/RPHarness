@@ -1,7 +1,10 @@
 // PLAN §1, 2.1.1.2. Verifies release provenance, pure helpers, MCP protocol exports,
 // Chord V8 IPC host facets (tools + receipt, models, guidance), acceptLink, and openLink parity.
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+const execFileAsync = promisify(execFile);
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -389,6 +392,87 @@ test("actor-routed FauxSteps deterministically answer concurrent ensured actors 
         await client.close();
       }
     } finally {
+      await daemon.close();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("relative RPH_GUIDANCE_DIR and bundled rph-worker resolve beside the module from an unrelated cwd", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "rph-cwd-"));
+  const emptyCwd = join(dir, "empty-cwd");
+  const appDir = join(dir, "app");
+  const workersDir = join(appDir, "workers");
+  try {
+    await mkdir(emptyCwd, { recursive: true });
+    await mkdir(workersDir, { recursive: true });
+    await cp(resolve("guidance"), join(appDir, "guidance-harness"), { recursive: true });
+    await cp(resolve("dist/rph-worker.js"), join(workersDir, "rph-worker.js"));
+    const probe = join(dir, "probe.mjs");
+    await writeFile(probe, [
+      `import { existsSync } from "node:fs";`,
+      `import { SHIPPED_GUIDANCE } from ${JSON.stringify(new URL("../../src/helpers/settings/index.ts", import.meta.url).href)};`,
+      `import { resolveShippedGuidanceDir } from ${JSON.stringify(new URL("../../src/guidance/loader/resolver.ts", import.meta.url).href)};`,
+      `console.log(JSON.stringify({`,
+      `  shipped: SHIPPED_GUIDANCE,`,
+      `  resolved: resolveShippedGuidanceDir(),`,
+      `  shippedExists: existsSync(SHIPPED_GUIDANCE),`,
+      `  resolvedExists: existsSync(resolveShippedGuidanceDir()),`,
+      `}));`,
+    ].join("\n"));
+    const { stdout } = await execFileAsync(process.execPath, [probe], {
+      cwd: emptyCwd,
+      env: { ...process.env, RPH_GUIDANCE_DIR: "../../../guidance/" },
+    });
+    const parsed = JSON.parse(stdout.trim()) as { shipped: string; resolved: string; shippedExists: boolean; resolvedExists: boolean };
+    assert.equal(parsed.shippedExists, true);
+    assert.equal(parsed.resolvedExists, true);
+    assert.equal(parsed.shipped.startsWith(emptyCwd), false);
+    assert.equal(parsed.resolved.startsWith(emptyCwd), false);
+
+    // Also verify prebuilt worker in app/workers/rph-worker.js finds ../guidance-harness from emptyCwd.
+    const daemon = await createRphDaemon({
+      dataDir: join(dir, "data"),
+      listen: false,
+      workerMode: "prebuilt",
+      workerBundlePath: join(workersDir, "rph-worker.js"),
+      faux: ["CWD independent reply."],
+    });
+    const prevCwd = process.cwd();
+    try {
+      process.chdir(emptyCwd);
+      const client = await connectRphDaemon({
+        reconnect: false,
+        openLink: (): Link => {
+          const [clientEnd, serverEnd] = memoryLinkPair();
+          daemon.acceptLink(serverEnd, { kind: "owner" });
+          return clientEnd;
+        },
+      });
+      try {
+        const created = await client.createSession({ kind: "chat", title: "CWD test" });
+        const session = await client.openSession(created.id);
+        try {
+          await session.submit({ text: "ping" });
+          let text = "";
+          for (let i = 0; i < 80 && !text; i++) {
+            const page = await session.entries({ limit: 10 });
+            const found = page.items.flatMap(e => e.model ?? []).find(m => m.role === "assistant");
+            if (found && Array.isArray(found.content)) {
+              text = found.content.map(b => "text" in b && typeof b.text === "string" ? b.text : "").join("");
+            }
+            if (!text) await new Promise(r => setTimeout(r, 25));
+          }
+          assert.equal(text, "CWD independent reply.");
+        } finally {
+          await session.close();
+        }
+      } finally {
+        await client.close();
+      }
+    } finally {
+      process.chdir(prevCwd);
       await daemon.close();
     }
   } finally {

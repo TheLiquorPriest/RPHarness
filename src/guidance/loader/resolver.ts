@@ -2,14 +2,30 @@
 // layers and watches directory identity as well as FSEvents content changes.
 import { existsSync, watch, type FSWatcher } from "node:fs";
 import { readFile, realpath, stat } from "node:fs/promises";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { mapping, parseFrontmatter, parseYaml, renderTemplate, type Fields } from "../templates/render.ts";
 
 export function resolveShippedGuidanceDir(): string {
-  if (process.env.RPH_GUIDANCE_DIR) return resolve(process.env.RPH_GUIDANCE_DIR);
+  const env = process.env.RPH_GUIDANCE_DIR;
+  if (env) {
+    if (env.startsWith("file:")) return fileURLToPath(env);
+    if (isAbsolute(env)) return env;
+    if (import.meta.url?.startsWith("file:")) {
+      const beside = fileURLToPath(new URL(env, import.meta.url));
+      if (existsSync(beside)) return beside;
+    }
+    return resolve(env);
+  }
   const here = import.meta.url?.startsWith("file:") ? dirname(fileURLToPath(import.meta.url)) : process.cwd();
-  for (const path of [resolve(here, "../../../guidance"), join(here, "guidance"), resolve("guidance")]) {
+  for (const path of [
+    resolve(here, "../../../guidance"),
+    resolve(here, "../guidance-harness"),
+    join(here, "guidance-harness"),
+    resolve(here, "../guidance"),
+    join(here, "guidance"),
+    resolve("guidance"),
+  ]) {
     if (existsSync(path)) return path;
   }
   return resolve("guidance");

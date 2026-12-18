@@ -2,9 +2,9 @@
 // The host may supply layered guidance instead of the shipped Markdown reader.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { copyJson } from "@earendil-works/chord/json";
 import type { ToolExecutionResult } from "@earendil-works/pi-durable";
+import { resolveShippedGuidanceDir } from "../../guidance/loader/resolver.ts";
 
 export type Fields = Record<string, string | number | boolean>;
 export interface TextProvider {
@@ -20,8 +20,7 @@ export function fill(template: string, fields: Fields): string {
       Object.hasOwn(values, double ?? single) ? String(values[double ?? single]) : "");
 }
 
-export function guidanceText(root = process.env.RPH_GUIDANCE_DIR ??
-  fileURLToPath(new URL("../../../guidance/", import.meta.url))): TextProvider {
+export function guidanceText(root = resolveShippedGuidanceDir()): TextProvider {
   const aliases: Record<string, string> = {
     ask_user: "ask_author", delegate_control: "work_steer", delegate_wait: "work_wait",
   };

@@ -406,8 +406,8 @@ export function createReadPlane(options: ReadPlaneOptions) {
         materializeDoc(sql, args.id, "rph.provenance", "conversation", convId),
         readActors(args.id),
         readRooms({ id: args.id }),
-        materializeDoc(sql, args.id, "rph.pending.approvals", "session", 0),
-        materializeDoc(sql, args.id, "rph.pending.questions", "session", 0),
+        materializeDoc(sql, args.id, "rph.pending-approvals", "session", 0),
+        materializeDoc(sql, args.id, "rph.pending-questions", "session", 0),
         readTaskGraph(sql, args.id),
         resolveModels(args.id, session.scope, ctx),
       ]);
@@ -449,8 +449,8 @@ export function createReadPlane(options: ReadPlaneOptions) {
 
     const live = (liveDoc ?? {}) as LiveState;
     const activeRun = Boolean(live.run || live.compactions?.length || Object.keys(taskGraph.tasks).length > 0);
-    const pendingApprovals = Object.values((approvalsDoc?.byKey ?? {}) as Record<string, PendingApproval>);
-    const pendingQuestions = Object.values((questionsDoc?.byKey ?? {}) as Record<string, PendingQuestion>);
+    const pendingApprovals = Object.values((approvalsDoc?.byTask ?? {}) as Record<string, PendingApproval>);
+    const pendingQuestions = Object.values((questionsDoc?.byTask ?? {}) as Record<string, PendingQuestion>);
     const actorName = cleanActorName(actorStateDoc?.name)
       ?? cleanActorName(actors.find(a => a.conversationId === convId)?.name);
 

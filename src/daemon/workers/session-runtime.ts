@@ -182,6 +182,10 @@ export function createSessionWorkerFacet(runtime: Runtime, extensions: SessionEx
           const conv = await target(conversationId, ctx);
           return mutateSessionArtifact(harness, conv.id, op, ctx);
         },
+        async listRoomsForActor({ actorId }, ctx) {
+          const all = (await harness.snapshot(Rooms, ctx))?.byId ?? {};
+          return Object.values(all).filter(room => visibleRoom(room, actorId));
+        },
         async answerApproval({ taskId, key, ...answer }, ctx) {
           return await harness.signal(taskId as TaskId, ApprovalSignal, key, answer, ctx) === "delivered";
         },

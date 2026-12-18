@@ -160,6 +160,7 @@ async function bindSession(host: Host, id: string, scope: ReturnType<typeof life
     listArtifacts: args => ref.listArtifacts({ ...target, ...args }, context),
     readArtifact: args => ref.readArtifact({ ...target, ...args }, context),
     mutateArtifact: args => ref.mutateArtifact({ ...target, ...args }, context),
+    listRoomsForActor: args => ref.listRoomsForActor(args, context),
     answerApproval: args => ref.answerApproval(args, context),
     answerQuestion: args => ref.answerQuestion(args, context),
   };

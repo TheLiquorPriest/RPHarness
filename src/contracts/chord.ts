@@ -106,6 +106,7 @@ export const SessionContract = remote("rph.session", {
       revision: opt(int()),
       reason: opt(str()),
     }), unknown() as Schema<ArtifactMutationResult>),
+    listRoomsForActor: method(obj({ actorId: str() }), unknown() as Schema<RoomSummary[]>),
   },
 });
 

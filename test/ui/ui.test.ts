@@ -5,6 +5,16 @@ import { build } from "esbuild";
 import type { ComponentChildren } from "preact";
 import type { EntryRecord, RphUiSlots, TranscriptItem } from "rp-harness/client";
 import { classifyEntry, computeVisibleRange, findEntry, HeightCache, isPinned, itemKey } from "../../src/ui/components/virtualizer.ts";
+import {
+  extractLiveThinking,
+  extractThinking,
+  formatConnectionLabel,
+  formatTimestamp,
+  humanSessionTitle,
+  resolveAssistantMeta,
+  shouldShowContinue,
+  summarizeToolStep,
+} from "../../src/ui/components/entry-helpers.ts";
 import { renderStandaloneHtml } from "../../src/ui/standalone/html.ts";
 import { RPH_UI_CSS } from "../../src/ui/styles/theme.ts";
 
@@ -59,8 +69,105 @@ test("the standalone shell escapes metadata, scopes themes and accepts typed hos
   const slots: RphUiSlots<ComponentChildren> = {
     renderHeaderBadges: s => s.id, renderApprovalPreview: approval => approval.digest,
     renderRoomStage: room => room.id, renderToolCard: entry => entry.kind,
+    renderSidebarHeader: () => "Scope",
   };
-  assert.equal(Object.keys(slots).length, 4);
+  assert.equal(Object.keys(slots).length, 5);
+});
+
+test("W4 UI helpers format provenance, thinking, paired tool steps, human titles, and conditional Continue", () => {
+  const fixedTs = Date.UTC(2026, 6, 4, 15, 30, 0);
+  const formatted = formatTimestamp(fixedTs);
+  assert.match(formatted, /^\d{2}\/\d{2}\/\d{4}, \d{1,2}:\d{2} [AP]M$/);
+
+  assert.match(
+    humanSessionTitle({
+      id: "11111111-2222-3333-4444-555555555555",
+      kind: "assistant",
+      title: "talk-11111111-2222-3333-4444-555555555555",
+      scope: {},
+      archived: false,
+      createdAt: fixedTs,
+      updatedAt: fixedTs,
+    }),
+    /^Assistant Thread · \d{2}\/\d{2}\/\d{4}$/,
+  );
+
+  const entry = {
+    id: 42,
+    conversationId: 1,
+    kind: "pi.assistant",
+    model: [{
+      role: "assistant",
+      provider: "anthropic",
+      model: "claude-sonnet-4-5",
+      timestamp: fixedTs,
+      stopReason: "stop",
+      content: [
+        { type: "thinking", thinking: "Weighing the harbor witnesses." },
+        { type: "text", text: "The bell rang twice at dusk." },
+      ],
+    }],
+  } as unknown as EntryRecord;
+
+  assert.equal(extractThinking(entry), "Weighing the harbor witnesses.");
+  assert.equal(
+    extractLiveThinking({
+      generation: { message: { content: [{ type: "thinking", thinking: "Checking tide tables." }] } },
+    } as never),
+    "Checking tide tables.",
+  );
+
+  const meta = resolveAssistantMeta({
+    entry,
+    agent: { thinkingLevel: "high", model: { provider: "anthropic", modelId: "claude-sonnet-4-5" } } as never,
+    actors: [{ id: "lead", name: "lead", conversationId: 1, standing: false }],
+    conversationId: 1,
+    models: [{ provider: "anthropic", modelId: "claude-sonnet-4-5", connectionName: "Primary Claude" }],
+  });
+  assert.equal(meta.speaker, "Assistant");
+  assert.ok(meta.metaLine.includes("Primary Claude"));
+  assert.ok(meta.metaLine.includes("claude-sonnet-4-5"));
+  assert.ok(meta.metaLine.includes("Effort: High"));
+  assert.ok(!meta.metaLine.includes("seat"));
+
+  assert.equal(
+    formatConnectionLabel(
+      [{ provider: "openai", modelId: "gpt-5", connectionName: "Main OpenAI" }],
+      "openai",
+      "gpt-5",
+    ),
+    "Main OpenAI · gpt-5",
+  );
+
+  const paired = summarizeToolStep({
+    name: "chronicle_lookup",
+    arguments: { query: "harbor bell" },
+    resultEntry: {
+      id: 43,
+      conversationId: 1,
+      kind: "pi.tool-result",
+      model: [{
+        role: "toolResult",
+        toolCallId: "call_1",
+        toolName: "chronicle_lookup",
+        isError: false,
+        content: [{ type: "text", text: "Entry 12: Bell sounded at dusk." }],
+      }],
+    } as unknown as EntryRecord,
+  });
+  assert.equal(paired.title, "Looked up chronicle: harbor bell");
+  assert.equal(paired.status, "Completed");
+  assert.equal(paired.isError, false);
+
+  assert.equal(shouldShowContinue({} as never, [entry]), false);
+  assert.equal(shouldShowContinue({ runFailure: { reason: "aborted" } } as never, [entry]), true);
+  assert.equal(
+    shouldShowContinue({} as never, [{
+      ...entry,
+      model: [{ ...(entry.model![0] as object), stopReason: "aborted" }],
+    } as unknown as EntryRecord]),
+    true,
+  );
 });
 
 test("the SDK and standalone app bundle for browsers without builtins or ambient dependencies", async () => {

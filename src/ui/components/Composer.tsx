@@ -1,20 +1,25 @@
-// PLAN §4. Pi inbox withdrawals address one submission. An answer belongs to
-// the exact gate the writer saw. Drafts stay local until the daemon accepts them.
+// PLAN §§4, 2.1.1.10 (W4). Pi inbox withdrawals address one submission. An answer
+// belongs to the exact gate the writer saw. Explicit Connection · Model & Effort pickers,
+// and Continue shown strictly when the previous turn ended interrupted/errored.
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { AgentState, InboxItem, InboxState } from "@earendil-works/pi-durable";
 import type { HostModelInfo, PendingApproval, PendingQuestion, RphSessionClient } from "rp-harness/client";
 import { useAction, useModal, type ChatProps } from "../hooks/useClient.ts";
 import { ContextMeter } from "../mobile/MobileDrawerLayout.tsx";
 import { liveState } from "./EntryRow.tsx";
+import { capitalizeEffort, formatConnectionLabel, humanizeToolName, shouldShowContinue } from "./entry-helpers.ts";
 
 function Approval({ item, slots, session, client }: ChatProps & { item: PendingApproval }) {
   const { busy, run, error } = useAction();
   const { taskId, key, digest } = item;
   const answer = (approved: boolean) => run(() => client.answerApproval({ taskId, key, digest, approved }));
+  const preview = slots?.renderApprovalPreview?.(item, session);
   return <section class="gate">
-    <strong>Allow {item.tool}?</strong>
-    {slots?.renderApprovalPreview?.(item, session)}
-    <pre>{JSON.stringify(item.args, null, 2)}</pre>
+    <strong>Allow {humanizeToolName(item.tool)}?</strong>
+    {preview}
+    {preview
+      ? <details class="tool-raw"><summary>Arguments</summary><pre>{JSON.stringify(item.args, null, 2)}</pre></details>
+      : <pre>{JSON.stringify(item.args, null, 2)}</pre>}
     <div class="actions">
       <button class="primary" disabled={busy} onClick={() => answer(true)}>Approve</button>
       <button disabled={busy} onClick={() => answer(false)}>Deny</button>
@@ -77,26 +82,18 @@ function Queued({ client, session, item, edit }: ChatProps & {
   </div>;
 }
 
-function ModelPicker({ client, agent, close }: {
-  client: RphSessionClient; agent: AgentState; close(): void;
+function ModelPicker({ client, agent, choices, close }: {
+  client: RphSessionClient; agent: AgentState; choices: readonly HostModelInfo[]; close(): void;
 }) {
   const { busy, run, error } = useAction();
   const [provider, setProvider] = useState(agent.model?.provider ?? "");
   const [modelId, setModel] = useState(agent.model?.modelId ?? "");
-  const [choices, setChoices] = useState<HostModelInfo[]>([]);
-  useEffect(() => {
-    let active = true;
-    void client.listModels?.().then(list => {
-      if (active && Array.isArray(list)) setChoices(list);
-    }).catch(() => {});
-    return () => { active = false; };
-  }, [client]);
   const keyOf = (p: string, m: string) => JSON.stringify([p, m]);
   const currentKey = keyOf(provider, modelId);
   const selected = choices.some(c => keyOf(c.provider, c.modelId) === currentKey) ? currentKey : "";
   return <dialog ref={useModal()} onCancel={close} class="model-sheet" aria-label="Model">
     <h2>Choose a model</h2>
-    {choices.length > 0 && <label>Configured model
+    {choices.length > 0 && <label>Configured connection &amp; model
       <select aria-label="Configured model" value={selected} onChange={e => {
         const picked = choices.find(c => keyOf(c.provider, c.modelId) === e.currentTarget.value);
         if (!picked) return;
@@ -157,19 +154,35 @@ function DraftSheet({ draft }: { draft: Draft }) {
 export function Composer({ openContext, drafts, ...props }: ChatProps & {
   openContext(): void; drafts: Map<string, string>;
 }) {
-  const { client, session } = props;
+  const { client, session, models } = props;
   const key = JSON.stringify([session.id, session.view.conversation.id]);
   const [text, setText] = useState(() => drafts.get(key) ?? "");
   const [sheet, expand] = useState(false);
-  const [model, choose] = useState(false);
+  const [modelOpen, choose] = useState(false);
   const [mode, setMode] = useState<Mode>("steer");
+  const [loadedModels, setLoadedModels] = useState<readonly HostModelInfo[]>(models ?? []);
   const sending = useAction();
   const action = useAction();
+
+  useEffect(() => {
+    if (models && models.length > 0) {
+      setLoadedModels(models);
+      return;
+    }
+    let active = true;
+    void client.listModels?.().then(list => {
+      if (active && Array.isArray(list)) setLoadedModels(list);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [client, models]);
+
   const live = liveState(session);
   const running = !!live.run;
   const offline = session.status !== "live";
   const agent = (session.view.docs["pi.agent"] ?? {}) as AgentState;
   const queue = (session.view.docs["pi.inbox"] as InboxState)?.items ?? [];
+  const canContinue = shouldShowContinue(live, session.view.entries);
+
   const change = (value: string) => {
     if (value) drafts.set(key, value);
     else drafts.delete(key);
@@ -186,6 +199,9 @@ export function Composer({ openContext, drafts, ...props }: ChatProps & {
   const effort = agent.thinkingLevel ?? "off";
   const levels = ["off", "low", "medium", "high", "xhigh"];
   if (!levels.includes(effort)) levels.push(effort);
+
+  const modelChoices = models?.length ? models : loadedModels;
+  const modelLabel = formatConnectionLabel(modelChoices, agent.model?.provider, agent.model?.modelId);
 
   return <div class="compose-wrap">
     <div class="queue">{queue.map(item => item.mode !== "write" &&
@@ -207,25 +223,32 @@ export function Composer({ openContext, drafts, ...props }: ChatProps & {
         </button>
       </div>
       <div class="toolbar">
-        <button aria-label="Choose model" class="model" disabled={offline}
-          onClick={() => choose(true)}>{agent.model?.modelId ?? "Choose model"}</button>
-        <select aria-label="Thinking effort" value={effort} disabled={offline || action.busy}
+        <button aria-label="Choose model" class="model" data-rph="model-picker" disabled={offline}
+          title={modelLabel} onClick={() => choose(true)}>
+          <span class="model-label">{modelLabel}</span><span aria-hidden="true">▾</span>
+        </button>
+        <select aria-label="Thinking effort" class="effort-select" data-rph="effort-picker" value={effort}
+          disabled={offline || action.busy}
           onChange={e => {
             const thinkingLevel = e.currentTarget.value as AgentState["thinkingLevel"];
             void action.run(() => client.configure({ thinkingLevel }));
           }}>
-          {levels.map(level => <option value={level}>{level[0].toUpperCase() + level.slice(1)}</option>)}
+          {levels.map(level => <option value={level}>Effort: {capitalizeEffort(level)}</option>)}
         </select>
         <ContextMeter inventory={session.contextInventory} open={openContext} compact />
         <div class="send-controls">
-          {running ? <button class="stop" disabled={offline || action.busy}
-            onClick={() => action.run(() => client.abort({}))}>■ Stop</button>
-            : <button disabled={offline || action.busy} onClick={() => action.run(() => client.continueRun({}))}>Continue</button>}
+          {running
+            ? <button class="stop" disabled={offline || action.busy}
+                onClick={() => action.run(() => client.abort({}))}>■ Stop</button>
+            : canContinue
+              ? <button disabled={offline || action.busy}
+                  onClick={() => action.run(() => client.continueRun({}))}>Continue</button>
+              : null}
           <button class="primary" data-rph="send" disabled={draft.disabled} onClick={draft.send}>Send ↑</button>
         </div>
       </div>
     </div>
     {sheet && <DraftSheet draft={draft} />}
-    {model && <ModelPicker client={client} agent={agent} close={() => choose(false)} />}
+    {modelOpen && <ModelPicker client={client} agent={agent} choices={modelChoices} close={() => choose(false)} />}
   </div>;
 }

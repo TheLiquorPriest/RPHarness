@@ -2,7 +2,8 @@
 // from the tail of Pi's paged transcript without rendering the whole history.
 import type { BridgeTerminal, TerminalTheme } from "@earendil-works/chord/tui";
 import type { RphSessionClient, TranscriptItem } from "rp-harness/client";
-import { entryText, liveState, liveText } from "../commands/view.ts";
+import { entryText, entryThinking, liveState, liveText, liveThinking } from "../commands/view.ts";
+import { isRawMachineTitle } from "../../context/window/zoom.ts";
 
 export const enter = "\x1b[?1049h\x1b[?2004h\x1b[2J\x1b[H";
 export const leave = "\x1b[0m\x1b[?2004l\x1b[?25h\x1b[?1049l";
@@ -51,7 +52,12 @@ function rowsFor(item: TranscriptItem, columns: number) {
   const prior = cached.get(entry);
   if (prior?.columns === columns) return prior.lines;
   const label = entry.kind === "pi.user" ? "You" : entry.kind === "pi.assistant" ? "Assistant" : entry.kind;
-  const lines = wrap(label + "  " + entryText(entry), columns);
+  const thinking = entry.kind === "pi.assistant" ? entryThinking(entry) : "";
+  const body = entryText(entry);
+  const lines = [
+    ...(thinking ? wrap("[Thinking] " + thinking.slice(0, 140) + (thinking.length > 140 ? "…" : ""), columns) : []),
+    ...wrap(label + "  " + body, columns),
+  ];
   cached.set(entry, { columns, lines });
   return lines;
 }
@@ -63,15 +69,20 @@ export function paint(screen: Screen) {
   const state = client?.getSnapshot();
   const live = state && liveState(state);
   const approval = state?.pendingApprovals[0], question = state?.pendingQuestions[0];
+  const liveOut = live ? liveText(live) : "";
+  const liveThought = live ? liveThinking(live) : "";
   const status = state?.status !== "live" ? state?.status ?? "connecting" :
-    approval || question ? "waiting" : live?.run ? "writing" : live?.compactions?.length ? "compacting" : "ready";
-  const tokens = state?.contextInventory.tokens ?? "–";
-  const details = cols < 60 ? "  " + tokens + "t  " : "  ·  " + tokens + " tokens  ·  ";
-  const heading = " RPH  " + status + (state ? details + state.id.slice(0, 8) + "  " + (screen.title || "Untitled") : "");
+    approval || question ? "waiting" : live?.compactions?.length ? "compacting" :
+    live?.run ? (liveOut ? "writing" : liveThought ? "thinking" : "working") : "ready";
+  const tokens = state?.contextInventory.tokens != null ? state.contextInventory.tokens.toLocaleString() : "–";
+  const cap = state?.contextInventory.capacity != null ? "/" + state.contextInventory.capacity.toLocaleString() : "";
+  const details = cols < 60 ? "  " + tokens + "t  " : "  ·  " + tokens + cap + " tokens  ·  ";
+  const safeTitle = screen.title && !isRawMachineTitle(screen.title) ? screen.title : "Untitled";
+  const heading = " RPH  " + status + (state ? details + state.id.slice(0, 8) + "  " + safeTitle : "");
   const hint = screen.list ? "↑ ↓ Browse   /use ID   Esc Back" : approval ? "[y/n] " + approval.tool + " " + JSON.stringify(approval.args) :
     question ? "Reply  " + question.question + " " + (question.choices ?? []).join(" / ") :
     screen.notice || live?.runFailure?.reason || (screen.offset ? "↑ Earlier   ↓ Later   End Latest" :
-      "/sessions   /new   /use ID   /compact   /abort   /quit");
+      "/sessions   /context   /new   /use ID   /compact   /abort   /quit");
   const footer = wrap(hint, cols).slice(0, Math.max(1, Math.floor(height / 3)));
   const count = height - 2 - footer.length;
   const items = client?.transcript.getSnapshot().items ?? [];
@@ -88,8 +99,11 @@ export function paint(screen: Screen) {
     }
   } else {
     if (live?.run) {
-      const text = liveText(live) || live.tools?.[0]?.name || "…";
+      const text = liveOut || live.tools?.[0]?.name || "…";
       for (const line of wrap("Assistant  " + text + " ▍", cols).reverse()) lines.push(line);
+      if (liveThought) {
+        for (const line of wrap("[Thinking] " + liveThought.slice(0, 140) + (liveThought.length > 140 ? "…" : ""), cols).reverse()) lines.push(line);
+      }
     }
     for (let i = items.length - 1; i >= 0 && lines.length < screen.offset + count; i--) {
       const item = items[i];

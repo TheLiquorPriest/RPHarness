@@ -2,6 +2,7 @@
 // session and transcript subscriptions instead of opening parallel holds.
 import { startTerminalRuntime, type BridgeTerminal, type TerminalTheme } from "@earendil-works/chord/tui";
 import { createCatalogClient, type RphCatalogClient, type SessionSnapshot, type SessionSummary } from "rp-harness/client";
+import { isRawMachineTitle, formatShortDate } from "../../context/window/zoom.ts";
 import { enter, leave, paint, type Screen } from "./render.ts";
 
 type Mount = {
@@ -61,8 +62,32 @@ export function runRphTui({ terminal, theme, catalog, sessionId, ownsScreen = tr
     render();
     await previous?.close();
   }
+  function displayTitle(row: SessionSummary) {
+    const trimmed = row.title.trim();
+    if (trimmed && !isRawMachineTitle(trimmed)) return trimmed;
+    const prefix = row.kind === "assistant" ? "Assistant Thread" : "Session";
+    return `${prefix} · ${formatShortDate(row.createdAt || row.updatedAt)}`;
+  }
   function list(rows: SessionSummary[]) {
-    screen.list = ["Sessions   /use ID", ...rows.map(row => row.id + "\n" + (row.title || "Untitled").replaceAll("\n", " "))];
+    screen.list = [
+      "Sessions   /use ID   Esc Back",
+      ...rows.map(row => row.id + "\n" + displayTitle(row).replaceAll("\n", " ") + (row.preview ? " — " + row.preview.replaceAll("\n", " ") : "")),
+    ];
+  }
+  function showContext(snap: SessionSnapshot) {
+    const inv = snap.contextInventory;
+    const used = inv.tokens != null ? inv.tokens.toLocaleString() : "—";
+    const cap = inv.capacity != null ? inv.capacity.toLocaleString() : "—";
+    screen.list = [
+      `Context window   ${used} / ${cap} tokens   (${inv.items.length} entries)   Esc Back`,
+      ...inv.items.map(item => {
+        const who = item.tool ? `Tool:${item.tool}` : item.role ?? item.kind ?? "entry";
+        const state = item.omitted ? " [dropped]" : "";
+        const tok = item.tokens != null ? `${item.tokens}t` : "—";
+        const preview = item.preview ? "  " + item.preview.replaceAll("\n", " ") : "";
+        return `#${item.entryId} ${who} (${tok})${state}\n${preview.trim()}`;
+      }),
+    ];
   }
   async function command(line: string, shown?: SessionSnapshot) {
     if (closed) return;
@@ -72,6 +97,7 @@ export function runRphTui({ terminal, theme, catalog, sessionId, ownsScreen = tr
     screen.offset = 0;
     screen.notice = "";
     if (line === "/sessions") list(await store.listSessions({}));
+    else if (line === "/context") showContext(client.getSnapshot());
     else if (line === "/new") return open();
     else if (line.startsWith("/use ")) return open(line.slice(5).trim());
     else if (line === "/compact") await client.compact({});

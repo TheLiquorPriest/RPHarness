@@ -1,18 +1,47 @@
-// PLAN §4. The standalone shell owns its catalog and selected root. The
-// embeddable chat borrows its root, and owns only branches opened from it.
+// PLAN §§4, 2.1.1.10 (W4). The standalone shell owns its catalog and uses the
+// Read-Plane-first conversation hook (0 workers on passive reads), keeping the
+// session sidebar mounted even while a selected session is loading or errored.
 import { render, type ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import { connectRphDaemon, type CatalogClient, type RphChatMountOptions, type RphSessionClient,
-  type SessionSummary } from "rp-harness/client";
-import { StudioLayout, NewSession, Status, sessionTitle, type Library } from "../desktop/StudioLayout.tsx";
-import { useCatalogSnapshot, useChildSession, useSessionSnapshot } from "../hooks/useClient.ts";
+import {
+  connectRphDaemon,
+  type CatalogClient,
+  type EntryProvenance,
+  type RphChatMode,
+  type RphChatMountOptions,
+  type RphSessionClient,
+  type SessionSummary,
+} from "rp-harness/client";
+import { Catalog, StudioLayout, NewSession, Status, sessionTitle, type Library } from "../desktop/StudioLayout.tsx";
+import {
+  useCatalogSnapshot,
+  useChildSession,
+  useConversationRead,
+  useMediaQuery,
+  useSessionSnapshot,
+} from "../hooks/useClient.ts";
+import { MobileDrawerLayout, SessionToggle } from "../mobile/MobileDrawerLayout.tsx";
 import { applyThemeVars, RPH_UI_CSS } from "../styles/theme.ts";
 
 type Options = RphChatMountOptions<ComponentChildren>;
-type ChatOptions = Options & { library?: Library; title?: string; drafts?: Map<string, string> };
-type StandaloneOptions = { wsUrl: string; initialSessionId?: string; theme?: Options["theme"] };
+type ChatOptions = Options & {
+  library?: Library;
+  title?: string;
+  drafts?: Map<string, string>;
+  provenance?: Record<string, EntryProvenance>;
+};
+type StandaloneOptions = {
+  wsUrl: string;
+  initialSessionId?: string;
+  theme?: Options["theme"];
+  mode?: RphChatMode;
+};
 
-export function RphChat({ client, slots, library, title = "Conversation", drafts }: ChatOptions) {
+function readClientProvenance(client: RphSessionClient): Record<string, EntryProvenance> | undefined {
+  return "provenance" in client ? (client as RphSessionClient & { provenance?: Record<string, EntryProvenance> }).provenance : undefined;
+}
+
+export function RphChat({ client, slots, library, title = "Conversation", drafts, mode, speakerName, models, provenance }: ChatOptions) {
   const rootId = client.getSnapshot().view.conversation.id;
   const [target, setTarget] = useState<number>();
   const child = useChildSession(client, target);
@@ -20,48 +49,87 @@ export function RphChat({ client, slots, library, title = "Conversation", drafts
   const active = useSessionSnapshot(current);
   const local = useRef(new Map<string, string>());
   const actor = active.actors.find(a => a.conversationId === target);
+  const resolvedProvenance = provenance ?? readClientProvenance(current);
+  const resolvedSpeaker = child?.value ? actor?.name : speakerName;
+
   return <div class="rph">
-    <StudioLayout rootId={rootId} drafts={drafts ?? local.current} library={library}
-      client={current} session={active} slots={slots}
+    <StudioLayout
+      rootId={rootId}
+      drafts={drafts ?? local.current}
+      library={library}
+      client={current}
+      session={active}
+      slots={slots}
+      mode={mode}
+      speakerName={resolvedSpeaker}
+      models={models}
+      provenance={resolvedProvenance}
       title={child?.value ? actor?.name ?? "Branch " + target : title}
-      switchActor={id => setTarget(id === rootId ? undefined : id)} />
+      switchActor={id => setTarget(id === rootId ? undefined : id)}
+    />
     {target !== undefined && !child?.value && <div class="banner" role="status">
       {child?.error ?? "Opening conversation…"} <button onClick={() => setTarget(undefined)}>Back</button>
     </div>}
   </div>;
 }
 
-function Selected({ library, summary, drafts }: {
-  library: Library; summary?: SessionSummary; drafts: Map<string, string>;
-}) {
-  const { current, catalog } = library;
-  const [client, setClient] = useState<RphSessionClient>();
-  const [title, setTitle] = useState("");
-  const [error, setError] = useState("");
-  useEffect(() => {
-    let closed = false, session: RphSessionClient | undefined;
-    async function open() {
-      const row = summary ?? await catalog.getSession({ id: current! });
-      if (!row) throw new Error("Session unavailable");
-      if (closed) return;
-      setTitle(sessionTitle(row));
-      session = await catalog.openSession(row.id);
-      if (closed) await session.close();
-      else setClient(session);
-    }
-    void open().catch(err => { if (!closed) setError(String(err)); });
-    return () => { closed = true; void session?.close(); };
-  }, [catalog, current]);
-  if (error) return <div class="rph landing"><p role="alert">{error}</p>
-    <button onClick={() => library.select("")}>Back to sessions</button></div>;
-  if (!client) return <div class="rph landing" role="status">Opening session…</div>;
-  return <RphChat {...{ client, library, drafts }} title={summary ? sessionTitle(summary) : title} />;
+function ShellFallback({ library, message, isError }: { library: Library; message: string; isError: boolean }) {
+  const wide = useMediaQuery("(min-width: 1024px)");
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const nav = <nav aria-label="Library" class="library">
+    {wide && <div class="brand"><span>✧</span> RPHarness</div>}
+    <Catalog library={{ ...library, select: id => { setDrawerOpen(false); library.select(id); } }} />
+  </nav>;
+
+  return <div class="rph">
+    <div class={wide ? "studio desktop inspector-collapsed" : "studio mobile"}>
+      {wide && nav}
+      <main class="conversation">
+        <header class="chrome">
+          {!wide && <SessionToggle open={() => setDrawerOpen(true)} />}
+          <div class="heading"><h1>RPHarness</h1></div>
+        </header>
+        <div class="fallback-body">
+          {isError ? <><p role="alert">{message}</p><button onClick={() => library.select("")}>Back to sessions</button></>
+            : <p class="subtle" role="status">{message}</p>}
+        </div>
+      </main>
+      {!wide && drawerOpen && <MobileDrawerLayout panel="sessions" close={() => setDrawerOpen(false)}>{nav}</MobileDrawerLayout>}
+    </div>
+  </div>;
 }
 
-function Sessions({ catalog, initialSessionId }: Pick<StandaloneOptions, "initialSessionId"> & { catalog: CatalogClient }) {
+function Selected({ library, summary, drafts, mode }: {
+  library: Library; summary?: SessionSummary; drafts: Map<string, string>; mode?: RphChatMode;
+}) {
+  const { current, catalog } = library;
+  const { client, read, loading, error } = useConversationRead(catalog, current);
+  if (error) return <ShellFallback library={library} message={error} isError />;
+  if (loading || !client) return <ShellFallback library={library} message="Loading conversation…" isError={false} />;
+  const row = summary ?? read?.session;
+  return <RphChat
+    client={client}
+    library={library}
+    drafts={drafts}
+    mode={mode}
+    provenance={read?.provenance}
+    title={sessionTitle(row)}
+  />;
+}
+
+function parseModeParam(): RphChatMode | undefined {
+  if (typeof location === "undefined") return undefined;
+  const raw = new URL(location.href).searchParams.get("mode");
+  if (raw === "assistant" || raw === "actor" || raw === "studio") return raw;
+  return undefined;
+}
+
+function Sessions({ catalog, initialSessionId, mode }: Pick<StandaloneOptions, "initialSessionId" | "mode"> & { catalog: CatalogClient }) {
   const snapshot = useCatalogSnapshot(catalog);
   const [current, choose] = useState(() => initialSessionId ?? new URL(location.href).searchParams.get("session") ?? "");
   const drafts = useRef(new Map<string, string>());
+  const resolvedMode = mode ?? parseModeParam() ?? "studio";
+
   useLayoutEffect(() => {
     const url = new URL(location.href);
     if (current) url.searchParams.set("session", current);
@@ -71,13 +139,11 @@ function Sessions({ catalog, initialSessionId }: Pick<StandaloneOptions, "initia
   const { sessions, ready, status } = snapshot;
   const fallback = sessions[0]?.id;
   useEffect(() => {
-    // A catalog publication may precede the create reply. An old effect must
-    // never write yesterday's selection over an explicit click or receipt.
     if (!current && ready && fallback) choose(selected => selected || fallback);
   }, [current, ready, fallback]);
   const library = { catalog, current, select: choose };
   if (current) return <Selected key={current} library={library} drafts={drafts.current}
-    summary={sessions.find(s => s.id === current)} />;
+    mode={resolvedMode} summary={sessions.find(s => s.id === current)} />;
   return <div class="rph landing">
     <div class="brand"><span>✧</span> RPHarness</div>
     <h1>Writing studio</h1>
@@ -85,7 +151,7 @@ function Sessions({ catalog, initialSessionId }: Pick<StandaloneOptions, "initia
   </div>;
 }
 
-export function RphStandaloneApp({ wsUrl, initialSessionId }: StandaloneOptions) {
+export function RphStandaloneApp({ wsUrl, initialSessionId, mode }: StandaloneOptions) {
   const [catalog, set] = useState<CatalogClient>();
   const [attempt, retry] = useState(0);
   const [error, setError] = useState("");
@@ -97,7 +163,7 @@ export function RphStandaloneApp({ wsUrl, initialSessionId }: StandaloneOptions)
     }, err => { if (!signal.aborted) setError(String(err)); });
     return () => controller.abort();
   }, [wsUrl, attempt]);
-  if (catalog) return <Sessions catalog={catalog} initialSessionId={initialSessionId} />;
+  if (catalog) return <Sessions catalog={catalog} initialSessionId={initialSessionId} mode={mode} />;
   return <div class="rph landing">
     {error ? <><p role="alert">{error}</p><button onClick={() => { setError(""); retry(attempt + 1); }}>Retry</button></>
       : <Status status="connecting" />}

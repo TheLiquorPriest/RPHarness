@@ -204,8 +204,40 @@ function useWindow(items: readonly TranscriptItem[], nested: boolean) {
 }
 
 export function VirtualTranscript({ nested = false, ...props }: ChatProps & { nested?: boolean }) {
-  const { session, client } = props;
-  const { items } = useTranscript(client);
+  const { session, client, slots } = props;
+  const { items: rawItems } = useTranscript(client);
+  const { items, pairedResults, pairedDelegates } = useMemo(() => {
+    const resultsByCallId = new Map<string, EntryRecord>();
+    const pairedEntryIds = new Set<number>();
+    const callIds = new Set<string>();
+    for (const item of rawItems) {
+      if (item.kind !== "entry") continue;
+      const msg = item.entry.model?.[0];
+      if (msg?.role === "assistant") {
+        for (const block of msg.content) {
+          if (block.type === "toolCall") callIds.add(block.id);
+        }
+      }
+    }
+    const delegatesByCallId = new Map<string, { conversationId: number; label?: string }>();
+    if (!slots?.renderToolCard && callIds.size > 0) {
+      for (const item of rawItems) {
+        if (item.kind !== "entry") continue;
+        const msg = item.entry.model?.[0];
+        if (msg?.role === "toolResult" && callIds.has(msg.toolCallId)) {
+          resultsByCallId.set(msg.toolCallId, item.entry);
+          pairedEntryIds.add(item.entry.id);
+          const child = delegate(item.entry);
+          if (child) delegatesByCallId.set(msg.toolCallId, child);
+        }
+      }
+    }
+    const filtered = pairedEntryIds.size === 0
+      ? rawItems
+      : rawItems.filter(item => item.kind !== "entry" || !pairedEntryIds.has(item.entry.id));
+    return { items: filtered, pairedResults: resultsByCallId, pairedDelegates: delegatesByCallId };
+  }, [rawItems, slots?.renderToolCard]);
+
   const { viewport, range, sync, jump, pinned, interrupt } = useWindow(items, nested);
   const { busy, run, error } = useAction();
   const earlier = () => run(() => client.transcript.loadEarlier());
@@ -223,10 +255,23 @@ export function VirtualTranscript({ nested = false, ...props }: ChatProps & { ne
       <div class="pages">
         <div style={{ height: range.before + "px" }} />
         {items.slice(range.start, range.end).map((item, i) => {
-          const child = !nested && item.kind === "entry" && delegate(item.entry);
+          const directChild = !nested && item.kind === "entry" ? delegate(item.entry) : undefined;
+          const pairedChildren: Array<{ conversationId: number; label?: string }> = [];
+          if (!nested && item.kind === "entry") {
+            const msg = item.entry.model?.[0];
+            if (msg?.role === "assistant") {
+              for (const block of msg.content) {
+                if (block.type === "toolCall") {
+                  const paired = pairedDelegates.get(block.id);
+                  if (paired) pairedChildren.push(paired);
+                }
+              }
+            }
+          }
           return <div key={itemKey(item)} data-index={range.start + i} data-rph={item.kind}>
-            {item.kind === "entry" ? <EntryRow {...props} entry={item.entry}>
-              {child && <TaskGraphCard {...props} {...child} />}
+            {item.kind === "entry" ? <EntryRow {...props} entry={item.entry} pairedResults={pairedResults}>
+              {directChild && <TaskGraphCard {...props} {...directChild} />}
+              {pairedChildren.map(child => <TaskGraphCard key={child.conversationId} {...props} {...child} />)}
             </EntryRow> : <button class="more" disabled={busy} onClick={() =>
               item.kind === "earlier" ? earlier() : run(() => client.transcript.fillGap(item))}>
               {item.kind === "earlier" ? "Load earlier" : "Load missing entries"}</button>}
@@ -237,7 +282,7 @@ export function VirtualTranscript({ nested = false, ...props }: ChatProps & { ne
           <span class="ornament">✧</span><h2>{nested ? "No entries yet" : "A blank page"}</h2>
           {!nested && <p>Write the first line below.</p>}
         </div>}
-        <Streaming session={session} />
+        <Streaming session={session} speakerName={props.speakerName} />
         {!nested && <TaskGraph {...props} activeOnly />}
       </div>
     </div>

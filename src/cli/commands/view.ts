@@ -15,7 +15,26 @@ export function liveText(live: LiveState) {
   return live.generation?.message?.content.map(block => block.type === "text" ? block.text : "").join("") ?? "";
 }
 
+export function liveThinking(live: LiveState) {
+  return live.generation?.message?.content
+    .map(block => block.type === "thinking" && typeof block.thinking === "string" ? block.thinking : "")
+    .filter(Boolean)
+    .join(" ")
+    .trim();
+}
+
 export function entryText(entry: EntryRecord) {
   return entry.model?.map(message => typeof message.content === "string" ? message.content :
     message.content.map(block => block.type === "text" ? block.text : "").join("")).join("\n") ?? "";
+}
+
+export function entryThinking(entry: EntryRecord) {
+  return entry.model?.map(message => typeof message.content === "string" ? "" :
+    message.content
+      .map(block => block.type === "thinking" && typeof block.thinking === "string" ? block.thinking : "")
+      .filter(Boolean)
+      .join(" "))
+    .filter(Boolean)
+    .join(" ")
+    .trim() ?? "";
 }

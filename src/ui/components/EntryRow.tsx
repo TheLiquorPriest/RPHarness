@@ -1,10 +1,18 @@
-// PLAN §4. Render Pi messages as text nodes. The small prose grammar deliberately
-// has no HTML, links or external resource loads. Hosts can supply their own tool cards.
+// PLAN §§4, 2.1.1.10 (W4). Render Pi messages as text nodes with collapsible
+// thinking blocks, AI provenance metadata, real timestamps, and paired tool cards.
 import type { ComponentChildren } from "preact";
 import { useMemo } from "preact/hooks";
-import type { LiveState } from "@earendil-works/pi-durable";
+import type { AgentState, LiveState } from "@earendil-works/pi-durable";
 import type { EntryRecord } from "rp-harness/client";
 import type { ChatProps } from "../hooks/useClient.ts";
+import {
+  extractLiveThinking,
+  extractThinking,
+  formatTimestamp,
+  humanizeToolName,
+  resolveAssistantMeta,
+  summarizeToolStep,
+} from "./entry-helpers.ts";
 import { classifyEntry } from "./virtualizer.ts";
 
 function inline(text: string) {
@@ -58,7 +66,7 @@ export function liveState(session: ChatProps["session"]) {
   return (session.view.docs["pi.live"] ?? {}) as LiveState;
 }
 
-export function Streaming({ session }: Pick<ChatProps, "session">) {
+export function Streaming({ session, speakerName }: Pick<ChatProps, "session" | "speakerName">) {
   const live = liveState(session);
   if (!live.run && !live.compactions?.length) {
     const problem = live.runFailure ?? live.compactionFailure;
@@ -68,11 +76,25 @@ export function Streaming({ session }: Pick<ChatProps, "session">) {
   }
   const generation = live.generation;
   const tool = live.tools?.find(t => t.status !== "done");
-  const phase = live.compactions?.length ? "Compacting" : tool ? tool.name + " · " + tool.status
-    : generation?.retry ? "Retrying" : generation?.message ? "Writing" : "Thinking";
-  const text = generation?.message?.content.map(part => part.type === "text" ? part.text : "").join("");
+  const thinking = extractLiveThinking(live);
+  const text = generation?.message?.content.map(part => part.type === "text" ? part.text : "").join("") ?? "";
+  const phase = live.compactions?.length
+    ? "Compacting…"
+    : tool
+      ? `${humanizeToolName(tool.name)} · ${tool.status}`
+      : generation?.retry
+        ? "Retrying…"
+        : text
+          ? "Writing…"
+          : "Thinking…";
+  const label = speakerName && speakerName.toLowerCase() !== "lead" ? `${speakerName} · ${phase}` : phase;
+
   return <article class="turn streaming" data-rph="stream">
-    <div class="byline"><span class="pulse" />{phase}</div>
+    <div class="byline"><span class="pulse" /><span>{label}</span></div>
+    {thinking && <details class="thinking" open data-rph="live-thinking">
+      <summary>Thought process</summary>
+      <div class="thinking-body"><Prose text={thinking} /></div>
+    </details>}
     {text && <Prose text={text} />}
   </article>;
 }
@@ -86,7 +108,6 @@ export function entryText(entry: EntryRecord) {
 function speechProse(entry: EntryRecord, raw: string) {
   const data = entry.data as { text?: unknown } | undefined;
   if (typeof data?.text === "string" && data.text.trim()) return data.text;
-  // Strip LLM-only delivery wrapper lines (# Said to you... / ## From ..., at <epoch>) on legacy or unannotated speech.
   const lines = raw.split(/\r?\n/);
   let i = 0;
   while (i < lines.length && (!lines[i].trim() || /^#{1,3}\s+(Said to you|From\s+)/i.test(lines[i]))) i++;
@@ -94,42 +115,120 @@ function speechProse(entry: EntryRecord, raw: string) {
   return body || raw;
 }
 
-export function EntryRow({ entry, session, slots, children }: ChatProps & {
-  entry: EntryRecord; children?: ComponentChildren;
+export function EntryRow({
+  entry,
+  session,
+  slots,
+  speakerName,
+  models,
+  provenance,
+  pairedResults,
+  children,
+}: ChatProps & {
+  entry: EntryRecord;
+  pairedResults?: ReadonlyMap<string, EntryRecord>;
+  children?: ComponentChildren;
 }) {
   const kind = classifyEntry(entry);
   const text = useMemo(() => {
     const raw = entryText(entry);
     return kind === "speech" ? speechProse(entry, raw) : raw;
   }, [entry, kind]);
+  const thinking = useMemo(() => (kind === "assistant" ? extractThinking(entry) : ""), [entry, kind]);
   const timestamp = entry.model?.[0]?.timestamp;
-  const clock = useMemo(() => timestamp ? new Date(timestamp).toLocaleTimeString([], {
-    hour: "numeric", minute: "2-digit",
-  }) : "", [timestamp]);
+  const clock = useMemo(() => formatTimestamp(timestamp), [timestamp]);
+
   if (kind === "event" || kind === "reset" || kind === "compaction") {
-    const label = kind === "compaction" ? "Context summary" : kind === "reset" ? "Context reset"
-      : entry.kind === "pi.system" ? "Instructions updated" : entry.kind.replace(/^(pi|rph)\./, "").replaceAll("-", " ");
+    if (entry.kind === "rph.window" || entry.kind === "rph.excise") return null;
+    const label = kind === "compaction" ? "Context summary"
+      : kind === "reset" ? "Context window reset"
+        : entry.kind === "pi.system" ? "Instructions updated"
+          : entry.kind.replace(/^(pi|rph)\./, "").replaceAll("-", " ");
     return text ? <details class="event"><summary>{label}</summary><Prose text={text} /></details>
       : <div class="event">{label}</div>;
   }
+
   const message = entry.model?.[0];
   const calls = message?.role === "assistant" ? message.content.filter(block => block.type === "toolCall") : [];
   const tool = kind === "tool" || calls.length > 0;
+  const agent = (session.view.docs["pi.agent"] ?? {}) as AgentState;
+  const assistantMeta = useMemo(() => {
+    if (kind !== "assistant") return undefined;
+    return resolveAssistantMeta({
+      entry,
+      provenance: provenance?.[String(entry.id)],
+      agent,
+      actors: session.actors,
+      conversationId: session.view.conversation.id,
+      speakerName,
+      models,
+    });
+  }, [kind, entry, provenance, agent, session.actors, session.view.conversation.id, speakerName, models]);
+
   const data = entry.data as { actorId?: string; roomId?: string } | undefined;
-  const speaker = kind === "speech" ? [data?.actorId, data?.roomId].filter(Boolean).join(" · ") : "Assistant";
-  return <article class={"turn " + kind}>
+  const speechSpeaker = kind === "speech" ? [data?.actorId, data?.roomId].filter(Boolean).join(" · ") : "Assistant";
+
+  const renderToolSection = () => {
+    if (!tool) return null;
+    if (slots?.renderToolCard) return slots.renderToolCard(entry, session);
+    if (calls.length > 0) {
+      return <div class="tool-steps">
+        {calls.map(call => {
+          const resultEntry = pairedResults?.get(call.id);
+          const step = summarizeToolStep({
+            name: call.name,
+            arguments: call.arguments as Record<string, unknown> | undefined,
+            resultEntry,
+          });
+          return <details class="tool tool-step" key={call.id} data-rph="tool-step">
+            <summary>
+              <span class="tool-title">{step.title}</span>
+              <small class={"tool-status" + (step.isError ? " err" : "")}>{step.status}</small>
+            </summary>
+            <div class="tool-body">
+              {step.resultText && <div class="tool-result-preview">{step.resultText}</div>}
+              <details class="tool-raw">
+                <summary>Request &amp; raw output</summary>
+                <pre>{JSON.stringify(call.arguments ?? {}, null, 2)}</pre>
+                {resultEntry && <pre>{step.resultText || JSON.stringify(resultEntry.data ?? {}, null, 2)}</pre>}
+              </details>
+            </div>
+          </details>;
+        })}
+      </div>;
+    }
+    const label = message?.role === "toolResult"
+      ? `${humanizeToolName(message.toolName)} · ${message.isError ? "Failed" : "Completed"}`
+      : "Tool result";
+    return <details class="tool tool-step" data-rph="tool-step">
+      <summary><span class="tool-title">{label}</span></summary>
+      <div class="tool-body">
+        {text && <div class="tool-result-preview">{text}</div>}
+        <details class="tool-raw">
+          <summary>Raw output</summary>
+          <pre>{text || JSON.stringify(entry.data, null, 2)}</pre>
+        </details>
+      </div>
+    </details>;
+  };
+
+  return <article class={"turn " + kind} data-rph-entry={entry.id}>
     {kind !== "tool" && <div class="byline">
-      {kind !== "user" && <span class="nib" aria-hidden="true">✦</span>}
-      {kind === "user" ? "You" : speaker}<time>{clock}</time>
+      <div class="byline-main">
+        {kind !== "user" && <span class="nib" aria-hidden="true">✦</span>}
+        <span class="speaker">{kind === "user" ? "You" : kind === "assistant" ? assistantMeta?.speaker : speechSpeaker}</span>
+      </div>
+      {kind === "assistant" && assistantMeta?.metaLine
+        ? <span class="provenance" data-rph="provenance">{assistantMeta.metaLine}</span>
+        : clock ? <time>{clock}</time> : null}
     </div>}
+    {thinking && <details class="thinking" data-rph="thinking">
+      <summary>Thought process</summary>
+      <div class="thinking-body"><Prose text={thinking} /></div>
+    </details>}
     {kind === "user" ? <div class="bubble">{text}</div>
       : kind !== "tool" && text ? <Prose text={text} /> : null}
-    {tool && (slots?.renderToolCard?.(entry, session) ?? <details class="tool">
-      <summary>{calls.length ? calls.map(c => c.name).join(", ") : message?.role === "toolResult"
-        ? message.toolName + (message.isError ? " · Error" : " · Result") : "Tool result"}</summary>
-      <pre>{calls.length ? calls.map(c => JSON.stringify(c.arguments, null, 2)).join("\n") :
-        text || JSON.stringify(entry.data, null, 2)}</pre>
-    </details>)}
+    {renderToolSection()}
     {children}
   </article>;
 }

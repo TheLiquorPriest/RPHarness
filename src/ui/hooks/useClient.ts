@@ -2,12 +2,27 @@
 // borrowed branches even when the user collapses a panel during acquisition.
 import type { ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
-import type { CatalogClient, RphCatalogClient, RphSessionClient, RphUiSlots, SessionSnapshot } from "rp-harness/client";
+import type {
+  CatalogClient,
+  EntryProvenance,
+  HostModelInfo,
+  ReadConversationResult,
+  RphCatalogClient,
+  RphChatMode,
+  RphSessionClient,
+  RphUiSlots,
+  SessionSnapshot,
+} from "rp-harness/client";
+import { createReadPlaneSessionClient, type ReadPlaneSessionClient } from "../../client/read-plane/index.ts";
 
 export type ChatProps = {
   client: RphSessionClient;
   session: SessionSnapshot;
   slots?: RphUiSlots<ComponentChildren>;
+  mode?: RphChatMode;
+  speakerName?: string;
+  models?: readonly HostModelInfo[];
+  provenance?: Record<string, EntryProvenance>;
 };
 type Store<T> = { getSnapshot(): T; subscribe(listener: () => void): () => void };
 
@@ -27,6 +42,71 @@ export function useSessionSnapshot(client: RphSessionClient) { return useSnapsho
 export function useTranscript(client: RphSessionClient) { return useSnapshot(client.transcript); }
 export function useCatalogSnapshot<T extends CatalogClient | RphCatalogClient>(catalog: T) {
   return useSnapshot(catalog) as ReturnType<T["getSnapshot"]>;
+}
+
+// Read-Plane-first conversation loader: spawns 0 SessionWorkers for idle sessions
+// and upgrades transparently to a live worker when activeRun is true or the user writes.
+export function useConversationRead(
+  catalog: RphCatalogClient | undefined,
+  sessionId: string | undefined,
+  conversationId?: number,
+) {
+  const [state, setState] = useState<{
+    sessionId?: string;
+    conversationId?: number;
+    client?: ReadPlaneSessionClient;
+    read?: ReadConversationResult;
+    loading: boolean;
+    error: string;
+  }>({ loading: Boolean(catalog && sessionId), error: "" });
+
+  useEffect(() => {
+    if (!catalog || !sessionId) {
+      setState({ loading: false, error: "" });
+      return;
+    }
+    let disposed = false;
+    let opened: ReadPlaneSessionClient | undefined;
+    setState(prev => (prev.sessionId === sessionId && prev.conversationId === conversationId
+      ? prev
+      : { sessionId, conversationId, loading: true, error: "" }));
+
+    async function load() {
+      const read = await catalog!.readConversation({ id: sessionId!, conversationId, limit: 50 });
+      if (disposed) return;
+      if (!read) {
+        setState({ sessionId, conversationId, loading: false, error: "Session unavailable" });
+        return;
+      }
+      opened = createReadPlaneSessionClient(catalog!, read);
+      if (read.activeRun) void opened.ensureLive().catch(() => {});
+      setState({ sessionId, conversationId, client: opened, read, loading: false, error: "" });
+    }
+
+    void load().catch(err => {
+      if (!disposed) {
+        setState({
+          sessionId,
+          conversationId,
+          loading: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    });
+
+    return () => {
+      disposed = true;
+      void opened?.close();
+    };
+  }, [catalog, sessionId, conversationId]);
+
+  const current = state.sessionId === sessionId && state.conversationId === conversationId;
+  return {
+    client: current ? state.client : undefined,
+    read: current ? state.read : undefined,
+    loading: Boolean(catalog && sessionId) && (!current || state.loading),
+    error: current ? state.error : "",
+  };
 }
 
 export function useMediaQuery(query: string) {

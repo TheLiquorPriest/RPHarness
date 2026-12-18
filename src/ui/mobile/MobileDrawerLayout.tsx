@@ -1,8 +1,10 @@
-// PLAN §4. The narrow host keeps its writing surface mounted under native
-// modal drawers. Modal focus and Escape work in the standalone and embedded kit.
+// PLAN §§4, 2.1.1.10 (W4). Narrow modal drawers and human-labeled Context window
+// inventory with plain-English controls (Drop from memory, Restore, Start fresh window).
 import type { ComponentChildren } from "preact";
+import { useState } from "preact/hooks";
 import type { ContextInventory, ContextWindowItem, RphSessionClient } from "rp-harness/client";
 import { useModal, useAction, type ChatProps } from "../hooks/useClient.ts";
+import { humanizeToolName } from "../components/entry-helpers.ts";
 
 export type Panel = "sessions" | "inspector";
 
@@ -46,18 +48,40 @@ export function ContextMeter({ inventory, open, compact }: {
   </button>;
 }
 
+function itemBadge(item: ContextWindowItem): { label: string; tone: string } {
+  if (item.tool) return { label: `Tool · ${humanizeToolName(item.tool)}`, tone: "tool" };
+  if (item.role === "user" || item.kind === "pi.user") return { label: "You", tone: "user" };
+  if (item.role === "assistant" || item.kind === "pi.assistant") return { label: "Assistant", tone: "assistant" };
+  if (item.kind === "pi.compaction") return { label: "Summary", tone: "summary" };
+  if (item.kind === "rph.room.speech") return { label: "Room speech", tone: "speech" };
+  if (item.role === "toolResult" || item.kind === "pi.tool-result") return { label: "Tool result", tone: "tool" };
+  return { label: item.kind ? item.kind.replace(/^(pi|rph)\./, "").replaceAll("-", " ") : "Entry", tone: "event" };
+}
+
 function InventoryItem({ client, item, disabled }: {
   client: RphSessionClient; item: ContextWindowItem; disabled: boolean;
 }) {
   const { run, busy, error } = useAction();
-  return <li class={item.omitted ? "omitted" : ""}>
-    <div><b>#{item.entryId}</b> <span>{count(item.tokens)} tokens</span>
-      {item.omitted && <small>Omitted</small>}
+  const badge = itemBadge(item);
+  const dropped = Boolean(item.omitted);
+  return <li class={dropped ? "omitted" : ""} data-rph="context-item">
+    <div class="inv-head">
+      <span class={"inv-badge " + badge.tone}>{badge.label}</span>
+      <span class="inv-tokens">{count(item.tokens)} tokens</span>
+      {dropped && <small class="inv-dropped">Dropped</small>}
       {item.attachment && <small data-fidelity={item.attachment}>{item.attachment.replaceAll("_", " ")}</small>}
     </div>
-    <button disabled={disabled || busy} onClick={() => run(() => client.windowOp({
-      action: item.omitted ? "bring_back" : "let_go", entryIds: [item.entryId],
-    }))}>{item.omitted ? "Bring back" : "Let go"}</button>
+    {item.preview && <p class="inv-preview" title={`Entry #${item.entryId}`}>{item.preview}</p>}
+    <div class="inv-foot">
+      <small class="inv-id">Entry #{item.entryId}</small>
+      <button disabled={disabled || busy}
+        title={dropped
+          ? "Include this entry in the model's active prompt window again."
+          : "Removes this entry from the model's active prompt window without deleting it from your history."}
+        onClick={() => run(() => client.windowOp({
+          action: dropped ? "bring_back" : "let_go", entryIds: [item.entryId],
+        }))}>{dropped ? "Restore" : "Drop from memory"}</button>
+    </div>
     {error && <p role="alert">{error}</p>}
   </li>;
 }
@@ -65,18 +89,31 @@ function InventoryItem({ client, item, disabled }: {
 export function ContextDrawer({ session, client }: ChatProps) {
   const { tokens, capacity, items } = session.contextInventory;
   const { run, busy, error } = useAction();
+  const [confirmFresh, setConfirmFresh] = useState(false);
   const disabled = busy || session.status !== "live";
   return <section class="inventory" data-rph="context">
     <div class="section-title">Context window</div>
     <div class="usage"><strong>{count(tokens)}</strong> / {count(capacity)} tokens</div>
-    <progress aria-label="Context used" max={capacity || 1} value={capacity ? tokens : undefined} />
+    <progress aria-label="Context used" max={capacity || 1} value={capacity && tokens != null ? tokens : undefined} />
     {tokens == null && <small>Only part of this window is available.</small>}
+    <p class="subtle inv-hint">Compact summarizes older turns to free space; dropping entries never deletes your history.</p>
     <div class="actions">
-      <button disabled={disabled} onClick={() => run(() => client.compact({}))}>Compact now</button>
-      <button disabled={disabled} onClick={() => run(() => client.windowOp({ action: "handoff" }))}>Handoff reset</button>
+      <button disabled={disabled}
+        title="Summarize older turns in this window to reduce prompt size."
+        onClick={() => run(() => client.compact({}))}>Compact now</button>
+      {!confirmFresh ? <button disabled={disabled}
+        title="Start a fresh prompt window while keeping your earlier messages in history."
+        onClick={() => setConfirmFresh(true)}>Start fresh window</button>
+        : <span class="confirm-fresh">
+            <button class="primary" disabled={disabled} onClick={() => run(
+              () => client.windowOp({ action: "handoff" }),
+              () => setConfirmFresh(false),
+            )}>Confirm fresh window</button>
+            <button disabled={disabled} onClick={() => setConfirmFresh(false)}>Cancel</button>
+          </span>}
     </div>
     {error && <p role="alert">{error}</p>}
-    <div class="section-title">Entries <span>{items.length}</span></div>
+    <div class="section-title">Entries in window <span>{items.length}</span></div>
     <ul>{items.map(item => <InventoryItem key={item.entryId} {...{ item, client, disabled }} />)}</ul>
     {!items.length && <p class="subtle">No entries in context</p>}
   </section>;

@@ -72,6 +72,7 @@ export function createSessionWorkerFacet(
   runtime: Runtime,
   extensions: SessionExtensions = {},
   onTrackConversation?: (conversationId: number) => void,
+  ownsConversation?: (conversationId?: number) => boolean,
 ) {
   const { harness, root, rootActorId, models, actors, hostModels, start } = runtime;
   async function target(id: number | undefined, ctx: Context) {
@@ -93,7 +94,25 @@ export function createSessionWorkerFacet(
       const taskGraph = self.follow((observer, ctx) => harness.observeTaskGraph(observer, ctx));
       const roster = self.follow((observer, ctx) => harness.observeDoc(Actors, observer, ctx));
       const index = self.follow((observer, ctx) => harness.observeDoc(Rooms, observer, ctx));
-      const pending = pendingViews(harness, self);
+      const pending = pendingViews(
+        harness,
+        self,
+        ownsConversation
+          ? item => {
+              if (item.conversationId === undefined || item.conversationId === root.id) return true;
+              if (ownsConversation(item.conversationId)) return true;
+              const tasks = taskGraph.value?.tasks;
+              let cursor = tasks ? tasks[String(item.taskId)] : undefined;
+              const visited = new Set<number>();
+              while (cursor && !visited.has(cursor.id)) {
+                visited.add(cursor.id);
+                if (cursor.conversationId === root.id || ownsConversation(cursor.conversationId)) return true;
+                cursor = cursor.owner !== undefined ? tasks?.[String(cursor.owner)] : undefined;
+              }
+              return false;
+            }
+          : undefined,
+      );
       return {
         pid: constant(process.pid), view, taskGraph,
         actors: self.derive([roster], ([a]) => Object.values(a.byId)),
@@ -310,6 +329,7 @@ export async function openDatabaseRuntime(
     : undefined;
 
   let harnessRef: Harness | undefined;
+  let modelsRef: ReturnType<typeof createCoreSessionExtensions>["models"] | undefined;
   let boundSession: CoreSession | undefined;
   let primarySessionId = initialStart.id;
   const scopesBySession = new Map<string, Record<string, string> | undefined>([[initialStart.id, initialStart.scope]]);
@@ -388,7 +408,7 @@ export async function openDatabaseRuntime(
       return harnessRef;
     },
     windowOp: (conversation, op, callCtx) => windowOp(conversation, op, callCtx),
-    listWindow: createListWindow(() => boundSession, () => harnessRef),
+    listWindow: createListWindow(() => modelsRef, () => harnessRef),
     registerActor: (tx, id, actor) => registerActor(tx, id, actor, false),
     room: createSessionRoomRouter(() => boundSession),
     files: {
@@ -428,6 +448,7 @@ export async function openDatabaseRuntime(
     settings: { ...deps?.settings, compaction: loaded.compaction },
   });
   const { models } = core;
+  modelsRef = models;
 
   function installHostTools(sessionId: string, specs?: readonly HostToolSpec[]) {
     if (!specs?.length) return;
@@ -567,6 +588,7 @@ export async function openDatabaseRuntime(
           { start, hostModels: hostModelBridge, ...session },
           mergedExt,
           convId => { conversationOwner.set(convId, start.id); },
+          convId => convId === undefined || convId === root.id || conversationOwner.get(convId) === start.id,
         );
         return {
           facet,

@@ -9,15 +9,15 @@ import type { RphModels } from "../../models/index.ts";
 import type { RoomRouter } from "../../tools/room/tools.ts";
 import type { FauxStep, Start } from "./supervisor.ts";
 
-export function createListWindow(getSession: () => CoreSession | undefined, getHarness: () => Harness | undefined) {
+export function createListWindow(getModels: () => RphModels | undefined, getHarness: () => Harness | undefined) {
   return async (conversationId: ConversationId, callCtx: Context) => {
-    const bound = getSession();
+    const models = getModels();
     const harness = getHarness();
-    if (!bound || !harness) throw new Error("session_unbound");
+    if (!models || !harness) throw new Error("session_unbound");
     const obs = await harness.observeConversation(conversationId, { advance() {}, end() {} }, callCtx);
     try {
       const view = obs.value;
-      const inv = contextInventory(view, bound.models);
+      const inv = contextInventory(view, models);
       const byId = new Map<number, (typeof view.entries)[number]>(view.entries.map(e => [e.id, e]));
       const entries = inv.items.flatMap(item => {
         const entry = byId.get(item.entryId);

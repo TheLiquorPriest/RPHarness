@@ -24,7 +24,11 @@ export const PendingQuestions = defineDoc<{ byTask: Record<string, PendingQuesti
 
 // SessionContract facets mount before the first question. Pi's observeDoc
 // is non-creating, so initialize on attachment, then follow the latest state.
-export function pendingViews(harness: Harness, self: Self) {
+export function pendingViews(
+  harness: Harness,
+  self: Self,
+  belongs?: (item: { taskId: number; conversationId?: number }) => boolean,
+) {
   const approvals = self.follow(async (observer, ctx) => {
     await harness.commit(async tx => { await tx.doc(PendingApprovals); }, ctx);
     return harness.observeDoc(PendingApprovals, observer, ctx);
@@ -33,9 +37,11 @@ export function pendingViews(harness: Harness, self: Self) {
     await harness.commit(async tx => { await tx.doc(PendingQuestions); }, ctx);
     return harness.observeDoc(PendingQuestions, observer, ctx);
   });
+  const filter = <T extends { taskId: number; conversationId?: number }>(items: T[]) =>
+    belongs ? items.filter(belongs) : items;
   return {
-    pendingApprovals: self.derive([approvals], ([doc]) => Object.values(doc.byTask)),
-    pendingQuestions: self.derive([questions], ([doc]) => Object.values(doc.byTask)),
+    pendingApprovals: self.derive([approvals], ([doc]) => filter(Object.values(doc.byTask))),
+    pendingQuestions: self.derive([questions], ([doc]) => filter(Object.values(doc.byTask))),
   };
 }
 
@@ -75,6 +81,7 @@ export function createApprovalGateExtension({ harness, requiresApproval, preview
             tool: call.name,
             digest,
             args,
+            conversationId: api.conversationId,
             ...(previewData ? { preview: previewData } : {}),
           };
         } else {
@@ -110,7 +117,9 @@ export function createAskUserTool(text = guidanceText()) {
       await api.commit(async tx => {
         const doc = await tx.doc(PendingQuestions);
         if (signal) delete doc.byTask[api.taskId];
-        else doc.byTask[api.taskId] = { taskId: api.taskId, key, question, ...(choices ? { choices } : {}) };
+        else doc.byTask[api.taskId] = {
+          taskId: api.taskId, key, question, conversationId: api.conversationId, ...(choices ? { choices } : {}),
+        };
       }, ctx);
       if (!signal) return { kind: "sleep", signals: [QuestionSignal.key(key)] };
       return signal.kind === "value" ? result(signal.value) : failure("question_expired");

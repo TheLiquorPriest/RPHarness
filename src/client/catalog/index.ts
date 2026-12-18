@@ -1,7 +1,7 @@
 // PLAN §4. The catalog owns the Chord holds of its open sessions, never the
 // injected host. Socket lifetime belongs to the client that opened the link.
 import type { Host } from "@earendil-works/chord";
-import { CatalogContract, type RphCatalogClient, type SessionSnapshot } from "rp-harness/contracts";
+import { CatalogContract, ConfigContract, type RphCatalogClient, type SessionSnapshot } from "rp-harness/contracts";
 import { lifetime, openSessionClient, statusOf, type SessionClient } from "../session/index.ts";
 
 export type ConnectionStatus = SessionSnapshot["status"];
@@ -43,5 +43,10 @@ export async function catalog(host: Host, scope: ReturnType<typeof lifetime>, cl
     deleteSession: args => ref.deleteSession(args, context),
     retryWorker: args => ref.retryWorker(args, context),
     migrateLegacy: args => ref.migrateLegacy(args, context),
+    async listModels(ask = {}) {
+      const cfg = await host.get(ConfigContract, {}, context);
+      try { return await cfg.listModels(ask, context); }
+      finally { cfg.release(); }
+    },
   };
 }

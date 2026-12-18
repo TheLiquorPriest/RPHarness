@@ -108,13 +108,45 @@ export interface HostModelResolveAsk {
   readonly scope?: Record<string, string>;
 }
 
-export interface HostModelResolved {
+export interface HostModelCost {
+  readonly input: number;
+  readonly output: number;
+  readonly cacheRead: number;
+  readonly cacheWrite: number;
+}
+
+export interface HostModelInfo {
   readonly provider: string;
   readonly modelId: string;
-  readonly apiKey?: string;
+  readonly targetProvider?: string;
+  readonly name?: string;
+  readonly connectionName?: string;
+  readonly api?: string;
   readonly baseUrl?: string;
+  readonly contextWindow?: number;
+  readonly maxTokens?: number;
+  readonly supportsImages?: boolean;
+  readonly reasoning?: boolean;
+  readonly cost?: HostModelCost;
+  readonly thinkingLevel?: string;
+}
+
+export interface HostModelResolved extends HostModelInfo {
+  readonly apiKey?: string;
   readonly headers?: Record<string, string>;
   readonly fallback?: { readonly provider: string; readonly modelId: string };
+}
+
+export interface HostModelDefaultAsk {
+  readonly sessionId: string;
+  readonly kind?: string;
+  readonly scope?: Record<string, string>;
+}
+
+export interface HostModelDefault {
+  readonly provider: string;
+  readonly modelId: string;
+  readonly thinkingLevel?: string;
 }
 
 export interface HostGuidanceRoots {

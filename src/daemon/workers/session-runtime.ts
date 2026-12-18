@@ -13,7 +13,7 @@ import { contextInventory, exciseActorEntries, windowOp } from "../../context/in
 import { createGuidanceResolver, mapping, resolveShippedGuidanceDir, type GuidanceResolver } from "../../guidance/index.ts";
 import { createRphModels } from "../../models/index.ts";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
-import { defineExtension, defineSignal, Harness, section, type ConversationId,
+import { AgentDoc, defineExtension, defineSignal, Harness, section, type AgentState, type ConversationId,
   type Cursor, type EntryId, type HarnessOptions, type SubmissionId, type TaskId } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { bool, obj, str } from "@earendil-works/pi-schema";
@@ -22,7 +22,7 @@ import { pendingViews } from "../../tools/room/gates.ts";
 import { listSessionArtifacts, mutateSessionArtifact, readSessionArtifact, WorkflowObligations } from "../../tools/room/workflow.ts";
 import { createRphToolsExtensions, type RphToolsOptions } from "../../tools/window/tools.ts";
 import { prepareLegacySeat } from "../migrate/sqlite-migrator.ts";
-import { bindHostModels, createHostCredentialStore, createHostToolsExtension } from "./host-bridge.ts";
+import { bindHostModels, createHostCredentialStore, createHostToolsExtension, type HostModelBridge } from "./host-bridge.ts";
 import { createRoom } from "./rooms.ts";
 import { Cell, type Start } from "./supervisor.ts";
 
@@ -30,7 +30,7 @@ export const ApprovalSignal = defineSignal({ name: "rph.approval", version: 1,
   schema: obj({ digest: str(), approved: bool() }) });
 export const QuestionSignal = defineSignal({ name: "rph.question", version: 1, schema: obj({ answer: str() }) });
 
-type Runtime = CoreSession & { start: Start };
+type Runtime = CoreSession & { start: Start; hostModels?: HostModelBridge };
 export interface SessionExtensions {
   core?: CoreDependencies;
   tools?: Partial<Omit<RphToolsOptions, "harness">>;
@@ -64,12 +64,19 @@ async function workerSettings(guidance: GuidanceResolver) {
 }
 
 export function createSessionWorkerFacet(runtime: Runtime, extensions: SessionExtensions = {}) {
-  const { harness, root, models, actors } = runtime;
+  const { harness, root, models, actors, hostModels } = runtime;
   async function target(id: number | undefined, ctx: Context) {
     if (id === undefined || id === root.id) return root;
     const conversation = await harness.conversation(id as ConversationId, ctx);
     if (!conversation) throw new Error("conversation_missing");
     return conversation;
+  }
+  async function ensureHydrated(conversationId: ConversationId, ctx: Context) {
+    if (!hostModels) return;
+    const agent = await harness.snapshot(AgentDoc, conversationId, ctx);
+    if (agent?.model && !models.getModel(agent.model.provider, agent.model.modelId)) {
+      await hostModels.hydrate(agent.model, ctx);
+    }
   }
   return defineFacet(host => {
     host.serve(SessionContract, ({ id }, _principal, self) => {
@@ -87,11 +94,13 @@ export function createSessionWorkerFacet(runtime: Runtime, extensions: SessionEx
         ping: async () => ({ pid: process.pid, id, conversationId: root.id }),
         async submit({ text, conversationId, ...options }, ctx) {
           const conversation = await target(conversationId, ctx);
+          await ensureHydrated(conversation.id, ctx);
           const sub = await conversation.submit({ type: "input", content: text, ...options }, ctx);
           return { id: sub.id, conversationId: conversation.id };
         },
         async continueRun({ conversationId, requestId }, ctx) {
           const conversation = await target(conversationId, ctx);
+          await ensureHydrated(conversation.id, ctx);
           const sub = await conversation.submit({ type: "continue", requestId }, ctx);
           return { id: sub.id, conversationId: conversation.id };
         },
@@ -108,10 +117,12 @@ export function createSessionWorkerFacet(runtime: Runtime, extensions: SessionEx
             limit, cursor as Cursor | undefined, ctx);
         },
         async configure({ conversationId, ...change }, ctx) {
+          if (change.model) await hostModels?.hydrate(change.model, ctx);
           await (await target(conversationId, ctx)).configure(change, ctx);
           return true;
         },
         async ensureActor({ id: actorId, name, standing, systemPrompt, model }, ctx) {
+          if (model) await hostModels?.hydrate(model, ctx);
           const agent = (systemPrompt !== undefined || model !== undefined)
             ? { ...(systemPrompt !== undefined ? { systemPrompt } : {}), ...(model !== undefined ? { model } : {}) }
             : undefined;
@@ -141,7 +152,9 @@ export function createSessionWorkerFacet(runtime: Runtime, extensions: SessionEx
           return { conversationId: fork.id };
         },
         async compact({ conversationId, instructions }, ctx) {
-          return { taskId: await (await target(conversationId, ctx)).compact(instructions, ctx) };
+          const conversation = await target(conversationId, ctx);
+          await ensureHydrated(conversation.id, ctx);
+          return { taskId: await conversation.compact(instructions, ctx) };
         },
         async windowOp(op, ctx) { return windowOp(await target(op.conversationId, ctx), op, ctx); },
         async excise({ actorId, entryIds, replacement, conversationId }, ctx) {
@@ -414,8 +427,11 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
     const { builtinProviders } = await import("@earendil-works/pi-ai/providers/all");
     for (const provider of builtinProviders()) models.setProvider(provider);
   }
-  if (start.hasHostModels && extensions.getHost && !start.faux) {
-    bindHostModels(models, start, extensions.getHost);
+  const hostModelBridge = (start.hasHostModels || start.hostModels?.length) && !start.faux
+    ? bindHostModels(models, start, extensions.getHost)
+    : undefined;
+  if (hostModelBridge && start.hostModels?.length) {
+    hostModelBridge.registerAll(start.hostModels);
   }
   const storage = await openNodeSqliteStorage(start.dbPath);
   const defaults = core.options;
@@ -423,7 +439,11 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
   let stopWatching: (() => void) | undefined;
   try {
     harness = await Harness.open(storage, extensions.options?.(start, defaults) ?? defaults, ctx);
-    const primary = await harness.root(ctx, { agent: { model } });
+    const initialAgent = {
+      ...(model ? { model } : {}),
+      ...(start.thinkingLevel ? { thinkingLevel: start.thinkingLevel as AgentState["thinkingLevel"] } : {}),
+    };
+    const primary = await harness.root(ctx, { agent: initialAgent });
     const root = start.conversationId === undefined ? primary
       : await harness.conversation(start.conversationId as ConversationId, ctx);
     if (!root) throw new Error("conversation_missing");
@@ -448,7 +468,7 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
       end() {},
     }, ctx);
     busy.set({ tasks: Object.keys(graph.value.tasks).length });
-    const facet = createSessionWorkerFacet({ start, ...session }, extensions);
+    const facet = createSessionWorkerFacet({ start, hostModels: hostModelBridge, ...session }, extensions);
     if (!extensions.getHost) harness.resume();
     return {
       facet,

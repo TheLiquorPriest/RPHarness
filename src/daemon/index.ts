@@ -132,20 +132,29 @@ export async function createRphDaemon(options: RphDaemonOptions) {
         const [{ dbPath, meta }, summary] = await Promise.all([catalog.location(id), catalog.getSession(id)]);
         if (deleting.has(id) || controller.signal.aborted) throw new Error("session_unavailable");
         const scope = summary?.scope;
-        const [hostTools, guidanceRoots] = await Promise.all([
+        const [hostTools, guidanceRoots, hostModels, defaultModel] = await Promise.all([
           options.hostTools ? options.hostTools.definitions({ sessionId: id, scope }, ctx) : undefined,
           options.hostGuidance ? options.hostGuidance.roots({ sessionId: id, scope }, ctx) : undefined,
+          options.hostModels?.listModels ? options.hostModels.listModels({ sessionId: id, scope }, ctx) : undefined,
+          !options.model && !options.faux && options.hostModels?.defaultModel
+            ? options.hostModels.defaultModel({ sessionId: id, kind: summary?.kind, scope }, ctx)
+            : undefined,
         ]);
+        const initialModel = options.model
+          ?? (defaultModel ? { provider: defaultModel.provider, modelId: defaultModel.modelId } : undefined);
+        const thinkingLevel = !options.model ? defaultModel?.thinkingLevel : undefined;
         return {
           id,
           dbPath,
           dataDir: catalog.dataDir,
           ...(scope ? { scope } : {}),
           ...(hostTools?.length ? { hostTools } : {}),
+          ...(hostModels?.length ? { hostModels } : {}),
           ...(options.hostModels ? { hasHostModels: true } : {}),
           ...(guidanceRoots ? { guidanceRoots } : {}),
           ...(typeof meta.conversationId === "number" ? { conversationId: meta.conversationId } : {}),
-          ...(options.model ? { model: options.model } : {}),
+          ...(initialModel ? { model: initialModel } : {}),
+          ...(thinkingLevel ? { thinkingLevel } : {}),
           ...(options.faux ? { faux: options.faux } : {}),
         };
       },

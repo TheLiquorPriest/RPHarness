@@ -2,6 +2,22 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 2.1.1.4.00 "Michel Delving" (alpha), 18 Dec 2026
+
+**Added**
+
+- Extended `HostModelResolved` and `HostModelsContract` (`rp-harness/contracts`) with `HostModelInfo` metadata (`targetProvider`, `name`, `connectionName`, `api`, `baseUrl`, `contextWindow`, `maxTokens`, `supportsImages`, `reasoning`, `cost`, `thinkingLevel`) plus `listModels` and `defaultModel` RPCs, and exposed `ConfigContract.listModels` through `CatalogClient.listModels` and `SessionClient.listModels`.
+- Added configured-model selection to `ModelPicker` in `rp-harness/ui` (`Composer.tsx`) populated from `ConfigContract.listModels` (labeled by connection/provider name and model ID) while keeping manual Provider and Model ID inputs for custom models.
+
+**Mended**
+
+- Hydrated host-configured connection models into worker `models` before `Harness.open` and dynamically on `ensureActor`, `configure`, `submit`, `continueRun`, and `compact`, remapping connection UUIDs and `openai-compatible` aliases to their target Pi provider during `stream`/`streamSimple` while keeping `apiKey` and `headers` strictly live over IPC.
+- Resolved per-session `defaultModel` (and optional `thinkingLevel`) in `createRphDaemon` worker startup when no static daemon model is pinned so new Assistant and standing actor sessions boot with the host's configured connection and model instead of `undefined`.
+
+**For a host**
+
+- Pin `rp-harness` to tag `v2.1.1.4.00-alpha` (`2.1.1.4.00`), and implement optional `listModels` and `defaultModel` on `hostModels` alongside `targetProvider` and model limits on `resolve` so connection UUIDs, unlisted custom models, and `openai-compatible` endpoints hydrate and stream cleanly across story, job, and Assistant sessions.
+
 ## 2.1.1.3.00 "Bucklebury" (alpha), 18 Dec 2026
 
 **Mended**

@@ -13,6 +13,7 @@ import { defineExtension, defineTool, type Extension } from "@earendil-works/pi-
 import {
   HostModelsContract,
   HostToolsContract,
+  type HostModelInfo,
   type HostModelResolved,
   type HostToolSpec,
   type JsonObject,
@@ -158,9 +159,63 @@ export function createHostCredentialStore(start: Start, getHost: () => Host | un
   };
 }
 
-export function bindHostModels(models: RphModels, start: Start, getHost: () => Host | undefined): void {
+export interface HostModelBridge {
+  register(info: HostModelInfo, keyProvider?: string): boolean;
+  registerAll(list: readonly HostModelInfo[]): void;
+  hydrate(ref?: { provider: string; modelId: string } | null, ctx?: Context): Promise<boolean>;
+}
+
+const normalizeProvider = (id: string) => (id === "openai-compatible" ? "openai" : id);
+
+export function bindHostModels(models: RphModels, start: Start, getHost?: () => Host | undefined): HostModelBridge {
+  const origGetModel = models.getModel.bind(models);
   const origStream = models.stream.bind(models);
   const origSimple = models.streamSimple.bind(models);
+  const hydrated = new Map<string, { model: Model<Api>; targetProvider: string }>();
+
+  function register(info: HostModelInfo, keyProvider = info.provider): boolean {
+    if (!keyProvider || !info.modelId) return false;
+    const targetProvider = normalizeProvider(info.targetProvider || info.provider);
+    const known = origGetModel(targetProvider, info.modelId);
+    const pool = models.getModels(targetProvider);
+    const base = known
+      ?? (info.api ? pool.find(m => m.api === info.api) : undefined)
+      ?? pool.find(m => m.api === "openai-completions")
+      ?? pool[0];
+    if (!base) return false;
+    const synthesized: Model<Api> = {
+      ...base,
+      id: info.modelId,
+      provider: keyProvider,
+      name: info.name ?? (info.connectionName ? `${info.connectionName} · ${info.modelId}` : info.modelId),
+      api: (info.api as Api | undefined) ?? base.api,
+      baseUrl: info.baseUrl ?? base.baseUrl,
+      contextWindow: info.contextWindow ?? base.contextWindow,
+      maxTokens: info.maxTokens ?? base.maxTokens,
+      reasoning: info.reasoning ?? base.reasoning,
+      input: info.supportsImages === true ? ["text", "image"] : info.supportsImages === false ? ["text"] : base.input,
+      cost: info.cost ? { ...base.cost, ...info.cost } : base.cost,
+    };
+    hydrated.set(`${keyProvider}\0${info.modelId}`, { model: synthesized, targetProvider });
+    return true;
+  }
+
+  function registerAll(list: readonly HostModelInfo[]): void {
+    for (const info of list) register(info);
+  }
+
+  async function hydrate(ref?: { provider: string; modelId: string } | null, callCtx?: Context): Promise<boolean> {
+    if (!ref?.provider || !ref?.modelId || !getHost) return false;
+    const resolved = await resolveHostModel(getHost, start, ref.provider, ref.modelId, callCtx?.abortSignal);
+    if (!resolved) return false;
+    return register(resolved, ref.provider);
+  }
+
+  models.getModel = (provider, id) => {
+    const custom = hydrated.get(`${provider}\0${id}`);
+    if (custom) return { ...custom.model, estimate: models.calibration.estimate(`${provider}/${id}`) };
+    return origGetModel(provider, id);
+  };
 
   function wrap<TOpts extends { apiKey?: string; headers?: Record<string, string>; signal?: AbortSignal }>(
     invoke: (model: Model<Api>, context: Parameters<RphModels["stream"]>[1], options?: TOpts) => ReturnType<RphModels["stream"]>,
@@ -169,14 +224,20 @@ export function bindHostModels(models: RphModels, start: Start, getHost: () => H
       const out = createAssistantMessageEventStream();
       void (async () => {
         try {
-          const resolved = await resolveHostModel(getHost, start, model.provider, model.id, options?.signal);
-          const effectiveModel: Model<Api> = resolved?.baseUrl || resolved?.headers
-            ? {
-                ...model,
-                ...(resolved.baseUrl ? { baseUrl: resolved.baseUrl } : {}),
-                ...(resolved.headers ? { headers: { ...model.headers, ...resolved.headers } } : {}),
-              }
-            : model;
+          const resolved = getHost ? await resolveHostModel(getHost, start, model.provider, model.id, options?.signal) : null;
+          if (resolved) register(resolved, model.provider);
+          const entry = hydrated.get(`${model.provider}\0${model.id}`);
+          const targetProvider = normalizeProvider(resolved?.targetProvider ?? resolved?.provider ?? entry?.targetProvider ?? model.provider);
+          const effectiveModel: Model<Api> = {
+            ...model,
+            provider: targetProvider,
+            ...(resolved?.api ? { api: resolved.api as Api } : {}),
+            ...(resolved?.baseUrl ? { baseUrl: resolved.baseUrl } : {}),
+            ...(resolved?.contextWindow !== undefined ? { contextWindow: resolved.contextWindow } : {}),
+            ...(resolved?.maxTokens !== undefined ? { maxTokens: resolved.maxTokens } : {}),
+            ...(resolved?.cost ? { cost: { ...model.cost, ...resolved.cost } } : {}),
+            ...(resolved?.headers ? { headers: { ...model.headers, ...resolved.headers } } : {}),
+          };
           const effectiveOptions: TOpts | undefined = resolved?.apiKey || resolved?.headers
             ? ({
                 ...(options ?? {}),
@@ -198,4 +259,5 @@ export function bindHostModels(models: RphModels, start: Start, getHost: () => H
 
   models.stream = wrap(origStream) as RphModels["stream"];
   models.streamSimple = wrap(origSimple) as RphModels["streamSimple"];
+  return { register, registerAll, hydrate };
 }

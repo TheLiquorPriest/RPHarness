@@ -5,7 +5,14 @@ import { arr, bool, hostKind, int, map, method, nul, num, obj, oneOf, opt, remot
 import type { ConversationView, Cursor, EntryRecord, Page, TaskGraph } from "@earendil-works/pi-durable";
 import type { ActorSummary, ArtifactListView, ArtifactMutationResult, ArtifactReadView,
   ContextInventory, MigrationReport, PendingApproval, PendingQuestion, RoomMessage, RoomSummary } from "./models/types.ts";
-import type { HostGuidanceRoots, HostModelResolved, HostToolResult, HostToolSpec } from "./host-types.ts";
+import type {
+  HostGuidanceRoots,
+  HostModelDefault,
+  HostModelInfo,
+  HostModelResolved,
+  HostToolResult,
+  HostToolSpec,
+} from "./host-types.ts";
 
 export const ServerKind = hostKind("rph.server", {});
 export const SessionKind = hostKind("rph.session", { id: str() });
@@ -139,6 +146,7 @@ export const ConfigContract = remote("rph.config", {
     getSettings: method(empty, map(unknown())),
     updateSettings: method(obj({ settings: map(unknown()) }), map(unknown())),
     listProviders: method(empty, arr(str())),
+    listModels: method(obj({ sessionId: opt(str()), scope: opt(scope) }), unknown() as Schema<HostModelInfo[]>),
     listGuidance: method(empty, arr(str())),
   },
 });
@@ -170,6 +178,12 @@ export const HostModelsContract = remote("rph.host.models", {
       scope: opt(scope),
     }), union([unknown() as Schema<HostModelResolved>, nul()])),
     listProviders: method(obj({ sessionId: str() }), arr(str())),
+    listModels: method(obj({ sessionId: opt(str()), scope: opt(scope) }), unknown() as Schema<HostModelInfo[]>),
+    defaultModel: method(obj({
+      sessionId: str(),
+      kind: opt(str()),
+      scope: opt(scope),
+    }), union([unknown() as Schema<HostModelDefault>, nul()])),
   },
 });
 

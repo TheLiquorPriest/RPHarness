@@ -3,7 +3,7 @@
 import type { Host, Reference } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT, withCancel, type Context } from "@earendil-works/chord/context";
 import type { NativeWatchable, Watchable } from "@earendil-works/chord/watch";
-import { ConversationContract, RoomContract, SessionContract, type RphSessionClient,
+import { ConfigContract, ConversationContract, RoomContract, SessionContract, type RphSessionClient,
   type SessionSnapshot } from "rp-harness/contracts";
 import { createTranscriptHandle } from "../transcript/index.ts";
 
@@ -163,6 +163,11 @@ async function bindSession(host: Host, id: string, scope: ReturnType<typeof life
     listRoomsForActor: args => ref.listRoomsForActor(args, context),
     answerApproval: args => ref.answerApproval(args, context),
     answerQuestion: args => ref.answerQuestion(args, context),
+    async listModels() {
+      const cfg = await host.get(ConfigContract, {}, context);
+      try { return await cfg.listModels({ sessionId: id }, context); }
+      finally { cfg.release(); }
+    },
   };
   return client;
 }

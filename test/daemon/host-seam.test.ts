@@ -56,7 +56,8 @@ import {
 import { createRphDaemon } from "../../src/daemon/index.ts";
 import { openSessionWorker } from "../../src/daemon/workers/session-runtime.ts";
 import { createCoreSessionExtensions } from "../../src/core/index.ts";
-import { createRphModels } from "../../src/models/index.ts";
+import { bindHostModels } from "../../src/daemon/workers/host-bridge.ts";
+import { builtinProviders, createRphModels } from "../../src/models/index.ts";
 
 test("release provenance, pure helpers, and MCP exports match host expectations", async () => {
   const dir = await mkdtemp(join(tmpdir(), "rph-helpers-"));
@@ -473,6 +474,193 @@ test("relative RPH_GUIDANCE_DIR and bundled rph-worker resolve beside the module
       }
     } finally {
       process.chdir(prevCwd);
+      await daemon.close();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("host model hydration supports connection UUIDs, unlisted models, openai-compatible remapping, and defaultModel", async () => {
+  const connId = "7c3b1e298f87e38cb989e1eac1bd3496";
+  const compatId = "compat-local-01";
+  const models = createRphModels();
+  for (const p of builtinProviders()) models.setProvider(p);
+
+  const seen: Array<{ provider: string; id: string; baseUrl?: string; apiKey?: string; headers?: Record<string, string | null> }> = [];
+  const origSimple = models.streamSimple.bind(models);
+  models.streamSimple = ((model, _context, options) => {
+    seen.push({
+      provider: model.provider,
+      id: model.id,
+      baseUrl: model.baseUrl,
+      apiKey: options?.apiKey,
+      headers: options?.headers,
+    });
+    const faux = fauxProvider({ tokensPerSecond: 100000 });
+    faux.setResponses([fauxAssistantMessage(`routed:${model.provider}/${model.id}`)]);
+    models.setProvider(faux.provider);
+    return origSimple(faux.models[0]!, { messages: [{ role: "user", content: "hi", timestamp: Date.now() }] });
+  }) as typeof models.streamSimple;
+
+  const host = createHost<Principal>({ address: ServerKind({}), principal: { kind: "server" }, onError() {} });
+  const facet = defineFacet(server => {
+    server.serve(HostModelsContract, () => ({
+      resolve: async ask => {
+        if (ask.provider === connId) {
+          return {
+            provider: connId,
+            targetProvider: "deepseek",
+            modelId: ask.modelId,
+            connectionName: "Deepseek",
+            contextWindow: 1000000,
+            maxTokens: 384000,
+            apiKey: "ephemeral-ds-key",
+            headers: { "X-Custom": "alpha" },
+          };
+        }
+        if (ask.provider === compatId) {
+          return {
+            provider: compatId,
+            targetProvider: "openai-compatible",
+            modelId: ask.modelId,
+            connectionName: "Local vLLM",
+            api: "openai-completions",
+            baseUrl: "http://127.0.0.1:9999/v1",
+            contextWindow: 131072,
+            maxTokens: 8192,
+            apiKey: "ephemeral-local-key",
+          };
+        }
+        return null;
+      },
+      listProviders: async () => ["deepseek", "openai-compatible"],
+      listModels: async () => [],
+      defaultModel: async () => null,
+    }));
+  });
+  await host.load([{ name: "test.models", facet }], ctx);
+  try {
+    const bridge = bindHostModels(models, { id: "s1", dbPath: "/dev/null", dataDir: "/dev/null", hasHostModels: true }, () => host);
+    bridge.registerAll([
+      {
+        provider: connId,
+        targetProvider: "deepseek",
+        modelId: "deepseek-v4-flash",
+        connectionName: "Deepseek",
+        contextWindow: 1000000,
+        maxTokens: 384000,
+      },
+      {
+        provider: compatId,
+        targetProvider: "openai-compatible",
+        modelId: "qwen-custom-72b",
+        connectionName: "Local vLLM",
+        api: "openai-completions",
+        baseUrl: "http://127.0.0.1:9999/v1",
+        contextWindow: 131072,
+        maxTokens: 8192,
+      },
+    ]);
+
+    const ds = models.getModel(connId, "deepseek-v4-flash");
+    assert.ok(ds);
+    assert.equal(ds.provider, connId);
+    assert.equal(ds.id, "deepseek-v4-flash");
+    assert.equal(ds.contextWindow, 1000000);
+    assert.equal(ds.maxTokens, 384000);
+
+    const compat = models.getModel(compatId, "qwen-custom-72b");
+    assert.ok(compat);
+    assert.equal(compat.provider, compatId);
+    assert.equal(compat.baseUrl, "http://127.0.0.1:9999/v1");
+
+    const dsMsg = await models.streamSimple(ds, { messages: [{ role: "user", content: "hi", timestamp: Date.now() }] }).result();
+    assert.equal(dsMsg.stopReason, "stop");
+    const compatMsg = await models.streamSimple(compat, { messages: [{ role: "user", content: "hi", timestamp: Date.now() }] }).result();
+    assert.equal(compatMsg.stopReason, "stop");
+
+    assert.equal(seen[0]?.provider, "deepseek");
+    assert.equal(seen[0]?.id, "deepseek-v4-flash");
+    assert.equal(seen[0]?.apiKey, "ephemeral-ds-key");
+    assert.equal(seen[0]?.headers?.["X-Custom"], "alpha");
+    assert.equal(seen[1]?.provider, "openai");
+    assert.equal(seen[1]?.id, "qwen-custom-72b");
+    assert.equal(seen[1]?.baseUrl, "http://127.0.0.1:9999/v1");
+    assert.equal(seen[1]?.apiKey, "ephemeral-local-key");
+
+    // Dynamic hydrate for a newly referenced model not in initial listModels.
+    assert.equal(models.getModel(connId, "deepseek-v4-custom"), undefined);
+    assert.equal(await bridge.hydrate({ provider: connId, modelId: "deepseek-v4-custom" }, ctx), true);
+    assert.equal(models.getModel(connId, "deepseek-v4-custom")?.contextWindow, 1000000);
+  } finally {
+    await host.close(ctx);
+  }
+
+  // Verify createRphDaemon defaultModel & ConfigContract.listModels over a real prebuilt worker.
+  const dir = await mkdtemp(join(tmpdir(), "rph-default-model-"));
+  try {
+    const daemon = await createRphDaemon({
+      dataDir: dir,
+      listen: false,
+      workerMode: "prebuilt",
+      workerBundlePath: resolve("dist/rph-worker.js"),
+      hostModels: {
+        resolve: async ask => ({
+          provider: ask.provider,
+          targetProvider: "deepseek",
+          modelId: ask.modelId,
+          connectionName: "Deepseek",
+          contextWindow: 1000000,
+          maxTokens: 384000,
+        }),
+        listProviders: async () => ["deepseek"],
+        listModels: async () => [{
+          provider: connId,
+          targetProvider: "deepseek",
+          modelId: "deepseek-v4-flash",
+          connectionName: "Deepseek",
+          contextWindow: 1000000,
+          maxTokens: 384000,
+        }],
+        defaultModel: async () => ({
+          provider: connId,
+          modelId: "deepseek-v4-flash",
+          thinkingLevel: "medium",
+        }),
+      },
+    });
+    try {
+      const client = await connectRphDaemon({
+        reconnect: false,
+        openLink: (): Link => {
+          const [clientEnd, serverEnd] = memoryLinkPair();
+          daemon.acceptLink(serverEnd, { kind: "owner" });
+          return clientEnd;
+        },
+      });
+      try {
+        const listed = await client.listModels?.();
+        assert.equal(listed?.length, 1);
+        assert.equal(listed?.[0]?.provider, connId);
+        assert.equal(listed?.[0]?.modelId, "deepseek-v4-flash");
+        assert.equal(listed?.[0]?.connectionName, "Deepseek");
+
+        const row = await client.createSession({ kind: "chat", title: "Assistant default" });
+        const session = await client.openSession(row.id);
+        try {
+          const agent = session.getSnapshot().view.docs["pi.agent"] as { model?: { provider: string; modelId: string }; thinkingLevel?: string } | undefined;
+          assert.deepEqual(agent?.model, { provider: connId, modelId: "deepseek-v4-flash" });
+          assert.equal(agent?.thinkingLevel, "medium");
+          const sessionModels = await session.listModels?.();
+          assert.equal(sessionModels?.[0]?.connectionName, "Deepseek");
+        } finally {
+          await session.close();
+        }
+      } finally {
+        await client.close();
+      }
+    } finally {
       await daemon.close();
     }
   } finally {

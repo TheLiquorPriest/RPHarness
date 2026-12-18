@@ -4,6 +4,7 @@ import type { Implementation, Static } from "@earendil-works/chord";
 import type { ConversationView, EntryRecord, TaskGraph, TranscriptItem, TranscriptView,
   UsageState } from "@earendil-works/pi-durable";
 import type { CatalogContract, SessionContract, sendInput, windowOperation } from "../chord.ts";
+import type { HostModelInfo } from "../host-types.ts";
 
 type Catalog = Implementation<typeof CatalogContract>;
 type Session = Implementation<typeof SessionContract>;
@@ -84,12 +85,14 @@ export interface RphSessionClient extends Methods<Session> {
   getSnapshot(): SessionSnapshot;
   subscribe(listener: () => void): () => void;
   openChild(conversationId: number): Promise<RphSessionClient>;
+  listModels?(): Promise<HostModelInfo[]>;
   close(): Promise<void>;
 }
 export interface RphCatalogClient extends Methods<Catalog> {
   getSnapshot(): { sessions: SessionSummary[]; workers: Record<string, WorkerStatusRecord>; ready: boolean };
   subscribe(listener: () => void): () => void;
   openSession(id: string): Promise<RphSessionClient>;
+  listModels?(ask?: { sessionId?: string; scope?: Record<string, string> }): Promise<HostModelInfo[]>;
   close(): Promise<void>;
 }
 export interface RphUiSlots<TNode = unknown> {

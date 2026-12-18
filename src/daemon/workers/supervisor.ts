@@ -5,7 +5,7 @@ import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context"
 import type { JsonValue } from "@earendil-works/chord/json";
 import { Watch } from "@earendil-works/chord/watch";
 import type { ModelRef } from "@earendil-works/pi-durable";
-import type { HostGuidanceRoots, HostToolSpec, JsonObject, WorkerStatusRecord } from "rp-harness/contracts";
+import type { HostGuidanceRoots, HostModelInfo, HostToolSpec, JsonObject, WorkerStatusRecord } from "rp-harness/contracts";
 import type { SessionCatalog } from "../catalog/index.ts";
 
 export type WorkerMap = Record<string, WorkerStatusRecord>;
@@ -25,9 +25,11 @@ export type Start = {
   conversationId?: number;
   scope?: Record<string, string>;
   hostTools?: readonly HostToolSpec[];
+  hostModels?: readonly HostModelInfo[];
   hasHostModels?: boolean;
   guidanceRoots?: HostGuidanceRoots;
   model?: ModelRef;
+  thinkingLevel?: string;
   faux?: boolean | FauxStep[];
 };
 export type SupervisorOptions = {

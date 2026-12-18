@@ -1,8 +1,8 @@
 // PLAN §4. Pi inbox withdrawals address one submission. An answer belongs to
 // the exact gate the writer saw. Drafts stay local until the daemon accepts them.
-import { useLayoutEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { AgentState, InboxItem, InboxState } from "@earendil-works/pi-durable";
-import type { PendingApproval, PendingQuestion, RphSessionClient } from "rp-harness/client";
+import type { HostModelInfo, PendingApproval, PendingQuestion, RphSessionClient } from "rp-harness/client";
 import { useAction, useModal, type ChatProps } from "../hooks/useClient.ts";
 import { ContextMeter } from "../mobile/MobileDrawerLayout.tsx";
 import { liveState } from "./EntryRow.tsx";
@@ -83,8 +83,32 @@ function ModelPicker({ client, agent, close }: {
   const { busy, run, error } = useAction();
   const [provider, setProvider] = useState(agent.model?.provider ?? "");
   const [modelId, setModel] = useState(agent.model?.modelId ?? "");
+  const [choices, setChoices] = useState<HostModelInfo[]>([]);
+  useEffect(() => {
+    let active = true;
+    void client.listModels?.().then(list => {
+      if (active && Array.isArray(list)) setChoices(list);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [client]);
+  const keyOf = (p: string, m: string) => JSON.stringify([p, m]);
+  const currentKey = keyOf(provider, modelId);
+  const selected = choices.some(c => keyOf(c.provider, c.modelId) === currentKey) ? currentKey : "";
   return <dialog ref={useModal()} onCancel={close} class="model-sheet" aria-label="Model">
     <h2>Choose a model</h2>
+    {choices.length > 0 && <label>Configured model
+      <select aria-label="Configured model" value={selected} onChange={e => {
+        const picked = choices.find(c => keyOf(c.provider, c.modelId) === e.currentTarget.value);
+        if (!picked) return;
+        setProvider(picked.provider);
+        setModel(picked.modelId);
+      }}>
+        {!selected && <option value="">Custom…</option>}
+        {choices.map(c => <option key={keyOf(c.provider, c.modelId)} value={keyOf(c.provider, c.modelId)}>
+          {(c.connectionName || c.name || c.provider) + " · " + c.modelId}
+        </option>)}
+      </select>
+    </label>}
     <label>Provider<input value={provider} onInput={e => setProvider(e.currentTarget.value)} /></label>
     <label>Model ID<input value={modelId} onInput={e => setModel(e.currentTarget.value)} /></label>
     {error && <p role="alert">{error}</p>}

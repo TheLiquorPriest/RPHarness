@@ -16,6 +16,9 @@ import {
   sessionCreate,
   sessionList,
   type HostGuidanceRoots,
+  type HostModelDefault,
+  type HostModelDefaultAsk,
+  type HostModelInfo,
   type HostModelResolveAsk,
   type HostModelResolved,
   type HostToolCall,
@@ -45,6 +48,8 @@ export type HostToolsProvider = {
 export type HostModelsProvider = {
   resolve(ask: HostModelResolveAsk, ctx: Context): Promise<HostModelResolved | null>;
   listProviders?(ask: { sessionId: string }, ctx: Context): Promise<string[]>;
+  listModels?(ask: { sessionId?: string; scope?: Record<string, string> }, ctx: Context): Promise<HostModelInfo[]>;
+  defaultModel?(ask: HostModelDefaultAsk, ctx: Context): Promise<HostModelDefault | null>;
 };
 
 export type HostGuidanceProvider = {
@@ -146,7 +151,9 @@ export async function serve(services: Services, listen: { host: string; port: nu
         settings.set(input.settings);
         return settings.value;
       },
-      listProviders: async () => services.providers, listGuidance: async () => services.guidanceLayers,
+      listProviders: async () => services.providers,
+      listModels: (ask, callCtx) => services.hostModels?.listModels ? services.hostModels.listModels(ask, callCtx) : Promise.resolve([]),
+      listGuidance: async () => services.guidanceLayers,
     }));
     if (services.hostTools) {
       const hostTools = services.hostTools;
@@ -160,6 +167,8 @@ export async function serve(services: Services, listen: { host: string; port: nu
       server.serve(HostModelsContract, () => ({
         resolve: (ask, callCtx) => hostModels.resolve(ask, callCtx),
         listProviders: (ask, callCtx) => hostModels.listProviders ? hostModels.listProviders(ask, callCtx) : Promise.resolve(services.providers),
+        listModels: (ask, callCtx) => hostModels.listModels ? hostModels.listModels(ask, callCtx) : Promise.resolve([]),
+        defaultModel: (ask, callCtx) => hostModels.defaultModel ? hostModels.defaultModel(ask, callCtx) : Promise.resolve(null),
       }));
     }
     if (services.hostGuidance) {

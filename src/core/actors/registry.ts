@@ -22,7 +22,7 @@ export const Workflow = defineDoc<JsonObject>({
 });
 export type Actor = { id: string; name?: string; standing?: boolean; agent?: AgentChange };
 
-export async function registerActor(tx: Tx, conversationId: ConversationId, actor: Actor, listed = true) {
+export async function registerActor(tx: Tx, conversationId: ConversationId, actor: Actor, listed = true, rebind = false) {
   if (!actor.id || actor.id.includes("/") || actor.id.includes("+")) throw new Error("actor_id");
   // Named actors are the room roster. Historical branches and task-owned
   // helpers stay addressable via Pi ancestry and TaskGraph without growing
@@ -30,14 +30,21 @@ export async function registerActor(tx: Tx, conversationId: ConversationId, acto
   const actors = listed ? await tx.doc(Actors) : undefined;
   const key = "actor:" + actor.id;
   const existing = actors?.byId[key];
-  if (existing && existing.conversationId !== conversationId) throw new Error("actor_exists");
+  if (existing && existing.conversationId !== conversationId && !rebind) throw new Error("actor_exists");
   const state = await tx.doc(ActorState, conversationId);
-  if (state.id && state.id !== actor.id) throw new Error("actor_mismatch");
-  if (!existing) {
+  if (state.id && state.id !== actor.id && !rebind) throw new Error("actor_mismatch");
+  if (!existing || rebind) {
     state.id = actor.id;
-    state.name = actor.name ?? actor.id;
-    state.standing = actor.standing ?? false;
+    state.name = actor.name ?? (state.name || actor.id);
+    state.standing = actor.standing ?? state.standing ?? false;
     if (actors) actors.byId[key] = { id: state.id, name: state.name, conversationId };
+    if (actor.agent) await configure(tx, conversationId, actor.agent);
+  } else {
+    if (actor.name !== undefined) {
+      state.name = actor.name;
+      if (actors) actors.byId[key] = { id: state.id, name: state.name, conversationId };
+    }
+    if (actor.standing !== undefined) state.standing = actor.standing;
     if (actor.agent) await configure(tx, conversationId, actor.agent);
   }
   // A saved Pi allowlist predating the core would otherwise select Pi's
@@ -57,7 +64,10 @@ export function createActorRegistry(harness: Harness, root: Conversation) {
   async function ensure(actor: Actor, ctx: Context) {
     const id = await harness.commit(async tx => {
       const existing = (await tx.doc(Actors)).byId["actor:" + actor.id];
-      if (existing) return existing.conversationId as ConversationId;
+      if (existing) {
+        await registerActor(tx, existing.conversationId as ConversationId, actor, true);
+        return existing.conversationId as ConversationId;
+      }
       const id = actor.id === "lead" ? root.id : (await tx.createConversation({ ownership: { kind: "ownerless" } })).id;
       if (id !== root.id) {
         const model = (await tx.doc(AgentDoc, root.id)).model;
@@ -82,9 +92,9 @@ export function createActorRegistry(harness: Harness, root: Conversation) {
         return tx.appendEntry(actor.id, { kind: "rph.stretch", data: { actorId, stretch: ++state.stretch } });
       }, ctx);
     },
-    async fork(parent: Conversation, at: EntryId, ctx: Context, actor?: Actor) {
+    async fork(parent: Conversation, at: EntryId, ctx: Context, actor?: Actor, rebind = false) {
       return parent.fork(at, { ownership: { kind: "ownerless" },
-        init: (tx, id) => registerActor(tx, id, actor ?? { id: "branch:" + id }, !!actor) }, ctx);
+        init: (tx, id) => registerActor(tx, id, actor ?? { id: "branch:" + id }, !!actor, rebind) }, ctx);
     },
   };
 }

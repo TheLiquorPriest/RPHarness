@@ -17,5 +17,5 @@ export {
   type ApprovalOptions,
 } from "./room/gates.ts";
 export { createRoomTools, type RoomRouter } from "./room/tools.ts";
-export { Artifacts, createWorkflowObligationsExtension, type WorkflowOptions } from "./room/workflow.ts";
+export { Artifacts, WorkflowObligations, createWorkflowObligationsExtension, type WorkflowOptions, type WorkflowRequirement } from "./room/workflow.ts";
 export { createRphToolsExtensions, createWindowTool, type RphToolsOptions } from "./window/tools.ts";

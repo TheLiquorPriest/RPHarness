@@ -12,9 +12,10 @@ export function createRoom({ harness, rooms }: CoreSession, id: string, self: Se
   });
   return {
     room,
-    postMessage: ({ actorId, text }, ctx) => rooms.say(actorId, { room: id, text, to: "*", wake: false }, ctx),
-    listMessages: ({ before, limit }, ctx) => rooms.messages(id, "lead", ctx, before, limit),
-    updatePart: ({ part, text, revision }, ctx) => rooms.updatePart(id, "lead", part, text, revision, ctx),
+    postMessage: ({ actorId, text, to, wake }, ctx) =>
+      rooms.say(actorId, { room: id, text, to: to ?? "*", wake: wake ?? false }, ctx),
+    listMessages: ({ before, limit, actorId }, ctx) => rooms.messages(id, actorId ?? "lead", ctx, before, limit),
+    updatePart: ({ part, text, revision, actorId }, ctx) => rooms.updatePart(id, actorId ?? "lead", part, text, revision, ctx),
     addMember: ({ actorId }, ctx) => rooms.addMember(id, actorId, ctx),
     removeMember: ({ actorId }, ctx) => rooms.removeMember(id, actorId, ctx),
   };

@@ -12,13 +12,14 @@ import { Actors, ActorState, Rooms, createCoreSessionExtensions, registerActor, 
 import { contextInventory, exciseActorEntries, windowOp } from "../../context/index.ts";
 import { createGuidanceResolver, mapping, resolveShippedGuidanceDir, type GuidanceResolver } from "../../guidance/index.ts";
 import { createRphModels } from "../../models/index.ts";
-import { fauxAssistantMessage, fauxProvider, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 import { defineSignal, Harness, type ConversationId,
   type Cursor, type EntryId, type HarnessOptions, type SubmissionId, type TaskId } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { bool, obj, str } from "@earendil-works/pi-schema";
 import { ConversationContract, RoomContract, SessionContract } from "rp-harness/contracts";
 import { pendingViews } from "../../tools/room/gates.ts";
+import { WorkflowObligations } from "../../tools/room/workflow.ts";
 import { createRphToolsExtensions, type RphToolsOptions } from "../../tools/window/tools.ts";
 import { prepareLegacySeat } from "../migrate/sqlite-migrator.ts";
 import { bindHostModels, createHostCredentialStore, createHostToolsExtension } from "./host-bridge.ts";
@@ -110,8 +111,33 @@ export function createSessionWorkerFacet(runtime: Runtime, extensions: SessionEx
           await (await target(conversationId, ctx)).configure(change, ctx);
           return true;
         },
-        async fork({ conversationId, entryId }, ctx) {
-          const fork = await actors.fork(await target(conversationId, ctx), entryId as EntryId, ctx);
+        async ensureActor({ id: actorId, name, standing, systemPrompt, model }, ctx) {
+          const agent = (systemPrompt !== undefined || model !== undefined)
+            ? { ...(systemPrompt !== undefined ? { systemPrompt } : {}), ...(model !== undefined ? { model } : {}) }
+            : undefined;
+          const conv = await actors.ensure({
+            id: actorId,
+            ...(name !== undefined ? { name } : {}),
+            ...(standing !== undefined ? { standing } : {}),
+            ...(agent !== undefined ? { agent } : {}),
+          }, ctx);
+          const state = await harness.snapshot(ActorState, conv.id, ctx);
+          return {
+            id: state?.id || actorId,
+            name: state?.name || name || actorId,
+            conversationId: conv.id,
+            standing: state?.standing ?? standing ?? false,
+          };
+        },
+        async fork({ conversationId, entryId, rebindActorId, actorName, standing }, ctx) {
+          const parent = await target(conversationId, ctx);
+          const fork = rebindActorId
+            ? await actors.fork(parent, entryId as EntryId, ctx, {
+                id: rebindActorId,
+                ...(actorName !== undefined ? { name: actorName } : {}),
+                ...(standing !== undefined ? { standing } : {}),
+              }, true)
+            : await actors.fork(parent, entryId as EntryId, ctx);
           return { conversationId: fork.id };
         },
         async compact({ conversationId, instructions }, ctx) {
@@ -119,9 +145,30 @@ export function createSessionWorkerFacet(runtime: Runtime, extensions: SessionEx
         },
         async windowOp(op, ctx) { return windowOp(await target(op.conversationId, ctx), op, ctx); },
         async excise({ actorId, entryIds, replacement, conversationId }, ctx) {
-          const actor = await actors.find(actorId, ctx);
-          if (!actor || conversationId !== undefined && conversationId !== actor.id) return false;
-          return exciseActorEntries(harness, actor.id, entryIds, replacement, ctx);
+          const listed = await actors.find(actorId, ctx);
+          if (listed && (conversationId === undefined || conversationId === listed.id)) {
+            return exciseActorEntries(harness, listed.id, entryIds, replacement, ctx);
+          }
+          if (conversationId !== undefined) {
+            const direct = await harness.conversation(conversationId as ConversationId, ctx);
+            if (!direct) return false;
+            const state = await harness.snapshot(ActorState, direct.id, ctx);
+            if (state?.id === actorId || actorId === "branch:" + direct.id) {
+              return exciseActorEntries(harness, direct.id, entryIds, replacement, ctx);
+            }
+          }
+          return false;
+        },
+        async setWorkflow({ conversationId, workflow, turnId, required, facts }, ctx) {
+          const conv = await target(conversationId, ctx);
+          await conv.commit(async tx => {
+            const doc = await tx.doc(WorkflowObligations, conv.id);
+            if (workflow !== undefined) doc.workflow = workflow;
+            if (turnId !== undefined) doc.turnId = turnId;
+            if (required !== undefined) doc.required = required.map(r => ({ ...r }));
+            if (facts !== undefined) doc.facts = { ...doc.facts, ...facts };
+          }, ctx);
+          return true;
         },
         async answerApproval({ taskId, key, ...answer }, ctx) {
           return await harness.signal(taskId as TaskId, ApprovalSignal, key, answer, ctx) === "delivered";
@@ -206,6 +253,7 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
       ...(hostRoots?.unreached?.length ? { unreached: hostRoots.unreached } : {}),
     },
     codemode: codemodeSandbox ? { sandbox: codemodeSandbox } : {},
+    workflow: {},
     ...extensions.tools,
   });
   const hostToolExt = start.hostTools?.length && extensions.getHost
@@ -234,7 +282,18 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
       const content = context.messages.at(-1)?.content;
       return fauxAssistantMessage(typeof content === "string" ? content : "");
     };
-    faux.setResponses(start.faux === true ? [echo] : start.faux.map(text => fauxAssistantMessage(text)));
+    faux.setResponses(start.faux === true ? [echo] : start.faux.map(step => {
+      if (typeof step === "string") return fauxAssistantMessage(step);
+      if (step.error) return fauxAssistantMessage("", { stopReason: "error", errorMessage: step.error });
+      if (step.calls?.length) {
+        const blocks: Parameters<typeof fauxAssistantMessage>[0] = [
+          ...(step.text ? [{ type: "text" as const, text: step.text }] : []),
+          ...step.calls.map(c => fauxToolCall(c.name, c.args, c.id ? { id: c.id } : undefined)),
+        ];
+        return fauxAssistantMessage(blocks, { stopReason: "toolUse" });
+      }
+      return fauxAssistantMessage(step.text ?? "");
+    }));
   }
 
   if (!deps?.models && !start.faux) {

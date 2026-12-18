@@ -72,8 +72,9 @@ export const RoomDelivery = defineTask<Delivery, Phase, null>({
 });
 
 function knot(id: string) {
-  const match = /^play\/[^/]+\/([^/]+)$/.exec(id);
-  return match ? match[1].split("+") : undefined;
+  const match = /^play\/([^/]+)\/([^/]+)$/.exec(id);
+  if (!match) return undefined;
+  return match[2].includes("+") ? match[2].split("+") : [match[1], match[2]];
 }
 export function visibleRoom(room: RoomSummary, actor: string) {
   return !knot(room.id) || room.members.includes(actor);

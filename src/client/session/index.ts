@@ -151,10 +151,12 @@ async function bindSession(host: Host, id: string, scope: ReturnType<typeof life
     abort: args => ref.abort({ ...target, ...args }, context),
     entries: args => ref.entries({ ...target, ...args }, context),
     configure: args => ref.configure({ ...target, ...args }, context),
+    ensureActor: args => ref.ensureActor(args, context),
     fork: args => ref.fork({ ...target, ...args }, context),
     compact: args => ref.compact({ ...target, ...args }, context),
     windowOp: args => ref.windowOp({ ...target, ...args }, context),
     excise: args => ref.excise({ ...target, ...args }, context),
+    setWorkflow: args => ref.setWorkflow({ ...target, ...args }, context),
     answerApproval: args => ref.answerApproval(args, context),
     answerQuestion: args => ref.answerQuestion(args, context),
   };

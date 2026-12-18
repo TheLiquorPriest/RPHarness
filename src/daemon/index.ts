@@ -41,7 +41,7 @@ export type RphDaemonOptions = {
 export type RphDaemonHandle = Awaited<ReturnType<typeof createRphDaemon>>;
 export { SessionCatalog, discoverAndIndexLegacy, openLegacyReader, prepareLegacySeat, readLegacyDoc };
 export type { HostGuidanceProvider, HostModelsProvider, HostToolsProvider } from "./http/server.ts";
-export type { WorkerSupervisor } from "./workers/supervisor.ts";
+export type { FauxStep, WorkerSupervisor } from "./workers/supervisor.ts";
 
 // Loading the builder only in source installations keeps esbuild out of both
 // prebuilt entries, including when the bundler follows literal dynamic imports.

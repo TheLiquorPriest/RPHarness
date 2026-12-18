@@ -43,10 +43,19 @@ export function createCoreSessionExtensions(deps: CoreDependencies = {}) {
         const value = meta?.header[key];
         if (typeof value === "string") selector[key] = value;
       }
-      const definition = await guidance.resolve("PROMPT.md", selector);
-      if (!definition || definition.disabled) return;
       const config = await guidance.resolve("config.yml", selector);
-      return renderTemplate(definition.body, { ...definition.header, actor, config: config?.header }).trim() || undefined;
+      const definition = await guidance.resolve("PROMPT.md", selector);
+      if (definition && !definition.disabled) {
+        return renderTemplate(definition.body, { ...definition.header, actor, config: config?.header }).trim() || undefined;
+      }
+      const parts: string[] = [];
+      for (const file of ["identity.md", "system-prompt.md"] as const) {
+        const doc = await guidance.resolve(file, selector);
+        if (!doc || doc.disabled) continue;
+        const rendered = renderTemplate(doc.body, { ...doc.header, actor, config: config?.header }).trim();
+        if (rendered) parts.push(rendered);
+      }
+      return parts.length > 0 ? parts.join("\n\n") : undefined;
     }, { tag: false }),
   ] });
   for (const extension of [context, retry, core, ...deps.extensions ?? []]) registry.install(extension);

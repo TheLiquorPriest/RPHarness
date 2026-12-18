@@ -14,6 +14,8 @@ export type Effort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "
 
 export interface Clock {
   now(): number;
+  setTimeout?(fn: () => void, ms: number): unknown;
+  clearTimeout?(handle: unknown): void;
 }
 
 export interface Log {
@@ -272,19 +274,80 @@ export interface Unapplied {
 
 export type OwnerWrite = Written | Unapplied | Refused;
 
+export interface CarriedKey {
+  readonly key: string;
+  readonly level: LayerLevel;
+  readonly at?: string;
+}
+
+export interface WatchTarget {
+  readonly path: string;
+  readonly level?: LayerLevel;
+}
+
+export interface FileChange {
+  readonly path: string;
+  readonly level?: LayerLevel;
+  readonly kind?: "write" | "delete" | "change";
+}
+
+export interface FileWatcher {
+  close(): void;
+}
+
+export interface ToolCall {
+  readonly id?: string;
+  readonly name: string;
+  readonly args: JsonObject;
+}
+
+export interface ToolContext {
+  readonly scope: RunScope;
+  readonly agent?: AgentRef;
+  readonly signal?: AbortSignal;
+}
+
+export interface ToolResult {
+  readonly text?: string;
+  readonly output?: readonly HostToolContentBlock[];
+  readonly details?: JsonObject;
+  readonly structuredOutput?: JsonValue;
+  readonly isError?: boolean;
+}
+
+export interface HostTool extends ToolDef {
+  readonly lane?: string;
+  readonly right?: string;
+  readonly rightStates?: readonly string[];
+  execute(args: JsonObject, ctx?: ToolContext): Promise<ToolResult | string | JsonValue>;
+}
+
+export interface ContextBlock {
+  readonly kind?: string;
+  readonly name?: string;
+  readonly text: string;
+  readonly role?: string;
+}
+
+export interface PromptMessage {
+  readonly role: "system" | "user" | "assistant" | "tool";
+  readonly content: string | readonly JsonObject[];
+  readonly name?: string;
+}
+
 export interface FilesPort {
-  layers(scope: Scope | UserScope): Promise<readonly Layer[]>;
+  layers(scope: Scope | RunScope | UserScope): Promise<readonly Layer[]>;
   places(scope: RunScope, agent?: AgentRef): Promise<Places>;
-  moved?(scope: Scope | UserScope): Promise<Moved>;
-  carried?(scope: Scope | UserScope): Promise<readonly { readonly key: string; readonly level: LayerLevel }[]>;
-  read(scope: Scope | UserScope, path: string, range?: Range): Promise<FileRead>;
-  readBytes?(scope: Scope | UserScope, path: string, span?: ByteSpan): Promise<FileBytesRead>;
-  find(scope: Scope | UserScope, query: FileQuery): Promise<Found>;
-  write(scope: Scope | UserScope, path: string, op: FileOp, by?: Writer): Promise<OwnerWrite>;
-  update?(scope: Scope | UserScope, path: string, change: FileOp): Promise<OwnerWrite>;
-  watch?(scope: Scope | UserScope, targets: readonly string[], onChange: () => void): Promise<{ close(): void }>;
+  moved?(scope: Scope | RunScope | UserScope): Promise<Moved>;
+  carried?(scope: Scope | RunScope | UserScope): Promise<readonly CarriedKey[]>;
+  read(scope: Scope | RunScope | UserScope, path: string, range?: Range): Promise<FileRead>;
+  readBytes?(scope: Scope | RunScope | UserScope, path: string, span?: ByteSpan): Promise<FileBytesRead>;
+  find(scope: Scope | RunScope | UserScope, query: FileQuery): Promise<Found>;
+  write(scope: Scope | RunScope | UserScope, path: string, op: FileOp, by?: Writer): Promise<OwnerWrite>;
+  update?(scope: Scope | RunScope | UserScope, path: string, change: FileOp): Promise<OwnerWrite>;
+  watch?(scope: Scope | RunScope | UserScope, targets: readonly (string | WatchTarget)[], onChange: (change?: FileChange) => void): Promise<FileWatcher>;
   turnDisk?(scope: Scope): Promise<string | undefined>;
-  sessionDisk?(scope: Scope | UserScope): Promise<string | undefined>;
+  sessionDisk?(scope: Scope | RunScope | UserScope): Promise<string | undefined>;
 }
 
 export interface ModelsPort {

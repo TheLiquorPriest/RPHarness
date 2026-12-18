@@ -7,10 +7,17 @@ import {
 import { int, obj, opt, str } from "@earendil-works/pi-schema";
 import { failure, guidanceText, result, type TextProvider } from "../files/guidance-text.ts";
 
-type Requirement = { id: string; kind: string; mustLock?: boolean };
+type WhenRule = { field: string; op: "gt" | "gte" | "eq" | "lt" | "lte"; value: number | string | boolean };
+export type WorkflowRequirement = {
+  id: string;
+  kind: string;
+  mustLock?: boolean;
+  before?: string[];
+  when?: WhenRule;
+};
 type Metadata = { id: string; kind: string; revision: number; locked: boolean };
 export interface WorkflowOptions {
-  yaml: string;
+  yaml?: string;
   parseYaml?: (source: string) => unknown;
   text?: TextProvider;
   beforeTools?: readonly string[];
@@ -20,9 +27,37 @@ const semantics = { scope: "conversation", history: "rewindable", fork: "asOf",
 export const Artifacts = defineDoc<{ items: Record<string, Metadata> }>({
   ...semantics, kind: "rph.artifact.index", initial: () => ({ items: {} }),
 });
+export const WorkflowObligations = defineDoc<{
+  workflow: string | null;
+  turnId: string | null;
+  required: WorkflowRequirement[];
+  facts: Record<string, number | string | boolean>;
+}>({
+  ...semantics, kind: "rph.workflow.obligations",
+  initial: () => ({ workflow: null, turnId: null, required: [], facts: {} }),
+});
 const Revision = defineDocFamily<{ text: string }, string>({
   ...semantics, kind: "rph.artifact.revision", family: true, initial: text => ({ text }),
 });
+
+function whenMatches(rule: WhenRule | undefined, facts: Record<string, number | string | boolean>): boolean {
+  if (!rule) return true;
+  const actual = facts[rule.field];
+  if (actual === undefined) return false;
+  switch (rule.op) {
+    case "eq": return actual === rule.value;
+    case "gt": return typeof actual === "number" && typeof rule.value === "number" && actual > rule.value;
+    case "gte": return typeof actual === "number" && typeof rule.value === "number" && actual >= rule.value;
+    case "lt": return typeof actual === "number" && typeof rule.value === "number" && actual < rule.value;
+    case "lte": return typeof actual === "number" && typeof rule.value === "number" && actual <= rule.value;
+  }
+}
+
+function toolMatchesBefore(toolName: string, before: readonly string[] | undefined, globalBefore: readonly string[] | undefined): boolean {
+  const list = before?.length ? before : globalBefore;
+  if (!list?.length) return false;
+  return list.some(entry => entry === toolName || entry.endsWith("." + toolName) || entry.replaceAll(".", "_") === toolName);
+}
 
 // Standalone subset for a YAML list of flat mappings. The guidance
 // resolver can supply its own YAML reader for full guidance documents.
@@ -47,14 +82,17 @@ function parseRequirements(source: string) {
   }) };
 }
 
-export function createWorkflowObligationsExtension(options: WorkflowOptions) {
+export function createWorkflowObligationsExtension(options: WorkflowOptions = {}) {
   const text = options.text ?? guidanceText();
-  const contract = (options.parseYaml ?? parseRequirements)(options.yaml) as { requiredArtifacts?: Requirement[] };
-  if (!Array.isArray(contract?.requiredArtifacts)) throw new Error("invalid_obligations");
-  const required = contract.requiredArtifacts;
-  if (required.some(r => !r || typeof r.id !== "string" || !r.id ||
-    typeof r.kind !== "string" || !r.kind || (r.mustLock !== undefined && typeof r.mustLock !== "boolean")) ||
-    new Set(required.map(r => r.id)).size !== required.length) throw new Error("invalid_obligations");
+  let staticRequired: WorkflowRequirement[] = [];
+  if (options.yaml !== undefined) {
+    const contract = (options.parseYaml ?? parseRequirements)(options.yaml) as { requiredArtifacts?: WorkflowRequirement[] };
+    if (!Array.isArray(contract?.requiredArtifacts)) throw new Error("invalid_obligations");
+    staticRequired = contract.requiredArtifacts;
+    if (staticRequired.some(r => !r || typeof r.id !== "string" || !r.id ||
+      typeof r.kind !== "string" || !r.kind || (r.mustLock !== undefined && typeof r.mustLock !== "boolean")) ||
+      new Set(staticRequired.map(r => r.id)).size !== staticRequired.length) throw new Error("invalid_obligations");
+  }
   const key = (id: string) => "artifact:" + id;
   const revisionKey = (id: string, revision: number) => key(id) + ":" + revision;
   const identity = str({ minLength: 1 });
@@ -64,6 +102,8 @@ export function createWorkflowObligationsExtension(options: WorkflowOptions) {
     execute({ id, kind, text }, api, ctx) {
       return api.commit(async tx => {
         const index = await tx.doc(Artifacts, api.conversationId);
+        const dynamic = await tx.doc(WorkflowObligations, api.conversationId);
+        const required = [...staticRequired, ...dynamic.required];
         if (index.items[key(id)]) return failure("artifact_exists");
         if (required.some(rule => rule.id === id && rule.kind !== kind)) return failure("kind_mismatch");
         const meta = { id, kind, revision: 1, locked: false };
@@ -114,9 +154,15 @@ export function createWorkflowObligationsExtension(options: WorkflowOptions) {
       return result({ items: Object.values((await api.snapshot(Artifacts, api.conversationId, ctx))?.items ?? {}) });
     },
   });
-  async function check(api: HookApi, ctx: Context) {
+  async function check(api: HookApi, ctx: Context, beforeTool?: string) {
+    const dynamic = await api.snapshot(WorkflowObligations, api.conversationId, ctx);
+    const facts = dynamic?.facts ?? {};
+    const active = [...staticRequired, ...(dynamic?.required ?? [])].filter(r =>
+      whenMatches(r.when, facts) && (beforeTool === undefined || toolMatchesBefore(beforeTool, r.before, options.beforeTools)),
+    );
+    if (!active.length) return;
     const index = await api.snapshot(Artifacts, api.conversationId, ctx);
-    const missing = required.filter(r => {
+    const missing = active.filter(r => {
       const item = index?.items[key(r.id)];
       return !item || item.kind !== r.kind || (r.mustLock && !item.locked);
     });
@@ -132,8 +178,7 @@ export function createWorkflowObligationsExtension(options: WorkflowOptions) {
         if (message) return { kind: "continue", continue: message };
       } }),
       hook(ToolTask, { async beforeTool(call, api, ctx) {
-        if (!options.beforeTools?.includes(call.name)) return;
-        const block = await check(api, ctx);
+        const block = await check(api, ctx, call.name);
         if (block) return { block: await api.memo("rph.workflow.block", block, ctx) };
       }, async afterTool(_, outcome, api, ctx) {
         if (!outcome.diagnostics?.some(item => item.code === "blocked")) return;

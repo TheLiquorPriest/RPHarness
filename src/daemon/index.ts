@@ -4,13 +4,14 @@ import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createHost, type Principal } from "@earendil-works/chord";
+import { createHost, type Link, type Principal } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { nodeCompression } from "@earendil-works/chord/compression";
+import type { Authenticator } from "@earendil-works/chord/http";
 import { ServerKind, SessionContract, type MigrationReport } from "rp-harness/contracts";
 import type { McpDomainAction, McpServerBackend } from "../protocols/index.ts";
 import { SessionCatalog } from "./catalog/index.ts";
-import { serve } from "./http/server.ts";
+import { serve, type HostGuidanceProvider, type HostModelsProvider, type HostToolsProvider } from "./http/server.ts";
 import { discoverAndIndexLegacy } from "./migrate/sqlite-migrator.ts";
 import { prebuiltSupervisor } from "./workers/prebuilt-supervisor.ts";
 import { Cell, type Start, type SupervisorOptions, type WorkerSupervisor } from "./workers/supervisor.ts";
@@ -19,6 +20,7 @@ export type RphDaemonOptions = {
   dataDir: string;
   host?: string;
   port?: number;
+  listen?: boolean;
   workerMode?: "plugins" | "prebuilt";
   workerBundlePath?: string;
   workerEntry?: string;
@@ -29,11 +31,16 @@ export type RphDaemonOptions = {
   model?: Start["model"];
   providers?: string[];
   guidanceLayers?: string[];
+  authenticator?: Authenticator;
+  hostTools?: HostToolsProvider;
+  hostModels?: HostModelsProvider;
+  hostGuidance?: HostGuidanceProvider;
   mcp?: { backend?: McpServerBackend; namespace?: string; actions?: readonly McpDomainAction[] };
   onError?(error: unknown): void;
 };
 export type RphDaemonHandle = Awaited<ReturnType<typeof createRphDaemon>>;
 export { SessionCatalog, discoverAndIndexLegacy };
+export type { HostGuidanceProvider, HostModelsProvider, HostToolsProvider } from "./http/server.ts";
 export type { WorkerSupervisor } from "./workers/supervisor.ts";
 
 // Loading the builder only in source installations keeps esbuild out of both
@@ -121,23 +128,62 @@ export async function createRphDaemon(options: RphDaemonOptions) {
       host: hostInstance, catalog, onError, idleMs: options.idleMs, pluginRoots: options.pluginRoots,
       workerEntry: options.workerEntry, workerBundlePath,
       async start(id) {
-        const { dbPath, meta } = await catalog.location(id);
+        const [{ dbPath, meta }, summary] = await Promise.all([catalog.location(id), catalog.getSession(id)]);
         if (deleting.has(id) || controller.signal.aborted) throw new Error("session_unavailable");
-        return { id, dbPath, dataDir: catalog.dataDir,
+        const scope = summary?.scope;
+        const [hostTools, guidanceRoots] = await Promise.all([
+          options.hostTools ? options.hostTools.definitions({ sessionId: id, scope }, ctx) : undefined,
+          options.hostGuidance ? options.hostGuidance.roots({ sessionId: id, scope }, ctx) : undefined,
+        ]);
+        return {
+          id,
+          dbPath,
+          dataDir: catalog.dataDir,
+          ...(scope ? { scope } : {}),
+          ...(hostTools?.length ? { hostTools } : {}),
+          ...(options.hostModels ? { hasHostModels: true } : {}),
+          ...(guidanceRoots ? { guidanceRoots } : {}),
           ...(typeof meta.conversationId === "number" ? { conversationId: meta.conversationId } : {}),
-          ...(options.model ? { model: options.model } : {}), ...(options.faux ? { faux: options.faux } : {}) };
+          ...(options.model ? { model: options.model } : {}),
+          ...(options.faux ? { faux: options.faux } : {}),
+        };
       },
     });
     await workers.build();
-    http = await serve({ host: hostInstance, workers, catalog, ready, status, migrateLegacy, remove, retry,
+    const listenConfig = options.listen === false ? false : { host: options.host ?? "127.0.0.1", port: options.port ?? 0 };
+    http = await serve({
+      host: hostInstance, workers, catalog, ready, status, migrateLegacy, remove, retry,
       providers: options.providers ?? (options.faux ? ["faux"] : []),
-      guidanceLayers: options.guidanceLayers ?? [], mcp: options.mcp, uiBundlePath: options.uiBundlePath, onError,
-    }, { host: options.host ?? "127.0.0.1", port: options.port ?? 0 });
-    const { host, port } = http;
-    const address = (host.includes(":") ? "[" + host + "]" : host) + ":" + port;
+      guidanceLayers: options.guidanceLayers ?? [],
+      authenticator: options.authenticator,
+      hostTools: options.hostTools,
+      hostModels: options.hostModels,
+      hostGuidance: options.hostGuidance,
+      mcp: options.mcp,
+      uiBundlePath: options.uiBundlePath,
+      onError,
+    }, listenConfig);
+    const { host, port, mcpHttp } = http;
+    const address = port ? (host.includes(":") ? "[" + host + "]" : host) + ":" + port : "";
+    const acceptLink = (link: Link, principal: Principal = { kind: "owner" }) => {
+      hostInstance.accept(link, { principal }, ctx);
+    };
+    const handleMcp = (request: Request, principal?: string) => mcpHttp(request, principal);
     void migrateLegacy().catch(onError);
-    return { url: "http://" + address, host, port, wsUrl: "ws://" + address + "/chord",
-      catalog, workers, hostInstance, status, migrateLegacy, close };
+    return {
+      url: address ? "http://" + address : "",
+      host,
+      port,
+      wsUrl: address ? "ws://" + address + "/chord" : "",
+      catalog,
+      workers,
+      hostInstance,
+      acceptLink,
+      handleMcp,
+      status,
+      migrateLegacy,
+      close,
+    };
   } catch (error) {
     await close();
     throw error;

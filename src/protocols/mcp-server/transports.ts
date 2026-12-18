@@ -167,7 +167,7 @@ export function createMcpHttpHandler(dispatcher: McpDispatcher, auth?: McpHttpAu
     return { "POST /mcp": route, "GET /mcp": route, "DELETE /mcp": route };
   }
 
-  return Object.assign((request: Request) => handle(request), { node, chord, close() {
+  return Object.assign((request: Request, principal?: string) => handle(request, principal), { node, chord, close() {
     lifetime.abort();
     for (const key of sessions.keys()) remove(key);
   } });

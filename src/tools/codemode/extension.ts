@@ -78,7 +78,7 @@ function mergeStore(values: Record<string, JsonValue>, writes: CodemodeStoreWrit
 }
 
 function render(run: CodemodeResult, options: CodemodeOptions, words: Words, elapsed: number,
-  tokens?: number, storeError?: string): ToolExecutionResult {
+  tokens?: number, storeError?: string, receipts?: readonly JsonValue[]): ToolExecutionResult {
   const error = run.ok ? storeError : problem(run, words);
   const header = words("header", { ok: error === undefined, seconds: elapsed / 1000 });
   const lines = run.output.flatMap(item => item.type === "text" ? [item.text] : []);
@@ -103,7 +103,11 @@ function render(run: CodemodeResult, options: CodemodeOptions, words: Words, ela
   return {
     isError: error !== undefined,
     output: [{ type: "text", text }, ...run.output.filter(item => item.type === "image")],
-    details: { truncated, calls: run.calls.map(call => ({ name: call.name, status: call.status })) },
+    details: {
+      truncated,
+      calls: run.calls.map(call => ({ name: call.name, status: call.status })),
+      ...(receipts?.length ? { receipts: [...receipts] } : {}),
+    },
   };
 }
 
@@ -138,6 +142,7 @@ export function createCodemodeExtension(options: CodemodeOptions = {}) {
         },
       };
       let sequence = 0;
+      const receipts: JsonValue[] = [];
       const tools: CodemodeTool[] = catalog.tools.map(descriptor => ({
         ...descriptor,
         async execute(args, { signal }) {
@@ -145,6 +150,9 @@ export function createCodemodeExtension(options: CodemodeOptions = {}) {
             throw new Error(words("tool_failed", { tool: descriptor.name }));
           const nested = await api.executeTool(descriptor.name, (args ?? {}) as JsonObject,
             withAbortSignal(signal, ctx), { key: "call-" + ++sequence });
+          if (nested.details && typeof nested.details === "object" && !Array.isArray(nested.details) && "receipt" in nested.details && nested.details.receipt !== undefined) {
+            receipts.push(nested.details.receipt);
+          }
           if (nested.isError && (!nested.structured || nested.structuredOutput === undefined))
             throw new Error(words("tool_failed", { tool: descriptor.name }));
           return nested.structuredOutput;
@@ -166,7 +174,7 @@ export function createCodemodeExtension(options: CodemodeOptions = {}) {
             doc.values = next;
           }, ctx);
         }
-        return render(run, options, words, api.now() - started, source.options.maxOutputTokens, storeError);
+        return render(run, options, words, api.now() - started, source.options.maxOutputTokens, storeError, receipts);
       } finally { await sandbox.close(); }
     },
   });

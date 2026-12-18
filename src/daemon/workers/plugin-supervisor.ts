@@ -23,7 +23,7 @@ export function pluginSupervisor(options: SupervisorOptions): WorkerSupervisor {
     store: undefined, plugins, onError,
     principal: addr => ({ kind: "worker", session: addr.params.id }),
     authorize: () => true,
-    start: addr => options.start(addr.params.id),
+    start: addr => options.start(addr.params.id) as unknown as Promise<import("@earendil-works/chord/json").JsonValue>,
     lock: addr => options.catalog.dataDir + "/sessions/" + addr.params.id,
     idleMs: options.idleMs === undefined ? undefined : () => options.idleMs!,
   }, ctx);

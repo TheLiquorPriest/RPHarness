@@ -1,0 +1,332 @@
+// PLAN §1, 2.1.1.2. Verifies release provenance, pure helpers, MCP protocol exports,
+// Chord V8 IPC host facets (tools + receipt, models, guidance), acceptLink, and openLink parity.
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { test } from "node:test";
+import { createHost, defineFacet, memoryLinkPair, type Link, type Principal } from "@earendil-works/chord";
+import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { connectRphDaemon } from "rp-harness/client";
+import {
+  HostGuidanceContract,
+  HostModelsContract,
+  HostToolsContract,
+  installedIdentity,
+  ServerKind,
+  SessionContract,
+  SessionKind,
+  type HostToolCall,
+} from "rp-harness/contracts";
+import {
+  AT_HAND_MARK,
+  checkSettingValue,
+  FileError,
+  FIRST_MARK,
+  HarnessClosed,
+  hostDisk,
+  machineEnv,
+  marksOff,
+  mergedConfig,
+  mergedLineSet,
+  movesOf,
+  ownName,
+  parseDefinition,
+  placeOf,
+  readList,
+  renderTemplate,
+  runPattern,
+  sameFile,
+  SETTINGS,
+  SHIPPED_GUIDANCE,
+  templateOf,
+  wordingOf,
+} from "rp-harness/helpers";
+import {
+  isJsonRpcRequest,
+  JSON_RPC_ERROR_CODES,
+  McpError,
+  parseJsonRpcMessage,
+  SUPPORTED_PROTOCOL_VERSIONS,
+} from "rp-harness/mcp";
+import { createRphDaemon } from "../../src/daemon/index.ts";
+import { openSessionWorker } from "../../src/daemon/workers/session-runtime.ts";
+import { createCoreSessionExtensions } from "../../src/core/index.ts";
+import { createRphModels } from "../../src/models/index.ts";
+
+test("release provenance, pure helpers, and MCP exports match host expectations", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "rph-helpers-"));
+  try {
+    const commit = "a".repeat(40);
+    await writeFile(join(dir, "VERSION"), "2.1.1.2.00\n");
+    await writeFile(join(dir, "package.json"), JSON.stringify({ name: "rp-harness", version: "2.1.1" }));
+    await writeFile(join(dir, "names.json"), await readFile(resolve("names.json"), "utf8"));
+    await writeFile(join(dir, "CHANGELOG.md"), '## 2.1.1.2.00 "Tuckborough" (alpha), 18 Dec 2026\n\n### Added\n- Host seam.\n');
+    await writeFile(join(dir, ".bun-tag"), `TheLiquorPriest-RPHarness-${commit.slice(0, 7)}\n`);
+    const id = installedIdentity(dir, { version: "2.1.1.2.00", type: "alpha", commit, tag: "v2.1.1.2.00-alpha", tagCommit: commit });
+    assert.deepEqual(id, {
+      version: "2.1.1.2.00",
+      type: "alpha",
+      series: "Melian",
+      release: "Barad Eithel",
+      build: "Tuckborough",
+      commit,
+      tag: "v2.1.1.2.00-alpha",
+    });
+
+    assert.ok(SETTINGS.some(s => s.key === "compaction.reserveTokens"));
+    assert.ok(SETTINGS.some(s => s.key === "tools.perCall"));
+    assert.equal(checkSettingValue(SETTINGS.find(s => s.key === "calls.retries")!, 4).ok, true);
+    assert.equal(checkSettingValue(SETTINGS.find(s => s.key === "calls.retries")!, -1).ok, false);
+    assert.deepEqual(mergedConfig({ a: { x: 1, y: 2 } }, { a: { y: 3 } }), { a: { x: 1, y: 3 } });
+    assert.ok(SHIPPED_GUIDANCE.length > 0);
+    assert.equal(renderTemplate("Hello {{name}}", { name: "Alder" }).text, "Hello Alder");
+    assert.equal(templateOf("{{#ok}}yes{{/ok}}")({ ok: true }).text, "yes");
+    assert.equal(ownName("author", "brief"), "author/brief");
+    assert.equal(wordingOf({ format: "lines" }, { format: "lines" }), "merged");
+    assert.deepEqual(
+      mergedLineSet({ names: ["a", "b"], lines: new Map([["a", "1"], ["b", "2"]]) }, { names: ["b", "c"], lines: new Map([["b", "2b"], ["c", "3"]]) }).names,
+      ["a", "b", "c"],
+    );
+    assert.deepEqual(readList('["x","y"]'), ["x", "y"]);
+    assert.equal(marksOff(`${FIRST_MARK}${AT_HAND_MARK}lore:1`), "lore:1");
+    assert.equal(movesOf({ definitions: { old: "modern" } }).definition("old"), "modern");
+    assert.equal(parseDefinition({ path: "a.md", text: "---\ndescription: Scout\ntier: fast\n---\nBody" }, "scout").definition?.tier, "fast");
+    assert.equal(placeOf("openai", "https://api.example.test/v1/"), '["openai","https://api.example.test/v1"]');
+    assert.equal(new HarnessClosed("talk", "").code, "harness_closed");
+    assert.equal(new FileError("not_found", "missing").code, "not_found");
+
+    const disk = hostDisk(machineEnv({ cwd: dir }), { flushFolders: false });
+    const file = join(dir, "note.txt");
+    await disk.replace(file, "lantern light", 0o644);
+    const opened = await disk.opened(file);
+    assert.ok(opened && opened !== "other");
+    const info = await disk.info(file);
+    assert.ok(info && sameFile(info, opened.info));
+    const pat = runPattern(/lantern/, "lantern light", 1000);
+    assert.ok("match" in pat && pat.match?.text === "lantern");
+
+    const parsed = parseJsonRpcMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    assert.equal(isJsonRpcRequest(parsed), true);
+    assert.equal(typeof JSON_RPC_ERROR_CODES.methodNotFound, "number");
+    assert.equal(new McpError(-32601, "missing").code, -32601);
+    assert.ok(SUPPORTED_PROTOCOL_VERSIONS.length > 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("daemon serves HostTools/HostModels/HostGuidance over IPC and accepts custom Links (plugins + prebuilt)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "rph-host-ipc-"));
+  const calls: HostToolCall[] = [];
+  const workerBundlePath = resolve("dist/rph-worker.js");
+  try {
+    const customGuidance = join(dir, "chat-guidance");
+    await mkdir(customGuidance, { recursive: true });
+    for (const workerMode of ["plugins", "prebuilt"] as const) {
+      const subDir = join(dir, workerMode);
+      const daemon = await createRphDaemon({
+        dataDir: subDir,
+        listen: false,
+        workerMode,
+        ...(workerMode === "prebuilt" ? { workerBundlePath } : {}),
+        faux: ["Acknowledged"],
+        hostTools: {
+          definitions: async () => [{
+            name: "world_patch",
+            description: "Apply a test world patch.",
+            inputSchema: { type: "object", properties: { note: { type: "string" } }, required: ["note"] },
+          }],
+          invoke: async call => {
+            calls.push(call);
+            return {
+              text: `Patched: ${String(call.args.note)}`,
+              receipt: { changes: [42], summary: `Noted ${String(call.args.note)}` },
+              structuredOutput: { ok: true, note: call.args.note },
+            };
+          },
+        },
+        hostModels: {
+          resolve: async ask => ({ provider: ask.provider, modelId: ask.modelId, apiKey: "host-ephemeral-key", baseUrl: "https://models.invalid/v1" }),
+          listProviders: async () => ["openai"],
+        },
+        hostGuidance: {
+          roots: async () => ({ chat: customGuidance, unreached: ["secret/**"] }),
+        },
+      });
+      try {
+        const client = await connectRphDaemon({
+          reconnect: false,
+          openLink: (): Link => {
+            const [clientEnd, serverEnd] = memoryLinkPair();
+            daemon.acceptLink(serverEnd, { kind: "owner" });
+            return clientEnd;
+          },
+        });
+        try {
+          const created = await client.createSession({ kind: "assistant", title: `Bridge ${workerMode}`, scope: { chat: "chat-1" } });
+          const session = await client.openSession(created.id);
+          try {
+            const ping = await session.ping({});
+            assert.equal(ping.id, created.id);
+            const sub = await session.submit({ text: "hello via custom link" });
+            assert.ok(sub.id > 0);
+          } finally {
+            await session.close();
+          }
+          // Verify IPC contracts directly over the server host
+          const toolsRef = await daemon.hostInstance.get(HostToolsContract, {}, ctx);
+          const modelsRef = await daemon.hostInstance.get(HostModelsContract, {}, ctx);
+          const guidanceRef = await daemon.hostInstance.get(HostGuidanceContract, {}, ctx);
+          try {
+            const defs = await toolsRef.definitions({ sessionId: created.id, scope: { chat: "chat-1" } }, ctx);
+            assert.equal(defs[0]?.name, "world_patch");
+            const res = await toolsRef.invoke({
+              sessionId: created.id,
+              conversationId: 1,
+              actorId: "lead",
+              callId: "c1",
+              tool: "world_patch",
+              args: { note: workerMode },
+            }, ctx);
+            assert.deepEqual(res.receipt, { changes: [42], summary: `Noted ${workerMode}` });
+            const resolved = await modelsRef.resolve({ sessionId: created.id, provider: "openai", modelId: "gpt-test" }, ctx);
+            assert.equal(resolved?.apiKey, "host-ephemeral-key");
+            const roots = await guidanceRef.roots({ sessionId: created.id }, ctx);
+            assert.equal(roots.chat, customGuidance);
+          } finally {
+            toolsRef.release();
+            modelsRef.release();
+            guidanceRef.release();
+          }
+        } finally {
+          await client.close();
+        }
+      } finally {
+        await daemon.close();
+      }
+    }
+    assert.equal(calls.length, 2);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("host tools execute directly and inside codemode with receipts stored on durable entries", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "rph-host-tool-exec-"));
+  const serverHost = createHost<Principal>({ address: ServerKind({}), principal: { kind: "server" }, onError() {} });
+  const workerHost = createHost<Principal>({ address: SessionKind({ id: "s1" }), principal: { kind: "worker", session: "s1" }, onError() {} });
+  try {
+    const [workerEnd, serverEnd] = memoryLinkPair();
+    const serverFacet = defineFacet(server => {
+      server.serve(HostToolsContract, () => ({
+        definitions: async () => [{
+          name: "world_note",
+          description: "Record a world note.",
+          inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+        }],
+        invoke: async call => ({
+          text: `Saved ${String(call.args.text)}`,
+          receipt: { changes: [7], summary: `Saved ${String(call.args.text)}` },
+          structuredOutput: { saved: call.args.text as string },
+        }),
+      }));
+    });
+    await serverHost.load([{ name: "test.server", facet: serverFacet }], ctx);
+    serverHost.accept(serverEnd, { principal: { kind: "worker", session: "s1" }, trusted: true }, ctx);
+
+    const faux = fauxProvider({ tokensPerSecond: 100000 });
+    faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("world_note", { text: "direct-call" }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxToolCall("codemode", { code: 'return await tools.world_note({ text: "codemode-call" });' }), { stopReason: "toolUse" }),
+      fauxAssistantMessage("All done."),
+    ]);
+    const models = createRphModels();
+    models.setProvider(faux.provider);
+
+    const start = {
+      id: "s1",
+      dbPath: join(dir, "session.sqlite"),
+      dataDir: dir,
+      model: { provider: faux.provider.id, modelId: faux.models[0].id },
+      hostTools: [{
+        name: "world_note",
+        description: "Record a world note.",
+        inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+      }],
+    };
+    const runtime = await openSessionWorker(start, ctx, {
+      core: { models },
+      getHost: () => workerHost,
+    });
+    try {
+      await workerHost.load([{ name: "rph.worker", facet: runtime.facet }], ctx);
+      workerHost.connect(workerEnd, { principal: { kind: "server" }, trusted: true }, ctx);
+      runtime.resume();
+
+      const ref = await workerHost.get(SessionContract, { id: "s1" }, ctx);
+      try {
+        await ref.submit({ text: "Run direct and codemode host tools." }, ctx);
+        const deadline = Date.now() + 8000;
+        let page = await ref.entries({ limit: 50 }, ctx);
+        while (Date.now() < deadline) {
+          const done = page.items.some(e => e.model?.some(m => m.role === "assistant" && Array.isArray(m.content) && m.content.some(c => c.type === "text" && c.text.includes("All done."))));
+          if (done) break;
+          await new Promise(r => setTimeout(r, 40));
+          page = await ref.entries({ limit: 50 }, ctx);
+        }
+        const toolResults = page.items.flatMap(e => e.model ?? []).filter(m => m.role === "toolResult");
+        const direct = toolResults.find(m => m.toolName === "world_note");
+        const cm = toolResults.find(m => m.toolName === "codemode");
+        assert.deepEqual((direct as { details?: { receipt?: unknown } })?.details?.receipt, { changes: [7], summary: "Saved direct-call" });
+        assert.deepEqual((cm as { details?: { receipts?: unknown[] } })?.details?.receipts, [{ changes: [7], summary: "Saved codemode-call" }]);
+      } finally {
+        ref.release();
+      }
+    } finally {
+      await workerHost.close(ctx);
+      await runtime.close(ctx);
+    }
+  } finally {
+    await serverHost.close(ctx);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("connectRphDaemon sends WebSocket subprotocols to custom authenticator", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "rph-ws-auth-"));
+  try {
+    let seenProtocol = "";
+    const daemon = await createRphDaemon({
+      dataDir: dir,
+      host: "127.0.0.1",
+      port: 0,
+      authenticator: req => {
+        const proto = req.headers.get("sec-websocket-protocol") ?? "";
+        seenProtocol = proto;
+        if (proto.includes("rpe.token.secret-token")) return { kind: "owner" };
+        if (req.provenance.kind === "local" && !proto) return { kind: "owner" };
+        return undefined;
+      },
+    });
+    try {
+      const client = await connectRphDaemon({
+        url: daemon.url,
+        subprotocols: ["rpe.chord", "rpe.token.secret-token"],
+        reconnect: false,
+      });
+      try {
+        const list = await client.listSessions({});
+        assert.ok(Array.isArray(list));
+        assert.match(seenProtocol, /rpe\.token\.secret-token/);
+      } finally {
+        await client.close();
+      }
+    } finally {
+      await daemon.close();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

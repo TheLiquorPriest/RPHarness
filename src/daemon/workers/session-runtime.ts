@@ -2,12 +2,13 @@
 // Chord facet. The registry, observations and method overrides belong together
 // so actor, tool and guidance extensions can be installed before scheduling.
 import { basename, dirname, join } from "node:path";
-import { constant, defineFacet, type Implementation, type Self } from "@earendil-works/chord";
+import { constant, defineFacet, type Host, type Implementation, type Self } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { Actors, ActorState, Rooms, createCoreSessionExtensions, registerActor, visibleRoom,
   type CoreSession, type CoreDependencies } from "../../core/index.ts";
 import { contextInventory, exciseActorEntries, windowOp } from "../../context/index.ts";
 import { createGuidanceResolver, mapping, resolveShippedGuidanceDir, type GuidanceResolver } from "../../guidance/index.ts";
+import { createRphModels } from "../../models/index.ts";
 import { fauxAssistantMessage, fauxProvider, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 import { defineSignal, Harness, type ConversationId,
   type Cursor, type EntryId, type HarnessOptions, type SubmissionId, type TaskId } from "@earendil-works/pi-durable";
@@ -17,6 +18,7 @@ import { ConversationContract, RoomContract, SessionContract } from "rp-harness/
 import { pendingViews } from "../../tools/room/gates.ts";
 import { createRphToolsExtensions, type RphToolsOptions } from "../../tools/window/tools.ts";
 import { prepareLegacySeat } from "../migrate/sqlite-migrator.ts";
+import { bindHostModels, createHostCredentialStore, createHostToolsExtension } from "./host-bridge.ts";
 import { createRoom } from "./rooms.ts";
 import { Cell, type Start } from "./supervisor.ts";
 
@@ -28,6 +30,7 @@ type Runtime = CoreSession & { start: Start };
 export interface SessionExtensions {
   core?: CoreDependencies;
   tools?: Partial<Omit<RphToolsOptions, "harness">>;
+  getHost?: () => Host | undefined;
   options?(start: Start, defaults: HarnessOptions): HarnessOptions;
   session?(runtime: Runtime, self: Self): Partial<Implementation<typeof SessionContract>>;
   room?(runtime: Runtime, roomId: string, self: Self): Implementation<typeof RoomContract>;
@@ -143,8 +146,14 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
   if (basename(start.dbPath) === "rph.sqlite")
     await prepareLegacySeat(start.dbPath, start.dataDir);
   const deps = extensions.core;
-  const guidance = deps?.guidance ?? createGuidanceResolver({ user: join(start.dataDir, "guidance"),
-    chat: join(dirname(start.dbPath), "guidance") });
+  const hostRoots = start.guidanceRoots;
+  const fileRoots = {
+    shipped: hostRoots?.shipped ?? resolveShippedGuidanceDir(),
+    user: hostRoots?.user ?? join(start.dataDir, "guidance"),
+    ...(hostRoots?.world ? { world: hostRoots.world } : {}),
+    chat: hostRoots?.chat ?? join(dirname(start.dbPath), "guidance"),
+  };
+  const guidance = deps?.guidance ?? createGuidanceResolver(fileRoots);
   const initial = await workerSettings(guidance);
   const loaded = {
     compaction: { ...initial.compaction, ...deps?.settings?.compaction },
@@ -171,21 +180,25 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
       },
     },
     files: {
-      roots: {
-        shipped: resolveShippedGuidanceDir(),
-        user: join(start.dataDir, "guidance"),
-        chat: join(dirname(start.dbPath), "guidance"),
-      },
+      roots: fileRoots,
+      ...(hostRoots?.unreached?.length ? { unreached: hostRoots.unreached } : {}),
     },
     codemode: {},
     ...extensions.tools,
   });
+  const hostToolExt = start.hostTools?.length && extensions.getHost
+    ? [createHostToolsExtension(start, start.hostTools, extensions.getHost)]
+    : [];
+  const hostModels = !deps?.models && start.hasHostModels && extensions.getHost
+    ? createRphModels({ credentials: createHostCredentialStore(start, extensions.getHost) })
+    : undefined;
   const core = createCoreSessionExtensions({
     ...deps,
+    ...(hostModels ? { models: hostModels } : {}),
     guidance,
     retry: loaded.retry,
     attachments: loaded.attachments,
-    extensions: [...toolExtensions, ...(deps?.extensions ?? [])],
+    extensions: [...toolExtensions, ...hostToolExt, ...(deps?.extensions ?? [])],
     settings: { ...deps?.settings, compaction: loaded.compaction },
   });
   const { models } = core;
@@ -205,6 +218,9 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
   if (!deps?.models && !start.faux) {
     const { builtinProviders } = await import("@earendil-works/pi-ai/providers/all");
     for (const provider of builtinProviders()) models.setProvider(provider);
+  }
+  if (start.hasHostModels && extensions.getHost && !start.faux) {
+    bindHostModels(models, start, extensions.getHost);
   }
   const storage = await openNodeSqliteStorage(start.dbPath);
   const defaults = core.options;
@@ -238,8 +254,13 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
     }, ctx);
     busy.set({ tasks: Object.keys(graph.value.tasks).length });
     const facet = createSessionWorkerFacet({ start, ...session }, extensions);
-    harness.resume();
-    return { facet, busy, async close(context: Context) { graph.detach(); stopWatching?.(); await harness!.close(context); } };
+    if (!extensions.getHost) harness.resume();
+    return {
+      facet,
+      busy,
+      resume: () => harness!.resume(),
+      async close(context: Context) { graph.detach(); stopWatching?.(); await harness!.close(context); },
+    };
   } catch (error) {
     stopWatching?.();
     if (harness) await harness.close(BACKGROUND_CONTEXT);

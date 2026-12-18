@@ -16,6 +16,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./contracts": "./src/contracts/index.ts",
+    "./helpers": "./src/helpers/index.ts",
+    "./mcp": "./src/protocols/mcp/index.ts",
     "./sdk": "./src/client/index.ts",
     "./client": "./src/client/index.ts",
     "./ui": "./src/ui/index.ts",

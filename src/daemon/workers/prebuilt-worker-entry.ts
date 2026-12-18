@@ -21,17 +21,19 @@ async function run(start: Start) {
   const stopped = new Promise<void>(done => controller.signal.addEventListener("abort", () => done()));
   const lock = await processLock(start.dataDir + "/sessions/" + start.id, context);
   try {
-    const runtime = await openSessionWorker(start, context);
+    let host: ReturnType<typeof createHost<Principal>> | undefined;
+    const runtime = await openSessionWorker(start, context, { getHost: () => host });
     try {
-      const host = createHost<Principal>({ address: SessionKind({ id: start.id }),
+      host = createHost<Principal>({ address: SessionKind({ id: start.id }),
         principal: { kind: "worker", session: start.id }, compression: nodeCompression, onError() {} });
       try {
         const sent = await host.load([{ name: "rph.worker", facet: runtime.facet }], context);
         if (sent.failed.length) throw sent.failed[0].error;
         host.connect(parent, { principal: { kind: "server" }, trusted: true }, context);
+        runtime.resume();
         let last: boolean | undefined;
         async function activity() {
-          const { references, jobs, calls, lingering } = host.activity.value;
+          const { references, jobs, calls, lingering } = host!.activity.value;
           const idle = references + jobs + calls + lingering + runtime.busy.value.tasks === 0;
           if (last !== idle && process.connected) process.send!({ kind: "idle", idle }, () => {});
           last = idle;

@@ -1,6 +1,6 @@
 // PLAN §4. Framework-independent Chord client for the web kit, CLI and embedded
 // hosts. Reconnect the existing host so Chord rebinds its holds without replaying calls.
-import { createHost, webSocketLink, type Compression, type Principal } from "@earendil-works/chord";
+import { createHost, webSocketLink, type Compression, type Link, type Principal } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { catalog, type CatalogClient, type ConnectionStatus } from "./catalog/index.ts";
 import { lifetime } from "./session/index.ts";
@@ -10,9 +10,12 @@ export * from "rp-harness/contracts";
 export { openRoomClient, openSessionClient, type RoomClient, type SessionClient } from "./session/index.ts";
 export { createTranscriptHandle } from "./transcript/index.ts";
 export type { ConversationView, EntryRecord, TaskGraph, TranscriptItem, TranscriptView } from "@earendil-works/pi-durable";
+export type { Link } from "@earendil-works/chord";
 
 export interface RphConnectOptions {
-  url: string;
+  url?: string;
+  openLink?: () => Link | Promise<Link>;
+  subprotocols?: string | string[];
   webSocket?: typeof WebSocket;
   compression?: Compression;
   principal?: Principal;
@@ -34,7 +37,8 @@ function endpoint(input: string) {
 
 export async function connectRphDaemon(options: RphConnectOptions): Promise<CatalogClient> {
   options.signal?.throwIfAborted();
-  const url = endpoint(options.url);
+  if (!options.openLink && !options.url) throw new TypeError("connectRphDaemon requires url or openLink");
+  const url = options.openLink ? undefined : endpoint(options.url!);
   const Socket = options.webSocket ?? WebSocket;
   const host = createHost<Principal>({ compression: options.compression, onError: options.onError ?? (() => {}) });
   const scope = lifetime();
@@ -63,18 +67,33 @@ export async function connectRphDaemon(options: RphConnectOptions): Promise<Cata
     timer = setTimeout(connect, backoff);
     backoff = Math.min(backoff * 2, 10000);
   }
+  function attach(link: Link) {
+    if (scope.context.abortSignal?.aborted) {
+      link.close();
+      return;
+    }
+    host.connect({
+      send: bytes => link.send(bytes), onMessage: listener => link.onMessage(listener),
+      close: () => link.close(),
+      onClose: listener => link.onClose(() => { listener(); dropped(); }),
+    }, { principal: options.principal ?? { kind: "server" } }, scope.context);
+  }
   function connect() {
     if (scope.context.abortSignal?.aborted) return;
     state = "connecting";
     refresh?.();
     try {
-      const socket = new Socket(url);
-      const link = webSocketLink(socket);
-      host.connect({
-        send: bytes => link.send(bytes), onMessage: listener => link.onMessage(listener),
-        close: () => link.close(),
-        onClose: listener => link.onClose(() => { listener(); dropped(); }),
-      }, { principal: options.principal ?? { kind: "server" } }, scope.context);
+      if (options.openLink) {
+        const opened = options.openLink();
+        if (opened instanceof Promise) {
+          void opened.then(attach, error => { options.onError?.(error); dropped(); });
+        } else {
+          attach(opened);
+        }
+        return;
+      }
+      const socket = options.subprotocols !== undefined ? new Socket(url!, options.subprotocols) : new Socket(url!);
+      attach(webSocketLink(socket));
     } catch (error) {
       options.onError?.(error);
       dropped();

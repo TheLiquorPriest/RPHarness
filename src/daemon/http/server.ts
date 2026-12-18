@@ -4,11 +4,27 @@ import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { constant, defineFacet, type Host, type Static } from "@earendil-works/chord";
-import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
-import { Authenticators, createHttp, Http, HttpFailure } from "@earendil-works/chord/http";
+import { BACKGROUND_CONTEXT as ctx, type Context } from "@earendil-works/chord/context";
+import { Authenticators, createHttp, Http, HttpFailure, type Authenticator } from "@earendil-works/chord/http";
 import { compile } from "@earendil-works/pi-schema";
-import { CatalogContract, ConfigContract, sessionCreate, sessionList, type MigrationReport,
-  type SessionSummary } from "rp-harness/contracts";
+import {
+  CatalogContract,
+  ConfigContract,
+  HostGuidanceContract,
+  HostModelsContract,
+  HostToolsContract,
+  sessionCreate,
+  sessionList,
+  type HostGuidanceRoots,
+  type HostModelResolveAsk,
+  type HostModelResolved,
+  type HostToolCall,
+  type HostToolResult,
+  type HostToolSpec,
+  type JsonObject,
+  type MigrationReport,
+  type SessionSummary,
+} from "rp-harness/contracts";
 import { createMcpHttpHandler, McpActionRegistry, McpDispatcher, mcpResult,
   type McpDomainAction, type McpServerBackend } from "../../protocols/index.ts";
 import { renderStandaloneHtml } from "../../ui/standalone/html.ts";
@@ -21,6 +37,20 @@ const UI_CSP = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-
 
 const create = compile(sessionCreate);
 const list = compile(sessionList);
+export type HostToolsProvider = {
+  definitions(ask: { sessionId: string; scope?: Record<string, string> }, ctx: Context): Promise<HostToolSpec[]>;
+  invoke(call: HostToolCall, ctx: Context): Promise<HostToolResult>;
+};
+
+export type HostModelsProvider = {
+  resolve(ask: HostModelResolveAsk, ctx: Context): Promise<HostModelResolved | null>;
+  listProviders?(ask: { sessionId: string }, ctx: Context): Promise<string[]>;
+};
+
+export type HostGuidanceProvider = {
+  roots(ask: { sessionId: string; scope?: Record<string, string> }, ctx: Context): Promise<HostGuidanceRoots>;
+};
+
 type Services = {
   host: Host;
   catalog: SessionCatalog;
@@ -32,6 +62,10 @@ type Services = {
   retry(id: string): Promise<boolean>;
   providers: string[];
   guidanceLayers: string[];
+  authenticator?: Authenticator;
+  hostTools?: HostToolsProvider;
+  hostModels?: HostModelsProvider;
+  hostGuidance?: HostGuidanceProvider;
   mcp?: { backend?: McpServerBackend; namespace?: string; actions?: readonly McpDomainAction[] };
   uiBundlePath?: string;
   onError(error: unknown): void;
@@ -57,7 +91,7 @@ async function loadStandaloneBundle(bundlePath?: string): Promise<Uint8Array> {
   return mod.buildStandaloneBundle();
 }
 
-export async function serve(services: Services, listen: { host: string; port: number }) {
+export async function serve(services: Services, listen: { host: string; port: number } | false) {
   const { host, workers, catalog, ready, status, migrateLegacy, remove, retry, onError } = services;
   const settings = new Cell(await catalog.settings());
   const sessions = new Cell<SessionSummary[]>(await catalog.listSessions());
@@ -89,9 +123,9 @@ export async function serve(services: Services, listen: { host: string; port: nu
   }
   const mcpHttp = createMcpHttpHandler(new McpDispatcher(mcpRegistry));
   const mcpRoutes = mcpHttp.chord(principal => principal.kind === "owner" ? "owner" : "");
+  const auth = services.authenticator ?? ((request) => request.provenance.kind === "local" ? { kind: "owner" } : undefined);
 
   const facet = defineFacet((server, plugin) => {
-    plugin.contribute(Authenticators, request => request.provenance.kind === "local" ? { kind: "owner" } : undefined);
     server.serve(CatalogContract, (_params, _principal, self) => ({
       sessions: self.follow(sessions.follow), workers: self.follow(workers.changes.follow), ready: self.follow(ready.follow),
       listSessions: query => catalog.listSessions(query),
@@ -114,6 +148,28 @@ export async function serve(services: Services, listen: { host: string; port: nu
       },
       listProviders: async () => services.providers, listGuidance: async () => services.guidanceLayers,
     }));
+    if (services.hostTools) {
+      const hostTools = services.hostTools;
+      server.serve(HostToolsContract, () => ({
+        definitions: (ask, callCtx) => hostTools.definitions(ask, callCtx),
+        invoke: (call, callCtx) => hostTools.invoke({ ...call, args: call.args as JsonObject }, callCtx),
+      }));
+    }
+    if (services.hostModels) {
+      const hostModels = services.hostModels;
+      server.serve(HostModelsContract, () => ({
+        resolve: (ask, callCtx) => hostModels.resolve(ask, callCtx),
+        listProviders: (ask, callCtx) => hostModels.listProviders ? hostModels.listProviders(ask, callCtx) : Promise.resolve(services.providers),
+      }));
+    }
+    if (services.hostGuidance) {
+      const hostGuidance = services.hostGuidance;
+      server.serve(HostGuidanceContract, () => ({
+        roots: (ask, callCtx) => hostGuidance.roots(ask, callCtx),
+      }));
+    }
+    if (listen === false) return;
+    plugin.contribute(Authenticators, auth);
     plugin.contribute(Http, {
       routes: {
         "GET /": async () => ({
@@ -160,16 +216,20 @@ export async function serve(services: Services, listen: { host: string; port: nu
       },
     });
   });
-  const http = createHttp(host, { listen, links: { path: "/chord" }, closeTimeout: 1500, onError }, ctx);
+  const http = listen === false ? undefined : createHttp(host, { listen, links: { path: "/chord" }, closeTimeout: 1500, onError }, ctx);
   async function close() {
     detach();
     mcpHttp.close();
-    await http.close(ctx);
+    if (http) await http.close(ctx);
     await updating;
   }
   try {
-    await workers.load([{ name: "rph.server", facet }, { name: "chord.http", facet: http.facet }], ctx);
-    return { ...await http.listening(ctx), close };
+    const facets = http
+      ? [{ name: "rph.server", facet }, { name: "chord.http", facet: http.facet }]
+      : [{ name: "rph.server", facet }];
+    await workers.load(facets, ctx);
+    const listening = http ? await http.listening(ctx) : { host: "", port: 0 };
+    return { ...listening, mcpHttp, close };
   } catch (error) {
     await close();
     throw error;

@@ -1,12 +1,14 @@
 {
   "series": {
     "1.1": "Olórin",
-    "1.2": "Eönwë"
+    "1.2": "Eönwë",
+    "2.1": "Melian"
   },
   "releases": {
     "1.1.1": "Vinyamar",
     "1.2.1": "Eglarest",
-    "1.2.2": "Brithombar"
+    "1.2.2": "Brithombar",
+    "2.1.1": "Barad Eithel"
   },
   "builds": [
     "Bywater",

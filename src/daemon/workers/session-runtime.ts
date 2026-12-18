@@ -1,7 +1,10 @@
 // PLAN §§2–4,6. Both worker entries use this Pi Durable Harness and the same
 // Chord facet. The registry, observations and method overrides belong together
 // so actor, tool and guidance extensions can be installed before scheduling.
-import { basename, dirname, join } from "node:path";
+import { existsSync } from "node:fs";
+import { basename, dirname, isAbsolute, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { loadQuickJSWasm } from "@earendil-works/pi-codemode";
 import { constant, defineFacet, type Host, type Implementation, type Self } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { Actors, ActorState, Rooms, createCoreSessionExtensions, registerActor, visibleRoom,
@@ -142,6 +145,17 @@ export function createSessionWorkerFacet(runtime: Runtime, extensions: SessionEx
   });
 }
 
+function resolveBundledAsset(envKey: string, siblingName: string): string | undefined {
+  const fromEnv = process.env[envKey];
+  if (fromEnv) {
+    const resolved = isAbsolute(fromEnv) ? fromEnv : fileURLToPath(new URL(fromEnv, import.meta.url));
+    if (existsSync(resolved)) return resolved;
+  }
+  const sibling = fileURLToPath(new URL(`./${siblingName}`, import.meta.url));
+  if (existsSync(sibling)) return sibling;
+  return undefined;
+}
+
 export async function openSessionWorker(start: Start, ctx: Context, extensions: SessionExtensions = {}) {
   if (basename(start.dbPath) === "rph.sqlite")
     await prepareLegacySeat(start.dbPath, start.dataDir);
@@ -160,6 +174,14 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
     retry: { ...initial.retry, ...deps?.retry },
     attachments: { ...initial.attachments, ...deps?.attachments },
   };
+  const codemodeWorker = resolveBundledAsset("RPH_CODEMODE_WORKER", "codemode-worker.js");
+  const codemodeWasm = resolveBundledAsset("RPH_CODEMODE_WASM", "quickjs.wasm");
+  const codemodeSandbox = (codemodeWorker || codemodeWasm)
+    ? {
+        ...(codemodeWorker ? { workerUrl: pathToFileURL(codemodeWorker) } : {}),
+        ...(codemodeWasm ? { wasm: await loadQuickJSWasm(codemodeWasm) } : {}),
+      }
+    : undefined;
   let boundSession: CoreSession | undefined;
   const toolExtensions = createRphToolsExtensions({
     harness: () => {
@@ -183,7 +205,7 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
       roots: fileRoots,
       ...(hostRoots?.unreached?.length ? { unreached: hostRoots.unreached } : {}),
     },
-    codemode: {},
+    codemode: codemodeSandbox ? { sandbox: codemodeSandbox } : {},
     ...extensions.tools,
   });
   const hostToolExt = start.hostTools?.length && extensions.getHost

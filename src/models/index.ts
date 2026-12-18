@@ -1,7 +1,8 @@
 // PLAN §§3,5. Pi owns provider dispatch, request auth and event streams.
 // Observe each stream's terminal result once without consuming its events.
 import type { Api, AssistantMessageEventStream, Context, CredentialStore, Model } from "@earendil-works/pi-ai";
-import { createModels, type CreateModelsOptions, type MutableModels } from "@earendil-works/pi-ai/models";
+import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
+import { createModels, createProvider, type CreateModelsOptions, type MutableModels, type Provider } from "@earendil-works/pi-ai/models";
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 import type { TelemetryContext } from "@earendil-works/pi-telemetry";
 import { createCredentialStore } from "./credentials/store.ts";
@@ -23,11 +24,41 @@ export type ModelOptions = Omit<CreateModelsOptions, "credentials"> & {
   weight?: number;
 };
 
+export const OPENAI_COMPATIBLE_PROVIDER = "openai-compatible";
+
+export function openaiCompatibleProvider(): Provider<"openai-completions"> {
+  return createProvider({
+    id: OPENAI_COMPATIBLE_PROVIDER,
+    name: "OpenAI Compatible",
+    models: [],
+    auth: {
+      apiKey: {
+        name: "OpenAI-compatible API key",
+        login: async interaction => {
+          interaction.signal.throwIfAborted();
+          const key = await interaction.prompt({ type: "secret", message: "Enter OpenAI-compatible API key" });
+          interaction.signal.throwIfAborted();
+          return { type: "api_key", key };
+        },
+        resolve: async ({ credential, signal }) => {
+          signal.throwIfAborted();
+          if (credential?.key) {
+            return { auth: { apiKey: credential.key }, source: "stored credential" };
+          }
+          return undefined;
+        },
+      },
+    },
+    api: { "openai-completions": openAICompletionsApi() },
+  });
+}
+
 export function createRphModels(options: ModelOptions = {}): RphModels {
   const { credentials, telemetry, estimate, weight, ...pi } = options;
   // No implicit environment or file discovery outside the models port.
   const models = createModels({ authContext: { async env() { return undefined; }, async fileExists() { return false; } },
     ...pi, credentials: createCredentialStore(credentials) });
+  models.setProvider(openaiCompatibleProvider());
   const calibration = createCalibration(estimate, weight);
   const unpricedTokens = new Map<string, number>();
   function decorate(model: Model<Api>) {

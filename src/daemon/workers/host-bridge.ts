@@ -198,7 +198,25 @@ export interface HostModelBridge {
   hydrate(ref?: { provider: string; modelId: string } | null, ctx?: Context, sessionId?: string): Promise<boolean>;
 }
 
-const normalizeProvider = (id: string) => (id === "openai-compatible" ? "openai" : id);
+const OPENAI_COMPAT_PROVIDER = "openai-compatible";
+const DEFAULT_COMPAT_CONTEXT_WINDOW = 128_000;
+const DEFAULT_COMPAT_MAX_TOKENS = 4_096;
+const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+
+function synthesizeOpenAiCompatModel(info: HostModelInfo, keyProvider: string): Model<"openai-completions"> {
+  return {
+    id: info.modelId,
+    provider: keyProvider,
+    name: info.name ?? (info.connectionName ? `${info.connectionName} · ${info.modelId}` : info.modelId),
+    api: "openai-completions",
+    baseUrl: info.baseUrl ?? "",
+    reasoning: info.reasoning ?? false,
+    input: info.supportsImages === true ? ["text", "image"] : ["text"],
+    cost: info.cost ? { ...ZERO_COST, ...info.cost } : { ...ZERO_COST },
+    contextWindow: info.contextWindow ?? DEFAULT_COMPAT_CONTEXT_WINDOW,
+    maxTokens: info.maxTokens ?? DEFAULT_COMPAT_MAX_TOKENS,
+  };
+}
 
 export function bindHostModels(
   models: RphModels,
@@ -215,13 +233,21 @@ export function bindHostModels(
 
   function register(info: HostModelInfo, keyProvider = info.provider): boolean {
     if (!keyProvider || !info.modelId) return false;
-    const targetProvider = normalizeProvider(info.targetProvider || info.provider);
-    const known = origGetModel(targetProvider, info.modelId);
-    const pool = models.getModels(targetProvider);
-    const base = known
-      ?? (info.api ? pool.find(m => m.api === info.api) : undefined)
-      ?? pool.find(m => m.api === "openai-completions")
-      ?? pool[0];
+    const rawTarget = info.targetProvider || info.provider;
+    const isCompat = rawTarget === OPENAI_COMPAT_PROVIDER || info.provider === OPENAI_COMPAT_PROVIDER;
+    const known = isCompat ? undefined : origGetModel(rawTarget, info.modelId);
+    const pool = isCompat ? [] : models.getModels(rawTarget);
+    const apiMatch = known && (!info.api || known.api === info.api)
+      ? known
+      : (info.api ? pool.find(m => m.api === info.api) : undefined);
+    let targetProvider = rawTarget;
+    let base: Model<Api> | undefined = isCompat
+      ? undefined
+      : (apiMatch ?? (info.api === "openai-completions" ? undefined : (known ?? pool.find(m => m.api === "openai-completions") ?? pool[0])));
+    if (!base && (isCompat || info.api === "openai-completions")) {
+      targetProvider = OPENAI_COMPAT_PROVIDER;
+      base = synthesizeOpenAiCompatModel(info, keyProvider);
+    }
     if (!base) return false;
     const synthesized: Model<Api> = {
       ...base,
@@ -267,11 +293,18 @@ export function bindHostModels(
           const resolved = await resolveHostModel(bridge, model.provider, model.id, options?.signal);
           if (resolved) register(resolved, model.provider);
           const entry = hydrated.get(`${model.provider}\0${model.id}`);
-          const targetProvider = normalizeProvider(resolved?.targetProvider ?? resolved?.provider ?? entry?.targetProvider ?? model.provider);
+          const targetProvider = entry?.targetProvider
+            ?? resolved?.targetProvider
+            ?? resolved?.provider
+            ?? model.provider;
           const effectiveModel: Model<Api> = {
             ...model,
             provider: targetProvider,
-            ...(resolved?.api ? { api: resolved.api as Api } : {}),
+            ...(resolved?.api
+              ? { api: resolved.api as Api }
+              : targetProvider === OPENAI_COMPAT_PROVIDER && entry
+                ? { api: entry.model.api }
+                : {}),
             ...(resolved?.baseUrl ? { baseUrl: resolved.baseUrl } : {}),
             ...(resolved?.contextWindow !== undefined ? { contextWindow: resolved.contextWindow } : {}),
             ...(resolved?.maxTokens !== undefined ? { maxTokens: resolved.maxTokens } : {}),

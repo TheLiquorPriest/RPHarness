@@ -481,17 +481,18 @@ test("relative RPH_GUIDANCE_DIR and bundled rph-worker resolve beside the module
   }
 });
 
-test("host model hydration supports connection UUIDs, unlisted models, openai-compatible remapping, and defaultModel", async () => {
+test("host model hydration supports connection UUIDs, unlisted models, native openai-compatible routing, and defaultModel", async () => {
   const connId = "7c3b1e298f87e38cb989e1eac1bd3496";
   const compatId = "compat-local-01";
   const models = createRphModels();
   for (const p of builtinProviders()) models.setProvider(p);
 
-  const seen: Array<{ provider: string; id: string; baseUrl?: string; apiKey?: string; headers?: Record<string, string | null> }> = [];
+  const seen: Array<{ provider: string; api: string; id: string; baseUrl?: string; apiKey?: string; headers?: Record<string, string | null> }> = [];
   const origSimple = models.streamSimple.bind(models);
   models.streamSimple = ((model, _context, options) => {
     seen.push({
       provider: model.provider,
+      api: model.api,
       id: model.id,
       baseUrl: model.baseUrl,
       apiKey: options?.apiKey,
@@ -584,7 +585,8 @@ test("host model hydration supports connection UUIDs, unlisted models, openai-co
     assert.equal(seen[0]?.id, "deepseek-v4-flash");
     assert.equal(seen[0]?.apiKey, "ephemeral-ds-key");
     assert.equal(seen[0]?.headers?.["X-Custom"], "alpha");
-    assert.equal(seen[1]?.provider, "openai");
+    assert.equal(seen[1]?.provider, "openai-compatible");
+    assert.equal(seen[1]?.api, "openai-completions");
     assert.equal(seen[1]?.id, "qwen-custom-72b");
     assert.equal(seen[1]?.baseUrl, "http://127.0.0.1:9999/v1");
     assert.equal(seen[1]?.apiKey, "ephemeral-local-key");

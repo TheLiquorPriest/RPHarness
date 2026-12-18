@@ -353,7 +353,7 @@ export function createSessionWorkerFacet(
                 ...(standing !== undefined ? { standing } : {}),
               }, true)
             : await actors.fork(parent, entryId as EntryId, ctx);
-          await onTrackConversation?.(fork.id, ctx, true);
+          await onTrackConversation?.(fork.id, ctx, false);
           return { conversationId: fork.id };
         },
         async compact({ conversationId, instructions }, ctx) {

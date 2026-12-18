@@ -313,9 +313,19 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
         faux.appendResponses([routed]);
         const sys = context.messages
           .filter(m => m.role === "system")
-          .map(m => typeof m.content === "string"
-            ? m.content
-            : m.content.map(b => "text" in b && typeof b.text === "string" ? b.text : "").join("\n"))
+          .flatMap(m => {
+            const parts: string[] = [];
+            if (typeof m.content === "string" && m.content) parts.push(m.content);
+            else if (Array.isArray(m.content)) {
+              for (const b of m.content) if ("text" in b && typeof b.text === "string") parts.push(b.text);
+            }
+            if ("sections" in m && m.sections && typeof m.sections === "object") {
+              for (const val of Object.values(m.sections as Record<string, unknown>)) {
+                if (typeof val === "string") parts.push(val);
+              }
+            }
+            return parts;
+          })
           .join("\n");
         const match = /<!-- rph-actor:([^|]+)\|([^>]*?) -->/.exec(sys);
         const actorId = match?.[1];

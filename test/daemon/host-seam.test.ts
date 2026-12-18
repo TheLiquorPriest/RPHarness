@@ -330,3 +330,68 @@ test("connectRphDaemon sends WebSocket subprotocols to custom authenticator", as
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("actor-routed FauxSteps deterministically answer concurrent ensured actors in prebuilt worker", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "rph-faux-actor-"));
+  const workerBundlePath = resolve("dist/rph-worker.js");
+  try {
+    const daemon = await createRphDaemon({
+      dataDir: dir,
+      listen: false,
+      workerMode: "prebuilt",
+      workerBundlePath,
+      faux: [
+        { actor: "gm", text: "GM ruling: the tide holds." },
+        { actor: "author", text: "Author prose: the lantern burns." },
+      ],
+    });
+    try {
+      const client = await connectRphDaemon({
+        reconnect: false,
+        openLink: (): Link => {
+          const [clientEnd, serverEnd] = memoryLinkPair();
+          daemon.acceptLink(serverEnd, { kind: "owner" });
+          return clientEnd;
+        },
+      });
+      try {
+        const created = await client.createSession({ kind: "story", title: "Concurrent Actors", scope: { chat: "c1" } });
+        const session = await client.openSession(created.id);
+        try {
+          const author = await session.ensureActor({ id: "author", name: "author", standing: true });
+          const gm = await session.ensureActor({ id: "gm", name: "gm", standing: true });
+          await Promise.all([
+            session.submit({ conversationId: author.conversationId, text: "Draft beat." }),
+            session.submit({ conversationId: gm.conversationId, text: "Check tide." }),
+          ]);
+          const waitText = async (conversationId: number) => {
+            for (let i = 0; i < 80; i++) {
+              const page = await session.entries({ conversationId, limit: 20 });
+              const found = page.items.flatMap(e => e.model ?? []).find(m => m.role === "assistant");
+              if (found && Array.isArray(found.content)) {
+                const txt = found.content.map(b => "text" in b && typeof b.text === "string" ? b.text : "").join("");
+                if (txt) return txt;
+              }
+              await new Promise(r => setTimeout(r, 25));
+            }
+            return "";
+          };
+          const [authorText, gmText] = await Promise.all([
+            waitText(author.conversationId),
+            waitText(gm.conversationId),
+          ]);
+          assert.equal(authorText, "Author prose: the lantern burns.");
+          assert.equal(gmText, "GM ruling: the tide holds.");
+        } finally {
+          await session.close();
+        }
+      } finally {
+        await client.close();
+      }
+    } finally {
+      await daemon.close();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

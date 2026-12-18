@@ -330,6 +330,7 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
     files: {
       roots: fileRoots,
       ...(hostRoots?.unreached?.length ? { unreached: hostRoots.unreached } : {}),
+      ...(hostRoots?.allowedTopDirs ? { allowedTopDirs: hostRoots.allowedTopDirs } : {}),
     },
     codemode: codemodeSandbox ? { sandbox: codemodeSandbox } : {},
     workflow: {},

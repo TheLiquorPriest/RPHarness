@@ -56,6 +56,96 @@ test("layer precedence, CAS, shipped protection, traversal and structural omissi
   } finally { await s.close(); await rm(base, { recursive: true }); }
 });
 
+test("nested roots allow inner writes, skip deeper peers on outer layers, and enforce layer-prefixed walls and allowedTopDirs", async () => {
+  const base = await mkdtemp(join(tmpdir(), "w4-nested-"));
+  const userRoot = join(base, "files");
+  const shippedRoot = join(userRoot, "defaults");
+  const worldRoot = join(userRoot, "chats", "char-a");
+  const chatRoot = join(worldRoot, "chat-1");
+  const siblingChat = join(worldRoot, "chat-2");
+  const otherCharChat = join(userRoot, "chats", "char-b", "chat-9");
+  try {
+    for (const dir of [
+      join(shippedRoot),
+      join(worldRoot, "agents"),
+      join(chatRoot, "workspace"),
+      join(siblingChat, "workspace"),
+      join(otherCharChat, "workspace"),
+    ]) {
+      await mkdir(dir, { recursive: true });
+    }
+    await writeFile(join(userRoot, "global-note.md"), "user-global");
+    await writeFile(join(userRoot, "RPE-global.yml"), "secret-config");
+    await writeFile(join(shippedRoot, "TURN.md"), "shipped-turn");
+    await writeFile(join(worldRoot, "agents", "author.md"), "world-author");
+    await writeFile(join(worldRoot, "stray.md"), "world-stray");
+    await writeFile(join(siblingChat, "workspace", "secret.md"), "sibling-secret");
+    await writeFile(join(otherCharChat, "workspace", "other.md"), "other-char-secret");
+    await writeFile(join(chatRoot, "workspace", "notes.md"), "chat-notes");
+
+    const s = await session({
+      files: {
+        roots: { chat: chatRoot, world: worldRoot, user: userRoot, shipped: shippedRoot },
+        unreached: ["user:chats/**", "user:defaults/**", "RPE-global.yml"],
+        allowedTopDirs: { world: ["agents", "rules", "skills", "workflows"] },
+      },
+    });
+    try {
+      const find = async (glob?: string) => JSON.parse(await s.invoke("file_find", glob ? { glob } : {})) as {
+        files: Array<{ path: string; layer: string }>;
+      };
+      const read = async (path: string, layer?: string) =>
+        JSON.parse(await s.invoke("file_read", layer ? { path, layer } : { path }));
+      const write = async (path: string, text: string, layer?: string) =>
+        JSON.parse(await s.invoke("file_write", layer ? { path, text, layer } : { path, text }));
+
+      // Inner chat write and outer user write outside peer roots both succeed.
+      const wroteChat = await write("workspace/new.md", "hello-chat", "chat");
+      assert.equal(wroteChat.layer, "chat");
+      assert.equal((await read("workspace/new.md", "chat")).text, "hello-chat");
+
+      const wroteUser = await write("notes/user-note.md", "hello-user", "user");
+      assert.equal(wroteUser.layer, "user");
+      assert.equal((await read("notes/user-note.md", "user")).text, "hello-user");
+
+      // Outer user layer cannot write or read into deeper shipped/world/chat peer roots.
+      assert.equal((await write("defaults/TURN.md", "tampered", "user")).code, "missing");
+      assert.equal((await write("chats/char-a/chat-1/workspace/notes.md", "tampered", "user")).code, "missing");
+      assert.equal((await read("defaults/TURN.md", "user")).code, "missing");
+      assert.equal((await read("RPE-global.yml")).code, "missing");
+
+      // World layer enforces allowedTopDirs: agents/author.md visible, sibling chat-2 and stray.md hidden.
+      assert.equal((await read("agents/author.md", "world")).text, "world-author");
+      assert.equal((await read("stray.md", "world")).code, "missing");
+      assert.equal((await read("chat-2/workspace/secret.md", "world")).code, "missing");
+
+      // file_find returns only authorized files across layers; never sibling chats, other chars, or user:defaults.
+      const found = (await find()).files.map(f => `${f.layer}:${f.path}`).sort();
+      assert.deepEqual(found, [
+        "chat:workspace/new.md",
+        "chat:workspace/notes.md",
+        "shipped:TURN.md",
+        "user:global-note.md",
+        "user:notes/user-note.md",
+        "world:agents/author.md",
+      ]);
+    } finally {
+      await s.close();
+    }
+
+    // Identical roots must still be rejected.
+    const dup = await session({ files: { roots: { chat: chatRoot, user: chatRoot } } });
+    try {
+      const res = JSON.parse(await dup.invoke("file_write", { path: "workspace/x.md", text: "nope", layer: "chat" }));
+      assert.equal(res.code, "missing");
+    } finally {
+      await dup.close();
+    }
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
 test("deferred MCP discovery, nested call and persistent Codemode store", async () => {
   const name = "mcp__atlas__locate";
   const tool = defineTool({ name, deferred: true, description: "locate an island", parameters: obj({ id: str() }),

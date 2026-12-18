@@ -76,6 +76,7 @@ export interface HostToolSpec {
   readonly inputSchema: JsonSchema;
   readonly outputSchema?: JsonSchema;
   readonly namespace?: string;
+  readonly deferred?: boolean;
   readonly replay?: "safe" | "unsafe";
 }
 
@@ -155,6 +156,7 @@ export interface HostGuidanceRoots {
   readonly world?: string;
   readonly chat?: string;
   readonly unreached?: readonly string[];
+  readonly allowedTopDirs?: Partial<Record<"chat" | "world" | "user" | "shipped", readonly string[]>>;
 }
 
 export interface UserScope {

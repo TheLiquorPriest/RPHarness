@@ -60,6 +60,7 @@ export function createHostToolsExtension(
       parameters: spec.inputSchema,
       structuredOutputSchema: spec.outputSchema ?? {},
       ...(spec.namespace ? { namespace: { name: spec.namespace, description: spec.namespace } } : {}),
+      ...(spec.deferred ? { deferred: true } : {}),
       ...(spec.replay ? { replay: spec.replay } : {}),
       async execute(args, api, ctx) {
         const host = getHost();

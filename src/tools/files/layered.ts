@@ -13,11 +13,13 @@ type Layer = typeof layers[number];
 export type FileOptions = {
   roots: Partial<Record<Layer, string>>;
   unreached?: readonly (string | ((path: string) => boolean))[];
+  allowedTopDirs?: Partial<Record<Layer, readonly string[]>>;
   text?: TextProvider;
   findLimit?: number;
 };
 const digest = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
 const lockPrefix = ".rph-cas-";
+const layerNames = new Set<string>(layers);
 
 function missing(error: unknown) {
   return (error as NodeJS.ErrnoException).code === "ENOENT";
@@ -30,58 +32,94 @@ function matches(path: string, glob: string) {
   // Include dotfiles in broad exclusions too.
   return matchesGlob(path, glob) || matchesGlob(path.replace(/(^|\/)\./g, "$1_"), glob);
 }
+function parseRule(rule: string): { layer?: Layer; glob: string } {
+  const colon = rule.indexOf(":");
+  if (colon > 0) {
+    const head = rule.slice(0, colon);
+    if (layerNames.has(head)) return { layer: head as Layer, glob: rule.slice(colon + 1) };
+  }
+  return { glob: rule };
+}
+function insidePeer(target: string, peers: readonly string[]) {
+  return peers.some(peer => target === peer || target.startsWith(peer + sep));
+}
 
-export function createLayeredFileTools({ roots, unreached = [], text = guidanceText(), findLimit }: FileOptions) {
+export function createLayeredFileTools({ roots, unreached = [], allowedTopDirs, text = guidanceText(), findLimit }: FileOptions) {
   const order = layers.filter(layer => roots[layer]);
-  function visible(path: string) {
+  const parsedRules = unreached.map(rule => typeof rule === "string" ? parseRule(rule) : rule);
+
+  function visible(path: string, layer?: Layer) {
     if (!path || /[\\:\0]/.test(path) || path.normalize("NFC") !== path) return false;
+    const parts = path.split("/");
+    if (layer && allowedTopDirs?.[layer]) {
+      const top = parts[0]!.toLowerCase();
+      if (!allowedTopDirs[layer]!.some(allowed => allowed.toLowerCase() === top)) return false;
+    }
     let prefix = "";
-    for (const part of path.split("/")) {
+    for (const part of parts) {
       if (!part || part === "." || part === ".." || part.toLowerCase().startsWith(lockPrefix)) return false;
       prefix = prefix ? prefix + "/" + part : part;
-      if (unreached.some(rule => typeof rule === "string"
-        ? matches(prefix.toLowerCase(), rule.toLowerCase()) ||
-          (rule.endsWith("/**") && matches(prefix.toLowerCase(), rule.slice(0, -3).toLowerCase()))
-        : rule(prefix) || rule(prefix.toLowerCase()))) return false;
+      const lower = prefix.toLowerCase();
+      if (parsedRules.some(rule => {
+        if (typeof rule === "function") return rule(prefix) || rule(lower);
+        if (rule.layer && rule.layer !== layer) return false;
+        const glob = rule.glob.toLowerCase();
+        return matches(lower, glob) || (glob.endsWith("/**") && matches(lower, glob.slice(0, -3)));
+      })) return false;
     }
     return true;
   }
 
-  // Reject aliases (including symlinks and case aliases) component by
-  // component. A write may never target another layer through nested roots.
-  async function locate(layer: Layer, path: string, create = false) {
+  async function resolveLayerRoot(layer: Layer): Promise<{ root: string; childPeers: string[] } | undefined> {
     const root = await realpath(resolve(roots[layer]!)).catch(error => {
       if (!missing(error)) throw error;
     });
     if (!root) return;
-    if (create) for (const other of order) {
+    const childPeers: string[] = [];
+    for (const other of order) {
       if (other === layer) continue;
       const peer = await realpath(resolve(roots[other]!)).catch(error => {
         if (missing(error)) return resolve(roots[other]!);
         throw error;
       });
-      if (root === peer || root.startsWith(peer + sep) || peer.startsWith(root + sep)) return;
+      if (root === peer) return;
+      if (peer.startsWith(root + sep)) childPeers.push(peer);
     }
+    return { root, childPeers };
+  }
+
+  // Reject aliases (including symlinks and case aliases) component by component.
+  // An outer layer may never read, walk, or write into a deeper peer layer's root,
+  // while an inner layer may write freely inside its own root.
+  async function locate(layer: Layer, path: string, create = false) {
+    if (!visible(path, layer)) return;
+    const resolved = await resolveLayerRoot(layer);
+    if (!resolved) return;
+    const { root, childPeers } = resolved;
     const parts = path.split("/");
     let current = root;
     for (const part of parts.slice(0, -1)) {
       current = join(current, part);
+      if (insidePeer(current, childPeers)) return;
       if (create) await mkdir(current).catch(error => {
         if (error.code !== "EEXIST") throw error;
       });
       const dir = await stat(current);
       if (!dir) return;
-      if (!dir.isDirectory() || await realpath(current) !== current) throw new Error("missing");
+      const real = await realpath(current);
+      if (!dir.isDirectory() || real !== current || insidePeer(real, childPeers)) throw new Error("missing");
     }
     const target = join(current, parts.at(-1)!);
+    if (insidePeer(target, childPeers)) return;
     const file = await stat(target);
     if (!file) return create ? target : undefined;
-    if (!file.isFile() || file.nlink !== 1 || await realpath(target) !== target) throw new Error("missing");
+    const real = await realpath(target);
+    if (!file.isFile() || file.nlink !== 1 || real !== target || insidePeer(real, childPeers)) throw new Error("missing");
     return target;
   }
   async function read(path: string, only?: Layer) {
     for (const layer of only ? [only] : order) {
-      if (!roots[layer]) continue;
+      if (!roots[layer] || !visible(path, layer)) continue;
       const target = await locate(layer, path);
       if (!target) continue;
       const handle = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -96,7 +134,7 @@ export function createLayeredFileTools({ roots, unreached = [], text = guidanceT
     name: "file_read", description: text.tool("file_read"), replay: "safe",
     parameters: obj({ path: str(), layer: opt(oneOf(layers)) }), structuredOutputSchema: {},
     async execute({ path, layer }) {
-      if (!visible(path)) return failure("missing");
+      if (layer ? !visible(path, layer) : !order.some(l => visible(path, l))) return failure("missing");
       const found = await read(path, layer).catch(() => undefined);
       return found ? result(found) : failure("missing");
     },
@@ -105,7 +143,7 @@ export function createLayeredFileTools({ roots, unreached = [], text = guidanceT
     name: "file_write", description: text.tool("file_write"), structuredOutputSchema: {},
     parameters: obj({ path: str(), text: str(), expectedDigest: opt(str()), layer: opt(oneOf(layers)) }),
     async execute({ path, text: body, expectedDigest, layer = order[0] }) {
-      if (!visible(path) || !roots[layer]) return failure("missing");
+      if (!layer || !roots[layer] || !visible(path, layer)) return failure("missing");
       if (layer === "shipped") return failure("read_only");
       try {
         const target = await locate(layer, path, true);
@@ -133,15 +171,18 @@ export function createLayeredFileTools({ roots, unreached = [], text = guidanceT
     },
   });
 
-  async function* walk(root: string, parent = ""): AsyncGenerator<string> {
-    const dir = await opendir(join(root, parent)).catch(error => {
+  async function* walk(layer: Layer, root: string, childPeers: readonly string[], parent = ""): AsyncGenerator<string> {
+    const dirPath = parent ? join(root, parent) : root;
+    if (parent && insidePeer(dirPath, childPeers)) return;
+    const dir = await opendir(dirPath).catch(error => {
       if (!missing(error)) throw error;
     });
     if (!dir) return;
     for await (const item of dir) {
       const path = parent ? parent + "/" + item.name : item.name;
-      if (!visible(path)) continue;
-      if (item.isDirectory()) yield* walk(root, path);
+      const full = join(root, path);
+      if (insidePeer(full, childPeers) || !visible(path, layer)) continue;
+      if (item.isDirectory()) yield* walk(layer, root, childPeers, path);
       else if (item.isFile()) yield path;
     }
   }
@@ -151,7 +192,9 @@ export function createLayeredFileTools({ roots, unreached = [], text = guidanceT
     async execute({ glob = "**/*", limit = findLimit }, _api, ctx) {
       const found = new Map<string, Layer>();
       search: for (const layer of order) {
-        for await (const path of walk(roots[layer]!)) {
+        const resolved = await resolveLayerRoot(layer);
+        if (!resolved) continue;
+        for await (const path of walk(layer, resolved.root, resolved.childPeers)) {
           ctx.abortSignal?.throwIfAborted();
           if (found.has(path) || !matches(path, glob)) continue;
           if (!await locate(layer, path).catch(() => undefined)) continue;

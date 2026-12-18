@@ -2,6 +2,21 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 2.1.1.5.00 "Stock" (alpha), 18 Dec 2026
+
+**Added**
+
+- Added optional `deferred?: boolean` on `HostToolSpec` (`rp-harness/contracts`) and forwarded it in `createHostToolsExtension` so host-registered reachable tools stay out of Call #1 schemas and load on demand via `tool_search`.
+- Added layer-prefixed `unreached` rules (`"chat:..."`, `"world:..."`, `"user:..."`, `"shipped:..."`) and optional `allowedTopDirs` on `FileOptions` and `HostGuidanceRoots` so nested host layers can structurally hide sibling chat folders and restrict traversal per layer.
+
+**Mended**
+
+- Fixed nested-root `locate` and `walk` in `createLayeredFileTools` (`src/tools/files/layered.ts`) so inner child layers (such as `chat` under `world` under `user`) can read, walk, and `file_write` inside their own roots while outer parent layers skip and reject deeper peer roots and identical roots remain rejected.
+
+**For a host**
+
+- Pin `rp-harness` to tag `v2.1.1.5.00-alpha` (`2.1.1.5.00`), set `allowedTopDirs` and layer-prefixed `unreached` rules on `hostGuidance.roots` for nested directory trees, and mark non-held reachable host tools with `deferred: true` (plus `namespace`) so Call #1 schemas stay lean and `tool_search` discovers them on demand.
+
 ## 2.1.1.4.00 "Michel Delving" (alpha), 18 Dec 2026
 
 **Added**

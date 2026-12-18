@@ -30,7 +30,7 @@ function endpoint(input: string) {
   if (url.protocol === "https:") url.protocol = "wss:";
   if (!["ws:", "wss:"].includes(url.protocol)) throw new TypeError("Invalid daemon protocol");
   const path = url.pathname.replace(/\/+$/, "");
-  url.pathname = path.endsWith("/chord") ? path : path + "/chord";
+  url.pathname = path === "" ? "/chord" : path;
   url.hash = "";
   return url.href;
 }

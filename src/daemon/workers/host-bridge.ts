@@ -1,5 +1,6 @@
-// PLAN §1, 2.1.1.2. Worker-side Chord V8 IPC bridge for host tools, live credentials/model
-// endpoints, and 4-layer guidance roots. Secrets never touch SQLite or worker launch env.
+// PLAN §1, 2.1.1.2, 2.1.1.9. Worker-side Chord V8 IPC bridge for host tools, live credentials/model
+// endpoints, and 4-layer guidance roots. Supports multi-session multiplexing over one shared Harness
+// and reads native Pi-Durable ApprovalSignal verdicts before invoking confirm-lane host tools.
 import type { Host } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
 import {
@@ -21,7 +22,21 @@ import {
 } from "rp-harness/contracts";
 import { ActorState } from "../../core/index.ts";
 import type { RphModels } from "../../models/index.ts";
-import type { Start } from "./supervisor.ts";
+import { ApprovalSignal, type Start } from "./supervisor.ts";
+
+export interface HostBridgeContext {
+  resolveSessionId(conversationId?: number, ctx?: Context): Promise<string> | string;
+  scopeFor(sessionId: string): Record<string, string> | undefined;
+  getHost(sessionId?: string): Host | undefined;
+}
+
+function defaultBridgeContext(start: Start, getHost?: () => Host | undefined): HostBridgeContext {
+  return {
+    resolveSessionId: () => start.id,
+    scopeFor: () => start.scope,
+    getHost: () => getHost?.(),
+  };
+}
 
 function emptyUsage() {
   return {
@@ -49,10 +64,14 @@ function errorMessage(model: Model<Api>, error: unknown): AssistantMessage {
 }
 
 export function createHostToolsExtension(
-  start: Start,
+  startOrBridge: Start | HostBridgeContext,
   specs: readonly HostToolSpec[],
-  getHost: () => Host | undefined,
+  getHost?: () => Host | undefined,
+  extensionName = "rph.host.tools",
 ): Extension {
+  const bridge = "resolveSessionId" in startOrBridge
+    ? startOrBridge
+    : defaultBridgeContext(startOrBridge, getHost);
   const tools = specs.map(spec =>
     defineTool({
       name: spec.name,
@@ -63,19 +82,23 @@ export function createHostToolsExtension(
       ...(spec.deferred ? { deferred: true } : {}),
       ...(spec.replay ? { replay: spec.replay } : {}),
       async execute(args, api, ctx) {
-        const host = getHost();
+        const sessionId = await bridge.resolveSessionId(api.conversationId, ctx);
+        const host = bridge.getHost(sessionId);
         if (!host) throw new Error("host_ipc_unavailable");
         const actor = await api.snapshot(ActorState, api.conversationId, ctx);
         const actorId = actor?.id ?? "lead";
+        const signal = await api.readSignal(ApprovalSignal, "approval-" + api.taskId, ctx);
+        const approved = signal?.kind === "value" && signal.value.approved === true;
         const ref = await host.get(HostToolsContract, {}, ctx);
         try {
           const res = await ref.invoke({
-            sessionId: start.id,
+            sessionId,
             conversationId: api.conversationId,
             actorId,
             callId: String(api.taskId),
             tool: spec.name,
             args: (args ?? {}) as JsonObject,
+            ...(approved ? { approved: true } : {}),
           }, ctx);
           const output = res.output
             ? [...res.output]
@@ -106,46 +129,55 @@ export function createHostToolsExtension(
       },
     }),
   );
-  return defineExtension({ name: "rph.host.tools", tools });
+  return defineExtension({ name: extensionName, tools });
 }
 
 async function resolveHostModel(
-  getHost: () => Host | undefined,
-  start: Start,
+  bridge: HostBridgeContext,
   provider: string,
   modelId: string,
   signal?: AbortSignal,
+  sessionIdHint?: string,
 ): Promise<HostModelResolved | null> {
-  const host = getHost();
+  const sessionId = sessionIdHint ?? await bridge.resolveSessionId();
+  const host = bridge.getHost(sessionId);
   if (!host) return null;
   const callCtx: Context = signal ? withAbortSignal(signal, BACKGROUND_CONTEXT) : BACKGROUND_CONTEXT;
+  const scope = bridge.scopeFor(sessionId);
   const ref = await host.get(HostModelsContract, {}, callCtx);
   try {
     return await ref.resolve({
-      sessionId: start.id,
+      sessionId,
       provider,
       modelId,
-      ...(start.scope ? { scope: start.scope } : {}),
+      ...(scope ? { scope } : {}),
     }, callCtx);
   } finally {
     ref.release();
   }
 }
 
-export function createHostCredentialStore(start: Start, getHost: () => Host | undefined): CredentialStore {
+export function createHostCredentialStore(
+  startOrBridge: Start | HostBridgeContext,
+  getHost?: () => Host | undefined,
+): CredentialStore {
+  const bridge = "resolveSessionId" in startOrBridge
+    ? startOrBridge
+    : defaultBridgeContext(startOrBridge, getHost);
   return {
     async read(provider, options) {
-      const resolved = await resolveHostModel(getHost, start, provider, "", options?.signal);
+      const resolved = await resolveHostModel(bridge, provider, "", options?.signal);
       if (!resolved?.apiKey) return undefined;
       return { type: "api_key", key: resolved.apiKey };
     },
     async list(options) {
-      const host = getHost();
+      const sessionId = await bridge.resolveSessionId();
+      const host = bridge.getHost(sessionId);
       if (!host) return [];
       const callCtx = options?.signal ? withAbortSignal(options.signal, BACKGROUND_CONTEXT) : BACKGROUND_CONTEXT;
       const ref = await host.get(HostModelsContract, {}, callCtx);
       try {
-        const providers = await ref.listProviders({ sessionId: start.id }, callCtx);
+        const providers = await ref.listProviders({ sessionId }, callCtx);
         return providers.map(providerId => ({ providerId, type: "api_key" as const }));
       } finally {
         ref.release();
@@ -163,12 +195,19 @@ export function createHostCredentialStore(start: Start, getHost: () => Host | un
 export interface HostModelBridge {
   register(info: HostModelInfo, keyProvider?: string): boolean;
   registerAll(list: readonly HostModelInfo[]): void;
-  hydrate(ref?: { provider: string; modelId: string } | null, ctx?: Context): Promise<boolean>;
+  hydrate(ref?: { provider: string; modelId: string } | null, ctx?: Context, sessionId?: string): Promise<boolean>;
 }
 
 const normalizeProvider = (id: string) => (id === "openai-compatible" ? "openai" : id);
 
-export function bindHostModels(models: RphModels, start: Start, getHost?: () => Host | undefined): HostModelBridge {
+export function bindHostModels(
+  models: RphModels,
+  startOrBridge: Start | HostBridgeContext,
+  getHost?: () => Host | undefined,
+): HostModelBridge {
+  const bridge = "resolveSessionId" in startOrBridge
+    ? startOrBridge
+    : defaultBridgeContext(startOrBridge, getHost);
   const origGetModel = models.getModel.bind(models);
   const origStream = models.stream.bind(models);
   const origSimple = models.streamSimple.bind(models);
@@ -205,9 +244,9 @@ export function bindHostModels(models: RphModels, start: Start, getHost?: () => 
     for (const info of list) register(info);
   }
 
-  async function hydrate(ref?: { provider: string; modelId: string } | null, callCtx?: Context): Promise<boolean> {
-    if (!ref?.provider || !ref?.modelId || !getHost) return false;
-    const resolved = await resolveHostModel(getHost, start, ref.provider, ref.modelId, callCtx?.abortSignal);
+  async function hydrate(ref?: { provider: string; modelId: string } | null, callCtx?: Context, sessionId?: string): Promise<boolean> {
+    if (!ref?.provider || !ref?.modelId) return false;
+    const resolved = await resolveHostModel(bridge, ref.provider, ref.modelId, callCtx?.abortSignal, sessionId);
     if (!resolved) return false;
     return register(resolved, ref.provider);
   }
@@ -225,7 +264,7 @@ export function bindHostModels(models: RphModels, start: Start, getHost?: () => 
       const out = createAssistantMessageEventStream();
       void (async () => {
         try {
-          const resolved = getHost ? await resolveHostModel(getHost, start, model.provider, model.id, options?.signal) : null;
+          const resolved = await resolveHostModel(bridge, model.provider, model.id, options?.signal);
           if (resolved) register(resolved, model.provider);
           const entry = hydrated.get(`${model.provider}\0${model.id}`);
           const targetProvider = normalizeProvider(resolved?.targetProvider ?? resolved?.provider ?? entry?.targetProvider ?? model.provider);

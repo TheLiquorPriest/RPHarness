@@ -14,7 +14,7 @@ import { SessionCatalog } from "./catalog/index.ts";
 import { serve, type HostGuidanceProvider, type HostModelsProvider, type HostToolsProvider } from "./http/server.ts";
 import { discoverAndIndexLegacy, openLegacyReader, prepareLegacySeat, readLegacyDoc } from "./migrate/sqlite-migrator.ts";
 import { prebuiltSupervisor } from "./workers/prebuilt-supervisor.ts";
-import { Cell, type Start, type SupervisorOptions, type WorkerSupervisor } from "./workers/supervisor.ts";
+import { Cell, formatChordError, type Start, type SupervisorOptions, type WorkerSupervisor } from "./workers/supervisor.ts";
 
 export type RphDaemonOptions = {
   dataDir: string;
@@ -41,6 +41,7 @@ export type RphDaemonOptions = {
 export type RphDaemonHandle = Awaited<ReturnType<typeof createRphDaemon>>;
 export { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 export { SessionCatalog, discoverAndIndexLegacy, openLegacyReader, prepareLegacySeat, readLegacyDoc };
+export { formatChordError };
 export type { HostGuidanceProvider, HostModelsProvider, HostToolsProvider } from "./http/server.ts";
 export type { FauxStep, WorkerSupervisor } from "./workers/supervisor.ts";
 

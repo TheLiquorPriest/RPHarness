@@ -201,6 +201,21 @@ export async function serve(services: Services, listen: { host: string; port: nu
           const input = Object.fromEntries(query) as Record<string, unknown>;
           if ("limit" in input) input.limit = Number(input.limit);
           if (input.archived === "true" || input.archived === "false") input.archived = input.archived === "true";
+          const scope: Record<string, unknown> = {};
+          if (typeof input.chat === "string") {
+            if (input.chat === "none") scope.chatNone = true;
+            else scope.chat = input.chat;
+            delete input.chat;
+          }
+          if (typeof input.user === "string") {
+            scope.user = input.user;
+            delete input.user;
+          }
+          if (typeof input.keyPrefix === "string") {
+            scope.keyPrefix = input.keyPrefix;
+            delete input.keyPrefix;
+          }
+          if (Object.keys(scope).length) input.scope = scope;
           if (!list.check(input)) throw new HttpFailure(400, "invalid_query");
           return { kind: "json", value: await catalog.listSessions(input as Static<typeof sessionList>) };
         },

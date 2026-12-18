@@ -78,6 +78,8 @@ export interface HostToolSpec {
   readonly namespace?: string;
   readonly deferred?: boolean;
   readonly replay?: "safe" | "unsafe";
+  readonly requiresApproval?: boolean;
+  readonly approvalPreview?: JsonObject;
 }
 
 export interface HostToolCall {
@@ -87,6 +89,7 @@ export interface HostToolCall {
   readonly callId: string;
   readonly tool: string;
   readonly args: JsonObject;
+  readonly approved?: boolean;
 }
 
 export type HostToolContentBlock =

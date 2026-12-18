@@ -27,8 +27,14 @@ const summary = obj({ id: str(), ...fields, createdAt: num(), updatedAt: num(), 
 const status = obj({ status: oneOf("starting", "running", "failed", "stopped"),
   pid: opt(int()), startedAt: opt(num()), error: opt(str()) });
 const limit = opt(int({ min: 1 }));
+export const sessionListScope = obj({
+  chat: opt(str()),
+  chatNone: opt(bool()),
+  user: opt(str()),
+  keyPrefix: opt(str()),
+});
 export const sessionList = obj({ kind: opt(kind), archived: opt(bool()), limit,
-  before: opt(obj({ updatedAt: num(), id: str() })) });
+  before: opt(obj({ updatedAt: num(), id: str() })), scope: opt(sessionListScope) });
 export const sessionCreate = obj({ kind: opt(kind), title: opt(str()), scope: opt(scope) });
 export const sessionUpdate = obj({ id: str(), title: opt(str()), scope: opt(scope), archived: opt(bool()) });
 
@@ -163,6 +169,7 @@ export const HostToolsContract = remote("rph.host.tools", {
       callId: str(),
       tool: str(),
       args: map(unknown()),
+      approved: opt(bool()),
     }), unknown() as Schema<HostToolResult>),
   },
 });

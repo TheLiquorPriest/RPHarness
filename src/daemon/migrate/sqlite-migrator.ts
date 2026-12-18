@@ -207,7 +207,7 @@ export async function sanitizeLegacySqlite(dbPath: string, options: { dataDir?: 
   const applying = performance.now();
   const report = { generations, gates, drained, aborted: interrupted.length, backupPath: backup?.backupPath };
   if (needed || (backup && options.forceBackup)) {
-    const storage = await openNodeSqliteStorage(dbPath);
+    const storage = await openNodeSqliteStorage(dbPath, { busyTimeoutMs: 30_000 });
     try {
       // A durable receipt lets later worker opens bypass the full-seat preflight.
       if (backup) {

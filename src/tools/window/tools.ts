@@ -26,6 +26,7 @@ export interface RphToolsOptions {
   configureAgent?: DelegateOptions["configureAgent"];
   room?: RoomRouter;
   requiresApproval?: ApprovalOptions["requiresApproval"];
+  approvalPreview?: ApprovalOptions["preview"];
   workflow?: WorkflowOptions;
   windowOp?: (conversation: Conversation, op: WindowOperation, ctx: Context) => Promise<boolean>;
   listWindow?: (conversationId: ConversationId, ctx: Context) => Promise<{ entries: unknown[]; tokens?: number; capacity?: number }>;
@@ -258,7 +259,7 @@ export function createRphToolsExtensions(options: RphToolsOptions): Extension[] 
   if (options.workflow) extensions.push(createWorkflowObligationsExtension({ text, ...options.workflow }));
   // Approval binds the final validated arguments after earlier policy hooks.
   if (options.requiresApproval) extensions.push(createApprovalGateExtension({
-    harness: options.harness, requiresApproval: options.requiresApproval, text,
+    harness: options.harness, requiresApproval: options.requiresApproval, preview: options.approvalPreview, text,
   }));
   return extensions;
 }

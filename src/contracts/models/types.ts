@@ -4,7 +4,7 @@ import type { Implementation, Static } from "@earendil-works/chord";
 import type { ConversationView, EntryRecord, TaskGraph, TranscriptItem, TranscriptView,
   UsageState } from "@earendil-works/pi-durable";
 import type { CatalogContract, SessionContract, sendInput, windowOperation } from "../chord.ts";
-import type { HostModelInfo } from "../host-types.ts";
+import type { HostModelInfo, JsonObject } from "../host-types.ts";
 
 type Catalog = Implementation<typeof CatalogContract>;
 type Session = Implementation<typeof SessionContract>;
@@ -16,7 +16,7 @@ export type ActorSummary = { id: string; name: string; conversationId: number };
 export type RoomSummary = { id: string; members: string[]; parts: Record<string, string>;
   revision: number; messageCount: number };
 export type RoomMessage = { id: number; roomId: string; actorId: string; text: string; at: number };
-export type PendingApproval = { taskId: number; key: string; digest: string; tool: string; args: unknown };
+export type PendingApproval = { taskId: number; key: string; digest: string; tool: string; args: unknown; preview?: JsonObject };
 export type PendingQuestion = { taskId: number; key: string; question: string; choices?: string[] };
 export type AttachmentFidelityState = "required_read" | "required_outlined" | "reference" | "missing";
 export type ContextWindowItem = { entryId: number; tokens?: number; omitted: boolean;

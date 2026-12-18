@@ -2,6 +2,7 @@
 // needs the private path or the legacy key map, never the health or listing routes.
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
+import type { SqliteValue } from "@earendil-works/chord/sqlite";
 import { openNodeSqliteDatabase, type NodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 import type { Static } from "@earendil-works/chord";
 import type { LegacySessionCandidate, SessionSummary, sessionCreate, sessionList, sessionUpdate } from "rp-harness/contracts";
@@ -39,6 +40,8 @@ export class SessionCatalog {
         CREATE INDEX IF NOT EXISTS by_archive ON sessions(archived, updated_at DESC, id DESC);
         CREATE INDEX IF NOT EXISTS by_kind ON sessions(kind, updated_at DESC, id DESC);
         CREATE INDEX IF NOT EXISTS by_kind_archive ON sessions(kind, archived, updated_at DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS by_chat_archive ON sessions(json_extract(scope_json, '$.chat'), archived, updated_at DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS by_user_chat_archive ON sessions(json_extract(scope_json, '$.user'), json_extract(scope_json, '$.chat'), archived, updated_at DESC, id DESC);
         CREATE TABLE IF NOT EXISTS retired_legacy(id TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS config(id INTEGER PRIMARY KEY, settings TEXT NOT NULL);
       `);
@@ -58,13 +61,38 @@ export class SessionCatalog {
     for (const notify of this.listeners) notify();
   }
 
-  async listSessions({ kind, archived = false, limit = 50, before }: Static<typeof sessionList> = {}) {
+  async listSessions({ kind, archived = false, limit = 50, before, scope }: Static<typeof sessionList> = {}) {
     if (!Number.isSafeInteger(limit) || limit <= 0) throw new RangeError("invalid_limit");
-    const rows = await this.db.all<Row>(`SELECT ${columns} FROM sessions
-      WHERE archived = ? ${kind ? "AND kind = ?" : ""}
-      ${before ? "AND (updated_at, id) < (?, ?)" : ""}
-      ORDER BY updated_at DESC, id DESC LIMIT ?`, Number(archived),
-      ...(kind ? [kind] : []), ...(before ? [before.updatedAt, before.id] : []), limit);
+    const where: string[] = ["archived = ?"];
+    const params: SqliteValue[] = [Number(archived)];
+    if (kind) {
+      where.push("kind = ?");
+      params.push(kind);
+    }
+    if (scope?.chatNone === true) {
+      where.push("(json_extract(scope_json, '$.chat') IS NULL OR json_extract(scope_json, '$.chat') = '')");
+    } else if (scope?.chat !== undefined) {
+      where.push("json_extract(scope_json, '$.chat') = ?");
+      params.push(scope.chat);
+    }
+    if (scope?.user !== undefined) {
+      where.push("json_extract(scope_json, '$.user') = ?");
+      params.push(scope.user);
+    }
+    if (scope?.keyPrefix !== undefined) {
+      const escaped = scope.keyPrefix.replace(/[\\%_]/g, "\\$&");
+      where.push("json_extract(scope_json, '$.key') LIKE ? ESCAPE '\\'");
+      params.push(escaped + "%");
+    }
+    if (before) {
+      where.push("(updated_at, id) < (?, ?)");
+      params.push(before.updatedAt, before.id);
+    }
+    params.push(limit);
+    const rows = await this.db.all<Row>(
+      `SELECT ${columns} FROM sessions WHERE ${where.join(" AND ")} ORDER BY updated_at DESC, id DESC LIMIT ?`,
+      ...params,
+    );
     return rows.map(summary);
   }
 

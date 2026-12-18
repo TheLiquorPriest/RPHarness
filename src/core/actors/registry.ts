@@ -22,6 +22,56 @@ export const Workflow = defineDoc<JsonObject>({
 });
 export type Actor = { id: string; name?: string; standing?: boolean; agent?: AgentChange };
 
+const CORE_EXT_NAMES = ["rph.context", "rph.retry", "rph.core"] as const;
+
+async function ensureConversationDocs(tx: Tx, conversationId: ConversationId) {
+  // A saved Pi allowlist predating the core would otherwise select Pi's
+  // default summary prose. Preserve tool choices while retaining the hooks.
+  const agent = await tx.doc(AgentDoc, conversationId);
+  if (Array.isArray(agent.extensions)) {
+    for (const name of CORE_EXT_NAMES) if (!agent.extensions.includes(name)) agent.extensions.push(name);
+  } else if (agent.extensions?.remove?.some(name => (CORE_EXT_NAMES as readonly string[]).includes(name))) {
+    agent.extensions.remove = agent.extensions.remove.filter(name => !(CORE_EXT_NAMES as readonly string[]).includes(name));
+  }
+  await tx.doc(Todo, conversationId);
+  await tx.doc(Workflow, conversationId);
+}
+
+/**
+ * Conversation-safe root binding for both single-session databases and carried-forward
+ * multi-conversation legacy seats. Preserves any existing actor identity on `conversationId`
+ * (zero `actor_mismatch`) and never overwrites a sibling conversation's `"actor:lead"` slot.
+ */
+export async function ensureRootActor(tx: Tx, conversationId: ConversationId, actor: Actor): Promise<string> {
+  const actors = await tx.doc(Actors);
+  const state = await tx.doc(ActorState, conversationId);
+  if (state.id) {
+    const existingKey = "actor:" + state.id;
+    const listed = actors.byId[existingKey];
+    if (!listed) {
+      actors.byId[existingKey] = { id: state.id, name: state.name || state.id, conversationId };
+    }
+    if (actor.agent) await configure(tx, conversationId, actor.agent);
+    await ensureConversationDocs(tx, conversationId);
+    return state.id;
+  }
+  const primaryKey = "actor:" + actor.id;
+  const primary = actors.byId[primaryKey];
+  if (!primary || primary.conversationId === conversationId) {
+    await registerActor(tx, conversationId, actor, true);
+    return actor.id;
+  }
+  // Another conversation already holds `actor.id` (e.g. `"lead"` on a shared legacy DB).
+  // Bind this conversation under a conversation-scoped actor ID without clobbering siblings.
+  const scopedId = `${actor.id}:${conversationId}`;
+  await registerActor(tx, conversationId, {
+    ...actor,
+    id: scopedId,
+    name: actor.name ?? actor.id,
+  }, true);
+  return scopedId;
+}
+
 export async function registerActor(tx: Tx, conversationId: ConversationId, actor: Actor, listed = true, rebind = false) {
   if (!actor.id || actor.id.includes("/") || actor.id.includes("+")) throw new Error("actor_id");
   // Named actors are the room roster. Historical branches and task-owned
@@ -47,17 +97,7 @@ export async function registerActor(tx: Tx, conversationId: ConversationId, acto
     if (actor.standing !== undefined) state.standing = actor.standing;
     if (actor.agent) await configure(tx, conversationId, actor.agent);
   }
-  // A saved Pi allowlist predating the core would otherwise select Pi's
-  // default summary prose. Preserve tool choices while retaining the hooks.
-  const agent = await tx.doc(AgentDoc, conversationId);
-  const names = ["rph.context", "rph.retry", "rph.core"];
-  if (Array.isArray(agent.extensions)) {
-    for (const name of names) if (!agent.extensions.includes(name)) agent.extensions.push(name);
-  } else if (agent.extensions?.remove?.some(name => names.includes(name))) {
-    agent.extensions.remove = agent.extensions.remove.filter(name => !names.includes(name));
-  }
-  await tx.doc(Todo, conversationId);
-  await tx.doc(Workflow, conversationId);
+  await ensureConversationDocs(tx, conversationId);
 }
 
 export function createActorRegistry(harness: Harness, root: Conversation) {
@@ -82,7 +122,10 @@ export function createActorRegistry(harness: Harness, root: Conversation) {
     const actor = (await harness.snapshot(Actors, ctx))?.byId["actor:" + id];
     return actor && harness.conversation(actor.conversationId as ConversationId, ctx);
   }
-  return { ensure, find,
+  async function ensureRoot(actor: Actor, ctx: Context) {
+    return harness.commit(tx => ensureRootActor(tx, root.id, actor), ctx);
+  }
+  return { ensure, ensureRoot, find,
     async stretch(actorId: string, ctx: Context) {
       const actor = await find(actorId, ctx);
       if (!actor) throw new Error("actor_missing");

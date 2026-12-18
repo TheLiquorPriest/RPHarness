@@ -1,6 +1,7 @@
-// PLAN §§2–4,6. Both worker entries use this Pi Durable Harness and the same
-// Chord facet. The registry, observations and method overrides belong together
-// so actor, tool and guidance extensions can be installed before scheduling.
+// PLAN §§2–4,6, 2.1.1.9. Shared per-database Pi Durable Harness runtime and Chord
+// session facet. Multiple sessions sharing one legacy rph.sqlite multiplex over one
+// Harness and one SqliteStorage (busyTimeoutMs >= 30s) with conversation-safe binding
+// and native Pi-Durable ApprovalSignal gating for confirm-lane host tools.
 import { existsSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -12,24 +13,29 @@ import { Actors, ActorState, Rooms, createCoreSessionExtensions, registerActor, 
 import { contextInventory, exciseActorEntries, windowOp } from "../../context/index.ts";
 import { createGuidanceResolver, mapping, resolveShippedGuidanceDir, type GuidanceResolver } from "../../guidance/index.ts";
 import { createRphModels } from "../../models/index.ts";
-import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
-import { AgentDoc, defineExtension, defineSignal, Harness, section, type AgentState, type ConversationId,
-  type Cursor, type EntryId, type HarnessOptions, type SubmissionId, type TaskId } from "@earendil-works/pi-durable";
+import { AgentDoc, configure, defineDoc, Harness, type AgentState, type Conversation,
+  type ConversationId, type Cursor, type EntryId, type HarnessOptions, type SubmissionId, type TaskId } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { bool, obj, str } from "@earendil-works/pi-schema";
-import { ConversationContract, RoomContract, SessionContract } from "rp-harness/contracts";
+import { ConversationContract, RoomContract, SessionContract, type HostToolSpec } from "rp-harness/contracts";
 import { pendingViews } from "../../tools/room/gates.ts";
 import { listSessionArtifacts, mutateSessionArtifact, readSessionArtifact, WorkflowObligations } from "../../tools/room/workflow.ts";
 import { guidanceText } from "../../tools/files/guidance-text.ts";
 import { createRphToolsExtensions, type RphToolsOptions } from "../../tools/window/tools.ts";
-import { prepareLegacySeat } from "../migrate/sqlite-migrator.ts";
-import { bindHostModels, createHostCredentialStore, createHostToolsExtension, type HostModelBridge } from "./host-bridge.ts";
+import { openLegacyReader, prepareLegacySeat, readLegacyDoc } from "../migrate/sqlite-migrator.ts";
+import { bindHostModels, createHostCredentialStore, createHostToolsExtension, type HostBridgeContext, type HostModelBridge } from "./host-bridge.ts";
 import { createRoom } from "./rooms.ts";
-import { Cell, type Start } from "./supervisor.ts";
+import { createFauxActorTagExtension, createListWindow, createSessionRoomRouter, installFauxProvider } from "./session-helpers.ts";
+import { ApprovalSignal, Cell, QuestionSignal, type Start } from "./supervisor.ts";
 
-export const ApprovalSignal = defineSignal({ name: "rph.approval", version: 1,
-  schema: obj({ digest: str(), approved: bool() }) });
-export const QuestionSignal = defineSignal({ name: "rph.question", version: 1, schema: obj({ answer: str() }) });
+export { ApprovalSignal, QuestionSignal };
+
+export const SessionBindings = defineDoc<{ bySession: Record<string, number> }>({
+  kind: "rph.session.bindings",
+  version: 1,
+  scope: "session",
+  initial: () => ({ bySession: {} }),
+  checkpointWhen: () => true,
+});
 
 type Runtime = CoreSession & { start: Start; hostModels?: HostModelBridge };
 export interface SessionExtensions {
@@ -41,8 +47,6 @@ export interface SessionExtensions {
   room?(runtime: Runtime, roomId: string, self: Self): Implementation<typeof RoomContract>;
 }
 
-// Only project the settings used by the core. The settings document
-// itself, particularly any unrelated host configuration, stays off the wire.
 async function workerSettings(guidance: GuidanceResolver) {
   const config = (await guidance.resolve("config.yml"))?.header;
   const compaction = mapping(config?.compaction) ? config.compaction : {};
@@ -64,8 +68,12 @@ async function workerSettings(guidance: GuidanceResolver) {
   };
 }
 
-export function createSessionWorkerFacet(runtime: Runtime, extensions: SessionExtensions = {}) {
-  const { harness, root, models, actors, hostModels } = runtime;
+export function createSessionWorkerFacet(
+  runtime: Runtime,
+  extensions: SessionExtensions = {},
+  onTrackConversation?: (conversationId: number) => void,
+) {
+  const { harness, root, rootActorId, models, actors, hostModels, start } = runtime;
   async function target(id: number | undefined, ctx: Context) {
     if (id === undefined || id === root.id) return root;
     const conversation = await harness.conversation(id as ConversationId, ctx);
@@ -76,7 +84,7 @@ export function createSessionWorkerFacet(runtime: Runtime, extensions: SessionEx
     if (!hostModels) return;
     const agent = await harness.snapshot(AgentDoc, conversationId, ctx);
     if (agent?.model && !models.getModel(agent.model.provider, agent.model.modelId)) {
-      await hostModels.hydrate(agent.model, ctx);
+      await hostModels.hydrate(agent.model, ctx, start.id);
     }
   }
   return defineFacet(host => {
@@ -88,8 +96,8 @@ export function createSessionWorkerFacet(runtime: Runtime, extensions: SessionEx
       const pending = pendingViews(harness, self);
       return {
         pid: constant(process.pid), view, taskGraph,
-        actors: self.derive([roster], ([actors]) => Object.values(actors.byId)),
-        rooms: self.derive([index], ([rooms]) => Object.values(rooms.byId).filter(room => visibleRoom(room, "lead"))),
+        actors: self.derive([roster], ([a]) => Object.values(a.byId)),
+        rooms: self.derive([index], ([r]) => Object.values(r.byId).filter(room => visibleRoom(room, rootActorId))),
         pendingApprovals: pending.pendingApprovals, pendingQuestions: pending.pendingQuestions,
         contextInventory: self.derive([view], ([v]) => contextInventory(v, models)),
         ping: async () => ({ pid: process.pid, id, conversationId: root.id }),
@@ -118,12 +126,12 @@ export function createSessionWorkerFacet(runtime: Runtime, extensions: SessionEx
             limit, cursor as Cursor | undefined, ctx);
         },
         async configure({ conversationId, ...change }, ctx) {
-          if (change.model) await hostModels?.hydrate(change.model, ctx);
+          if (change.model) await hostModels?.hydrate(change.model, ctx, start.id);
           await (await target(conversationId, ctx)).configure(change, ctx);
           return true;
         },
         async ensureActor({ id: actorId, name, standing, systemPrompt, model }, ctx) {
-          if (model) await hostModels?.hydrate(model, ctx);
+          if (model) await hostModels?.hydrate(model, ctx, start.id);
           const agent = (systemPrompt !== undefined || model !== undefined)
             ? { ...(systemPrompt !== undefined ? { systemPrompt } : {}), ...(model !== undefined ? { model } : {}) }
             : undefined;
@@ -133,6 +141,7 @@ export function createSessionWorkerFacet(runtime: Runtime, extensions: SessionEx
             ...(standing !== undefined ? { standing } : {}),
             ...(agent !== undefined ? { agent } : {}),
           }, ctx);
+          onTrackConversation?.(conv.id);
           const state = await harness.snapshot(ActorState, conv.id, ctx);
           return {
             id: state?.id || actorId,
@@ -150,6 +159,7 @@ export function createSessionWorkerFacet(runtime: Runtime, extensions: SessionEx
                 ...(standing !== undefined ? { standing } : {}),
               }, true)
             : await actors.fork(parent, entryId as EntryId, ctx);
+          onTrackConversation?.(fork.id);
           return { conversationId: fork.id };
         },
         async compact({ conversationId, instructions }, ctx) {
@@ -233,16 +243,55 @@ function resolveBundledAsset(envKey: string, siblingName: string): string | unde
   return undefined;
 }
 
-export async function openSessionWorker(start: Start, ctx: Context, extensions: SessionExtensions = {}) {
-  if (basename(start.dbPath) === "rph.sqlite")
-    await prepareLegacySeat(start.dbPath, start.dataDir);
+async function readLegacyKeyedConversationIds(dbPath: string): Promise<Set<number>> {
+  const claimed = new Set<number>();
+  if (basename(dbPath) !== "rph.sqlite" || !existsSync(dbPath)) return claimed;
+  try {
+    const db = await openLegacyReader(dbPath);
+    try {
+      for (const row of await db.all<{ id: number }>(
+        "SELECT id FROM documents WHERE scope_kind='session' AND owner_id=0 AND kind='rph.key' AND retired_at IS NULL",
+      )) {
+        const { value } = await readLegacyDoc(db, row.id);
+        if (typeof value.id === "number") claimed.add(value.id);
+      }
+    } finally {
+      await db.close();
+    }
+  } catch { /* ignore unreadable/non-legacy DB */ }
+  return claimed;
+}
+
+export interface DatabaseRuntime {
+  readonly busy: Cell<{ tasks: number }>;
+  attachSession(start: Start, ctx: Context, opts?: SessionExtensions): Promise<{
+    facet: ReturnType<typeof createSessionWorkerFacet>;
+    detach(): void;
+  }>;
+  resume(): void;
+  close(ctx: Context): Promise<void>;
+}
+
+/**
+ * Opens ONE shared Pi Durable Harness + SqliteStorage (busyTimeoutMs = 30s) for a canonical dbPath.
+ * Multiple sessions sharing a legacy rph.sqlite attach to this single runtime without lock contention.
+ */
+export async function openDatabaseRuntime(
+  initialStart: Start,
+  ctx: Context,
+  extensions: SessionExtensions = {},
+): Promise<DatabaseRuntime> {
+  if (basename(initialStart.dbPath) === "rph.sqlite") {
+    await prepareLegacySeat(initialStart.dbPath, initialStart.dataDir);
+  }
+  const legacyKeyedConvIds = await readLegacyKeyedConversationIds(initialStart.dbPath);
   const deps = extensions.core;
-  const hostRoots = start.guidanceRoots;
+  const hostRoots = initialStart.guidanceRoots;
   const fileRoots = {
     shipped: hostRoots?.shipped ?? resolveShippedGuidanceDir(),
-    user: hostRoots?.user ?? join(start.dataDir, "guidance"),
+    user: hostRoots?.user ?? join(initialStart.dataDir, "guidance"),
     ...(hostRoots?.world ? { world: hostRoots.world } : {}),
-    chat: hostRoots?.chat ?? join(dirname(start.dbPath), "guidance"),
+    chat: hostRoots?.chat ?? join(dirname(initialStart.dbPath), "guidance"),
   };
   const guidance = deps?.guidance ?? createGuidanceResolver(fileRoots);
   const initial = await workerSettings(guidance);
@@ -259,138 +308,89 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
         ...(codemodeWasm ? { wasm: await loadQuickJSWasm(codemodeWasm) } : {}),
       }
     : undefined;
+
+  let harnessRef: Harness | undefined;
   let boundSession: CoreSession | undefined;
+  let primarySessionId = initialStart.id;
+  const scopesBySession = new Map<string, Record<string, string> | undefined>([[initialStart.id, initialStart.scope]]);
+  const hostsBySession = new Map<string, () => Host | undefined>();
+  if (extensions.getHost) hostsBySession.set(initialStart.id, extensions.getHost);
+  const conversationOwner = new Map<number, string>();
+  const specsBySession = new Map<string, Map<string, HostToolSpec>>();
+  const registeredHostTools = new Set<string>();
+  let hostToolBatch = 0;
+
+  async function resolveSessionId(conversationId?: number, callCtx?: Context): Promise<string> {
+    if (conversationId !== undefined) {
+      const direct = conversationOwner.get(conversationId);
+      if (direct) return direct;
+      if (harnessRef) {
+        const bindings = await harnessRef.snapshot(SessionBindings, callCtx ?? BACKGROUND_CONTEXT);
+        if (bindings) {
+          for (const [sid, cid] of Object.entries(bindings.bySession)) {
+            if (cid === conversationId) {
+              conversationOwner.set(conversationId, sid);
+              return sid;
+            }
+          }
+        }
+        // Walk fork/delegation parent chain when possible.
+        const conv = await harnessRef.conversation(conversationId as ConversationId, callCtx ?? BACKGROUND_CONTEXT);
+        const parentId = (conv as unknown as { parentId?: number } | undefined)?.parentId;
+        if (typeof parentId === "number" && parentId !== conversationId) {
+          const parentOwner = await resolveSessionId(parentId, callCtx);
+          conversationOwner.set(conversationId, parentOwner);
+          return parentOwner;
+        }
+      }
+    }
+    return primarySessionId;
+  }
+
+  function resolveHost(sessionId?: string): Host | undefined {
+    if (sessionId) {
+      const fn = hostsBySession.get(sessionId);
+      const found = fn?.();
+      if (found) return found;
+    }
+    for (const fn of hostsBySession.values()) {
+      const found = fn();
+      if (found) return found;
+    }
+    return extensions.getHost?.();
+  }
+
+  const bridgeCtx: HostBridgeContext = {
+    resolveSessionId,
+    scopeFor: sessionId => scopesBySession.get(sessionId),
+    getHost: resolveHost,
+  };
+
+  async function specForCall(toolName: string, conversationId: number): Promise<HostToolSpec | undefined> {
+    const sid = await resolveSessionId(conversationId);
+    const own = specsBySession.get(sid)?.get(toolName);
+    if (own) return own;
+    for (const map of specsBySession.values()) {
+      const found = map.get(toolName);
+      if (found) return found;
+    }
+    return undefined;
+  }
+
   const toolText = guidanceText(fileRoots.chat, fileRoots.world, fileRoots.user, fileRoots.shipped, resolveShippedGuidanceDir());
+  const customRequiresApproval = extensions.tools?.requiresApproval;
+  const customApprovalPreview = extensions.tools?.approvalPreview;
+
   const toolExtensions = createRphToolsExtensions({
     text: toolText,
     harness: () => {
-      if (!boundSession) throw new Error("session_unbound");
-      return boundSession.harness;
+      if (!harnessRef) throw new Error("session_unbound");
+      return harnessRef;
     },
     windowOp: (conversation, op, callCtx) => windowOp(conversation, op, callCtx),
-    listWindow: async (conversationId, callCtx) => {
-      if (!boundSession) throw new Error("session_unbound");
-      const obs = await boundSession.harness.observeConversation(conversationId, { advance() {}, end() {} }, callCtx);
-      try {
-        const view = obs.value;
-        const inv = contextInventory(view, boundSession.models);
-        const byId = new Map<number, (typeof view.entries)[number]>(view.entries.map(e => [e.id, e]));
-        const entries = inv.items.flatMap(item => {
-          const entry = byId.get(item.entryId);
-          if (!entry || !entry.model?.length || entry.kind === "pi.system" || entry.kind === "rph.window" || entry.kind === "rph.excise") {
-            return [];
-          }
-          const first = entry.model[0]!;
-          const role = first.role;
-          const tool = role === "toolResult" && "toolName" in first && typeof first.toolName === "string" ? first.toolName : undefined;
-          const name = role === "toolResult" ? `call:${item.entryId}` : role === "user" ? `turn:${item.entryId}` : `work:${item.entryId}`;
-          const rawPreview = (() => {
-            if (typeof first.content === "string") return first.content;
-            if (!Array.isArray(first.content)) return "";
-            const textBlock = first.content.find(b => b && typeof b === "object" && "text" in b && typeof b.text === "string") as { text: string } | undefined;
-            if (textBlock?.text.trim()) return textBlock.text;
-            const calls = first.content
-              .filter(b => b && typeof b === "object" && b.type === "toolCall" && "name" in b && typeof b.name === "string")
-              .map(b => (b as { name: string }).name);
-            return calls.length ? `calls: ${calls.join(", ")}` : "";
-          })();
-          const preview = rawPreview.replace(/\s+/g, " ").trim().slice(0, 120);
-          return [{
-            entryId: item.entryId,
-            name,
-            kind: entry.kind,
-            role,
-            ...(tool ? { tool } : {}),
-            state: item.omitted ? "let_go" as const : "carried" as const,
-            inContext: !item.omitted,
-            omitted: item.omitted,
-            tokens: item.tokens,
-            ...(preview ? { preview } : {}),
-            ...(item.attachment ? { attachment: item.attachment } : {}),
-          }];
-        });
-        return {
-          entries,
-          ...(inv.tokens !== undefined ? { tokens: inv.tokens } : {}),
-          ...(inv.capacity !== undefined ? { capacity: inv.capacity } : {}),
-        };
-      } finally {
-        obs.detach();
-      }
-    },
+    listWindow: createListWindow(() => boundSession, () => harnessRef),
     registerActor: (tx, id, actor) => registerActor(tx, id, actor, false),
-    room: {
-      actorId: async (api, callCtx) => (await api.snapshot(ActorState, api.conversationId, callCtx))?.id,
-      say: (actor, args, callCtx) => {
-        if (!boundSession) throw new Error("session_unbound");
-        return boundSession.rooms.say(actor, args, callCtx);
-      },
-      listen: (args, api, callCtx) => {
-        if (!boundSession) throw new Error("session_unbound");
-        return boundSession.rooms.listen(args, api, callCtx);
-      },
-      makeRoom: async (actor, args, callCtx) => {
-        if (!boundSession) throw new Error("session_unbound");
-        const existing = (await boundSession.harness.snapshot(Rooms, callCtx))?.byId["room:" + args.name];
-        if (existing && !existing.members.includes(actor)) throw new Error("room_member_required");
-        const norm = (who: string) => who.startsWith("@") ? who.slice(1) : who;
-        await boundSession.rooms.addMember(args.name, actor, callCtx);
-        for (const member of args.members ?? []) {
-          const target = norm(member.who);
-          if (target && target !== actor) await boundSession.rooms.addMember(args.name, target, callCtx);
-        }
-        for (const part of args.parts ?? []) {
-          const current = await boundSession.rooms.view(args.name, actor, callCtx);
-          const ok = await boundSession.rooms.updatePart(args.name, actor, part.name, part.text, current.revision, callCtx);
-          if (!ok) throw new Error("room_part_conflict");
-        }
-        return boundSession.rooms.view(args.name, actor, callCtx);
-      },
-      changeMembers: async (actor, args, callCtx) => {
-        if (!boundSession) throw new Error("session_unbound");
-        const norm = (who: string) => who.startsWith("@") ? who.slice(1) : who;
-        await boundSession.rooms.view(args.name, actor, callCtx);
-        for (const member of args.add ?? []) {
-          const target = norm(member.who);
-          if (target) await boundSession.rooms.addMember(args.name, target, callCtx);
-        }
-        for (const who of args.remove ?? []) {
-          const target = norm(who);
-          if (target) await boundSession.rooms.removeMember(args.name, target, callCtx);
-        }
-        return boundSession.rooms.view(args.name, actor, callCtx);
-      },
-      writePart: async (actor, args, callCtx) => {
-        if (!boundSession) throw new Error("session_unbound");
-        const room = await boundSession.rooms.view(args.window, actor, callCtx);
-        let nextText = args.text;
-        if (nextText === undefined && args.old !== undefined && args.new !== undefined) {
-          const existing = room.parts[args.part] ?? "";
-          if (!existing.includes(args.old)) throw new Error("part_text_not_found");
-          if (!args.all && existing.indexOf(args.old) !== existing.lastIndexOf(args.old)) {
-            throw new Error("part_text_not_unique");
-          }
-          nextText = args.all ? existing.replaceAll(args.old, args.new) : existing.replace(args.old, args.new);
-        }
-        if (nextText === undefined) throw new Error("part_text_missing");
-        const expected = args.revision ?? room.revision;
-        const ok = await boundSession.rooms.updatePart(args.window, actor, args.part, nextText, expected, callCtx);
-        if (!ok) throw new Error("room_revision_conflict");
-        const updated = await boundSession.rooms.view(args.window, actor, callCtx);
-        return { window: args.window, part: args.part, revision: updated.revision };
-      },
-      listRooms: async (actor, callCtx) => {
-        if (!boundSession) throw new Error("session_unbound");
-        const all = (await boundSession.harness.snapshot(Rooms, callCtx))?.byId ?? {};
-        return Object.values(all).filter(room => visibleRoom(room, actor));
-      },
-      readRoom: async (actor, name, callCtx) => {
-        if (!boundSession) throw new Error("session_unbound");
-        const all = (await boundSession.harness.snapshot(Rooms, callCtx))?.byId ?? {};
-        const direct = all[name] ?? all["room:" + name] ?? Object.values(all).find(r => r.id === name || r.id === "room:" + name || r.id.endsWith("/" + name));
-        return direct && visibleRoom(direct, actor) ? direct : null;
-      },
-    },
+    room: createSessionRoomRouter(() => boundSession),
     files: {
       roots: fileRoots,
       ...(hostRoots?.unreached?.length ? { unreached: hostRoots.unreached } : {}),
@@ -399,121 +399,77 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
     codemode: codemodeSandbox ? { sandbox: codemodeSandbox } : {},
     workflow: {},
     ...extensions.tools,
+    requiresApproval: async (call, api) => {
+      if (customRequiresApproval && await customRequiresApproval(call, api)) return true;
+      const spec = await specForCall(call.name, api.conversationId);
+      return spec?.requiresApproval === true;
+    },
+    approvalPreview: async (call, api) => {
+      if (customApprovalPreview) {
+        const preview = await customApprovalPreview(call, api);
+        if (preview) return preview;
+      }
+      const spec = await specForCall(call.name, api.conversationId);
+      return spec?.approvalPreview;
+    },
   });
-  const hostToolExt = start.hostTools?.length && extensions.getHost
-    ? [createHostToolsExtension(start, start.hostTools, extensions.getHost)]
-    : [];
-  const hostModels = !deps?.models && start.hasHostModels && extensions.getHost
-    ? createRphModels({ credentials: createHostCredentialStore(start, extensions.getHost) })
+
+  const hostModels = !deps?.models && initialStart.hasHostModels
+    ? createRphModels({ credentials: createHostCredentialStore(bridgeCtx) })
     : undefined;
-  const fauxTagExt = Array.isArray(start.faux)
-    ? [defineExtension({
-        name: "rph.faux.actor",
-        sections: [
-          section("rph.faux.actor", async ({ read, conversationId }, callCtx) => {
-            const actor = await read.snapshot(ActorState, conversationId, callCtx);
-            return actor?.id ? `<!-- rph-actor:${actor.id}|${actor.name} -->` : undefined;
-          }, { tag: false }),
-        ],
-      })]
-    : [];
+  const fauxTagExt = createFauxActorTagExtension(initialStart.faux);
   const core = createCoreSessionExtensions({
     ...deps,
     ...(hostModels ? { models: hostModels } : {}),
     guidance,
     retry: loaded.retry,
     attachments: loaded.attachments,
-    extensions: [...toolExtensions, ...hostToolExt, ...fauxTagExt, ...(deps?.extensions ?? [])],
+    extensions: [...toolExtensions, ...fauxTagExt, ...(deps?.extensions ?? [])],
     settings: { ...deps?.settings, compaction: loaded.compaction },
   });
   const { models } = core;
-  let model = start.model;
-  if (start.faux) {
-    const faux = fauxProvider({ tokensPerSecond: 100000 });
-    models.setProvider(faux.provider);
-    model = { provider: faux.provider.id, modelId: faux.models[0].id };
-    const echo: FauxResponseFactory = context => {
-      faux.appendResponses([echo]);
-      const content = context.messages.at(-1)?.content;
-      return fauxAssistantMessage(typeof content === "string" ? content : "");
-    };
-    const toFauxMessage = (step: import("./supervisor.ts").FauxStep) => {
-      if (typeof step === "string") return fauxAssistantMessage(step);
-      if (step.error) return fauxAssistantMessage("", { stopReason: "error", errorMessage: step.error });
-      if (step.calls?.length) {
-        const blocks: Parameters<typeof fauxAssistantMessage>[0] = [
-          ...(step.text ? [{ type: "text" as const, text: step.text }] : []),
-          ...step.calls.map(c => fauxToolCall(c.name, c.args, c.id ? { id: c.id } : undefined)),
-        ];
-        return fauxAssistantMessage(blocks, { stopReason: "toolUse" });
+
+  function installHostTools(sessionId: string, specs?: readonly HostToolSpec[]) {
+    if (!specs?.length) return;
+    const map = new Map<string, HostToolSpec>();
+    const fresh: HostToolSpec[] = [];
+    for (const spec of specs) {
+      map.set(spec.name, spec);
+      if (!registeredHostTools.has(spec.name)) {
+        registeredHostTools.add(spec.name);
+        fresh.push(spec);
       }
-      return fauxAssistantMessage(step.text ?? "");
-    };
-    if (start.faux === true) {
-      faux.setResponses(Array.from({ length: 32 }, () => echo));
-    } else if (start.faux.some(s => typeof s !== "string" && s.actor !== undefined)) {
-      const queue = [...start.faux];
-      const routed: FauxResponseFactory = context => {
-        faux.appendResponses([routed]);
-        const sys = context.messages
-          .filter(m => m.role === "system")
-          .flatMap(m => {
-            const parts: string[] = [];
-            if (typeof m.content === "string" && m.content) parts.push(m.content);
-            else if (Array.isArray(m.content)) {
-              for (const b of m.content) if ("text" in b && typeof b.text === "string") parts.push(b.text);
-            }
-            if ("sections" in m && m.sections && typeof m.sections === "object") {
-              for (const val of Object.values(m.sections as Record<string, unknown>)) {
-                if (typeof val === "string") parts.push(val);
-              }
-            }
-            return parts;
-          })
-          .join("\n");
-        const match = /<!-- rph-actor:([^|]+)\|([^>]*?) -->/.exec(sys);
-        const actorId = match?.[1];
-        const actorName = match?.[2];
-        let idx = (actorId || actorName)
-          ? queue.findIndex(s => typeof s !== "string" && s.actor !== undefined && (s.actor === actorId || s.actor === actorName))
-          : -1;
-        if (idx === -1) idx = queue.findIndex(s => typeof s === "string" || s.actor === undefined);
-        if (idx === -1) return fauxAssistantMessage("");
-        const [step] = queue.splice(idx, 1);
-        return toFauxMessage(step!);
-      };
-      faux.setResponses(Array.from({ length: Math.max(queue.length + 8, 32) }, () => routed));
-    } else {
-      faux.setResponses(start.faux.map(toFauxMessage));
+    }
+    specsBySession.set(sessionId, map);
+    if (fresh.length) {
+      const name = hostToolBatch === 0 ? "rph.host.tools" : `rph.host.tools.${hostToolBatch}`;
+      hostToolBatch++;
+      core.registry.install(createHostToolsExtension(bridgeCtx, fresh, undefined, name));
     }
   }
+  installHostTools(initialStart.id, initialStart.hostTools);
 
-  if (!deps?.models && !start.faux) {
+  const fauxModel = initialStart.faux ? installFauxProvider(models, initialStart.faux) : undefined;
+
+  if (!deps?.models && !initialStart.faux) {
     const { builtinProviders } = await import("@earendil-works/pi-ai/providers/all");
     for (const provider of builtinProviders()) models.setProvider(provider);
   }
-  const hostModelBridge = (start.hasHostModels || start.hostModels?.length) && !start.faux
-    ? bindHostModels(models, start, extensions.getHost)
+  const hostModelBridge = (initialStart.hasHostModels || initialStart.hostModels?.length) && !initialStart.faux
+    ? bindHostModels(models, bridgeCtx)
     : undefined;
-  if (hostModelBridge && start.hostModels?.length) {
-    hostModelBridge.registerAll(start.hostModels);
+  if (hostModelBridge && initialStart.hostModels?.length) {
+    hostModelBridge.registerAll(initialStart.hostModels);
   }
-  const storage = await openNodeSqliteStorage(start.dbPath);
+
+  const storage = await openNodeSqliteStorage(initialStart.dbPath, { busyTimeoutMs: 30_000 });
   const defaults = core.options;
   let harness: Harness | undefined;
   let stopWatching: (() => void) | undefined;
+  let resumed = false;
   try {
-    harness = await Harness.open(storage, extensions.options?.(start, defaults) ?? defaults, ctx);
-    const initialAgent = {
-      ...(model ? { model } : {}),
-      ...(start.thinkingLevel ? { thinkingLevel: start.thinkingLevel as AgentState["thinkingLevel"] } : {}),
-    };
-    const primary = await harness.root(ctx, { agent: initialAgent });
-    const root = start.conversationId === undefined ? primary
-      : await harness.conversation(start.conversationId as ConversationId, ctx);
-    if (!root) throw new Error("conversation_missing");
-    const session = await core.bind(harness, root, ctx);
-    boundSession = session;
+    harness = await Harness.open(storage, extensions.options?.(initialStart, defaults) ?? defaults, ctx);
+    harnessRef = harness;
     let generation = 0;
     stopWatching = guidance.watch(() => {
       const version = ++generation;
@@ -533,18 +489,140 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
       end() {},
     }, ctx);
     busy.set({ tasks: Object.keys(graph.value.tasks).length });
-    const facet = createSessionWorkerFacet({ start, hostModels: hostModelBridge, ...session }, extensions);
-    if (!extensions.getHost) harness.resume();
+
+    const attachedSessions = new Set<string>();
+    const activeConvBySession = new Map<string, number>();
+    const isLegacySeat = basename(initialStart.dbPath) === "rph.sqlite";
+    let attachQueue: Promise<unknown> = Promise.resolve();
+
+    async function resolveRootConversation(start: Start, sessionCtx: Context): Promise<Conversation> {
+      const effectiveModel = fauxModel ?? start.model;
+      const initialAgent = {
+        ...(effectiveModel ? { model: effectiveModel } : {}),
+        ...(start.thinkingLevel ? { thinkingLevel: start.thinkingLevel as AgentState["thinkingLevel"] } : {}),
+      };
+      const primary = await harness!.root(sessionCtx, { agent: initialAgent });
+      if (start.conversationId !== undefined) {
+        const conv = await harness!.conversation(start.conversationId as ConversationId, sessionCtx);
+        if (!conv) throw new Error("conversation_missing");
+        await harness!.commit(async tx => {
+          const doc = await tx.doc(SessionBindings);
+          if (doc.bySession[start.id] !== conv.id) doc.bySession[start.id] = conv.id;
+          if (effectiveModel) {
+            const agent = await tx.doc(AgentDoc, conv.id);
+            if (!agent.model || (fauxModel && agent.model.provider !== fauxModel.provider)) {
+              await configure(tx, conv.id, initialAgent);
+            }
+          }
+        }, sessionCtx);
+        return conv;
+      }
+      const allocatedId = await harness!.commit(async tx => {
+        const doc = await tx.doc(SessionBindings);
+        const existingId = doc.bySession[start.id];
+        if (existingId !== undefined) return existingId as ConversationId;
+        const rootState = await tx.doc(ActorState, primary.id);
+        const primaryClaimedByOther =
+          Object.entries(doc.bySession).some(([sid, cid]) => sid !== start.id && cid === primary.id) ||
+          [...activeConvBySession.entries()].some(([sid, cid]) => sid !== start.id && cid === primary.id) ||
+          legacyKeyedConvIds.has(primary.id) ||
+          (rootState.id !== "" && (rootState.id !== "lead" || isLegacySeat));
+        if (!primaryClaimedByOther) {
+          doc.bySession[start.id] = primary.id;
+          return primary.id;
+        }
+        const created = await tx.createConversation({ ownership: { kind: "ownerless" } });
+        if (initialAgent.model || initialAgent.thinkingLevel) {
+          await configure(tx, created.id, initialAgent);
+        }
+        doc.bySession[start.id] = created.id;
+        return created.id;
+      }, sessionCtx);
+      const conv = allocatedId === primary.id
+        ? primary
+        : await harness!.conversation(allocatedId, sessionCtx);
+      if (!conv) throw new Error("conversation_missing");
+      return conv;
+    }
+
+    async function attachSession(start: Start, sessionCtx: Context, sessionExt: SessionExtensions = {}) {
+      const run = attachQueue.then(async () => {
+        scopesBySession.set(start.id, start.scope);
+        if (sessionExt.getHost) hostsBySession.set(start.id, sessionExt.getHost);
+        installHostTools(start.id, start.hostTools);
+        if (hostModelBridge && start.hostModels?.length) {
+          hostModelBridge.registerAll(start.hostModels);
+        }
+        const root = await resolveRootConversation(start, sessionCtx);
+        activeConvBySession.set(start.id, root.id);
+        conversationOwner.set(root.id, start.id);
+        attachedSessions.add(start.id);
+        if (!hostsBySession.has(primarySessionId) && hostsBySession.has(start.id)) {
+          primarySessionId = start.id;
+        }
+        const session = await core.bind(harness!, root, sessionCtx);
+        boundSession = session;
+        const mergedExt: SessionExtensions = { ...extensions, ...sessionExt };
+        const facet = createSessionWorkerFacet(
+          { start, hostModels: hostModelBridge, ...session },
+          mergedExt,
+          convId => { conversationOwner.set(convId, start.id); },
+        );
+        return {
+          facet,
+          detach() {
+            attachedSessions.delete(start.id);
+            hostsBySession.delete(start.id);
+            activeConvBySession.delete(start.id);
+            if (primarySessionId === start.id) {
+              const next = attachedSessions.values().next().value;
+              if (next) primarySessionId = next;
+            }
+          },
+        };
+      });
+      attachQueue = run.catch(() => {});
+      return run;
+    }
+
     return {
-      facet,
       busy,
-      resume: () => harness!.resume(),
-      async close(context: Context) { graph.detach(); stopWatching?.(); await harness!.close(context); },
+      attachSession,
+      resume() {
+        if (resumed) return;
+        resumed = true;
+        harness!.resume();
+      },
+      async close(context: Context) {
+        graph.detach();
+        stopWatching?.();
+        await harness!.close(context);
+      },
     };
   } catch (error) {
     stopWatching?.();
     if (harness) await harness.close(BACKGROUND_CONTEXT);
     else await storage.close(BACKGROUND_CONTEXT);
+    throw error;
+  }
+}
+
+export async function openSessionWorker(start: Start, ctx: Context, extensions: SessionExtensions = {}) {
+  const dbRuntime = await openDatabaseRuntime(start, ctx, extensions);
+  try {
+    const attached = await dbRuntime.attachSession(start, ctx, extensions);
+    if (!extensions.getHost) dbRuntime.resume();
+    return {
+      facet: attached.facet,
+      busy: dbRuntime.busy,
+      resume: () => dbRuntime.resume(),
+      async close(context: Context) {
+        attached.detach();
+        await dbRuntime.close(context);
+      },
+    };
+  } catch (error) {
+    await dbRuntime.close(BACKGROUND_CONTEXT);
     throw error;
   }
 }

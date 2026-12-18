@@ -7,7 +7,7 @@ import { copyJson, type JsonValue } from "@earendil-works/chord/json";
 import { defineDoc, defineExtension, defineTool, hook, ToolTask,
   type Harness, type HookApi, type ToolHookCall } from "@earendil-works/pi-durable";
 import { arr, obj, opt, str } from "@earendil-works/pi-schema";
-import type { PendingApproval, PendingQuestion } from "rp-harness/contracts";
+import type { JsonObject, PendingApproval, PendingQuestion } from "rp-harness/contracts";
 import { ApprovalSignal, QuestionSignal } from "../../daemon/workers/session-runtime.ts";
 import { failure, guidanceText, result, type TextProvider } from "../files/guidance-text.ts";
 export { createWorkflowObligationsExtension } from "./workflow.ts";
@@ -51,9 +51,10 @@ export function approvalDigest(tool: string, args: unknown) {
 export interface ApprovalOptions {
   harness: () => Harness;
   requiresApproval: (call: ToolHookCall, api: HookApi) => boolean | Promise<boolean>;
+  preview?: (call: ToolHookCall, api: HookApi) => JsonObject | undefined | Promise<JsonObject | undefined>;
   text?: TextProvider;
 }
-export function createApprovalGateExtension({ harness, requiresApproval, text = guidanceText() }: ApprovalOptions) {
+export function createApprovalGateExtension({ harness, requiresApproval, preview, text = guidanceText() }: ApprovalOptions) {
   return defineExtension({ name: "rph.approvals", hooks: [hook(ToolTask, {
     async beforeTool(call, api, ctx) {
       const previous = await api.memo<string>("rph.approval.digest", ctx);
@@ -64,10 +65,21 @@ export function createApprovalGateExtension({ harness, requiresApproval, text = 
       const key = "approval-" + api.taskId;
       const signal = await api.readSignal(ApprovalSignal, key, ctx);
       const waiting = digest === expected && !signal;
+      const previewData = waiting && preview ? await preview(call, api) : undefined;
       await harness().commit(async tx => {
         const doc = await tx.doc(PendingApprovals);
-        if (waiting) doc.byTask[api.taskId] = { taskId: api.taskId, key, tool: call.name, digest, args };
-        else delete doc.byTask[api.taskId];
+        if (waiting) {
+          doc.byTask[api.taskId] = {
+            taskId: api.taskId,
+            key,
+            tool: call.name,
+            digest,
+            args,
+            ...(previewData ? { preview: previewData } : {}),
+          };
+        } else {
+          delete doc.byTask[api.taskId];
+        }
       }, ctx);
       if (waiting) return { sleep: { signals: [ApprovalSignal.key(key)] } };
       const block = digest !== expected || signal?.kind !== "value" || signal.value.digest !== expected

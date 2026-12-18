@@ -66,12 +66,12 @@ export function createCoreSessionExtensions(deps: CoreDependencies = {}) {
   async function bind(harness: Harness, root: Conversation, ctx: Context) {
     current = harness;
     const actors = createActorRegistry(harness, root);
-    await actors.ensure(deps.actors?.find(actor => actor.id === "lead") ?? { id: "lead" }, ctx);
+    const rootActorId = await actors.ensureRoot(deps.actors?.find(actor => actor.id === "lead") ?? { id: "lead" }, ctx);
     for (const actor of deps.actors ?? []) if (actor.id !== "lead") await actors.ensure(actor, ctx);
     await harness.commit(async tx => { await tx.doc(Rooms); }, ctx);
     const rooms = createRoomEngine(harness, actors, guidance, deps.attachments);
     const delegation = createDelegationManager(harness);
-    return { harness, root, models, guidance, actors, rooms, delegation };
+    return { harness, root, rootActorId, models, guidance, actors, rooms, delegation };
   }
   return { options, bind, registry, models, guidance, close: () => { if (!deps.guidance) guidance.close(); } };
 }

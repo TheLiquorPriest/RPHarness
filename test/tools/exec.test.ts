@@ -10,6 +10,7 @@ import { defineTool } from "@earendil-works/pi-durable";
 import { fitImage } from "@earendil-works/pi-durable/images/fit";
 import { obj, str } from "@earendil-works/pi-schema";
 import { createBundledPiImages } from "../../src/tools/images/processor.ts";
+import { resolveShippedGuidanceDir } from "../../src/guidance/index.ts";
 import { guidanceText, result } from "../../src/tools/files/guidance-text.ts";
 import { session } from "./session.ts";
 
@@ -150,16 +151,51 @@ test("deferred MCP discovery, nested call and persistent Codemode store", async 
   const name = "mcp__atlas__locate";
   const tool = defineTool({ name, deferred: true, description: "locate an island", parameters: obj({ id: str() }),
     structuredOutputSchema: {}, async execute({ id }) { return result({ found: id }); } });
-  const s = await session({ codemode: {} }, [{ name: "atlas", tools: [tool] }]);
+  const active = defineTool({ name: "world_query", description: "read the world tree at a point", parameters: obj({ at: str() }),
+    structuredOutputSchema: {}, async execute({ at }) {
+      if (at === "bad") return { isError: true, output: [{ type: "text", text: "Call it again without the question." }] };
+      return result({ at });
+    } });
+  const guideDir = await mkdtemp(join(tmpdir(), "rph-guide-layer-"));
   try {
-    const run = (code: string) => s.invoke("codemode", { code });
-    assert.match(await run('text((await searchTools("island"))[0].name)'), /mcp__atlas__locate/);
-    const match = JSON.parse(await s.invoke("tool_search", { query: "island", schemas: true })).matches[0];
-    assert.equal(match.name, name);
-    assert.equal(match.inputSchema.properties.id.type, "string");
-    assert.match(await run('store("saved", await tools.mcp__atlas__locate({id:"north"})); text(load("saved"))'), /north/);
-    assert.match(await run('text(load("saved").found)'), /north/);
-  } finally { await s.close(); }
+    await mkdir(join(guideDir, ".tools"), { recursive: true });
+    await writeFile(join(guideDir, ".tools", "world_query.guide.md"), "---\ndescription: guide\n---\n# world_query guide\nUse at and depth.\n");
+    const layeredText = guidanceText(guideDir);
+    assert.match(layeredText.tool("world_query.guide"), /Use at and depth/);
+    assert.ok(layeredText.tool("tool_search").length === 0);
+    const layeredWithFallback = guidanceText(guideDir, undefined);
+    assert.match(layeredWithFallback.tool("world_query.guide"), /Use at and depth/);
+
+    const s = await session({ text: guidanceText(guideDir, resolveShippedGuidanceDir()), codemode: {} }, [{ name: "atlas", tools: [tool, active] }]);
+    try {
+      const run = (code: string) => s.invoke("codemode", { code });
+      assert.match(await run('text((await searchTools("island"))[0].name)'), /mcp__atlas__locate/);
+      const match = JSON.parse(await s.invoke("tool_search", { query: "island", schemas: true })).matches[0];
+      assert.equal(match.name, name);
+      assert.equal(match.inputSchema.properties.id.type, "string");
+
+      const activeByWords = JSON.parse(await s.invoke("tool_search", { words: "world_query", schemas: true }));
+      assert.equal(activeByWords.matches[0].name, "world_query");
+      assert.equal(activeByWords.matches[0].inputSchema.properties.at.type, "string");
+
+      const explicitGuide = JSON.parse(await s.invoke("tool_search", { guide: "world_query" }));
+      assert.equal(explicitGuide.guide, "world_query");
+      assert.match(explicitGuide.text, /Use at and depth/);
+      assert.equal(explicitGuide.tool.name, "world_query");
+
+      const implicitGuide = JSON.parse(await s.invoke("tool_search", { query: "world_query guide" }));
+      assert.equal(implicitGuide.guide, "world_query");
+      assert.match(implicitGuide.text, /Use at and depth/);
+
+      const nestedErr = await run('return await tools.world_query({ at: "bad" })');
+      assert.match(nestedErr, /Call it again without the question/);
+
+      assert.match(await run('store("saved", await tools.mcp__atlas__locate({id:"north"})); text(load("saved"))'), /north/);
+      assert.match(await run('text(load("saved").found)'), /north/);
+    } finally { await s.close(); }
+  } finally {
+    await rm(guideDir, { recursive: true, force: true });
+  }
 });
 
 test("C1 source codes and depth guard, store rejection and failure-first truncation", async () => {

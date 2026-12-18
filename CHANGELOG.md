@@ -2,6 +2,18 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 2.1.1.8.00 "Budgeford" (alpha), 18 Dec 2026
+
+**Mended**
+
+- Added ordered root layering to `guidanceText(...roots)` (`src/tools/files/guidance-text.ts`) and wired `[chat, world, user, shipped, resolveShippedGuidanceDir()]` in `session-runtime.ts`, so host-shipped tool guides (`.tools/<name>.guide.md`) and user/world/chat overrides resolve ahead of the harness defaults.
+- Aligned `tool_search` (`src/tools/files/search.ts`) with `guidance/.tools/tool_search.md`: supports `guide`, `words`, and `query`, resolves `.tools/<name>.guide.md` guides (both explicit `{ guide }` and `<name> guide` queries), and searches both active callable tools and deferred tools (returning `control.addTools` only for matched deferred tools).
+- Surfaced nested tool `output` error text in `codemode` (`src/tools/codemode/extension.ts`) when a nested tool returns `isError: true` without structured output, replacing the generic no-reason error.
+
+**For a host**
+
+- Pin `rp-harness` to tag `v2.1.1.8.00-alpha` (`2.1.1.8.00`) so agents can read host-shipped `.tools/*.guide.md` guides via `tool_search`, find active and deferred tools by name or words, and see exact error guidance from nested `codemode` calls.
+
 ## 2.1.1.7.00 "Whitfurrows" (alpha), 18 Dec 2026
 
 **Mended**

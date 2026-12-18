@@ -153,8 +153,15 @@ export function createCodemodeExtension(options: CodemodeOptions = {}) {
           if (nested.details && typeof nested.details === "object" && !Array.isArray(nested.details) && "receipt" in nested.details && nested.details.receipt !== undefined) {
             receipts.push(nested.details.receipt);
           }
-          if (nested.isError && (!nested.structured || nested.structuredOutput === undefined))
-            throw new Error(words("tool_failed", { tool: descriptor.name }));
+          if (nested.isError && (!nested.structured || nested.structuredOutput === undefined)) {
+            const detail = nested.diagnostics
+              .filter(d => d.severity === "error")
+              .map(d => d.message.trim())
+              .filter(Boolean)
+              .join("\n")
+              || nested.diagnostics.map(d => d.message.trim()).filter(Boolean).join("\n");
+            throw new Error(detail || words("tool_failed", { tool: descriptor.name }));
+          }
           return nested.structuredOutput;
         },
       }));

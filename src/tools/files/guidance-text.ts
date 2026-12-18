@@ -20,25 +20,30 @@ export function fill(template: string, fields: Fields): string {
       Object.hasOwn(values, double ?? single) ? String(values[double ?? single]) : "");
 }
 
-export function guidanceText(root = resolveShippedGuidanceDir()): TextProvider {
+export function guidanceText(...roots: readonly (string | undefined)[]): TextProvider {
+  const dirs = [...new Set(roots.filter((r): r is string => typeof r === "string" && r.length > 0))];
+  if (!dirs.length) dirs.push(resolveShippedGuidanceDir());
   const aliases: Record<string, string> = {
     ask_user: "ask_author", delegate_control: "work_steer", delegate_wait: "work_wait",
   };
   const cache = new Map<string, string>();
   function read(kind: string, name: string): string {
     if (!/^[\w.-]+$/.test(name)) throw new Error("invalid_template");
-    const path = join(root, kind, name + ".md");
-    const saved = cache.get(path);
+    const key = `${kind}/${name}`;
+    const saved = cache.get(key);
     if (saved !== undefined) return saved;
-    let body: string;
-    try {
-      body = readFileSync(path, "utf8").replace(/\r\n/g, "\n").replace(/^---\n[\s\S]*?\n---\n/, "").trim();
-    } catch (cause) {
-      if ((cause as NodeJS.ErrnoException).code !== "ENOENT") throw cause;
-      return "";
+    for (const root of dirs) {
+      const path = join(root, kind, name + ".md");
+      try {
+        const body = readFileSync(path, "utf8").replace(/\r\n/g, "\n").replace(/^---\n[\s\S]*?\n---\n/, "").trim();
+        cache.set(key, body);
+        return body;
+      } catch (cause) {
+        if ((cause as NodeJS.ErrnoException).code !== "ENOENT") throw cause;
+      }
     }
-    cache.set(path, body);
-    return body;
+    cache.set(key, "");
+    return "";
   }
   return {
     tool(name) {

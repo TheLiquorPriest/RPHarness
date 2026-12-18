@@ -20,6 +20,7 @@ import { bool, obj, str } from "@earendil-works/pi-schema";
 import { ConversationContract, RoomContract, SessionContract } from "rp-harness/contracts";
 import { pendingViews } from "../../tools/room/gates.ts";
 import { listSessionArtifacts, mutateSessionArtifact, readSessionArtifact, WorkflowObligations } from "../../tools/room/workflow.ts";
+import { guidanceText } from "../../tools/files/guidance-text.ts";
 import { createRphToolsExtensions, type RphToolsOptions } from "../../tools/window/tools.ts";
 import { prepareLegacySeat } from "../migrate/sqlite-migrator.ts";
 import { bindHostModels, createHostCredentialStore, createHostToolsExtension, type HostModelBridge } from "./host-bridge.ts";
@@ -259,7 +260,9 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
       }
     : undefined;
   let boundSession: CoreSession | undefined;
+  const toolText = guidanceText(fileRoots.chat, fileRoots.world, fileRoots.user, fileRoots.shipped, resolveShippedGuidanceDir());
   const toolExtensions = createRphToolsExtensions({
+    text: toolText,
     harness: () => {
       if (!boundSession) throw new Error("session_unbound");
       return boundSession.harness;

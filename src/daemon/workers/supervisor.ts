@@ -12,6 +12,7 @@ export type WorkerMap = Record<string, WorkerStatusRecord>;
 export type FauxStep =
   | string
   | {
+      actor?: string;
       text?: string;
       calls?: Array<{ id?: string; name: string; args: JsonObject }>;
       error?: string;

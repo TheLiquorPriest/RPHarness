@@ -13,7 +13,7 @@ import { contextInventory, exciseActorEntries, windowOp } from "../../context/in
 import { createGuidanceResolver, mapping, resolveShippedGuidanceDir, type GuidanceResolver } from "../../guidance/index.ts";
 import { createRphModels } from "../../models/index.ts";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
-import { defineSignal, Harness, type ConversationId,
+import { defineExtension, defineSignal, Harness, section, type ConversationId,
   type Cursor, type EntryId, type HarnessOptions, type SubmissionId, type TaskId } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { bool, obj, str } from "@earendil-works/pi-schema";
@@ -262,13 +262,24 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
   const hostModels = !deps?.models && start.hasHostModels && extensions.getHost
     ? createRphModels({ credentials: createHostCredentialStore(start, extensions.getHost) })
     : undefined;
+  const fauxTagExt = Array.isArray(start.faux)
+    ? [defineExtension({
+        name: "rph.faux.actor",
+        sections: [
+          section("rph.faux.actor", async ({ read, conversationId }, callCtx) => {
+            const actor = await read.snapshot(ActorState, conversationId, callCtx);
+            return actor?.id ? `<!-- rph-actor:${actor.id}|${actor.name} -->` : undefined;
+          }, { tag: false }),
+        ],
+      })]
+    : [];
   const core = createCoreSessionExtensions({
     ...deps,
     ...(hostModels ? { models: hostModels } : {}),
     guidance,
     retry: loaded.retry,
     attachments: loaded.attachments,
-    extensions: [...toolExtensions, ...hostToolExt, ...(deps?.extensions ?? [])],
+    extensions: [...toolExtensions, ...hostToolExt, ...fauxTagExt, ...(deps?.extensions ?? [])],
     settings: { ...deps?.settings, compaction: loaded.compaction },
   });
   const { models } = core;
@@ -282,7 +293,7 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
       const content = context.messages.at(-1)?.content;
       return fauxAssistantMessage(typeof content === "string" ? content : "");
     };
-    faux.setResponses(start.faux === true ? [echo] : start.faux.map(step => {
+    const toFauxMessage = (step: import("./supervisor.ts").FauxStep) => {
       if (typeof step === "string") return fauxAssistantMessage(step);
       if (step.error) return fauxAssistantMessage("", { stopReason: "error", errorMessage: step.error });
       if (step.calls?.length) {
@@ -293,7 +304,34 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
         return fauxAssistantMessage(blocks, { stopReason: "toolUse" });
       }
       return fauxAssistantMessage(step.text ?? "");
-    }));
+    };
+    if (start.faux === true) {
+      faux.setResponses([echo]);
+    } else if (start.faux.some(s => typeof s !== "string" && s.actor !== undefined)) {
+      const queue = [...start.faux];
+      const routed: FauxResponseFactory = context => {
+        faux.appendResponses([routed]);
+        const sys = context.messages
+          .filter(m => m.role === "system")
+          .map(m => typeof m.content === "string"
+            ? m.content
+            : m.content.map(b => "text" in b && typeof b.text === "string" ? b.text : "").join("\n"))
+          .join("\n");
+        const match = /<!-- rph-actor:([^|]+)\|([^>]*?) -->/.exec(sys);
+        const actorId = match?.[1];
+        const actorName = match?.[2];
+        let idx = (actorId || actorName)
+          ? queue.findIndex(s => typeof s !== "string" && s.actor !== undefined && (s.actor === actorId || s.actor === actorName))
+          : -1;
+        if (idx === -1) idx = queue.findIndex(s => typeof s === "string" || s.actor === undefined);
+        if (idx === -1) return fauxAssistantMessage("");
+        const [step] = queue.splice(idx, 1);
+        return toFauxMessage(step!);
+      };
+      faux.setResponses([routed]);
+    } else {
+      faux.setResponses(start.faux.map(toFauxMessage));
+    }
   }
 
   if (!deps?.models && !start.faux) {

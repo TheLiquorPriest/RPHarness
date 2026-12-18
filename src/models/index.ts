@@ -9,6 +9,8 @@ import { createCalibration, type EstimateOptions } from "./estimate/calibration.
 export * from "./credentials/store.ts";
 export * from "./estimate/calibration.ts";
 export * from "./retry/refusal.ts";
+export { getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
+export { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 
 export type RphModels = MutableModels & {
   calibration: ReturnType<typeof createCalibration>;

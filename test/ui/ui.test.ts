@@ -11,6 +11,8 @@ import {
   formatConnectionLabel,
   formatTimestamp,
   humanSessionTitle,
+  isRawTitle,
+  resolveActorDisplayName,
   resolveAssistantMeta,
   shouldShowContinue,
   summarizeToolStep,
@@ -68,7 +70,7 @@ test("the standalone shell escapes metadata, scopes themes and accepts typed hos
     assert.ok(RPH_UI_CSS.includes(part));
   const slots: RphUiSlots<ComponentChildren> = {
     renderHeaderBadges: s => s.id, renderApprovalPreview: approval => approval.digest,
-    renderRoomStage: room => room.id, renderToolCard: entry => entry.kind,
+    renderRoomStage: room => room.id, renderToolCard: (entry, _s, paired) => paired?.size ? null : entry.kind,
     renderSidebarHeader: () => "Scope",
   };
   assert.equal(Object.keys(slots).length, 5);
@@ -78,6 +80,10 @@ test("W4 UI helpers format provenance, thinking, paired tool steps, human titles
   const fixedTs = Date.UTC(2026, 6, 4, 15, 30, 0);
   const formatted = formatTimestamp(fixedTs);
   assert.match(formatted, /^\d{2}\/\d{2}\/\d{4}, \d{1,2}:\d{2} [AP]M$/);
+
+  assert.equal(isRawTitle("st-actor-123"), true);
+  assert.equal(isRawTitle("talk-11111111-2222-3333-4444-555555555555"), true);
+  assert.equal(isRawTitle("Harbor Watch Investigation"), false);
 
   assert.match(
     humanSessionTitle({
@@ -117,18 +123,55 @@ test("W4 UI helpers format provenance, thinking, paired tool steps, human titles
     "Checking tide tables.",
   );
 
-  const meta = resolveAssistantMeta({
+  // Legacy entry without recorded per-entry effort must NOT fabricate Effort from mutable pi.agent.thinkingLevel,
+  // and provenance.actorName === "lead" must never render as "lead".
+  const legacyMeta = resolveAssistantMeta({
     entry,
-    agent: { thinkingLevel: "high", model: { provider: "anthropic", modelId: "claude-sonnet-4-5" } } as never,
+    provenance: { actorName: "lead", provider: "anthropic", model: "claude-sonnet-4-5" },
+    agent: { thinkingLevel: "xhigh", model: { provider: "anthropic", modelId: "claude-sonnet-4-5" } } as never,
     actors: [{ id: "lead", name: "lead", conversationId: 1, standing: false }],
     conversationId: 1,
     models: [{ provider: "anthropic", modelId: "claude-sonnet-4-5", connectionName: "Primary Claude" }],
   });
-  assert.equal(meta.speaker, "Assistant");
-  assert.ok(meta.metaLine.includes("Primary Claude"));
-  assert.ok(meta.metaLine.includes("claude-sonnet-4-5"));
-  assert.ok(meta.metaLine.includes("Effort: High"));
-  assert.ok(!meta.metaLine.includes("seat"));
+  assert.equal(legacyMeta.speaker, "Assistant");
+  assert.ok(legacyMeta.metaLine.includes("Primary Claude"));
+  assert.ok(legacyMeta.metaLine.includes("claude-sonnet-4-5"));
+  assert.ok(!legacyMeta.metaLine.includes("Effort:"), "Must not fabricate effort from mutable pi.agent.thinkingLevel");
+  assert.ok(!legacyMeta.metaLine.includes("seat"));
+
+  // Immutable per-entry provenance (rph.provenance doc) preserves historical effort even after agent.thinkingLevel changes!
+  const recordedMeta = resolveAssistantMeta({
+    entry,
+    viewDocs: {
+      "rph.provenance": {
+        byEntryId: {
+          "42": {
+            actorName: "Archivist Sol",
+            provider: "anthropic",
+            connectionName: "Primary Claude",
+            model: "claude-sonnet-4-5",
+            effort: "high",
+            timestamp: fixedTs,
+          },
+        },
+      },
+    },
+    agent: { thinkingLevel: "low", model: { provider: "anthropic", modelId: "claude-sonnet-4-5" } } as never,
+    actors: [{ id: "actor-sol", name: "Archivist Sol", conversationId: 1, standing: false }],
+    conversationId: 1,
+  });
+  assert.equal(recordedMeta.speaker, "Archivist Sol");
+  assert.ok(recordedMeta.metaLine.includes("Effort: High"), recordedMeta.metaLine);
+
+  // Actor ID -> Display Name resolution (never raw slugs or "lead").
+  assert.equal(
+    resolveActorDisplayName("actor-sol", [{ id: "actor-sol", name: "Archivist Sol", conversationId: 1, standing: false }]),
+    "Archivist Sol",
+  );
+  assert.equal(
+    resolveActorDisplayName("lead", [{ id: "lead", name: "lead", conversationId: 1, standing: false }]),
+    "Assistant",
+  );
 
   assert.equal(
     formatConnectionLabel(
@@ -154,10 +197,19 @@ test("W4 UI helpers format provenance, thinking, paired tool steps, human titles
         content: [{ type: "text", text: "Entry 12: Bell sounded at dusk." }],
       }],
     } as unknown as EntryRecord,
+    isLiveRunning: false,
   });
   assert.equal(paired.title, "Looked up chronicle: harbor bell");
   assert.equal(paired.status, "Completed");
   assert.equal(paired.isError, false);
+
+  // Unpaired tool call on idle thread renders "Interrupted", on live running thread renders "Running…".
+  const interrupted = summarizeToolStep({ name: "read_file", arguments: { path: "notes.md" }, isLiveRunning: false });
+  assert.equal(interrupted.status, "Interrupted");
+  assert.equal(interrupted.isInterrupted, true);
+  const runningStep = summarizeToolStep({ name: "read_file", arguments: { path: "notes.md" }, isLiveRunning: true });
+  assert.equal(runningStep.status, "Running…");
+  assert.equal(runningStep.isInterrupted, false);
 
   assert.equal(shouldShowContinue({} as never, [entry]), false);
   assert.equal(shouldShowContinue({ runFailure: { reason: "aborted" } } as never, [entry]), true);

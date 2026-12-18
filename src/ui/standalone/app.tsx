@@ -49,7 +49,7 @@ export function RphChat({ client, slots, library, title = "Conversation", drafts
   const active = useSessionSnapshot(current);
   const local = useRef(new Map<string, string>());
   const actor = active.actors.find(a => a.conversationId === target);
-  const resolvedProvenance = provenance ?? readClientProvenance(current);
+  const resolvedProvenance = child?.value ? readClientProvenance(current) : (provenance ?? readClientProvenance(current));
   const resolvedSpeaker = child?.value ? actor?.name : speakerName;
 
   return <div class="rph">

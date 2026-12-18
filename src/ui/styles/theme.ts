@@ -163,6 +163,7 @@ export const RPH_UI_CSS = `
   & details.tool-step[open] > summary::before { content:"▾" }
   & .tool-title { flex:1; min-width:0; font-weight:520; color:var(--rph-text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
   & .tool-status { flex:none; font-size:11.5px; color:var(--rph-live) }
+  & .tool-status.warn { color:var(--rph-accent) }
   & .tool-status.err { color:var(--rph-error) }
   & .tool-body { margin-top:10px; display:grid; gap:8px }
   & .tool-result-preview { font-size:13px; color:var(--rph-muted); white-space:pre-wrap; max-height:10em; overflow:auto;
@@ -250,6 +251,8 @@ export const RPH_UI_CSS = `
   & .inv-badge.user { color:var(--rph-text); background:var(--rph-bubble) }
   & .inv-badge.assistant { color:var(--rph-accent); background:var(--rph-tint) }
   & .inv-badge.tool { color:var(--rph-live); background:color-mix(in srgb,var(--rph-live) 14%,transparent) }
+  & .inv-badge.summary { color:var(--rph-accent); background:var(--rph-surface); border:var(--border) }
+  & .inv-badge.speech { color:var(--rph-text); background:color-mix(in srgb,var(--rph-accent) 18%,transparent) }
   & .inv-tokens { margin-left:auto; font-size:12px; color:var(--rph-muted); font-variant-numeric:tabular-nums }
   & .inv-dropped { color:var(--rph-error); font-size:11px; font-weight:600 }
   & .inv-preview { font-size:12.5px; color:var(--rph-text); opacity:.86; line-height:1.4;
@@ -281,7 +284,7 @@ export const RPH_UI_CSS = `
   & .mobile .chrome { height:52px; padding:0 8px; gap:6px; background:var(--rph-panel) }
   & .mobile .heading { gap:6px }
   & .mobile h1 { font-size:15px }
-  & .mobile .rename-btn { display:none }
+  & .mobile .rename-btn { width:26px; height:26px; min-height:26px; font-size:13px }
   & .mobile .badges { max-width:22% }
   & .mobile .chrome .meter { padding-inline:5px }
   & .mobile .transcript { padding:0 16px }

@@ -1,17 +1,34 @@
-// PLAN §4.3. Chord supplies the palette and terminal. Lay out a viewport
-// from the tail of Pi's paged transcript without rendering the whole history.
+// PLAN §§4.3, 2.1.1.10 (W4). Chord supplies the palette and terminal. Lay out a
+// viewport from Pi's paged transcript with human titles, semantic actor names,
+// compact provenance, humanized tool summaries, and full wrapped thinking blocks.
 import type { BridgeTerminal, TerminalTheme } from "@earendil-works/chord/tui";
-import type { RphSessionClient, TranscriptItem } from "rp-harness/client";
+import type { AgentState } from "@earendil-works/pi-durable";
+import type { EntryProvenance, RphSessionClient, SessionSnapshot, SessionSummary, TranscriptItem } from "rp-harness/client";
+import { isRawMachineTitle } from "rp-harness/contracts";
+import {
+  cleanDisplayName,
+  humanizeToolName,
+  humanSessionTitle,
+  resolveActorDisplayName,
+  resolveAssistantMeta,
+  summarizeToolStep,
+} from "../../ui/components/entry-helpers.ts";
 import { entryText, entryThinking, liveState, liveText, liveThinking } from "../commands/view.ts";
-import { isRawMachineTitle } from "../../context/window/zoom.ts";
 
 export const enter = "\x1b[?1049h\x1b[?2004h\x1b[2J\x1b[H";
 export const leave = "\x1b[0m\x1b[?2004l\x1b[?25h\x1b[?1049l";
 
 export type Screen = {
-  terminal: BridgeTerminal; theme: TerminalTheme; client?: RphSessionClient;
-  title: string; notice: string; list?: string[]; offset: number;
-  input: string[]; cursor: number;
+  terminal: BridgeTerminal;
+  theme: TerminalTheme;
+  client?: RphSessionClient;
+  summary?: SessionSummary;
+  title: string;
+  notice: string;
+  list?: string[];
+  offset: number;
+  input: string[];
+  cursor: number;
 };
 
 const clean = (text: string) => text.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, "");
@@ -44,22 +61,72 @@ function wrap(text: string, columns: number) {
   return lines;
 }
 
-const cached = new WeakMap<object, { columns: number; lines: string[] }>();
-function rowsFor(item: TranscriptItem, columns: number) {
+function readProvenance(client?: RphSessionClient): Record<string, EntryProvenance> | undefined {
+  if (!client || !("provenance" in client)) return undefined;
+  return (client as RphSessionClient & { provenance?: Record<string, EntryProvenance> }).provenance;
+}
+
+function rowsFor(
+  item: TranscriptItem,
+  columns: number,
+  state?: SessionSnapshot,
+  provenance?: Record<string, EntryProvenance>,
+) {
   if (item.kind !== "entry") return [];
   const { entry } = item;
-  if (entry.kind === "pi.system") return [];
-  const prior = cached.get(entry);
-  if (prior?.columns === columns) return prior.lines;
-  const label = entry.kind === "pi.user" ? "You" : entry.kind === "pi.assistant" ? "Assistant" : entry.kind;
-  const thinking = entry.kind === "pi.assistant" ? entryThinking(entry) : "";
-  const body = entryText(entry);
-  const lines = [
-    ...(thinking ? wrap("[Thinking] " + thinking.slice(0, 140) + (thinking.length > 140 ? "…" : ""), columns) : []),
-    ...wrap(label + "  " + body, columns),
-  ];
-  cached.set(entry, { columns, lines });
-  return lines;
+  if (entry.kind === "pi.system" || entry.kind === "rph.window" || entry.kind === "rph.excise") return [];
+  const actors = state?.actors ?? [];
+  const convId = state?.view.conversation.id ?? entry.conversationId;
+  const agent = (state?.view.docs["pi.agent"] ?? {}) as AgentState;
+  const isLiveRunning = Boolean(state && liveState(state).run);
+
+  if (entry.kind === "pi.user") {
+    return wrap("You  " + entryText(entry), columns);
+  }
+  if (entry.kind === "rph.room.speech") {
+    const data = entry.data as { actorId?: string; roomId?: string; text?: string } | undefined;
+    const who = resolveActorDisplayName(data?.actorId, actors);
+    const label = data?.roomId ? `${who} (${data.roomId})` : who;
+    const text = typeof data?.text === "string" && data.text.trim() ? data.text.trim() : entryText(entry);
+    return wrap(label + "  " + text, columns);
+  }
+  if (entry.kind === "pi.tool-result") {
+    const msg = entry.model?.[0];
+    const name = msg?.role === "toolResult" ? humanizeToolName(msg.toolName) : "Tool result";
+    const status = msg?.role === "toolResult" && msg.isError ? "Failed" : "Completed";
+    const text = entryText(entry).trim();
+    return wrap(`[${name} · ${status}]${text ? "  " + text : ""}`, columns);
+  }
+  if (entry.kind === "pi.assistant") {
+    const meta = resolveAssistantMeta({
+      entry,
+      provenance: provenance?.[String(entry.id)],
+      viewDocs: state?.view.docs,
+      agent,
+      actors,
+      conversationId: convId,
+    });
+    const thinking = entryThinking(entry);
+    const body = entryText(entry).trim();
+    const msg = entry.model?.[0];
+    const calls = msg?.role === "assistant" ? msg.content.filter(b => b.type === "toolCall") : [];
+    const lines: string[] = [];
+    if (thinking) lines.push(...wrap("[Thinking] " + thinking, columns));
+    const header = meta.metaLine ? `${meta.speaker} (${meta.metaLine})` : meta.speaker;
+    if (body) lines.push(...wrap(header + "  " + body, columns));
+    for (const call of calls) {
+      const step = summarizeToolStep({
+        name: call.name,
+        arguments: call.arguments as Record<string, unknown> | undefined,
+        isLiveRunning,
+      });
+      lines.push(...wrap(`${body ? "" : header + "  "}[${step.title} · ${step.status}]`, columns));
+    }
+    return lines;
+  }
+  const label = entry.kind === "pi.compaction" ? "Summary" : entry.kind === "pi.reset" ? "Window reset" : entry.kind;
+  const body = entryText(entry).trim();
+  return wrap(body ? `${label}  ${body}` : label, columns);
 }
 
 export function paint(screen: Screen) {
@@ -77,8 +144,10 @@ export function paint(screen: Screen) {
   const tokens = state?.contextInventory.tokens != null ? state.contextInventory.tokens.toLocaleString() : "–";
   const cap = state?.contextInventory.capacity != null ? "/" + state.contextInventory.capacity.toLocaleString() : "";
   const details = cols < 60 ? "  " + tokens + "t  " : "  ·  " + tokens + cap + " tokens  ·  ";
-  const safeTitle = screen.title && !isRawMachineTitle(screen.title) ? screen.title : "Untitled";
-  const heading = " RPH  " + status + (state ? details + state.id.slice(0, 8) + "  " + safeTitle : "");
+  const safeTitle = screen.title && !isRawMachineTitle(screen.title)
+    ? screen.title
+    : humanSessionTitle(screen.summary);
+  const heading = " RPH  " + status + (state ? details + safeTitle : "");
   const hint = screen.list ? "↑ ↓ Browse   /use ID   Esc Back" : approval ? "[y/n] " + approval.tool + " " + JSON.stringify(approval.args) :
     question ? "Reply  " + question.question + " " + (question.choices ?? []).join(" / ") :
     screen.notice || live?.runFailure?.reason || (screen.offset ? "↑ Earlier   ↓ Later   End Latest" :
@@ -86,6 +155,7 @@ export function paint(screen: Screen) {
   const footer = wrap(hint, cols).slice(0, Math.max(1, Math.floor(height / 3)));
   const count = height - 2 - footer.length;
   const items = client?.transcript.getSnapshot().items ?? [];
+  const provenance = readProvenance(client);
   const lines: string[] = [];
   let page: Exclude<TranscriptItem, { kind: "entry" }> | undefined;
   if (screen.list) {
@@ -99,16 +169,18 @@ export function paint(screen: Screen) {
     }
   } else {
     if (live?.run) {
-      const text = liveOut || live.tools?.[0]?.name || "…";
-      for (const line of wrap("Assistant  " + text + " ▍", cols).reverse()) lines.push(line);
+      const activeActor = state?.actors.find(a => a.conversationId === state.view.conversation.id);
+      const speaker = cleanDisplayName(activeActor?.name) ?? "Assistant";
+      const text = liveOut || (live.tools?.[0] ? `[${humanizeToolName(live.tools[0].name)}…]` : "…");
+      for (const line of wrap(speaker + "  " + text + " ▍", cols).reverse()) lines.push(line);
       if (liveThought) {
-        for (const line of wrap("[Thinking] " + liveThought.slice(0, 140) + (liveThought.length > 140 ? "…" : ""), cols).reverse()) lines.push(line);
+        for (const line of wrap("[Thinking] " + liveThought, cols).reverse()) lines.push(line);
       }
     }
     for (let i = items.length - 1; i >= 0 && lines.length < screen.offset + count; i--) {
       const item = items[i];
       if (item.kind !== "entry") { page = item; break; }
-      const rows = rowsFor(item, cols);
+      const rows = rowsFor(item, cols, state, provenance);
       const take = screen.offset + count - lines.length;
       for (let j = rows.length - 1; j >= Math.max(0, rows.length - take); j--) lines.push(rows[j]);
     }

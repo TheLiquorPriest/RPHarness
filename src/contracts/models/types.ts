@@ -172,9 +172,23 @@ export interface RphCatalogClient extends Methods<Catalog> {
   listModels?(ask?: { sessionId?: string; scope?: Record<string, string> }): Promise<HostModelInfo[]>;
   close(): Promise<void>;
 }
+export const RAW_TITLE_RE = /^(?:(?:talk|chat|session|thread|conv|assistant)[-_]?[0-9a-f-]{6,}|st-[a-z0-9_-]+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+export function isRawMachineTitle(title?: string | null): boolean {
+  const trimmed = title?.trim() ?? "";
+  return !trimmed || RAW_TITLE_RE.test(trimmed);
+}
+
+export function formatShortDate(timestamp?: number): string {
+  const d = new Date(timestamp && Number.isFinite(timestamp) ? timestamp : Date.now());
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  return `${mm}/${dd}/${d.getFullYear()}`;
+}
+
 export type RphChatMode = "assistant" | "actor" | "studio";
 export interface RphUiSlots<TNode = unknown> {
-  renderToolCard?(entry: EntryRecord, session: SessionSnapshot): TNode;
+  renderToolCard?(entry: EntryRecord, session: SessionSnapshot, pairedResults?: ReadonlyMap<string, EntryRecord>): TNode;
   renderApprovalPreview?(approval: PendingApproval, session: SessionSnapshot): TNode;
   renderHeaderBadges?(session: SessionSnapshot): TNode;
   renderRoomStage?(room: RoomSummary, session: SessionSnapshot): TNode;

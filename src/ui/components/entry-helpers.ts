@@ -1,29 +1,33 @@
 // PLAN 2.1.1.10 (W4). Pure formatting helpers for AI provenance, real timestamps,
-// thinking blocks, human session titles, and paired human-readable tool summaries.
+// thinking blocks, human session titles, actor display names, and paired tool summaries.
 import type { AgentState, EntryRecord, LiveState } from "@earendil-works/pi-durable";
-import type {
-  ActorSummary,
-  EntryProvenance,
-  HostModelInfo,
-  SessionSummary,
+import {
+  formatShortDate,
+  isRawMachineTitle,
+  type ActorSummary,
+  type EntryProvenance,
+  type HostModelInfo,
+  type SessionSummary,
 } from "rp-harness/contracts";
 
-const RAW_TITLE_RE = /^(talk|chat|session|thread|conv|assistant)[-_]?[0-9a-f-]{6,}$/i;
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export { formatShortDate, isRawMachineTitle as isRawTitle };
 
-export function isRawTitle(title: string | undefined): boolean {
-  const trimmed = (title ?? "").trim();
-  if (!trimmed) return true;
-  if (UUID_RE.test(trimmed)) return true;
-  if (RAW_TITLE_RE.test(trimmed)) return true;
-  return false;
+export function cleanDisplayName(name?: string | null): string | undefined {
+  const trimmed = name?.trim();
+  if (!trimmed || trimmed.toLowerCase() === "lead") return undefined;
+  return trimmed;
 }
 
-export function formatShortDate(ms?: number): string {
-  const date = new Date(ms && Number.isFinite(ms) ? ms : Date.now());
-  const mm = String(date.getMonth() + 1).padStart(2, "0");
-  const dd = String(date.getDate()).padStart(2, "0");
-  return `${mm}/${dd}/${date.getFullYear()}`;
+export function resolveActorDisplayName(
+  actorId: string | undefined,
+  actors: readonly ActorSummary[],
+  fallback = "Assistant",
+): string {
+  if (!actorId) return fallback;
+  const found = actors.find(a => a.id === actorId);
+  if (found) return cleanDisplayName(found.name) ?? fallback;
+  if (actorId.toLowerCase() === "lead") return fallback;
+  return actorId;
 }
 
 export function formatTimestamp(ms?: number): string {
@@ -37,7 +41,7 @@ export function formatTimestamp(ms?: number): string {
 export function humanSessionTitle(row?: SessionSummary, opts: { includeDate?: boolean } = {}): string {
   if (!row) return "Conversation";
   const trimmed = row.title.trim();
-  if (trimmed && !isRawTitle(trimmed)) return trimmed;
+  if (trimmed && !isRawMachineTitle(trimmed)) return trimmed;
   const label = row.kind === "assistant" ? "Assistant Thread" : row.kind === "standing" ? "Standing Thread" : "Session";
   return opts.includeDate === false ? label : `${label} · ${formatShortDate(row.createdAt || row.updatedAt)}`;
 }
@@ -103,50 +107,63 @@ export function formatConnectionLabel(
 export function resolveAssistantMeta(args: {
   entry: EntryRecord;
   provenance?: EntryProvenance;
+  viewDocs?: Record<string, unknown>;
   agent: AgentState;
   actors: readonly ActorSummary[];
   conversationId: number;
   speakerName?: string;
   models?: readonly HostModelInfo[];
 }): { speaker: string; metaLine: string; clock: string } {
-  const { entry, provenance, agent, actors, conversationId, speakerName, models } = args;
+  const { entry, provenance, viewDocs, agent, actors, conversationId, speakerName, models } = args;
   const msg = entry.model?.[0];
+  const msgAny = msg as unknown as {
+    provider?: string;
+    model?: string;
+    responseModel?: string;
+    thinkingLevel?: string;
+    providerThinkingLevel?: string;
+    timestamp?: number;
+  } | undefined;
+  const docById = (viewDocs?.["rph.provenance"] as { byEntryId?: Record<string, EntryProvenance> } | undefined)?.byEntryId;
+  const stored = provenance ?? docById?.[String(entry.id)];
   const data = entry.data as Record<string, unknown> | undefined;
   const provData = (data?.provenance && typeof data.provenance === "object"
     ? data.provenance : data) as Record<string, unknown> | undefined;
 
   const actor = actors.find(a => a.conversationId === conversationId);
-  const actorLabel = actor?.name && actor.name.toLowerCase() !== "lead" ? actor.name : undefined;
-  const speaker = provenance?.actorName
-    ?? (typeof provData?.actorName === "string" && provData.actorName.toLowerCase() !== "lead" ? provData.actorName : undefined)
-    ?? (speakerName && speakerName.toLowerCase() !== "lead" ? speakerName : undefined)
-    ?? actorLabel
+  const speaker = cleanDisplayName(stored?.actorName)
+    ?? cleanDisplayName(typeof provData?.actorName === "string" ? provData.actorName : undefined)
+    ?? cleanDisplayName(speakerName)
+    ?? cleanDisplayName(actor?.name)
     ?? "Assistant";
 
-  const provider = provenance?.provider
+  const provider = stored?.provider
     ?? (typeof provData?.provider === "string" ? provData.provider : undefined)
-    ?? (msg?.role === "assistant" && typeof msg.provider === "string" ? msg.provider : undefined)
+    ?? (msg?.role === "assistant" && typeof msgAny?.provider === "string" ? msgAny.provider : undefined)
     ?? agent.model?.provider;
 
-  const model = provenance?.model
+  const model = stored?.model
     ?? (typeof provData?.model === "string" ? provData.model : undefined)
-    ?? (msg?.role === "assistant" && typeof msg.model === "string" ? msg.model : undefined)
+    ?? (msg?.role === "assistant" && typeof msgAny?.responseModel === "string" ? msgAny.responseModel : undefined)
+    ?? (msg?.role === "assistant" && typeof msgAny?.model === "string" ? msgAny.model : undefined)
     ?? agent.model?.modelId;
 
   const info = findModelInfo(models, provider, model);
-  const rawConn = provenance?.connectionName
+  const rawConn = stored?.connectionName
     ?? (typeof provData?.connectionName === "string" ? provData.connectionName : undefined)
     ?? info?.connectionName
     ?? info?.name
     ?? provider;
   const connection = rawConn && rawConn !== "seat" ? rawConn : undefined;
 
-  const effort = provenance?.effort
+  // True per-call historical effort ONLY: omit when unrecorded rather than reading mutable agent.thinkingLevel.
+  const effort = stored?.effort
     ?? (typeof provData?.effort === "string" ? provData.effort : undefined)
     ?? (typeof provData?.thinkingLevel === "string" ? provData.thinkingLevel : undefined)
-    ?? agent.thinkingLevel;
+    ?? (msg?.role === "assistant" && typeof msgAny?.thinkingLevel === "string" ? msgAny.thinkingLevel : undefined)
+    ?? (msg?.role === "assistant" && typeof msgAny?.providerThinkingLevel === "string" ? msgAny.providerThinkingLevel : undefined);
 
-  const ts = provenance?.timestamp ?? (typeof msg?.timestamp === "number" ? msg.timestamp : undefined);
+  const ts = stored?.timestamp ?? (typeof msgAny?.timestamp === "number" ? msgAny.timestamp : undefined);
   const clock = formatTimestamp(ts);
   const parts: string[] = [];
   if (connection) parts.push(connection);
@@ -195,7 +212,8 @@ export function summarizeToolStep(args: {
   name: string;
   arguments?: Record<string, unknown>;
   resultEntry?: EntryRecord;
-}): { title: string; status: string; isError: boolean; resultText: string } {
+  isLiveRunning?: boolean;
+}): { title: string; status: string; isError: boolean; isInterrupted: boolean; resultText: string } {
   const label = humanizeToolName(args.name);
   const subject = firstStringArg(args.arguments);
   const msg = args.resultEntry?.model?.[0];
@@ -203,13 +221,14 @@ export function summarizeToolStep(args: {
   let resultText = "";
   if (msg?.role === "toolResult") {
     resultText = msg.content
-      .map(b => b.type === "text" ? b.text : b.type === "image" ? "[Image]" : "")
+      .map((b: { type: string; text?: string }) => b.type === "text" ? (b.text ?? "") : b.type === "image" ? "[Image]" : "")
       .join("\n")
       .trim();
   }
-  const status = !args.resultEntry ? "Running…" : isError ? "Failed" : "Completed";
+  const isInterrupted = !args.resultEntry && !args.isLiveRunning;
+  const status = args.resultEntry ? (isError ? "Failed" : "Completed") : (args.isLiveRunning ? "Running…" : "Interrupted");
   const title = subject ? `${label}: ${subject}` : label;
-  return { title, status, isError, resultText };
+  return { title, status, isError, isInterrupted, resultText };
 }
 
 export function shouldShowContinue(live: LiveState, entries: readonly EntryRecord[]): boolean {

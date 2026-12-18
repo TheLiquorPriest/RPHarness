@@ -15,7 +15,7 @@ import { createRphModels } from "../../models/index.ts";
 import { AgentDoc, configure, defineDoc, Harness, type AgentState, type Conversation,
   type ConversationId, type Cursor, type EntryId, type HarnessOptions, type Storage, type SubmissionId, type TaskId } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { ConversationContract, RoomContract, SessionContract, type HostToolSpec } from "rp-harness/contracts";
+import { ConversationContract, RoomContract, SessionContract, type EntryProvenance, type HostToolSpec } from "rp-harness/contracts";
 import type { Sql } from "postgres";
 import { openPostgresStorage } from "../../storage/postgres/index.ts";
 import { pendingViews } from "../../tools/room/gates.ts";
@@ -23,6 +23,7 @@ import { listSessionArtifacts, mutateSessionArtifact, readSessionArtifact, Workf
 import { guidanceText } from "../../tools/files/guidance-text.ts";
 import { createRphToolsExtensions, type RphToolsOptions } from "../../tools/window/tools.ts";
 import { createPostgresPool, ensurePostgresConnection, type PostgresHandle } from "../postgres/index.ts";
+import { loadConversationChain, queryFullWindowEntries } from "../read-plane/index.ts";
 import { bindHostModels, createHostCredentialStore, createHostToolsExtension, type HostBridgeContext, type HostModelBridge } from "./host-bridge.ts";
 import { createRoom } from "./rooms.ts";
 import { createFauxActorTagExtension, createListWindow, createSessionRoomRouter, installFauxProvider } from "./session-helpers.ts";
@@ -39,6 +40,18 @@ export const SessionBindings = defineDoc<{
   scope: "session",
   initial: () => ({ bySession: {}, byConversation: {} }),
   checkpointWhen: () => true,
+});
+
+export const ProvenanceDoc = defineDoc<{
+  byEntryId: Record<string, EntryProvenance>;
+}>({
+  kind: "rph.provenance",
+  version: 1,
+  scope: "conversation",
+  history: "rewindable",
+  fork: "asOf",
+  initial: () => ({ byEntryId: {} }),
+  checkpointWhen: (_, __, info) => info.deltasSinceBase >= 64,
 });
 
 type Runtime = CoreSession & { start: Start; hostModels?: HostModelBridge; pgSql?: Sql };
@@ -119,6 +132,98 @@ export function createSessionWorkerFacet(
       await hostModels.hydrate(agent.model, ctx, start.id);
     }
   }
+  async function recordAssistantProvenance(
+    convId: ConversationId,
+    view: import("@earendil-works/pi-durable").ConversationView,
+    minEntryId: number,
+  ) {
+    const existing = ((view.docs["rph.provenance"] as { byEntryId?: Record<string, EntryProvenance> } | undefined)?.byEntryId) ?? {};
+    const fresh = view.entries.filter(
+      e => e.id > minEntryId && e.kind === "pi.assistant" && !existing[String(e.id)] && e.model?.[0]?.role === "assistant",
+    );
+    if (!fresh.length) return;
+    const agent = (view.docs["pi.agent"] ?? {}) as AgentState;
+    const actorState = await harness.snapshot(ActorState, convId, BACKGROUND_CONTEXT).catch(() => undefined);
+    const rawActorName = actorState?.name?.trim();
+    const actorName = rawActorName && rawActorName.toLowerCase() !== "lead" ? rawActorName : undefined;
+    const modelList = start.hostModels ?? [];
+    await harness.commit(async tx => {
+      const doc = await tx.doc(ProvenanceDoc, convId);
+      for (const entry of fresh) {
+        const key = String(entry.id);
+        if (doc.byEntryId[key]) continue;
+        const msg = entry.model![0] as unknown as {
+          provider?: string;
+          model?: string;
+          responseModel?: string;
+          thinkingLevel?: string;
+          providerThinkingLevel?: string;
+          timestamp?: number;
+        };
+        const provider = msg.provider ?? agent.model?.provider;
+        const model = msg.responseModel ?? msg.model ?? agent.model?.modelId;
+        const info = modelList.find(m => m.modelId === model && (!provider || m.provider === provider || m.targetProvider === provider));
+        const connectionName = info?.connectionName ?? info?.name ?? (provider && provider !== "seat" ? provider : undefined);
+        const effort = msg.thinkingLevel ?? msg.providerThinkingLevel ?? agent.thinkingLevel;
+        doc.byEntryId[key] = {
+          ...(actorName ? { actorName } : {}),
+          ...(provider ? { provider } : {}),
+          ...(connectionName ? { connectionName } : {}),
+          ...(model ? { model } : {}),
+          ...(effort ? { effort } : {}),
+          ...(typeof msg.timestamp === "number" ? { timestamp: msg.timestamp } : {}),
+        };
+      }
+    }, BACKGROUND_CONTEXT).catch(() => {});
+  }
+
+  function makeInventoryCell(self: Self, convId: ConversationId, viewCell: ReturnType<Self["follow"]>) {
+    if (!pgSql) return self.derive([viewCell as never], ([v]) => contextInventory(v as never, models));
+    return self.follow(async (observer, obsCtx) => {
+      const computeFor = async (v: import("@earendil-works/pi-durable").ConversationView) => {
+        if (v.before === undefined) return contextInventory(v, models);
+        try {
+          const ref = v.docs["pi.agent"]?.model as { provider: string; modelId: string } | undefined;
+          const model = ref && models.getModel(ref.provider, ref.modelId);
+          const chain = await loadConversationChain(pgSql, start.id, convId);
+          if (!chain) return contextInventory(v, models);
+          const fullEntries = await queryFullWindowEntries(pgSql, start.id, chain.segments);
+          return buildContextInventory(fullEntries, {
+            estimate: model?.estimate,
+            capacity: model?.contextWindow,
+            completeWindow: true,
+          });
+        } catch {
+          return contextInventory(v, models);
+        }
+      };
+      let refreshGen = 0;
+      let initialMaxId = 0;
+      const invCell = new Cell(buildContextInventory([]));
+      const viewObs = await harness.observeConversation(convId, {
+        advance(call) {
+          if (call.kind !== "value") return;
+          void recordAssistantProvenance(convId, call.value, initialMaxId);
+          const gen = ++refreshGen;
+          void computeFor(call.value).then(next => {
+            if (gen === refreshGen) invCell.set(next);
+          });
+        },
+        end() {},
+      }, obsCtx);
+      initialMaxId = viewObs.value.entries.at(-1)?.id ?? 0;
+      invCell.set(await computeFor(viewObs.value));
+      const inner = await invCell.follow(observer);
+      return {
+        value: inner.value,
+        detach() {
+          viewObs.detach();
+          inner.detach();
+        },
+      };
+    });
+  }
+
   return defineFacet(host => {
     host.serve(SessionContract, ({ id }, _principal, self) => {
       const view = self.follow((observer, ctx) => harness.observeConversation(root.id, observer, ctx));
@@ -126,57 +231,6 @@ export function createSessionWorkerFacet(
       const roster = self.follow((observer, ctx) => harness.observeDoc(Actors, observer, ctx));
       const index = self.follow((observer, ctx) => harness.observeDoc(Rooms, observer, ctx));
       const pending = pendingViews(harness, self);
-      const makeInventoryCell = (convId: ConversationId) => {
-        if (!pgSql) return self.derive([view], ([v]) => contextInventory(v, models));
-        return self.follow(async (observer, obsCtx) => {
-          const computeFor = async (v: import("@earendil-works/pi-durable").ConversationView) => {
-            if (v.before === undefined) return contextInventory(v, models);
-            try {
-              const ref = v.docs["pi.agent"]?.model as { provider: string; modelId: string } | undefined;
-              const model = ref && models.getModel(ref.provider, ref.modelId);
-              const [headRow] = await pgSql<{ head: string }[]>`
-                SELECT head FROM rph_entries
-                WHERE session_id = ${start.id} AND conversation_id = ${convId} AND head IS NOT NULL
-                ORDER BY id DESC LIMIT 1
-              `;
-              const lower = headRow ? Number(headRow.head) : 1;
-              const rows = await pgSql<{ record: string }[]>`
-                SELECT record FROM rph_entries
-                WHERE session_id = ${start.id} AND conversation_id = ${convId} AND id >= ${lower}
-                ORDER BY id ASC
-              `;
-              return buildContextInventory(rows.map(r => JSON.parse(r.record)), {
-                estimate: model?.estimate,
-                capacity: model?.contextWindow,
-                completeWindow: true,
-              });
-            } catch {
-              return contextInventory(v, models);
-            }
-          };
-          let refreshGen = 0;
-          const invCell = new Cell(buildContextInventory([]));
-          const viewObs = await harness.observeConversation(convId, {
-            advance(call) {
-              if (call.kind !== "value") return;
-              const gen = ++refreshGen;
-              void computeFor(call.value).then(next => {
-                if (gen === refreshGen) invCell.set(next);
-              });
-            },
-            end() {},
-          }, obsCtx);
-          invCell.set(await computeFor(viewObs.value));
-          const inner = await invCell.follow(observer);
-          return {
-            value: inner.value,
-            detach() {
-              viewObs.detach();
-              inner.detach();
-            },
-          };
-        });
-      };
       return {
         pid: constant(process.pid),
         view,
@@ -185,7 +239,7 @@ export function createSessionWorkerFacet(
         rooms: self.derive([index], ([r]) => Object.values(r.byId).filter(room => visibleRoom(room, rootActorId))),
         pendingApprovals: pending.pendingApprovals,
         pendingQuestions: pending.pendingQuestions,
-        contextInventory: makeInventoryCell(root.id),
+        contextInventory: makeInventoryCell(self, root.id, view),
         ping: async () => ({ pid: process.pid, id, conversationId: root.id }),
         async submit({ text, conversationId, ...options }, ctx) {
           const conversation = await target(conversationId, ctx);
@@ -317,11 +371,11 @@ export function createSessionWorkerFacet(
       };
     });
     host.serve(ConversationContract, ({ conversationId }, _principal, self) => {
-      const view = self.follow((observer, ctx) =>
-        harness.observeConversation(conversationId as ConversationId, observer, ctx));
+      const convId = conversationId as ConversationId;
+      const view = self.follow((observer, ctx) => harness.observeConversation(convId, observer, ctx));
       return {
         view,
-        contextInventory: self.derive([view], ([v]) => contextInventory(v, models)),
+        contextInventory: makeInventoryCell(self, convId, view),
       };
     });
     host.serve(RoomContract, ({ roomId }, _principal, self) =>

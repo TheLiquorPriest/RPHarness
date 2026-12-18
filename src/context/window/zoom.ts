@@ -4,7 +4,7 @@ import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context"
 import { defineDoc, LiveDoc, section, type ContextEdit, type Conversation, type ConversationId,
   type ConversationView, type EntryId, type EntryRecord, type Harness, type JsonObject, type SubmissionId } from "@earendil-works/pi-durable";
 import type { Message, Models } from "@earendil-works/pi-ai";
-import type { AttachmentFidelityState, ContextInventory, ContextWindowItem, WindowOperation } from "rp-harness/contracts";
+import { formatShortDate, isRawMachineTitle, type AttachmentFidelityState, type ContextInventory, type ContextWindowItem, type WindowOperation } from "rp-harness/contracts";
 import { estimateMessageChars, tokens, type EstimateOptions } from "../../models/estimate/calibration.ts";
 import type { GuidanceResolver, Fields } from "../../guidance/index.ts";
 
@@ -24,20 +24,7 @@ export function promptMapSection(guidance: GuidanceResolver, fields: Fields | ((
   }, { tag: false });
 }
 
-const RAW_TITLE_RE = /^(?:talk-[0-9a-f-]{8,}|st-[a-z0-9_-]+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
-
-export function isRawMachineTitle(title?: string | null): boolean {
-  const trimmed = title?.trim() ?? "";
-  return !trimmed || RAW_TITLE_RE.test(trimmed);
-}
-
-export function formatShortDate(timestamp: number): string {
-  const d = new Date(timestamp);
-  const mm = String(d.getMonth() + 1).padStart(2, "0");
-  const dd = String(d.getDate()).padStart(2, "0");
-  const yyyy = String(d.getFullYear());
-  return `${mm}/${dd}/${yyyy}`;
-}
+export { formatShortDate, isRawMachineTitle };
 
 export function autoTitleFromText(text: string, fallbackAt = Date.now(), fallbackPrefix = "Assistant Thread"): string {
   const cleaned = text

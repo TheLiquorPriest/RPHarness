@@ -4,7 +4,7 @@ import type { ComponentChildren } from "preact";
 import { useState } from "preact/hooks";
 import type { ContextInventory, ContextWindowItem, RphSessionClient } from "rp-harness/client";
 import { useModal, useAction, type ChatProps } from "../hooks/useClient.ts";
-import { humanizeToolName } from "../components/entry-helpers.ts";
+import { cleanDisplayName, humanizeToolName } from "../components/entry-helpers.ts";
 
 export type Panel = "sessions" | "inspector";
 
@@ -48,21 +48,42 @@ export function ContextMeter({ inventory, open, compact }: {
   </button>;
 }
 
-function itemBadge(item: ContextWindowItem): { label: string; tone: string } {
-  if (item.tool) return { label: `Tool · ${humanizeToolName(item.tool)}`, tone: "tool" };
-  if (item.role === "user" || item.kind === "pi.user") return { label: "You", tone: "user" };
-  if (item.role === "assistant" || item.kind === "pi.assistant") return { label: "Assistant", tone: "assistant" };
-  if (item.kind === "pi.compaction") return { label: "Summary", tone: "summary" };
-  if (item.kind === "rph.room.speech") return { label: "Room speech", tone: "speech" };
-  if (item.role === "toolResult" || item.kind === "pi.tool-result") return { label: "Tool result", tone: "tool" };
+function itemBadge(item: ContextWindowItem, activeSpeakerName: string): { label: string; tone: string } {
+  switch (item.kind) {
+    case "compaction":
+    case "pi.compaction":
+      return { label: "Summary", tone: "summary" };
+    case "reset":
+    case "pi.reset":
+      return { label: "Window reset", tone: "event" };
+    case "speech":
+    case "rph.room.speech":
+      return { label: "Room speech", tone: "speech" };
+    case "tool_call":
+      return { label: item.tool ? `Tool · ${humanizeToolName(item.tool)}` : "Tool call", tone: "tool" };
+    case "tool_result":
+    case "pi.tool-result":
+      return { label: item.tool ? `Tool result · ${humanizeToolName(item.tool)}` : "Tool result", tone: "tool" };
+    case "user":
+    case "pi.user":
+      return { label: "You", tone: "user" };
+    case "assistant":
+    case "pi.assistant":
+      return { label: activeSpeakerName, tone: "assistant" };
+    default:
+      break;
+  }
+  if (item.role === "toolResult") return { label: item.tool ? `Tool result · ${humanizeToolName(item.tool)}` : "Tool result", tone: "tool" };
+  if (item.role === "assistant") return { label: activeSpeakerName, tone: "assistant" };
+  if (item.role === "user") return { label: "You", tone: "user" };
   return { label: item.kind ? item.kind.replace(/^(pi|rph)\./, "").replaceAll("-", " ") : "Entry", tone: "event" };
 }
 
-function InventoryItem({ client, item, disabled }: {
-  client: RphSessionClient; item: ContextWindowItem; disabled: boolean;
+function InventoryItem({ client, item, disabled, activeSpeakerName }: {
+  client: RphSessionClient; item: ContextWindowItem; disabled: boolean; activeSpeakerName: string;
 }) {
   const { run, busy, error } = useAction();
-  const badge = itemBadge(item);
+  const badge = itemBadge(item, activeSpeakerName);
   const dropped = Boolean(item.omitted);
   return <li class={dropped ? "omitted" : ""} data-rph="context-item">
     <div class="inv-head">
@@ -86,11 +107,15 @@ function InventoryItem({ client, item, disabled }: {
   </li>;
 }
 
-export function ContextDrawer({ session, client }: ChatProps) {
+export function ContextDrawer({ session, client, mode, speakerName }: ChatProps) {
   const { tokens, capacity, items } = session.contextInventory;
   const { run, busy, error } = useAction();
   const [confirmFresh, setConfirmFresh] = useState(false);
   const disabled = busy || session.status !== "live";
+  const activeActor = session.actors.find(a => a.conversationId === session.view.conversation.id);
+  const activeSpeakerName = mode === "assistant"
+    ? "Assistant"
+    : (cleanDisplayName(speakerName) ?? cleanDisplayName(activeActor?.name) ?? "Assistant");
   return <section class="inventory" data-rph="context">
     <div class="section-title">Context window</div>
     <div class="usage"><strong>{count(tokens)}</strong> / {count(capacity)} tokens</div>
@@ -114,7 +139,7 @@ export function ContextDrawer({ session, client }: ChatProps) {
     </div>
     {error && <p role="alert">{error}</p>}
     <div class="section-title">Entries in window <span>{items.length}</span></div>
-    <ul>{items.map(item => <InventoryItem key={item.entryId} {...{ item, client, disabled }} />)}</ul>
+    <ul>{items.map(item => <InventoryItem key={item.entryId} {...{ item, client, disabled, activeSpeakerName }} />)}</ul>
     {!items.length && <p class="subtle">No entries in context</p>}
   </section>;
 }

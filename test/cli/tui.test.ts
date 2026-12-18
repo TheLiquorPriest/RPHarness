@@ -52,6 +52,8 @@ test("BridgeTerminal paints immediately, edits, scrolls, resizes and switches li
       await tui.ready;
       const id = catalog.getSnapshot().sessions[0].id;
       assert.match(frame, /ready/);
+      // Passive TUI open uses Read Plane (0 workers spawned until first send).
+      assert.deepEqual(daemon.status().workers, {});
       input.write("Duskx\x7f\r");
       await until("The end.");
       input.write("\x1b[5~\x1b[5~\x1b[5~\x1b[5~");
@@ -69,8 +71,10 @@ test("BridgeTerminal paints immediately, edits, scrolls, resizes and switches li
       input.write("/new\r");
       await switched;
       const second = catalog.getSnapshot().sessions.find(row => row.id !== id)!;
-      await until(second.id.slice(0, 8));
+      assert.ok(second.id);
+      await until("Session · ");
       assert(!frame.includes("Lanterns"));
+      assert(!frame.includes(second.id.slice(0, 8)));
       input.write("/use " + id + "\r");
       await until("The end.");
       input.write("/quit\r");

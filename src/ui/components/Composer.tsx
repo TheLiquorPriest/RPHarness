@@ -151,8 +151,8 @@ function DraftSheet({ draft }: { draft: Draft }) {
   </dialog>;
 }
 
-export function Composer({ openContext, drafts, ...props }: ChatProps & {
-  openContext(): void; drafts: Map<string, string>;
+export function Composer({ openContext, drafts, showContextMeter = true, ...props }: ChatProps & {
+  openContext(): void; drafts: Map<string, string>; showContextMeter?: boolean;
 }) {
   const { client, session, models } = props;
   const key = JSON.stringify([session.id, session.view.conversation.id]);
@@ -235,7 +235,7 @@ export function Composer({ openContext, drafts, ...props }: ChatProps & {
           }}>
           {levels.map(level => <option value={level}>Effort: {capitalizeEffort(level)}</option>)}
         </select>
-        <ContextMeter inventory={session.contextInventory} open={openContext} compact />
+        {showContextMeter && <ContextMeter inventory={session.contextInventory} open={openContext} compact />}
         <div class="send-controls">
           {running
             ? <button class="stop" disabled={offline || action.busy}

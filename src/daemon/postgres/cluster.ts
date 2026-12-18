@@ -156,19 +156,33 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
+async function isMatchingPostgresProcess(pid: number, pgData: string): Promise<boolean> {
+  if (!isProcessAlive(pid)) return false;
+  if (process.platform === "win32") return false;
+  try {
+    const { stdout } = await execFileAsync("ps", ["-p", String(pid), "-o", "command="], { timeout: 2000 });
+    const cmd = stdout.trim();
+    if (!cmd) return false;
+    const isPostgresBin = /(?:^|\/)(?:postgres|postmaster)(?:\s|$)/.test(cmd);
+    return isPostgresBin && cmd.includes(pgData);
+  } catch {
+    return false;
+  }
+}
+
 async function cleanStalePostmasterPid(pgData: string): Promise<void> {
   const pidFile = join(pgData, "postmaster.pid");
   if (!existsSync(pidFile)) return;
   const text = await readFile(pidFile, "utf8").catch(() => "");
   const pid = Number(text.split(/\r?\n/)[0]?.trim());
-  if (isProcessAlive(pid)) {
-    // An orphaned cluster process still owns this data directory; fast-stop it cleanly first.
+  if (await isMatchingPostgresProcess(pid, pgData)) {
+    // An orphaned postgres cluster still owns this exact pgData directory; fast-stop it cleanly first.
     try { process.kill(pid, "SIGINT"); } catch { /* ignore */ }
     const deadline = Date.now() + 4000;
     while (Date.now() < deadline && isProcessAlive(pid)) {
       await new Promise(r => setTimeout(r, 80));
     }
-    if (isProcessAlive(pid)) {
+    if (await isMatchingPostgresProcess(pid, pgData)) {
       try { process.kill(pid, "SIGKILL"); } catch { /* ignore */ }
     }
   }

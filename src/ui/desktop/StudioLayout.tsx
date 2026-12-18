@@ -3,6 +3,7 @@
 // human session titles with previews/dates, inline rename, and worker-free room reads.
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type {
+  ActorSummary,
   CatalogClient,
   ConnectionStatus,
   RoomClient,
@@ -15,7 +16,7 @@ import type {
 import { useAction, useMediaQuery, useSnapshot, type ChatProps } from "../hooks/useClient.ts";
 import { Composer, GateCards } from "../components/Composer.tsx";
 import { liveState } from "../components/EntryRow.tsx";
-import { formatShortDate, humanizeToolName, humanSessionTitle } from "../components/entry-helpers.ts";
+import { formatShortDate, humanizeToolName, humanSessionTitle, resolveActorDisplayName } from "../components/entry-helpers.ts";
 import { TaskGraph, VirtualTranscript } from "../components/VirtualTranscript.tsx";
 import { ContextDrawer, ContextMeter, MobileDrawerLayout, SessionToggle, type Panel } from "../mobile/MobileDrawerLayout.tsx";
 
@@ -124,7 +125,7 @@ export function Catalog({ library, activeSessionId }: { library: Library; active
   </>;
 }
 
-function RoomMessages({ source }: { source: RoomClient }) {
+function RoomMessages({ source, actors }: { source: RoomClient; actors: readonly ActorSummary[] }) {
   const { room, status } = useSnapshot(source);
   const [messages, setMessages] = useState<Awaited<ReturnType<RoomClient["listMessages"]>>>([]);
   const [error, setError] = useState("");
@@ -137,13 +138,13 @@ function RoomMessages({ source }: { source: RoomClient }) {
     return () => { active = false; };
   }, [source, room.messageCount, status]);
   return <>
-    {messages.map(m => <p key={m.id}><b>{m.actorId}</b> {m.text}</p>)}
+    {messages.map(m => <p key={m.id}><b>{resolveActorDisplayName(m.actorId, actors)}</b> {m.text}</p>)}
     {error && <p role="alert">{error}</p>}
   </>;
 }
 
-function RoomStage({ room, client, catalog, sessionId }: {
-  room: RoomSummary; client: RphSessionClient; catalog?: CatalogClient; sessionId: string;
+function RoomStage({ room, client, catalog, sessionId, actors }: {
+  room: RoomSummary; client: RphSessionClient; catalog?: CatalogClient; sessionId: string; actors: readonly ActorSummary[];
 }) {
   const [source, set] = useState<RoomClient>();
   const [readMessages, setReadMessages] = useState<RoomMessage[]>([]);
@@ -163,12 +164,13 @@ function RoomStage({ room, client, catalog, sessionId }: {
     }
     return () => { disposed = true; void current?.close(); };
   }, [client, catalog, sessionId, room.id, room.messageCount]);
+  const memberNames = room.members.map(id => resolveActorDisplayName(id, actors));
   return <div class="room">
     <h3>{room.id}</h3>
-    <p class="subtle">{room.members.join(" · ")}</p>
+    <p class="subtle">{memberNames.join(" · ")}</p>
     {Object.entries(room.parts).map(([part, text]) => <div key={part}><b>{part}</b><p>{text}</p></div>)}
-    {source ? <RoomMessages source={source} />
-      : readMessages.map(m => <p key={m.id}><b>{m.actorId}</b> {m.text}</p>)}
+    {source ? <RoomMessages source={source} actors={actors} />
+      : readMessages.map(m => <p key={m.id}><b>{resolveActorDisplayName(m.actorId, actors)}</b> {m.text}</p>)}
     {error && <p role="alert">{error}</p>}
   </div>;
 }
@@ -215,6 +217,7 @@ export function StudioLayout(props: Props) {
   const [desktopInspectorOpen, setDesktopInspectorOpen] = useState(() => mode === "studio");
   const [renaming, setRenaming] = useState(false);
   const [draftTitle, setDraftTitle] = useState(title);
+  const cancelRename = useRef(false);
   const renameAction = useAction();
   const [space, setSpace] = useState(0);
   const [left, setLeft] = useState(264);
@@ -314,7 +317,7 @@ export function StudioLayout(props: Props) {
             {!desktop && room && <button class="back-rooms" onClick={() => setRoom(undefined)}>← All rooms</button>}
             {room
               ? (slots?.renderRoomStage?.(room, session)
-                ?? <RoomStage key={room.id} room={room} client={client} catalog={library?.catalog} sessionId={session.id} />)
+                ?? <RoomStage key={room.id} room={room} client={client} catalog={library?.catalog} sessionId={session.id} actors={session.actors} />)
               : desktop && <p class="subtle room-empty">Select a room from the sidebar to view its stage.</p>}
           </div>}
   </aside>;
@@ -341,18 +344,30 @@ export function StudioLayout(props: Props) {
         <div class="heading">
           {renaming && library ? <form class="rename-form" onSubmit={e => {
             e.preventDefault();
+            cancelRename.current = true;
             const next = draftTitle.trim();
-            if (!next) { setRenaming(false); return; }
+            if (!next || next === title) { setRenaming(false); return; }
             void renameAction.run(() => library.catalog.updateSession({ id: session.id, title: next }), () => setRenaming(false));
           }}>
             <input autoFocus aria-label="Rename session" value={draftTitle}
               onInput={e => setDraftTitle(e.currentTarget.value)}
-              onKeyDown={e => { if (e.key === "Escape") { setDraftTitle(title); setRenaming(false); } }}
-              onBlur={() => setRenaming(false)} />
+              onKeyDown={e => {
+                if (e.key === "Escape") {
+                  cancelRename.current = true;
+                  setDraftTitle(title);
+                  setRenaming(false);
+                }
+              }}
+              onBlur={() => {
+                if (cancelRename.current) { cancelRename.current = false; return; }
+                const next = draftTitle.trim();
+                if (!next || next === title) { setRenaming(false); return; }
+                void renameAction.run(() => library.catalog.updateSession({ id: session.id, title: next }), () => setRenaming(false));
+              }} />
           </form> : <>
             <h1 title={title}>{title}</h1>
             {library && !branch && <button class="icon rename-btn" aria-label="Rename session" title="Rename session"
-              onClick={() => { setDraftTitle(title); setRenaming(true); }}>✎</button>}
+              onClick={() => { cancelRename.current = false; setDraftTitle(title); setRenaming(true); }}>✎</button>}
           </>}
           <ActivityBadge session={session} />
         </div>
@@ -365,7 +380,7 @@ export function StudioLayout(props: Props) {
       </header>
       <VirtualTranscript key={convo} {...props} />
       <GateCards {...props} />
-      <Composer key={"writer-" + convo} {...props} drafts={drafts} openContext={openContext} />
+      <Composer key={"writer-" + convo} {...props} drafts={drafts} openContext={openContext} showContextMeter={showDesktopInspector} />
     </main>
     {showDesktopInspector ? inspector : !desktop && panel && <MobileDrawerLayout panel={panel} close={close}>
       {panel === "sessions" ? navigation : inspector}

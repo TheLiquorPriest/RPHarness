@@ -10,6 +10,7 @@ import {
   extractThinking,
   formatTimestamp,
   humanizeToolName,
+  resolveActorDisplayName,
   resolveAssistantMeta,
   summarizeToolStep,
 } from "./entry-helpers.ts";
@@ -152,25 +153,32 @@ export function EntryRow({
   const calls = message?.role === "assistant" ? message.content.filter(block => block.type === "toolCall") : [];
   const tool = kind === "tool" || calls.length > 0;
   const agent = (session.view.docs["pi.agent"] ?? {}) as AgentState;
+  const isLiveRunning = Boolean(liveState(session).run);
   const assistantMeta = useMemo(() => {
     if (kind !== "assistant") return undefined;
     return resolveAssistantMeta({
       entry,
       provenance: provenance?.[String(entry.id)],
+      viewDocs: session.view.docs,
       agent,
       actors: session.actors,
       conversationId: session.view.conversation.id,
       speakerName,
       models,
     });
-  }, [kind, entry, provenance, agent, session.actors, session.view.conversation.id, speakerName, models]);
+  }, [kind, entry, provenance, session.view.docs, agent, session.actors, session.view.conversation.id, speakerName, models]);
 
   const data = entry.data as { actorId?: string; roomId?: string } | undefined;
-  const speechSpeaker = kind === "speech" ? [data?.actorId, data?.roomId].filter(Boolean).join(" · ") : "Assistant";
+  const speechSpeaker = kind === "speech"
+    ? [data?.actorId ? resolveActorDisplayName(data.actorId, session.actors) : "", data?.roomId].filter(Boolean).join(" · ")
+    : "Assistant";
 
   const renderToolSection = () => {
     if (!tool) return null;
-    if (slots?.renderToolCard) return slots.renderToolCard(entry, session);
+    if (slots?.renderToolCard) {
+      const custom = slots.renderToolCard(entry, session, pairedResults);
+      if (custom != null) return custom;
+    }
     if (calls.length > 0) {
       return <div class="tool-steps">
         {calls.map(call => {
@@ -179,11 +187,13 @@ export function EntryRow({
             name: call.name,
             arguments: call.arguments as Record<string, unknown> | undefined,
             resultEntry,
+            isLiveRunning,
           });
+          const statusClass = step.isError ? " err" : step.isInterrupted ? " warn" : "";
           return <details class="tool tool-step" key={call.id} data-rph="tool-step">
             <summary>
               <span class="tool-title">{step.title}</span>
-              <small class={"tool-status" + (step.isError ? " err" : "")}>{step.status}</small>
+              <small class={"tool-status" + statusClass}>{step.status}</small>
             </summary>
             <div class="tool-body">
               {step.resultText && <div class="tool-result-preview">{step.resultText}</div>}

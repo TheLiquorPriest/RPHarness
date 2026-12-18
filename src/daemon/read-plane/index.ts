@@ -87,7 +87,7 @@ async function materializeDocById(sql: Sql, sessionId: string, docId: number): P
   return value;
 }
 
-async function loadConversationChain(
+export async function loadConversationChain(
   sql: Sql,
   sessionId: string,
   conversationId: number,
@@ -148,7 +148,7 @@ async function queryEntriesDescending(
   return { items: values.slice(0, opts.limit), hasMore };
 }
 
-async function queryFullWindowEntries(
+export async function queryFullWindowEntries(
   sql: Sql,
   sessionId: string,
   segments: Array<{ conversationId: number; upper?: number }>,
@@ -227,8 +227,16 @@ async function readTaskGraph(sql: Sql, sessionId: string): Promise<TaskGraph> {
   return { tasks } as TaskGraph;
 }
 
+function cleanActorName(name: unknown): string | undefined {
+  if (typeof name !== "string") return undefined;
+  const trimmed = name.trim();
+  if (!trimmed || trimmed.toLowerCase() === "lead") return undefined;
+  return trimmed;
+}
+
 function buildProvenanceMap(
   entries: readonly EntryRecord[],
+  provenanceDoc: JsonObject | undefined,
   agentDoc: JsonObject | undefined,
   actorName: string | undefined,
   models: readonly HostModelInfo[],
@@ -239,37 +247,57 @@ function buildProvenanceMap(
     byKey.set(`${m.provider}\0${m.modelId}`, m);
     if (m.targetProvider) byKey.set(`${m.targetProvider}\0${m.modelId}`, m);
   }
+  const storedByEntry = (provenanceDoc?.byEntryId ?? {}) as Record<string, EntryProvenance | undefined>;
   const agentModel = agentDoc?.model as { provider?: string; modelId?: string } | undefined;
-  const agentEffort = typeof agentDoc?.thinkingLevel === "string" ? agentDoc.thinkingLevel : undefined;
 
   for (const entry of entries) {
     const msg = entry.model?.[0];
     if (!msg || msg.role !== "assistant") continue;
+    const stored = storedByEntry[String(entry.id)];
     const data = entry.data as Record<string, unknown> | undefined;
     const provData = (data?.provenance && typeof data.provenance === "object" ? data.provenance : data) as Record<string, unknown> | undefined;
-    const provider = (typeof provData?.provider === "string" ? provData.provider : undefined)
-      ?? (typeof msg.provider === "string" ? msg.provider : undefined)
+    const msgAny = msg as unknown as {
+      provider?: string;
+      model?: string;
+      responseModel?: string;
+      thinkingLevel?: string;
+      providerThinkingLevel?: string;
+    };
+
+    const provider = stored?.provider
+      ?? (typeof provData?.provider === "string" ? provData.provider : undefined)
+      ?? (typeof msgAny.provider === "string" ? msgAny.provider : undefined)
       ?? agentModel?.provider;
-    const model = (typeof provData?.model === "string" ? provData.model : undefined)
-      ?? (typeof msg.model === "string" ? msg.model : undefined)
+    const model = stored?.model
+      ?? (typeof provData?.model === "string" ? provData.model : undefined)
+      ?? (typeof msgAny.responseModel === "string" ? msgAny.responseModel : undefined)
+      ?? (typeof msgAny.model === "string" ? msgAny.model : undefined)
       ?? agentModel?.modelId;
     const lookup = provider && model ? byKey.get(`${provider}\0${model}`) : undefined;
-    const connectionName = (typeof provData?.connectionName === "string" ? provData.connectionName : undefined)
+    const connectionName = stored?.connectionName
+      ?? (typeof provData?.connectionName === "string" ? provData.connectionName : undefined)
       ?? lookup?.connectionName
       ?? lookup?.name
-      ?? provider;
-    const effort = (typeof provData?.effort === "string" ? provData.effort : undefined)
+      ?? (provider && provider !== "seat" ? provider : undefined);
+    // True per-call historical effort ONLY: never fabricate from mutable pi.agent.thinkingLevel.
+    const effort = stored?.effort
+      ?? (typeof provData?.effort === "string" ? provData.effort : undefined)
       ?? (typeof provData?.thinkingLevel === "string" ? provData.thinkingLevel : undefined)
-      ?? agentEffort;
-    const resolvedActor = (typeof provData?.actorName === "string" ? provData.actorName : undefined) ?? actorName;
+      ?? (typeof msgAny.thinkingLevel === "string" ? msgAny.thinkingLevel : undefined)
+      ?? (typeof msgAny.providerThinkingLevel === "string" ? msgAny.providerThinkingLevel : undefined);
+    const resolvedActor = cleanActorName(stored?.actorName)
+      ?? cleanActorName(provData?.actorName)
+      ?? cleanActorName(actorName);
     out[String(entry.id)] = {
       ...(resolvedActor ? { actorName: resolvedActor } : {}),
       ...(provider ? { provider } : {}),
       ...(connectionName ? { connectionName } : {}),
       ...(model ? { model } : {}),
       ...(effort ? { effort } : {}),
-      ...(typeof msg.timestamp === "number" ? { timestamp: msg.timestamp } : {}),
-      ...(typeof provData?.durationMs === "number" ? { durationMs: provData.durationMs } : {}),
+      ...(typeof (stored?.timestamp ?? msg.timestamp) === "number" ? { timestamp: stored?.timestamp ?? msg.timestamp } : {}),
+      ...(typeof (stored?.durationMs ?? provData?.durationMs) === "number"
+        ? { durationMs: Number(stored?.durationMs ?? provData?.durationMs) }
+        : {}),
     };
   }
   return out;
@@ -368,13 +396,14 @@ export function createReadPlane(options: ReadPlaneOptions) {
     const chain = await loadConversationChain(sql, args.id, convId);
     const limit = args.limit ?? 50;
 
-    const [agentDoc, liveDoc, inboxDoc, usageDoc, actorStateDoc, actors, roomsRes, approvalsDoc, questionsDoc, taskGraph, models] =
+    const [agentDoc, liveDoc, inboxDoc, usageDoc, actorStateDoc, provenanceDoc, actors, roomsRes, approvalsDoc, questionsDoc, taskGraph, models] =
       await Promise.all([
         materializeDoc(sql, args.id, "pi.agent", "conversation", convId),
         materializeDoc(sql, args.id, "pi.live", "conversation", convId),
         materializeDoc(sql, args.id, "pi.inbox", "conversation", convId),
         materializeDoc(sql, args.id, "pi.usage", "conversation", convId),
         materializeDoc(sql, args.id, "rph.actor.state", "conversation", convId),
+        materializeDoc(sql, args.id, "rph.provenance", "conversation", convId),
         readActors(args.id),
         readRooms({ id: args.id }),
         materializeDoc(sql, args.id, "rph.pending.approvals", "session", 0),
@@ -407,6 +436,7 @@ export function createReadPlane(options: ReadPlaneOptions) {
     if (liveDoc) docs["pi.live"] = liveDoc;
     if (inboxDoc) docs["pi.inbox"] = inboxDoc;
     if (usageDoc) docs["pi.usage"] = usageDoc;
+    if (provenanceDoc) docs["rph.provenance"] = provenanceDoc;
 
     const conversation: ConversationRecord = chain?.root ?? { id: convId as ConversationRecord["id"] };
     const before = hasEarlier && entries.length > 0 ? entries[0]!.id : undefined;
@@ -421,11 +451,10 @@ export function createReadPlane(options: ReadPlaneOptions) {
     const activeRun = Boolean(live.run || live.compactions?.length || Object.keys(taskGraph.tasks).length > 0);
     const pendingApprovals = Object.values((approvalsDoc?.byKey ?? {}) as Record<string, PendingApproval>);
     const pendingQuestions = Object.values((questionsDoc?.byKey ?? {}) as Record<string, PendingQuestion>);
-    const actorName = typeof actorStateDoc?.name === "string" && actorStateDoc.name
-      ? actorStateDoc.name
-      : actors.find(a => a.conversationId === convId)?.name;
+    const actorName = cleanActorName(actorStateDoc?.name)
+      ?? cleanActorName(actors.find(a => a.conversationId === convId)?.name);
 
-    const provenance = buildProvenanceMap(entries, agentDoc, actorName, models);
+    const provenance = buildProvenanceMap(entries, provenanceDoc, agentDoc, actorName, models);
 
     return {
       session,

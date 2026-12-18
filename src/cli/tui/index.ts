@@ -1,8 +1,9 @@
 // PLAN §4.3. Chord owns the sandbox, theme and input. Reuse the SDK's
 // session and transcript subscriptions instead of opening parallel holds.
 import { startTerminalRuntime, type BridgeTerminal, type TerminalTheme } from "@earendil-works/chord/tui";
-import { createCatalogClient, type RphCatalogClient, type SessionSnapshot, type SessionSummary } from "rp-harness/client";
-import { isRawMachineTitle, formatShortDate } from "../../context/window/zoom.ts";
+import { createCatalogClient, createReadPlaneSessionClient, type RphCatalogClient, type SessionSnapshot, type SessionSummary } from "rp-harness/client";
+import { formatShortDate, isRawMachineTitle } from "rp-harness/contracts";
+import { cleanDisplayName, humanizeToolName } from "../../ui/components/entry-helpers.ts";
 import { enter, leave, paint, type Screen } from "./render.ts";
 
 type Mount = {
@@ -50,12 +51,17 @@ export function runRphTui({ terminal, theme, catalog, sessionId, ownsScreen = tr
     const summary = id ? await store.getSession({ id }) : await store.createSession({});
     if (!summary) throw Error("Session not found");
     if (closed) return;
-    const next = await store.openSession(summary.id);
+    const read = await store.readConversation({ id: summary.id, limit: 50 });
+    if (closed) return;
+    const readClient = read ? createReadPlaneSessionClient(store, read) : undefined;
+    const next = readClient ?? await store.openSession(summary.id);
     if (closed) return next.close();
+    if (read?.activeRun && readClient) void readClient.ensureLive().catch(() => {});
     const previous = screen.client;
     for (const off of release) off();
     screen.client = next;
-    screen.title = summary.title;
+    screen.summary = summary;
+    screen.title = displayTitle(summary);
     screen.offset = 0;
     screen.list = undefined;
     release = [next.subscribe(changed), next.transcript.subscribe(changed)];
@@ -65,7 +71,7 @@ export function runRphTui({ terminal, theme, catalog, sessionId, ownsScreen = tr
   function displayTitle(row: SessionSummary) {
     const trimmed = row.title.trim();
     if (trimmed && !isRawMachineTitle(trimmed)) return trimmed;
-    const prefix = row.kind === "assistant" ? "Assistant Thread" : "Session";
+    const prefix = row.kind === "assistant" ? "Assistant Thread" : row.kind === "standing" ? "Standing Thread" : "Session";
     return `${prefix} · ${formatShortDate(row.createdAt || row.updatedAt)}`;
   }
   function list(rows: SessionSummary[]) {
@@ -74,18 +80,32 @@ export function runRphTui({ terminal, theme, catalog, sessionId, ownsScreen = tr
       ...rows.map(row => row.id + "\n" + displayTitle(row).replaceAll("\n", " ") + (row.preview ? " — " + row.preview.replaceAll("\n", " ") : "")),
     ];
   }
+  function contextBadge(item: SessionSnapshot["contextInventory"]["items"][number], speaker: string) {
+    switch (item.kind) {
+      case "compaction": case "pi.compaction": return "Summary";
+      case "reset": case "pi.reset": return "Window reset";
+      case "speech": case "rph.room.speech": return "Room speech";
+      case "tool_call": return item.tool ? `Tool · ${humanizeToolName(item.tool)}` : "Tool call";
+      case "tool_result": case "pi.tool-result": return item.tool ? `Tool result · ${humanizeToolName(item.tool)}` : "Tool result";
+      case "user": case "pi.user": return "You";
+      case "assistant": case "pi.assistant": return speaker;
+      default: return item.role === "assistant" ? speaker : item.role === "user" ? "You" : (item.kind ?? "Entry");
+    }
+  }
   function showContext(snap: SessionSnapshot) {
     const inv = snap.contextInventory;
     const used = inv.tokens != null ? inv.tokens.toLocaleString() : "—";
     const cap = inv.capacity != null ? inv.capacity.toLocaleString() : "—";
+    const activeActor = snap.actors.find(a => a.conversationId === snap.view.conversation.id);
+    const speaker = cleanDisplayName(activeActor?.name) ?? "Assistant";
     screen.list = [
       `Context window   ${used} / ${cap} tokens   (${inv.items.length} entries)   Esc Back`,
       ...inv.items.map(item => {
-        const who = item.tool ? `Tool:${item.tool}` : item.role ?? item.kind ?? "entry";
+        const badge = contextBadge(item, speaker);
         const state = item.omitted ? " [dropped]" : "";
-        const tok = item.tokens != null ? `${item.tokens}t` : "—";
-        const preview = item.preview ? "  " + item.preview.replaceAll("\n", " ") : "";
-        return `#${item.entryId} ${who} (${tok})${state}\n${preview.trim()}`;
+        const tok = item.tokens != null ? `${item.tokens} tokens` : "—";
+        const preview = item.preview ? item.preview.replaceAll("\n", " ") : "";
+        return `${badge} · Entry #${item.entryId} (${tok})${state}\n${preview}`;
       }),
     ];
   }
@@ -184,7 +204,10 @@ export function runRphTui({ terminal, theme, catalog, sessionId, ownsScreen = tr
     dispose.push(store.subscribe(() => {
       const rows = store.getSnapshot().sessions;
       const current = rows.find(row => row.id === screen.client?.getSnapshot().id);
-      if (current) screen.title = current.title;
+      if (current) {
+        screen.summary = current;
+        screen.title = displayTitle(current);
+      }
       if (screen.list) list(rows);
       changed();
     }));

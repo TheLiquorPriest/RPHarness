@@ -204,7 +204,7 @@ function useWindow(items: readonly TranscriptItem[], nested: boolean) {
 }
 
 export function VirtualTranscript({ nested = false, ...props }: ChatProps & { nested?: boolean }) {
-  const { session, client, slots } = props;
+  const { session, client } = props;
   const { items: rawItems } = useTranscript(client);
   const { items, pairedResults, pairedDelegates } = useMemo(() => {
     const resultsByCallId = new Map<string, EntryRecord>();
@@ -220,7 +220,7 @@ export function VirtualTranscript({ nested = false, ...props }: ChatProps & { ne
       }
     }
     const delegatesByCallId = new Map<string, { conversationId: number; label?: string }>();
-    if (!slots?.renderToolCard && callIds.size > 0) {
+    if (callIds.size > 0) {
       for (const item of rawItems) {
         if (item.kind !== "entry") continue;
         const msg = item.entry.model?.[0];
@@ -236,7 +236,7 @@ export function VirtualTranscript({ nested = false, ...props }: ChatProps & { ne
       ? rawItems
       : rawItems.filter(item => item.kind !== "entry" || !pairedEntryIds.has(item.entry.id));
     return { items: filtered, pairedResults: resultsByCallId, pairedDelegates: delegatesByCallId };
-  }, [rawItems, slots?.renderToolCard]);
+  }, [rawItems]);
 
   const { viewport, range, sync, jump, pinned, interrupt } = useWindow(items, nested);
   const { busy, run, error } = useAction();

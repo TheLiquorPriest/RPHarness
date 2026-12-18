@@ -432,7 +432,31 @@ test("Read Plane computes exact full-window tokens on >60-entry threads with 0 w
               version: 1,
               value: {
                 model: { provider: "anthropic", modelId: "claude-sonnet-4-5" },
-                thinkingLevel: "high",
+                thinkingLevel: "low",
+              },
+            },
+          },
+          {
+            type: "document.create",
+            record: {
+              id: 201,
+              kind: "rph.provenance",
+              scope: { kind: "conversation", conversationId: ROOT_CONVERSATION_ID },
+              createdAt: 1,
+              mode: "versioned",
+            },
+            content: {
+              kind: "base",
+              version: 1,
+              value: {
+                byEntryId: {
+                  "65": {
+                    provider: "anthropic",
+                    connectionName: "Primary Anthropic",
+                    model: "claude-sonnet-4-5",
+                    effort: "high",
+                  },
+                },
               },
             },
           },
@@ -495,14 +519,21 @@ test("Read Plane computes exact full-window tokens on >60-entry threads with 0 w
         assert.equal(read.contextInventory.capacity, 200_000);
         assert.ok(read.contextInventory.items.every(item => Boolean(item.preview) && Boolean(item.role)));
 
-        // Provenance + thinking intact on assistant entries!
+        // Recorded immutable provenance preserves historical effort ("high") despite agent.thinkingLevel === "low",
+        // while legacy entries without recorded effort omit effort rather than fabricating "low".
         const lastAssistant = read.entries.at(-1)!;
         const prov = read.provenance?.[String(lastAssistant.id)];
         assert.ok(prov);
         assert.equal(prov.connectionName, "Primary Anthropic");
         assert.equal(prov.model, "claude-sonnet-4-5");
         assert.equal(prov.effort, "high");
+        assert.equal(prov.actorName, undefined, "Default lead must not leak as actorName");
         assert.ok(typeof prov.timestamp === "number");
+
+        const earlierAssistant = read.entries.find(e => e.kind === "pi.assistant" && e.id !== lastAssistant.id)!;
+        const earlierProv = read.provenance?.[String(earlierAssistant.id)];
+        assert.ok(earlierProv);
+        assert.equal(earlierProv.effort, undefined, "Legacy turn without recorded effort must omit effort");
 
         // Zero SessionWorkers spawned!
         assert.deepEqual(daemon.status().workers, {});

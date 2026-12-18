@@ -1,16 +1,11 @@
-// PLAN §§2.1,6, 2.1.1.9. Prebuilt worker process over V8 IPC (zero large env blobs).
-// Connects each session's Chord Host BEFORE heavy SQLite open so heartbeats stay alive
-// during multi-GB database hydration, and shares one processLock + DatabaseRuntime across
-// all sessions multiplexing on the same canonical dbPath.
+// PLAN §§2.1,6, 2.1.1.10. Prebuilt worker process over V8 IPC (zero large env blobs, zero processLock).
+// Connects each session's Chord Host BEFORE opening PostgresStorage so heartbeats stay alive immediately.
 import { createHost, type Host, type Principal } from "@earendil-works/chord";
 import { nodeCompression } from "@earendil-works/chord/compression";
 import { BACKGROUND_CONTEXT as ctx, withAbortSignal } from "@earendil-works/chord/context";
-import { processLock } from "@earendil-works/chord/workers/child";
 import { SessionKind } from "rp-harness/contracts";
-import { discoverChild } from "../migrate/discover.ts";
-import { openDatabaseRuntime, type DatabaseRuntime } from "./session-runtime.ts";
+import { openSessionWorker } from "./session-runtime.ts";
 import {
-  canonicalDbPath,
   createMuxLink,
   formatChordError,
   type FromWorkerMsg,
@@ -25,8 +20,10 @@ type ActiveSession = {
   controller: AbortController;
   deliver(bytes: Uint8Array): void;
   endLink(): void;
-  detachRuntime?: () => void;
+  closeRuntime?: () => Promise<void>;
   stopActivityWatch?: () => Promise<unknown>;
+  stopBusyWatch?: () => Promise<unknown>;
+  busyTasks: number;
   closed: boolean;
 };
 
@@ -37,7 +34,6 @@ function send(msg: FromWorkerMsg) {
 
 async function runPrebuiltWorker() {
   const rootController = new AbortController();
-  const rootCtx = withAbortSignal(rootController.signal, ctx);
   const shutdownDone = Promise.withResolvers<void>();
   const stopAll = () => {
     if (!rootController.signal.aborted) {
@@ -50,43 +46,21 @@ async function runPrebuiltWorker() {
   process.once("SIGINT", stopAll);
 
   const sessions = new Map<string, ActiveSession>();
-  let dbKey: string | undefined;
-  let lock: Awaited<ReturnType<typeof processLock>> | undefined;
-  let dbRuntime: DatabaseRuntime | undefined;
-  let dbRuntimePromise: Promise<DatabaseRuntime> | undefined;
-  let stopBusyWatch: (() => Promise<unknown>) | undefined;
   let openingCount = 0;
   let lastIdle: boolean | undefined;
 
   function reportIdle() {
     if (rootController.signal.aborted) return;
-    let active = openingCount + (dbRuntime?.busy.value.tasks ?? 0);
+    let active = openingCount;
     for (const s of sessions.values()) {
       const { references, jobs, calls, lingering } = s.host.activity.value;
-      active += references + jobs + calls + lingering;
+      active += s.busyTasks + references + jobs + calls + lingering;
     }
     const idle = active === 0;
     if (lastIdle !== idle) {
       lastIdle = idle;
       send({ kind: "idle", idle });
     }
-  }
-
-  async function ensureDbRuntime(start: Start): Promise<DatabaseRuntime> {
-    if (dbRuntime) return dbRuntime;
-    if (!dbRuntimePromise) {
-      dbKey = canonicalDbPath(start.dbPath);
-      dbRuntimePromise = (async () => {
-        lock = await processLock(dbKey!, rootCtx);
-        const rt = await openDatabaseRuntime(start, rootCtx);
-        dbRuntime = rt;
-        const watch = await rt.busy.watch(rootCtx);
-        watch.start(async () => reportIdle());
-        stopBusyWatch = () => watch.stop();
-        return rt;
-      })();
-    }
-    return dbRuntimePromise;
   }
 
   async function closeSession(channelId: string, error?: string) {
@@ -96,8 +70,9 @@ async function runPrebuiltWorker() {
     sessions.delete(channelId);
     entry.controller.abort();
     try { await entry.stopActivityWatch?.(); } catch { /* ignore */ }
+    try { await entry.stopBusyWatch?.(); } catch { /* ignore */ }
     try { await entry.host.close(ctx); } catch { /* ignore */ }
-    entry.detachRuntime?.();
+    try { await entry.closeRuntime?.(); } catch { /* ignore */ }
     entry.endLink();
     send({ kind: "closed", channelId, ...(error ? { error } : {}) });
     reportIdle();
@@ -129,24 +104,32 @@ async function runPrebuiltWorker() {
       controller: sessionController,
       deliver: mux.deliver,
       endLink: mux.end,
+      busyTasks: 0,
       closed: false,
     };
     sessions.set(channelId, entry);
 
-    // Connect Chord IMMEDIATELY before processLock/SQLite open so hello + heartbeats
-    // stay alive while a multi-GB legacy database hydrates; incoming holds wait for host.load().
+    // Connect Chord IMMEDIATELY before opening storage so hello + heartbeats stay alive.
     host.connect(mux.link, { principal: { kind: "server" }, trusted: true }, sessionCtx);
 
     void (async () => {
       try {
-        const rt = await ensureDbRuntime(start);
-        if (entry.closed || sessionCtx.abortSignal?.aborted) return;
-        const attached = await rt.attachSession(start, sessionCtx, { getHost: () => host });
-        entry.detachRuntime = attached.detach;
-        if (entry.closed || sessionCtx.abortSignal?.aborted) return;
-        const sent = await host.load([{ name: "rph.worker", facet: attached.facet }], sessionCtx);
+        const runtime = await openSessionWorker(start, sessionCtx, { getHost: () => host });
+        entry.closeRuntime = () => runtime.close(ctx);
+        if (entry.closed || sessionCtx.abortSignal?.aborted) {
+          await runtime.close(ctx);
+          return;
+        }
+        const sent = await host.load([{ name: "rph.worker", facet: runtime.facet }], sessionCtx);
         if (sent.failed.length) throw sent.failed[0].error;
-        rt.resume();
+        runtime.resume();
+        const busyWatch = await runtime.busy.watch(sessionCtx);
+        entry.busyTasks = runtime.busy.value.tasks;
+        busyWatch.start(async () => {
+          entry.busyTasks = runtime.busy.value.tasks;
+          reportIdle();
+        });
+        entry.stopBusyWatch = () => busyWatch.stop();
         const watch = await host.activity.watch(sessionCtx);
         watch.start(async () => reportIdle());
         entry.stopActivityWatch = () => watch.stop();
@@ -181,22 +164,8 @@ async function runPrebuiltWorker() {
   });
 
   await shutdownDone.promise;
-  try {
-    await Promise.allSettled([...sessions.keys()].map(ch => closeSession(ch)));
-    await stopBusyWatch?.().catch(() => {});
-    if (dbRuntimePromise) {
-      const rt = await dbRuntimePromise.catch(() => undefined);
-      if (rt) await rt.close(ctx);
-    }
-  } finally {
-    await lock?.release().catch(() => {});
-  }
+  await Promise.allSettled([...sessions.keys()].map(ch => closeSession(ch)));
 }
 
-if (process.argv[2] === "--discover") {
-  await discoverChild(process.argv[3]);
-  process.disconnect!();
-} else {
-  await runPrebuiltWorker();
-  process.exit(0);
-}
+await runPrebuiltWorker();
+process.exit(0);

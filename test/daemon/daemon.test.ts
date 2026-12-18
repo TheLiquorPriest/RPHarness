@@ -118,11 +118,12 @@ test("WS follows Pi deltas and room commits before stopping and deleting the sea
         assert.ok(await room.removeMember({ actorId: "lead" }, ctx));
         room.release();
       } finally { await watch.stop(); }
-      const dir = join(dataDir, "sessions", id);
-      await stat(join(dir, "session.sqlite"));
+      const rows = await daemon.pg.sql`SELECT count(*)::int AS n FROM rph_entries WHERE session_id = ${id}`;
+      assert.ok(Number(rows[0]!.n) > 0);
       ref.release();
       assert.equal(await catalog.deleteSession({ id }, ctx), true);
-      await assert.rejects(stat(dir), { code: "ENOENT" });
+      const afterRows = await daemon.pg.sql`SELECT count(*)::int AS n FROM rph_entries WHERE session_id = ${id}`;
+      assert.equal(Number(afterRows[0]!.n), 0);
       assert.throws(() => process.kill(ping.pid, 0), { code: "ESRCH" });
       catalog.release();
     } finally {

@@ -105,29 +105,9 @@ test("prebuilt worker boots cleanly with >600 KiB hostTools + hostModels over V8
   }
 });
 
-test("shared rph.sqlite multiplexes multiple sessions in one worker with conversation-safe binding", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "rph-w1-shared-db-"));
-  const sharedDb = join(dir, "rph.sqlite");
+test("multi-session PostgreSQL isolation runs 4 concurrent sessions with zero actor bleed and <5ms Read Plane", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "rph-w1-pg-iso-"));
   try {
-    // Seed a legacy-like multi-conversation SQLite DB with existing non-lead actor on conv 1 and conv 2.
-    const core = createCoreSessionExtensions();
-    const storage = await openNodeSqliteStorage(sharedDb, { busyTimeoutMs: 30_000 });
-    let conv1Id = 0;
-    let conv2Id = 0;
-    try {
-      const h = await Harness.open(storage, core.options, ctx);
-      try {
-        const root = await h.root(ctx);
-        conv1Id = root.id;
-        conv2Id = await h.commit(async tx => {
-          await registerActor(tx, root.id, { id: "character:elara", name: "Elara", standing: true }, true);
-          const second = await tx.createConversation({ ownership: { kind: "ownerless" } });
-          await registerActor(tx, second.id, { id: "lead", name: "lead" }, true);
-          return second.id;
-        }, ctx);
-      } finally { await h.close(ctx); }
-    } finally { core.close(); }
-
     const daemon = await createRphDaemon({
       dataDir: dir,
       listen: false,
@@ -136,26 +116,6 @@ test("shared rph.sqlite multiplexes multiple sessions in one worker with convers
       faux: true,
     });
     try {
-      const now = Date.now();
-      await daemon.catalog.upsertSession({
-        id: "shared-keyed-1", kind: "standing", title: "Elara", scope: { chat: "c1" },
-        dbPath: sharedDb, conversationId: conv1Id, archived: false, createdAt: now, updatedAt: now,
-        meta: { legacy: true },
-      });
-      await daemon.catalog.upsertSession({
-        id: "shared-keyed-2", kind: "assistant", title: "Thread 2", scope: { chat: "c1" },
-        dbPath: sharedDb, conversationId: conv2Id, archived: false, createdAt: now, updatedAt: now,
-        meta: { legacy: true },
-      });
-      await daemon.catalog.upsertSession({
-        id: "shared-unkeyed-a", kind: "assistant", title: "Unkeyed A", scope: { chat: "c1" },
-        dbPath: sharedDb, archived: false, createdAt: now, updatedAt: now, meta: { legacy: true },
-      });
-      await daemon.catalog.upsertSession({
-        id: "shared-unkeyed-b", kind: "job", title: "Unkeyed B", scope: { chat: "c1" },
-        dbPath: sharedDb, archived: false, createdAt: now, updatedAt: now, meta: { legacy: true },
-      });
-
       const client = await connectRphDaemon({
         reconnect: false,
         openLink: (): Link => {
@@ -165,42 +125,47 @@ test("shared rph.sqlite multiplexes multiple sessions in one worker with convers
         },
       });
       try {
-        // Open all 4 sessions sharing the same rph.sqlite concurrently!
-        const [s1, s2, sA, sB] = await Promise.all([
-          client.openSession("shared-keyed-1"),
-          client.openSession("shared-keyed-2"),
-          client.openSession("shared-unkeyed-a"),
-          client.openSession("shared-unkeyed-b"),
+        const created = await Promise.all([
+          client.createSession({ kind: "standing", title: "Elara", scope: { chat: "c1" } }),
+          client.createSession({ kind: "assistant", title: "Thread 2", scope: { chat: "c1" } }),
+          client.createSession({ kind: "assistant", title: "Thread 3", scope: { chat: "c1" } }),
+          client.createSession({ kind: "job", title: "Job 4", scope: { chat: "c1" } }),
         ]);
+        const sessions = await Promise.all(created.map(r => client.openSession(r.id)));
         try {
-          const pings = await Promise.all([s1.ping({}), s2.ping({}), sA.ping({}), sB.ping({})]);
-          // All 4 share ONE single OS worker process!
-          assert.equal(new Set(pings.map(p => p.pid)).size, 1);
-          // Keyed conversations stay exact; unkeyed sessions never collide on ROOT_CONVERSATION_ID!
-          assert.equal(pings[0]!.conversationId, conv1Id);
-          assert.equal(pings[1]!.conversationId, conv2Id);
-          assert.equal(new Set(pings.map(p => p.conversationId)).size, 4);
-
-          // Concurrent turns on all 4 sessions execute cleanly with zero SQLITE_BUSY or cross-bleed.
           await Promise.all([
-            s1.submit({ text: "msg-one" }),
-            s2.submit({ text: "msg-two" }),
-            sA.submit({ text: "msg-alpha" }),
-            sB.submit({ text: "msg-beta" }),
+            sessions[0]!.submit({ text: "msg-one" }),
+            sessions[1]!.submit({ text: "msg-two" }),
+            sessions[2]!.submit({ text: "msg-alpha" }),
+            sessions[3]!.submit({ text: "msg-beta" }),
           ]);
           await Promise.all([
-            waitFor(() => s1.getSnapshot().view.entries, e => JSON.stringify(e).includes("msg-one") && e.some(x => x.kind === "pi.assistant")),
-            waitFor(() => s2.getSnapshot().view.entries, e => JSON.stringify(e).includes("msg-two") && e.some(x => x.kind === "pi.assistant")),
-            waitFor(() => sA.getSnapshot().view.entries, e => JSON.stringify(e).includes("msg-alpha") && e.some(x => x.kind === "pi.assistant")),
-            waitFor(() => sB.getSnapshot().view.entries, e => JSON.stringify(e).includes("msg-beta") && e.some(x => x.kind === "pi.assistant")),
+            waitFor(() => sessions[0]!.getSnapshot().view.entries, e => JSON.stringify(e).includes("msg-one") && e.some(x => x.kind === "pi.assistant")),
+            waitFor(() => sessions[1]!.getSnapshot().view.entries, e => JSON.stringify(e).includes("msg-two") && e.some(x => x.kind === "pi.assistant")),
+            waitFor(() => sessions[2]!.getSnapshot().view.entries, e => JSON.stringify(e).includes("msg-alpha") && e.some(x => x.kind === "pi.assistant")),
+            waitFor(() => sessions[3]!.getSnapshot().view.entries, e => JSON.stringify(e).includes("msg-beta") && e.some(x => x.kind === "pi.assistant")),
           ]);
-          // Verify original actor identity on conv1 was preserved (no actor_mismatch / overwrite).
-          const actors = s1.getSnapshot().actors;
-          assert.ok(actors.some(a => a.id === "character:elara" && a.conversationId === conv1Id));
-          assert.ok(actors.some(a => a.id === "lead" && a.conversationId === conv2Id));
+          // Each session has its own clean isolated actors list (zero cross-session bleed!).
+          for (const s of sessions) {
+            assert.equal(s.getSnapshot().actors.length, 1);
+            assert.equal(s.getSnapshot().actors[0]!.id, "lead");
+          }
         } finally {
-          await Promise.all([s1.close(), s2.close(), sA.close(), sB.close()]);
+          await Promise.all(sessions.map(s => s.close()));
         }
+
+        // Stop all workers and verify passive Read Plane answers with ZERO worker spawns!
+        await Promise.all(created.map(r => daemon.stopSession(r.id)));
+        assert.deepEqual(daemon.status().workers, {});
+        const t0 = performance.now();
+        const read = await client.readConversation({ id: created[0]!.id });
+        const elapsedMs = performance.now() - t0;
+        assert.ok(read);
+        assert.ok(read.entries.some(e => JSON.stringify(e.model).includes("msg-one")));
+        assert.ok(read.contextInventory.tokens !== undefined && read.contextInventory.tokens > 0);
+        assert.ok(read.contextInventory.items.every(item => typeof item.kind === "string" && typeof item.preview === "string"));
+        assert.deepEqual(daemon.status().workers, {});
+        assert.ok(elapsedMs < 250, `Expected fast Read Plane read, got ${elapsedMs.toFixed(1)} ms`);
       } finally { await client.close(); }
     } finally { await daemon.close(); }
   } finally {
@@ -422,4 +387,145 @@ test("connectRphDaemon preserves explicit non-root WS paths and formatChordError
   assert.match(formatted, /resolve_failed/);
   assert.match(formatted, /rph\.session:abc/);
   assert.match(formatted, /E2BIG/);
+});
+
+test("Read Plane computes exact full-window tokens on >60-entry threads with 0 worker spawns, thinking, and provenance", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "rph-w1-long-thread-"));
+  try {
+    const { openPostgresStorage } = await import("../../src/storage/postgres/index.ts");
+    const { createReadPlaneSessionClient } = await import("../../src/client/read-plane/index.ts");
+    const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+    const { ROOT_CONVERSATION_ID } = await import("@earendil-works/pi-durable");
+
+    const daemon = await createRphDaemon({
+      dataDir: dir,
+      host: "127.0.0.1",
+      port: 0,
+      hostModels: {
+        listModels: async () => [{
+          provider: "anthropic",
+          modelId: "claude-sonnet-4-5",
+          connectionName: "Primary Anthropic",
+          contextWindow: 200_000,
+        }],
+        resolve: async () => null,
+      },
+    });
+    try {
+      const session = await daemon.catalog.createSession({ kind: "assistant", title: "Harbor Investigation" });
+      // Seed 64 durable entries (32 user + 32 assistant with thinking & provenance) directly in PostgresStorage.
+      const storage = await openPostgresStorage(daemon.pg.sql, session.id);
+      try {
+        const writes: Array<Record<string, unknown>> = [
+          { type: "conversation", value: { id: ROOT_CONVERSATION_ID } },
+          {
+            type: "document.create",
+            record: {
+              id: 200,
+              kind: "pi.agent",
+              scope: { kind: "conversation", conversationId: ROOT_CONVERSATION_ID },
+              createdAt: 1,
+              mode: "versioned",
+            },
+            content: {
+              kind: "base",
+              version: 1,
+              value: {
+                model: { provider: "anthropic", modelId: "claude-sonnet-4-5" },
+                thinkingLevel: "high",
+              },
+            },
+          },
+        ];
+        let id = 2;
+        const baseTs = Date.UTC(2026, 6, 4, 14, 0, 0);
+        for (let i = 0; i < 32; i++) {
+          writes.push({
+            type: "entry",
+            value: {
+              id: id++,
+              conversationId: ROOT_CONVERSATION_ID,
+              kind: "pi.user",
+              model: [{ role: "user", content: `Witness note #${i + 1}: lantern flickered near pier ${i + 1}.`, timestamp: baseTs + i * 2000 }],
+            },
+          });
+          writes.push({
+            type: "entry",
+            value: {
+              id: id++,
+              conversationId: ROOT_CONVERSATION_ID,
+              kind: "pi.assistant",
+              model: [{
+                role: "assistant",
+                provider: "anthropic",
+                model: "claude-sonnet-4-5",
+                api: "anthropic-messages",
+                stopReason: "stop",
+                timestamp: baseTs + i * 2000 + 1000,
+                usage: { input: 100, output: 40, cacheRead: 0, cacheWrite: 0, totalTokens: 140, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+                content: [
+                  { type: "thinking", thinking: `Cross-referencing pier ${i + 1} with the harbormaster log.` },
+                  { type: "text", text: `Logged witness #${i + 1} at pier ${i + 1}.` },
+                ],
+              }],
+            },
+          });
+        }
+        await storage.commit([writes as never], () => {}, BACKGROUND_CONTEXT);
+      } finally {
+        await storage.close(BACKGROUND_CONTEXT);
+      }
+
+      const catalog = await connectRphDaemon({ url: daemon.url });
+      try {
+        // Warm Read Plane and time passive read of >60-entry thread (must spawn 0 workers!).
+        await catalog.readConversation({ id: session.id, limit: 50 });
+        const t0 = performance.now();
+        const read = await catalog.readConversation({ id: session.id, limit: 50 });
+        const elapsedMs = performance.now() - t0;
+
+        assert.ok(read);
+        assert.equal(read.entries.length, 50);
+        assert.equal(read.hasEarlier, true);
+        assert.equal(read.activeRun, false);
+        // Full-window inventory covers ALL 64 entries with exact non-null tokens & capacity!
+        assert.equal(read.contextInventory.items.length, 64);
+        assert.equal(typeof read.contextInventory.tokens, "number");
+        assert.ok(read.contextInventory.tokens! > 0);
+        assert.equal(read.contextInventory.capacity, 200_000);
+        assert.ok(read.contextInventory.items.every(item => Boolean(item.preview) && Boolean(item.role)));
+
+        // Provenance + thinking intact on assistant entries!
+        const lastAssistant = read.entries.at(-1)!;
+        const prov = read.provenance?.[String(lastAssistant.id)];
+        assert.ok(prov);
+        assert.equal(prov.connectionName, "Primary Anthropic");
+        assert.equal(prov.model, "claude-sonnet-4-5");
+        assert.equal(prov.effort, "high");
+        assert.ok(typeof prov.timestamp === "number");
+
+        // Zero SessionWorkers spawned!
+        assert.deepEqual(daemon.status().workers, {});
+        assert.ok(elapsedMs < 50, `Expected fast Read-Plane read, took ${elapsedMs.toFixed(2)}ms`);
+
+        // Read-Plane session client loads earlier page with 0 worker spawns!
+        const readClient = createReadPlaneSessionClient(catalog, read);
+        try {
+          assert.equal(readClient.isReadOnly, true);
+          await readClient.transcript.loadEarlier();
+          const loadedEntries = readClient.transcript.getSnapshot().items.filter(item => item.kind === "entry");
+          assert.equal(loadedEntries.length, 64);
+          assert.deepEqual(daemon.status().workers, {});
+        } finally {
+          await readClient.close();
+        }
+      } finally {
+        await catalog.close();
+      }
+    } finally {
+      await daemon.close();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

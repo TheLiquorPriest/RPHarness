@@ -19,10 +19,10 @@ async function listen(options: Options, serving: boolean) {
 export async function execute(command: string, options: Options, streams: RpcStreams, signal: AbortSignal) {
   const { output } = streams;
   if (command === "migrate") {
-    const { SessionCatalog, discoverAndIndexLegacy } = await import("../../daemon/index.ts");
+    const { SessionCatalog, migrateSqliteTreeToPostgres } = await import("../../daemon/index.ts");
     const catalog = await SessionCatalog.open(options.dataDir);
     try {
-      const report = await discoverAndIndexLegacy(options.dataDir, catalog, undefined, signal);
+      const report = await migrateSqliteTreeToPostgres(options.dataDir, catalog, signal);
       signal.throwIfAborted();
       output.write((options.json ? JSON.stringify(report) :
         "Discovered " + report.discovered + ", indexed " + report.indexed + ", errors " + report.errors.length) + "\n");

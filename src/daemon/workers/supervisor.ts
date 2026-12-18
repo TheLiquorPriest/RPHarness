@@ -1,7 +1,5 @@
-// PLAN §2.1. Both Chord routes expose the same controls. Chord Watch forwards
-// changes from the process supervisor and the catalog into remote object lifetimes.
-import { realpathSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+// PLAN §§2.1, 2.1.1.10. Shared worker IPC protocol and Chord Watch cells.
+// Sessions use PostgreSQL per-session_id MVCC isolation (zero SQLite file locks).
 import type { Host, Link, NativeObservation, PluginFacet, Watchable } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
@@ -21,14 +19,16 @@ export type FauxStep =
   | {
       actor?: string;
       text?: string;
+      thinking?: string;
       calls?: Array<{ id?: string; name: string; args: JsonObject }>;
       error?: string;
     };
 
 export type Start = {
   id: string;
-  dbPath: string;
+  pgUrl?: string;
   dataDir: string;
+  dbPath?: string;
   conversationId?: number;
   scope?: Record<string, string>;
   hostTools?: readonly HostToolSpec[];
@@ -69,16 +69,6 @@ export interface WorkerSupervisor {
   retry(sessionId: string, ctx: Context): Promise<void>;
   stop(sessionId: string, ctx: Context): Promise<void>;
   close(ctx: Context): Promise<void>;
-}
-
-/** Canonical path key for a SQLite database file, resolving symlinks when present. */
-export function canonicalDbPath(dbPath: string): string {
-  const abs = resolve(dbPath);
-  try { return realpathSync(abs); }
-  catch {
-    try { return join(realpathSync(dirname(abs)), basename(abs)); }
-    catch { return abs; }
-  }
 }
 
 /** Serialize an Error or structured Chord Host.report() object without "[object Object]". */

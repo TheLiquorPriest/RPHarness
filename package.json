@@ -41,6 +41,7 @@
     "@earendil-works/pi-schema": "1.10.0",
     "@earendil-works/pi-telemetry": "1.10.0",
     "esbuild": "0.28.2",
+    "postgres": "4.3.0",
     "preact": "11.0.1",
     "ws": "8.23.0"
   },

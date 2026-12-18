@@ -1,5 +1,4 @@
-// PLAN §4. The catalog owns the Chord holds of its open sessions, never the
-// injected host. Socket lifetime belongs to the client that opened the link.
+// PLAN §§4, 2.1.1.10. Catalog client owning Chord holds and exposing the worker-free Read Plane.
 import type { Host } from "@earendil-works/chord";
 import { CatalogContract, ConfigContract, type RphCatalogClient, type SessionSnapshot } from "rp-harness/contracts";
 import { lifetime, openSessionClient, statusOf, type SessionClient } from "../session/index.ts";
@@ -28,12 +27,18 @@ export async function catalog(host: Host, scope: ReturnType<typeof lifetime>, cl
   own(() => ref.release());
   const store = await observe([ref.state, ref.sessions, ref.workers, ref.ready], () => {
     const status = statusOfLink(statusOf(ref));
-    return { sessions: ref.sessions.value, workers: ref.workers.value,
-      ready: status === "live" && ref.ready.value, status };
+    return {
+      sessions: ref.sessions.value,
+      workers: ref.workers.value,
+      ready: status === "live" && ref.ready.value,
+      status,
+    };
   });
   attached?.(store.refresh);
   return {
-    getSnapshot: store.getSnapshot, subscribe: store.subscribe, close,
+    getSnapshot: store.getSnapshot,
+    subscribe: store.subscribe,
+    close,
     openSession: id => openSessionClient(host, id, context),
     listSessions: args => ref.listSessions(args, context),
     getSession: args => ref.getSession(args, context),
@@ -43,6 +48,13 @@ export async function catalog(host: Host, scope: ReturnType<typeof lifetime>, cl
     deleteSession: args => ref.deleteSession(args, context),
     retryWorker: args => ref.retryWorker(args, context),
     migrateLegacy: args => ref.migrateLegacy(args, context),
+    readConversation: args => ref.readConversation(args, context),
+    readContextInventory: args => ref.readContextInventory(args, context),
+    readActors: args => ref.readActors(args, context),
+    readRooms: args => ref.readRooms(args, context),
+    readStandingSummary: args => ref.readStandingSummary(args, context),
+    listCompactions: args => ref.listCompactions(args, context),
+    readUsageWindow: args => ref.readUsageWindow(args, context),
     async listModels(ask = {}) {
       const cfg = await host.get(ConfigContract, {}, context);
       try { return await cfg.listModels(ask, context); }

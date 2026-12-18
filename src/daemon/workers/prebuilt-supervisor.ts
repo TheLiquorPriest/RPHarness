@@ -1,13 +1,12 @@
-// PLAN §§2.1, 2.1.1.9. Prebuilt worker supervisor over detached V8 IPC.
+// PLAN §§2.1, 2.1.1.10. Prebuilt worker supervisor over detached V8 IPC.
 // Delivers Start payloads over V8 IPC (never process env, avoiding Linux 128 KiB E2BIG)
-// and multiplexes multiple sessions sharing one canonical dbPath inside one worker process.
+// with one isolated worker per session over PostgreSQL MVCC (zero file locks or dbPath contention).
 import { fork, type ChildProcess } from "node:child_process";
 import { access } from "node:fs/promises";
 import { TellingLink, type RouteHandle } from "@earendil-works/chord";
 import type { Context } from "@earendil-works/chord/context";
 import { SessionKind, type WorkerStatusRecord } from "rp-harness/contracts";
 import {
-  canonicalDbPath,
   Cell,
   createMuxLink,
   type FromWorkerMsg,
@@ -26,7 +25,7 @@ function reap(child: ChildProcess) {
 type Channel = {
   sessionId: string;
   channelId: string;
-  proc: DbProcess;
+  proc: WorkerProcess;
   deliver(bytes: Uint8Array): void;
   end(): void;
   stopping: boolean;
@@ -34,8 +33,8 @@ type Channel = {
   resolveClosed(): void;
 };
 
-type DbProcess = {
-  dbKey: string;
+type WorkerProcess = {
+  sessionKey: string;
   child: ChildProcess;
   pid: number | undefined;
   startedAt: number;
@@ -51,7 +50,7 @@ export function prebuiltSupervisor(options: SupervisorOptions, ctx: Context): Wo
   if (!workerBundlePath) throw new Error("worker_bundle_required");
   const entry = workerBundlePath;
   const changes = new Cell<WorkerMap>({});
-  const processes = new Map<string, DbProcess>();
+  const processes = new Map<string, WorkerProcess>();
   const bySession = new Map<string, Channel>();
   const starting = new Map<string, Promise<unknown>>();
   let nextChannel = 1;
@@ -73,7 +72,7 @@ export function prebuiltSupervisor(options: SupervisorOptions, ctx: Context): Wo
     }
   };
 
-  function spawnProcess(dbKey: string): DbProcess {
+  function spawnProcess(sessionKey: string): WorkerProcess {
     const child = fork(entry, ["--prebuilt"], {
       execArgv: [],
       detached: true,
@@ -85,8 +84,8 @@ export function prebuiltSupervisor(options: SupervisorOptions, ctx: Context): Wo
     child.stderr?.resume();
     const startedAt = Date.now();
     const { promise: exited, resolve } = Promise.withResolvers<void>();
-    const proc: DbProcess = {
-      dbKey,
+    const proc: WorkerProcess = {
+      sessionKey,
       child,
       pid: child.pid,
       startedAt,
@@ -94,14 +93,14 @@ export function prebuiltSupervisor(options: SupervisorOptions, ctx: Context): Wo
       stopping: false,
       channels: new Map(),
     };
-    processes.set(dbKey, proc);
+    processes.set(sessionKey, proc);
 
     const ended = (error: string) => {
-      if (processes.get(dbKey) !== proc) return;
+      if (processes.get(sessionKey) !== proc) return;
       clearTimeout(proc.idle);
       clearTimeout(proc.grace);
       reap(child);
-      processes.delete(dbKey);
+      processes.delete(sessionKey);
       for (const ch of [...proc.channels.values()]) {
         proc.channels.delete(ch.channelId);
         if (bySession.get(ch.sessionId) === ch) bySession.delete(ch.sessionId);
@@ -154,7 +153,7 @@ export function prebuiltSupervisor(options: SupervisorOptions, ctx: Context): Wo
     return proc;
   }
 
-  function shutdownProcess(proc: DbProcess) {
+  function shutdownProcess(proc: WorkerProcess) {
     if (!proc.stopping) {
       proc.stopping = true;
       clearTimeout(proc.idle);
@@ -197,14 +196,14 @@ export function prebuiltSupervisor(options: SupervisorOptions, ctx: Context): Wo
     if (closing || changes.value[id]?.status === "failed") throw new Error("worker_unavailable");
     const info = await options.start(id);
     if (closing) throw new Error("daemon_closed");
-    const dbKey = canonicalDbPath(info.dbPath);
-    let proc = processes.get(dbKey);
+    const sessionKey = info.id;
+    let proc = processes.get(sessionKey);
     while (proc?.stopping) {
       await proc.exited;
       if (closing) throw new Error("daemon_closed");
-      proc = processes.get(dbKey);
+      proc = processes.get(sessionKey);
     }
-    if (!proc) proc = spawnProcess(dbKey);
+    if (!proc) proc = spawnProcess(sessionKey);
     clearTimeout(proc.idle);
 
     const channelId = `ch-${nextChannel++}-${id}`;

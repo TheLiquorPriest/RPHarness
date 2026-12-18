@@ -1,10 +1,25 @@
-// PLAN §§2–4. Chord routes each versioned RPC to the host that owns its state.
-// Pi Durable owns the shapes of the conversation, task graph and paged history.
+// PLAN §§2–4, 2.1.1.10. Chord routes each versioned RPC to the host that owns its state.
+// CatalogContract hosts the worker-free PostgreSQL Read Plane; SessionContract hosts Execution-Plane mutations.
 import { arr, bool, hostKind, int, map, method, nul, num, obj, oneOf, opt, remote,
   str, union, unknown, type Schema } from "@earendil-works/chord";
 import type { ConversationView, Cursor, EntryRecord, Page, TaskGraph } from "@earendil-works/pi-durable";
-import type { ActorSummary, ArtifactListView, ArtifactMutationResult, ArtifactReadView,
-  ContextInventory, MigrationReport, PendingApproval, PendingQuestion, RoomMessage, RoomSummary } from "./models/types.ts";
+import type {
+  ActorSummary,
+  ArtifactListView,
+  ArtifactMutationResult,
+  ArtifactReadView,
+  CompactionSummaryItem,
+  ContextInventory,
+  MigrationReport,
+  PendingApproval,
+  PendingQuestion,
+  ReadConversationResult,
+  RoomMessage,
+  RoomReadResult,
+  RoomSummary,
+  StandingSummaryRead,
+  UsageWindowRead,
+} from "./models/types.ts";
 import type {
   HostGuidanceRoots,
   HostModelDefault,
@@ -23,7 +38,14 @@ const byId = obj({ id: str() });
 const kind = oneOf("chat", "assistant", "job", "story", "standing");
 const scope = map(str());
 const fields = { kind, title: str(), scope, archived: bool() };
-const summary = obj({ id: str(), ...fields, createdAt: num(), updatedAt: num(), conversationId: opt(int()) });
+const summary = obj({
+  id: str(),
+  ...fields,
+  createdAt: num(),
+  updatedAt: num(),
+  conversationId: opt(int()),
+  preview: opt(str()),
+});
 const status = obj({ status: oneOf("starting", "running", "failed", "stopped"),
   pid: opt(int()), startedAt: opt(num()), error: opt(str()) });
 const limit = opt(int({ min: 1 }));
@@ -38,6 +60,8 @@ export const sessionList = obj({ kind: opt(kind), archived: opt(bool()), limit,
 export const sessionCreate = obj({ kind: opt(kind), title: opt(str()), scope: opt(scope) });
 export const sessionUpdate = obj({ id: str(), title: opt(str()), scope: opt(scope), archived: opt(bool()) });
 
+const readTarget = { id: str(), conversationId: opt(int({ min: 1 })) };
+
 export const CatalogContract = remote("rph.catalog", {
   ...server,
   state: { sessions: arr(summary), workers: map(status), ready: bool() },
@@ -50,6 +74,26 @@ export const CatalogContract = remote("rph.catalog", {
     deleteSession: method(byId, bool()),
     retryWorker: method(byId, bool()),
     migrateLegacy: method(empty, unknown() as Schema<MigrationReport>),
+    // Worker-free PostgreSQL Read Plane (< 5 ms, 0 SessionWorker spawns)
+    readConversation: method(obj({
+      ...readTarget,
+      limit,
+      minEntryId: opt(int({ min: 1 })),
+      maxEntryId: opt(int({ min: 1 })),
+      order: opt(oneOf("ascending", "descending")),
+    }), union([unknown() as Schema<ReadConversationResult>, nul()])),
+    readContextInventory: method(obj({ ...readTarget }), union([unknown() as Schema<ContextInventory>, nul()])),
+    readActors: method(byId, unknown() as Schema<ActorSummary[]>),
+    readRooms: method(obj({
+      id: str(),
+      actorId: opt(str()),
+      roomId: opt(str()),
+      before: opt(int()),
+      limit,
+    }), unknown() as Schema<RoomReadResult>),
+    readStandingSummary: method(obj({ ...readTarget }), union([unknown() as Schema<StandingSummaryRead>, nul()])),
+    listCompactions: method(obj({ ...readTarget, limit }), unknown() as Schema<CompactionSummaryItem[]>),
+    readUsageWindow: method(obj({ ...readTarget }), union([unknown() as Schema<UsageWindowRead>, nul()])),
   },
 });
 

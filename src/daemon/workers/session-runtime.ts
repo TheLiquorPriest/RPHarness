@@ -1,27 +1,28 @@
-// PLAN §§2–4,6, 2.1.1.9. Shared per-database Pi Durable Harness runtime and Chord
-// session facet. Multiple sessions sharing one legacy rph.sqlite multiplex over one
-// Harness and one SqliteStorage (busyTimeoutMs >= 30s) with conversation-safe binding
-// and native Pi-Durable ApprovalSignal gating for confirm-lane host tools.
+// PLAN §§2–4,6, 2.1.1.10. Per-session Pi Durable Harness runtime and Chord session facet.
+// Uses PostgresStorage by default (per-session_id MVCC isolation, zero file locks, zero
+// cross-session actor bleed) while accepting pluggable Storage via SessionExtensions.
 import { existsSync } from "node:fs";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { loadQuickJSWasm } from "@earendil-works/pi-codemode";
 import { constant, defineFacet, type Host, type Implementation, type Self } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { Actors, ActorState, Rooms, createCoreSessionExtensions, registerActor, visibleRoom,
   type CoreSession, type CoreDependencies } from "../../core/index.ts";
-import { contextInventory, exciseActorEntries, windowOp } from "../../context/index.ts";
+import { autoTitleFromText, buildContextInventory, contextInventory, exciseActorEntries, isRawMachineTitle, previewFromEntry, windowOp } from "../../context/index.ts";
 import { createGuidanceResolver, mapping, resolveShippedGuidanceDir, type GuidanceResolver } from "../../guidance/index.ts";
 import { createRphModels } from "../../models/index.ts";
 import { AgentDoc, configure, defineDoc, Harness, type AgentState, type Conversation,
-  type ConversationId, type Cursor, type EntryId, type HarnessOptions, type SubmissionId, type TaskId } from "@earendil-works/pi-durable";
+  type ConversationId, type Cursor, type EntryId, type HarnessOptions, type Storage, type SubmissionId, type TaskId } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { ConversationContract, RoomContract, SessionContract, type HostToolSpec } from "rp-harness/contracts";
+import type { Sql } from "postgres";
+import { openPostgresStorage } from "../../storage/postgres/index.ts";
 import { pendingViews } from "../../tools/room/gates.ts";
 import { listSessionArtifacts, mutateSessionArtifact, readSessionArtifact, WorkflowObligations } from "../../tools/room/workflow.ts";
 import { guidanceText } from "../../tools/files/guidance-text.ts";
 import { createRphToolsExtensions, type RphToolsOptions } from "../../tools/window/tools.ts";
-import { openLegacyReader, prepareLegacySeat, readLegacyDoc } from "../migrate/sqlite-migrator.ts";
+import { createPostgresPool, ensurePostgresConnection, type PostgresHandle } from "../postgres/index.ts";
 import { bindHostModels, createHostCredentialStore, createHostToolsExtension, type HostBridgeContext, type HostModelBridge } from "./host-bridge.ts";
 import { createRoom } from "./rooms.ts";
 import { createFauxActorTagExtension, createListWindow, createSessionRoomRouter, installFauxProvider } from "./session-helpers.ts";
@@ -40,8 +41,9 @@ export const SessionBindings = defineDoc<{
   checkpointWhen: () => true,
 });
 
-type Runtime = CoreSession & { start: Start; hostModels?: HostModelBridge };
+type Runtime = CoreSession & { start: Start; hostModels?: HostModelBridge; pgSql?: Sql };
 export interface SessionExtensions {
+  storage?: Storage;
   core?: CoreDependencies;
   tools?: Partial<Omit<RphToolsOptions, "harness">>;
   getHost?: () => Host | undefined;
@@ -71,13 +73,39 @@ async function workerSettings(guidance: GuidanceResolver) {
   };
 }
 
+async function syncCatalogMetadata(
+  sql: Sql | undefined,
+  sessionId: string,
+  patch: { autoTitleText?: string; preview?: string; conversationId?: number },
+): Promise<void> {
+  if (!sql) return;
+  try {
+    const [row] = await sql<{ title: string; kind: string; created_at: string }[]>`
+      SELECT title, kind, created_at FROM rph_catalog_sessions WHERE id = ${sessionId}
+    `;
+    if (!row) return;
+    const nextTitle = patch.autoTitleText && isRawMachineTitle(row.title)
+      ? autoTitleFromText(patch.autoTitleText, Number(row.created_at), row.kind === "assistant" ? "Assistant Thread" : "Session")
+      : row.title;
+    const preview = patch.preview ?? null;
+    const now = Date.now();
+    await sql`
+      UPDATE rph_catalog_sessions
+      SET title = ${nextTitle},
+          preview = COALESCE(${preview}, preview),
+          updated_at = GREATEST(updated_at, ${now}),
+          conversation_id = COALESCE(${patch.conversationId ?? null}, conversation_id)
+      WHERE id = ${sessionId}
+    `;
+  } catch { /* catalog sync is best-effort */ }
+}
+
 export function createSessionWorkerFacet(
   runtime: Runtime,
   extensions: SessionExtensions = {},
   onTrackConversation?: (conversationId: number, ctx: Context) => Promise<void> | void,
-  ownsConversation?: (conversationId?: number) => boolean,
 ) {
-  const { harness, root, rootActorId, models, actors, hostModels, start } = runtime;
+  const { harness, root, rootActorId, models, actors, hostModels, start, pgSql } = runtime;
   async function target(id: number | undefined, ctx: Context) {
     if (id === undefined || id === root.id) return root;
     const conversation = await harness.conversation(id as ConversationId, ctx);
@@ -97,49 +125,79 @@ export function createSessionWorkerFacet(
       const taskGraph = self.follow((observer, ctx) => harness.observeTaskGraph(observer, ctx));
       const roster = self.follow((observer, ctx) => harness.observeDoc(Actors, observer, ctx));
       const index = self.follow((observer, ctx) => harness.observeDoc(Rooms, observer, ctx));
-      const bindings = ownsConversation
-        ? self.follow(async (observer, ctx) => {
-            await harness.commit(async tx => { await tx.doc(SessionBindings); }, ctx);
-            return harness.observeDoc(SessionBindings, observer, ctx);
-          })
-        : undefined;
-      const pending = pendingViews(
-        harness,
-        self,
-        ownsConversation
-          ? (item, depValues) => {
-              const graph = depValues[0] as { tasks?: Record<string, { id: number; conversationId?: number; owner?: number }> } | undefined;
-              const bound = depValues[1] as { bySession?: Record<string, number>; byConversation?: Record<string, string> } | undefined;
-              const owned = (convId?: number) =>
-                convId === undefined ||
-                convId === root.id ||
-                ownsConversation(convId) ||
-                bound?.byConversation?.[String(convId)] === start.id;
-              if (owned(item.conversationId)) return true;
-              const tasks = graph?.tasks;
-              let cursor = tasks ? tasks[String(item.taskId)] : undefined;
-              const visited = new Set<number>();
-              while (cursor && !visited.has(cursor.id)) {
-                visited.add(cursor.id);
-                if (owned(cursor.conversationId)) return true;
-                cursor = cursor.owner !== undefined ? tasks?.[String(cursor.owner)] : undefined;
-              }
-              return false;
+      const pending = pendingViews(harness, self);
+      const makeInventoryCell = (convId: ConversationId) => {
+        if (!pgSql) return self.derive([view], ([v]) => contextInventory(v, models));
+        return self.follow(async (observer, obsCtx) => {
+          const computeFor = async (v: import("@earendil-works/pi-durable").ConversationView) => {
+            if (v.before === undefined) return contextInventory(v, models);
+            try {
+              const ref = v.docs["pi.agent"]?.model as { provider: string; modelId: string } | undefined;
+              const model = ref && models.getModel(ref.provider, ref.modelId);
+              const [headRow] = await pgSql<{ head: string }[]>`
+                SELECT head FROM rph_entries
+                WHERE session_id = ${start.id} AND conversation_id = ${convId} AND head IS NOT NULL
+                ORDER BY id DESC LIMIT 1
+              `;
+              const lower = headRow ? Number(headRow.head) : 1;
+              const rows = await pgSql<{ record: string }[]>`
+                SELECT record FROM rph_entries
+                WHERE session_id = ${start.id} AND conversation_id = ${convId} AND id >= ${lower}
+                ORDER BY id ASC
+              `;
+              return buildContextInventory(rows.map(r => JSON.parse(r.record)), {
+                estimate: model?.estimate,
+                capacity: model?.contextWindow,
+                completeWindow: true,
+              });
+            } catch {
+              return contextInventory(v, models);
             }
-          : undefined,
-        bindings ? [taskGraph, bindings] : [],
-      );
+          };
+          let refreshGen = 0;
+          const invCell = new Cell(buildContextInventory([]));
+          const viewObs = await harness.observeConversation(convId, {
+            advance(call) {
+              if (call.kind !== "value") return;
+              const gen = ++refreshGen;
+              void computeFor(call.value).then(next => {
+                if (gen === refreshGen) invCell.set(next);
+              });
+            },
+            end() {},
+          }, obsCtx);
+          invCell.set(await computeFor(viewObs.value));
+          const inner = await invCell.follow(observer);
+          return {
+            value: inner.value,
+            detach() {
+              viewObs.detach();
+              inner.detach();
+            },
+          };
+        });
+      };
       return {
-        pid: constant(process.pid), view, taskGraph,
+        pid: constant(process.pid),
+        view,
+        taskGraph,
         actors: self.derive([roster], ([a]) => Object.values(a.byId)),
         rooms: self.derive([index], ([r]) => Object.values(r.byId).filter(room => visibleRoom(room, rootActorId))),
-        pendingApprovals: pending.pendingApprovals, pendingQuestions: pending.pendingQuestions,
-        contextInventory: self.derive([view], ([v]) => contextInventory(v, models)),
+        pendingApprovals: pending.pendingApprovals,
+        pendingQuestions: pending.pendingQuestions,
+        contextInventory: makeInventoryCell(root.id),
         ping: async () => ({ pid: process.pid, id, conversationId: root.id }),
         async submit({ text, conversationId, ...options }, ctx) {
           const conversation = await target(conversationId, ctx);
           await ensureHydrated(conversation.id, ctx);
           const sub = await conversation.submit({ type: "input", content: text, ...options }, ctx);
+          if (conversation.id === root.id && text.trim()) {
+            void syncCatalogMetadata(pgSql, start.id, {
+              autoTitleText: text,
+              preview: text.replace(/\s+/g, " ").trim().slice(0, 120),
+              conversationId: root.id,
+            });
+          }
           return { id: sub.id, conversationId: conversation.id };
         },
         async continueRun({ conversationId, requestId }, ctx) {
@@ -157,8 +215,12 @@ export function createSessionWorkerFacet(
         },
         async entries({ conversationId, minEntryId, maxEntryId, order, limit = 50, cursor }, ctx) {
           const conversation = await target(conversationId, ctx);
-          return conversation.entries({ minEntryId: minEntryId as EntryId, maxEntryId: maxEntryId as EntryId, order },
-            limit, cursor as Cursor | undefined, ctx);
+          return conversation.entries(
+            { minEntryId: minEntryId as EntryId, maxEntryId: maxEntryId as EntryId, order },
+            limit,
+            cursor as Cursor | undefined,
+            ctx,
+          );
         },
         async configure({ conversationId, ...change }, ctx) {
           if (change.model) await hostModels?.hydrate(change.model, ctx, start.id);
@@ -278,55 +340,14 @@ function resolveBundledAsset(envKey: string, siblingName: string): string | unde
   return undefined;
 }
 
-async function readLegacyKeyedConversationIds(dbPath: string): Promise<Set<number>> {
-  const claimed = new Set<number>();
-  if (basename(dbPath) !== "rph.sqlite" || !existsSync(dbPath)) return claimed;
-  try {
-    const db = await openLegacyReader(dbPath);
-    try {
-      for (const row of await db.all<{ id: number }>(
-        "SELECT id FROM documents WHERE scope_kind='session' AND owner_id=0 AND kind='rph.key' AND retired_at IS NULL",
-      )) {
-        const { value } = await readLegacyDoc(db, row.id);
-        if (typeof value.id === "number") claimed.add(value.id);
-      }
-    } finally {
-      await db.close();
-    }
-  } catch { /* ignore unreadable/non-legacy DB */ }
-  return claimed;
-}
-
-export interface DatabaseRuntime {
-  readonly busy: Cell<{ tasks: number }>;
-  attachSession(start: Start, ctx: Context, opts?: SessionExtensions): Promise<{
-    facet: ReturnType<typeof createSessionWorkerFacet>;
-    detach(): void;
-  }>;
-  resume(): void;
-  close(ctx: Context): Promise<void>;
-}
-
-/**
- * Opens ONE shared Pi Durable Harness + SqliteStorage (busyTimeoutMs = 30s) for a canonical dbPath.
- * Multiple sessions sharing a legacy rph.sqlite attach to this single runtime without lock contention.
- */
-export async function openDatabaseRuntime(
-  initialStart: Start,
-  ctx: Context,
-  extensions: SessionExtensions = {},
-): Promise<DatabaseRuntime> {
-  if (basename(initialStart.dbPath) === "rph.sqlite") {
-    await prepareLegacySeat(initialStart.dbPath, initialStart.dataDir);
-  }
-  const legacyKeyedConvIds = await readLegacyKeyedConversationIds(initialStart.dbPath);
+export async function openSessionWorker(start: Start, ctx: Context, extensions: SessionExtensions = {}) {
   const deps = extensions.core;
-  const hostRoots = initialStart.guidanceRoots;
+  const hostRoots = start.guidanceRoots;
   const fileRoots = {
     shipped: hostRoots?.shipped ?? resolveShippedGuidanceDir(),
-    user: hostRoots?.user ?? join(initialStart.dataDir, "guidance"),
+    user: hostRoots?.user ?? join(start.dataDir, "guidance"),
     ...(hostRoots?.world ? { world: hostRoots.world } : {}),
-    chat: hostRoots?.chat ?? join(dirname(initialStart.dbPath), "guidance"),
+    chat: hostRoots?.chat ?? join(start.dbPath ? dirname(start.dbPath) : start.dataDir, "guidance"),
   };
   const guidance = deps?.guidance ?? createGuidanceResolver(fileRoots);
   const initial = await workerSettings(guidance);
@@ -347,71 +368,14 @@ export async function openDatabaseRuntime(
   let harnessRef: Harness | undefined;
   let modelsRef: ReturnType<typeof createCoreSessionExtensions>["models"] | undefined;
   let boundSession: CoreSession | undefined;
-  let primarySessionId = initialStart.id;
-  const scopesBySession = new Map<string, Record<string, string> | undefined>([[initialStart.id, initialStart.scope]]);
-  const hostsBySession = new Map<string, () => Host | undefined>();
-  if (extensions.getHost) hostsBySession.set(initialStart.id, extensions.getHost);
-  const conversationOwner = new Map<number, string>();
-  const specsBySession = new Map<string, Map<string, HostToolSpec>>();
-  const registeredHostTools = new Set<string>();
-  let hostToolBatch = 0;
-
-  async function resolveSessionId(conversationId?: number, callCtx?: Context): Promise<string> {
-    if (conversationId !== undefined) {
-      const direct = conversationOwner.get(conversationId);
-      if (direct) return direct;
-      if (harnessRef) {
-        const bindings = await harnessRef.snapshot(SessionBindings, callCtx ?? BACKGROUND_CONTEXT);
-        if (bindings) {
-          for (const [sid, cid] of Object.entries(bindings.bySession)) {
-            if (cid === conversationId) {
-              conversationOwner.set(conversationId, sid);
-              return sid;
-            }
-          }
-        }
-        // Walk fork/delegation parent chain when possible.
-        const conv = await harnessRef.conversation(conversationId as ConversationId, callCtx ?? BACKGROUND_CONTEXT);
-        const parentId = (conv as unknown as { parentId?: number } | undefined)?.parentId;
-        if (typeof parentId === "number" && parentId !== conversationId) {
-          const parentOwner = await resolveSessionId(parentId, callCtx);
-          conversationOwner.set(conversationId, parentOwner);
-          return parentOwner;
-        }
-      }
-    }
-    return primarySessionId;
-  }
-
-  function resolveHost(sessionId?: string): Host | undefined {
-    if (sessionId) {
-      const fn = hostsBySession.get(sessionId);
-      const found = fn?.();
-      if (found) return found;
-    }
-    for (const fn of hostsBySession.values()) {
-      const found = fn();
-      if (found) return found;
-    }
-    return extensions.getHost?.();
-  }
+  const specMap = new Map<string, HostToolSpec>();
+  for (const spec of start.hostTools ?? []) specMap.set(spec.name, spec);
 
   const bridgeCtx: HostBridgeContext = {
-    resolveSessionId,
-    scopeFor: sessionId => scopesBySession.get(sessionId),
-    getHost: resolveHost,
+    resolveSessionId: async () => start.id,
+    scopeFor: () => start.scope,
+    getHost: () => extensions.getHost?.(),
   };
-
-  async function specForCall(toolName: string, conversationId: number): Promise<HostToolSpec | undefined> {
-    const sid = await resolveSessionId(conversationId);
-    const own = specsBySession.get(sid)?.get(toolName);
-    if (own) return own;
-    for (const map of specsBySession.values()) {
-      const found = map.get(toolName);
-      if (found) return found;
-    }
-    return undefined;
-  }
 
   const toolText = guidanceText(fileRoots.chat, fileRoots.world, fileRoots.user, fileRoots.shipped, resolveShippedGuidanceDir());
   const customRequiresApproval = extensions.tools?.requiresApproval;
@@ -437,23 +401,21 @@ export async function openDatabaseRuntime(
     ...extensions.tools,
     requiresApproval: async (call, api) => {
       if (customRequiresApproval && await customRequiresApproval(call, api)) return true;
-      const spec = await specForCall(call.name, api.conversationId);
-      return spec?.requiresApproval === true;
+      return specMap.get(call.name)?.requiresApproval === true;
     },
     approvalPreview: async (call, api) => {
       if (customApprovalPreview) {
         const preview = await customApprovalPreview(call, api);
         if (preview) return preview;
       }
-      const spec = await specForCall(call.name, api.conversationId);
-      return spec?.approvalPreview;
+      return specMap.get(call.name)?.approvalPreview;
     },
   });
 
-  const hostModels = !deps?.models && initialStart.hasHostModels
+  const hostModels = !deps?.models && start.hasHostModels
     ? createRphModels({ credentials: createHostCredentialStore(bridgeCtx) })
     : undefined;
-  const fauxTagExt = createFauxActorTagExtension(initialStart.faux);
+  const fauxTagExt = createFauxActorTagExtension(start.faux);
   const core = createCoreSessionExtensions({
     ...deps,
     ...(hostModels ? { models: hostModels } : {}),
@@ -466,58 +428,61 @@ export async function openDatabaseRuntime(
   const { models } = core;
   modelsRef = models;
 
-  function installHostTools(sessionId: string, specs?: readonly HostToolSpec[]) {
-    if (!specs?.length) return;
-    const map = new Map<string, HostToolSpec>();
-    const fresh: HostToolSpec[] = [];
-    for (const spec of specs) {
-      map.set(spec.name, spec);
-      if (!registeredHostTools.has(spec.name)) {
-        registeredHostTools.add(spec.name);
-        fresh.push(spec);
-      }
-    }
-    specsBySession.set(sessionId, map);
-    if (fresh.length) {
-      const name = hostToolBatch === 0 ? "rph.host.tools" : `rph.host.tools.${hostToolBatch}`;
-      hostToolBatch++;
-      core.registry.install(createHostToolsExtension(bridgeCtx, fresh, undefined, name));
-    }
+  if (start.hostTools?.length) {
+    core.registry.install(createHostToolsExtension(bridgeCtx, start.hostTools, undefined, "rph.host.tools"));
   }
-  installHostTools(initialStart.id, initialStart.hostTools);
 
-  const fauxModel = initialStart.faux ? installFauxProvider(models, initialStart.faux) : undefined;
-
-  if (!deps?.models && !initialStart.faux) {
+  const fauxModel = start.faux ? installFauxProvider(models, start.faux) : undefined;
+  if (!deps?.models && !start.faux) {
     const { builtinProviders } = await import("@earendil-works/pi-ai/providers/all");
     for (const provider of builtinProviders()) models.setProvider(provider);
   }
-  const hostModelBridge = (initialStart.hasHostModels || initialStart.hostModels?.length) && !initialStart.faux
+  const hostModelBridge = (start.hasHostModels || start.hostModels?.length) && !start.faux
     ? bindHostModels(models, bridgeCtx)
     : undefined;
-  if (hostModelBridge && initialStart.hostModels?.length) {
-    hostModelBridge.registerAll(initialStart.hostModels);
+  if (hostModelBridge && start.hostModels?.length) {
+    hostModelBridge.registerAll(start.hostModels);
   }
 
-  const storage = await openNodeSqliteStorage(initialStart.dbPath, { busyTimeoutMs: 30_000 });
+  let ownedPgHandle: PostgresHandle | undefined;
+  let pgSql: Sql | undefined;
+  let storage: Storage;
+  if (extensions.storage) {
+    storage = extensions.storage;
+  } else if (start.pgUrl) {
+    pgSql = createPostgresPool(start.pgUrl, { max: 4 });
+    storage = await openPostgresStorage(pgSql, start.id, { ownsPool: true });
+  } else if (start.dbPath) {
+    // Pluggable non-default SQLite storage path for isolated unit callers.
+    storage = await openNodeSqliteStorage(start.dbPath, { busyTimeoutMs: 30_000 });
+  } else {
+    ownedPgHandle = await ensurePostgresConnection({ dataDir: start.dataDir });
+    pgSql = ownedPgHandle.sql;
+    storage = await openPostgresStorage(pgSql, start.id, { ownsPool: false });
+  }
+
   const defaults = core.options;
   let harness: Harness | undefined;
   let stopWatching: (() => void) | undefined;
+  let detachRootPreview: (() => void) | undefined;
   let resumed = false;
   try {
-    harness = await Harness.open(storage, extensions.options?.(initialStart, defaults) ?? defaults, ctx);
+    harness = await Harness.open(storage, extensions.options?.(start, defaults) ?? defaults, ctx);
     harnessRef = harness;
     let generation = 0;
     stopWatching = guidance.watch(() => {
       const version = ++generation;
       void workerSettings(guidance).then(next => {
         if (generation !== version) return;
-        for (const target of Object.values(loaded)) for (const key of Object.keys(target)) Reflect.deleteProperty(target, key);
+        for (const targetObj of Object.values(loaded)) {
+          for (const key of Object.keys(targetObj)) Reflect.deleteProperty(targetObj, key);
+        }
         Object.assign(loaded.compaction, next.compaction, deps?.settings?.compaction);
         Object.assign(loaded.retry, next.retry, deps?.retry);
         Object.assign(loaded.attachments, next.attachments, deps?.attachments);
-      }).catch(() => { /* Keep the last settled settings through an incomplete edit. */ });
+      }).catch(() => {});
     });
+
     const busy = new Cell({ tasks: 0 });
     const graph = await harness.observeTaskGraph({
       advance(call) {
@@ -527,164 +492,80 @@ export async function openDatabaseRuntime(
     }, ctx);
     busy.set({ tasks: Object.keys(graph.value.tasks).length });
 
-    const attachedSessions = new Set<string>();
-    const activeConvBySession = new Map<string, number>();
-    const isLegacySeat = basename(initialStart.dbPath) === "rph.sqlite";
-    const initialBindings = await harness.snapshot(SessionBindings, ctx);
-    if (initialBindings) {
-      for (const [sid, cid] of Object.entries(initialBindings.bySession)) {
-        conversationOwner.set(cid, sid);
-      }
-      for (const [cid, sid] of Object.entries(initialBindings.byConversation ?? {})) {
-        const numeric = Number(cid);
-        if (Number.isInteger(numeric)) conversationOwner.set(numeric, sid);
-      }
+    const effectiveModel = fauxModel ?? start.model;
+    const initialAgent = {
+      ...(effectiveModel ? { model: effectiveModel } : {}),
+      ...(start.thinkingLevel ? { thinkingLevel: start.thinkingLevel as AgentState["thinkingLevel"] } : {}),
+    };
+    const primary = await harness.root(ctx, { agent: initialAgent });
+    let root: Conversation = primary;
+    if (start.conversationId !== undefined && start.conversationId !== primary.id) {
+      const targetConv = await harness.conversation(start.conversationId as ConversationId, ctx);
+      if (!targetConv) throw new Error("conversation_missing");
+      root = targetConv;
     }
-    let attachQueue: Promise<unknown> = Promise.resolve();
-
-    async function trackConversationOwnership(sessionId: string, convId: number, opCtx: Context) {
-      const prev = conversationOwner.get(convId);
-      conversationOwner.set(convId, sessionId);
-      if (prev === sessionId) {
-        const snap = await harness!.snapshot(SessionBindings, opCtx);
-        if (snap?.byConversation?.[String(convId)] === sessionId) return;
-      }
-      await harness!.commit(async tx => {
-        const doc = await tx.doc(SessionBindings);
-        doc.byConversation ??= {};
-        doc.byConversation[String(convId)] = sessionId;
-      }, opCtx);
+    if (effectiveModel) {
+      await harness.commit(async tx => {
+        const agent = await tx.doc(AgentDoc, root.id);
+        if (!agent.model || (fauxModel && agent.model.provider !== fauxModel.provider)) {
+          await configure(tx, root.id, initialAgent);
+        }
+      }, ctx);
     }
 
-    async function resolveRootConversation(start: Start, sessionCtx: Context): Promise<Conversation> {
-      const effectiveModel = fauxModel ?? start.model;
-      const initialAgent = {
-        ...(effectiveModel ? { model: effectiveModel } : {}),
-        ...(start.thinkingLevel ? { thinkingLevel: start.thinkingLevel as AgentState["thinkingLevel"] } : {}),
-      };
-      const primary = await harness!.root(sessionCtx, { agent: initialAgent });
-      if (start.conversationId !== undefined) {
-        const conv = await harness!.conversation(start.conversationId as ConversationId, sessionCtx);
-        if (!conv) throw new Error("conversation_missing");
-        await harness!.commit(async tx => {
-          const doc = await tx.doc(SessionBindings);
-          if (doc.bySession[start.id] !== conv.id) doc.bySession[start.id] = conv.id;
-          if (effectiveModel) {
-            const agent = await tx.doc(AgentDoc, conv.id);
-            if (!agent.model || (fauxModel && agent.model.provider !== fauxModel.provider)) {
-              await configure(tx, conv.id, initialAgent);
+    const session = await core.bind(harness, root, ctx);
+    boundSession = session;
+
+    // Keep catalog preview & updated_at fresh as new entries commit to PostgreSQL.
+    if (pgSql) {
+      let lastPreviewEntryId = 0;
+      const obs = await harness.observeConversation(root.id, {
+        advance(call) {
+          if (call.kind !== "value") return;
+          const tail = call.value.entries.at(-1);
+          if (!tail || tail.id <= lastPreviewEntryId) return;
+          if (tail.kind === "pi.assistant" || tail.kind === "pi.user" || tail.kind === "rph.room.speech") {
+            const preview = previewFromEntry(tail, 120);
+            if (preview) {
+              lastPreviewEntryId = tail.id;
+              void syncCatalogMetadata(pgSql, start.id, { preview, conversationId: root.id });
             }
           }
-        }, sessionCtx);
-        return conv;
-      }
-      const allocatedId = await harness!.commit(async tx => {
-        const doc = await tx.doc(SessionBindings);
-        const existingId = doc.bySession[start.id];
-        if (existingId !== undefined) return existingId as ConversationId;
-        const rootState = await tx.doc(ActorState, primary.id);
-        const primaryClaimedByOther =
-          Object.entries(doc.bySession).some(([sid, cid]) => sid !== start.id && cid === primary.id) ||
-          [...activeConvBySession.entries()].some(([sid, cid]) => sid !== start.id && cid === primary.id) ||
-          legacyKeyedConvIds.has(primary.id) ||
-          (rootState.id !== "" && (rootState.id !== "lead" || isLegacySeat));
-        if (!primaryClaimedByOther) {
-          doc.bySession[start.id] = primary.id;
-          return primary.id;
-        }
-        const created = await tx.createConversation({ ownership: { kind: "ownerless" } });
-        if (initialAgent.model || initialAgent.thinkingLevel) {
-          await configure(tx, created.id, initialAgent);
-        }
-        doc.bySession[start.id] = created.id;
-        return created.id;
-      }, sessionCtx);
-      const conv = allocatedId === primary.id
-        ? primary
-        : await harness!.conversation(allocatedId, sessionCtx);
-      if (!conv) throw new Error("conversation_missing");
-      return conv;
+        },
+        end() {},
+      }, ctx);
+      detachRootPreview = () => obs.detach();
     }
 
-    async function attachSession(start: Start, sessionCtx: Context, sessionExt: SessionExtensions = {}) {
-      const run = attachQueue.then(async () => {
-        scopesBySession.set(start.id, start.scope);
-        if (sessionExt.getHost) hostsBySession.set(start.id, sessionExt.getHost);
-        installHostTools(start.id, start.hostTools);
-        if (hostModelBridge && start.hostModels?.length) {
-          hostModelBridge.registerAll(start.hostModels);
-        }
-        const root = await resolveRootConversation(start, sessionCtx);
-        activeConvBySession.set(start.id, root.id);
-        await trackConversationOwnership(start.id, root.id, sessionCtx);
-        attachedSessions.add(start.id);
-        if (!hostsBySession.has(primarySessionId) && hostsBySession.has(start.id)) {
-          primarySessionId = start.id;
-        }
-        const session = await core.bind(harness!, root, sessionCtx);
-        boundSession = session;
-        const mergedExt: SessionExtensions = { ...extensions, ...sessionExt };
-        const facet = createSessionWorkerFacet(
-          { start, hostModels: hostModelBridge, ...session },
-          mergedExt,
-          async (convId, opCtx) => { await trackConversationOwnership(start.id, convId, opCtx); },
-          convId => convId === undefined || convId === root.id || conversationOwner.get(convId) === start.id,
-        );
-        return {
-          facet,
-          detach() {
-            attachedSessions.delete(start.id);
-            hostsBySession.delete(start.id);
-            activeConvBySession.delete(start.id);
-            if (primarySessionId === start.id) {
-              const next = attachedSessions.values().next().value;
-              if (next) primarySessionId = next;
-            }
-          },
-        };
-      });
-      attachQueue = run.catch(() => {});
-      return run;
-    }
+    const facet = createSessionWorkerFacet({ start, hostModels: hostModelBridge, pgSql, ...session }, extensions);
+    const resume = () => {
+      if (resumed) return;
+      resumed = true;
+      harness!.resume();
+    };
+    if (!extensions.getHost) resume();
 
     return {
+      facet,
       busy,
-      attachSession,
-      resume() {
-        if (resumed) return;
-        resumed = true;
-        harness!.resume();
-      },
+      resume,
       async close(context: Context) {
+        detachRootPreview?.();
         graph.detach();
         stopWatching?.();
-        await harness!.close(context);
+        try {
+          await harness!.close(context);
+        } finally {
+          await ownedPgHandle?.close();
+        }
       },
     };
   } catch (error) {
+    detachRootPreview?.();
     stopWatching?.();
-    if (harness) await harness.close(BACKGROUND_CONTEXT);
-    else await storage.close(BACKGROUND_CONTEXT);
-    throw error;
-  }
-}
-
-export async function openSessionWorker(start: Start, ctx: Context, extensions: SessionExtensions = {}) {
-  const dbRuntime = await openDatabaseRuntime(start, ctx, extensions);
-  try {
-    const attached = await dbRuntime.attachSession(start, ctx, extensions);
-    if (!extensions.getHost) dbRuntime.resume();
-    return {
-      facet: attached.facet,
-      busy: dbRuntime.busy,
-      resume: () => dbRuntime.resume(),
-      async close(context: Context) {
-        attached.detach();
-        await dbRuntime.close(context);
-      },
-    };
-  } catch (error) {
-    await dbRuntime.close(BACKGROUND_CONTEXT);
+    if (harness) await harness.close(BACKGROUND_CONTEXT).catch(() => {});
+    else await storage.close(BACKGROUND_CONTEXT).catch(() => {});
+    await ownedPgHandle?.close().catch(() => {});
     throw error;
   }
 }

@@ -2,16 +2,19 @@
 // Chord contracts, headless client/SDK, core session engine, zoomable context,
 // layered guidance, calibrated models, tools, and MCP/ACP protocol bridges.
 export * from "./contracts/index.ts";
+export * from "./storage/postgres/index.ts";
 export * from "./daemon/index.ts";
 export {
   connectRphDaemon,
   createCatalogClient,
+  createReadPlaneSessionClient,
   createRphClient,
   createTranscriptHandle,
   openRoomClient,
   openSessionClient,
   type CatalogClient,
   type ConnectionStatus,
+  type ReadPlaneSessionClient,
   type RoomClient,
   type RphConnectOptions,
   type SessionClient,

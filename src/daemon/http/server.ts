@@ -1,5 +1,5 @@
-// PLAN §§2.1,4. Chord handles loopback admission, Origin checks, RPC links and
-// the HTTP listener. Both transports call the same catalog and lifecycle operations.
+// PLAN §§2.1,4, 2.1.1.10. Chord handles loopback admission, Origin checks, RPC links and
+// the HTTP listener. CatalogContract and /api/v2/sessions/:id/* serve the worker-free Read Plane.
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
@@ -32,6 +32,7 @@ import { createMcpHttpHandler, McpActionRegistry, McpDispatcher, mcpResult,
   type McpDomainAction, type McpServerBackend } from "../../protocols/index.ts";
 import { renderStandaloneHtml } from "../../ui/standalone/html.ts";
 import type { SessionCatalog } from "../catalog/index.ts";
+import type { ReadPlane } from "../read-plane/index.ts";
 import { Cell, type WorkerSupervisor } from "../workers/supervisor.ts";
 
 const UI_CSP = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
@@ -59,6 +60,7 @@ export type HostGuidanceProvider = {
 type Services = {
   host: Host;
   catalog: SessionCatalog;
+  readPlane: ReadPlane;
   workers: WorkerSupervisor;
   ready: Cell<boolean>;
   status(): { ok: boolean };
@@ -96,8 +98,14 @@ async function loadStandaloneBundle(bundlePath?: string): Promise<Uint8Array> {
   return mod.buildStandaloneBundle();
 }
 
+function optionalInt(raw: string | undefined): number | undefined {
+  if (raw === undefined || raw === "") return undefined;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) && n >= 1 ? n : undefined;
+}
+
 export async function serve(services: Services, listen: { host: string; port: number } | false) {
-  const { host, workers, catalog, ready, status, migrateLegacy, remove, retry, onError } = services;
+  const { host, workers, catalog, readPlane, ready, status, migrateLegacy, remove, retry, onError } = services;
   const settings = new Cell(await catalog.settings());
   const sessions = new Cell<SessionSummary[]>(await catalog.listSessions());
   let updating: Promise<void> | undefined, again = false;
@@ -132,7 +140,9 @@ export async function serve(services: Services, listen: { host: string; port: nu
 
   const facet = defineFacet((server, plugin) => {
     server.serve(CatalogContract, (_params, _principal, self) => ({
-      sessions: self.follow(sessions.follow), workers: self.follow(workers.changes.follow), ready: self.follow(ready.follow),
+      sessions: self.follow(sessions.follow),
+      workers: self.follow(workers.changes.follow),
+      ready: self.follow(ready.follow),
       listSessions: query => catalog.listSessions(query),
       getSession: async ({ id }) => (await catalog.getSession(id)) ?? null,
       createSession: input => catalog.createSession(input),
@@ -141,10 +151,18 @@ export async function serve(services: Services, listen: { host: string; port: nu
       deleteSession: ({ id }) => remove(id),
       retryWorker: ({ id }) => retry(id),
       migrateLegacy,
+      readConversation: (args, callCtx) => readPlane.readConversation(args, callCtx),
+      readContextInventory: (args, callCtx) => readPlane.readContextInventory(args, callCtx),
+      readActors: ({ id }) => readPlane.readActors(id),
+      readRooms: args => readPlane.readRooms(args),
+      readStandingSummary: (args, callCtx) => readPlane.readStandingSummary(args, callCtx),
+      listCompactions: args => readPlane.listCompactions(args),
+      readUsageWindow: (args, callCtx) => readPlane.readUsageWindow(args, callCtx),
     }));
     server.serve(ConfigContract, (_params, _principal, self) => ({
       settings: self.follow(settings.follow),
-      providers: constant(services.providers), guidanceLayers: constant(services.guidanceLayers),
+      providers: constant(services.providers),
+      guidanceLayers: constant(services.guidanceLayers),
       getSettings: async () => settings.value,
       async updateSettings(input) {
         await catalog.updateSettings(input.settings);
@@ -235,6 +253,66 @@ export async function serve(services: Services, listen: { host: string; port: nu
         "POST /api/v2/sessions/:id/retry": async ({ params }) => {
           const ok = await retry(params.id);
           return { kind: "json", status: ok ? 200 : 404, value: { ok } };
+        },
+        // Worker-free PostgreSQL Read-Plane HTTP endpoints (< 5 ms, 0 worker spawns)
+        "GET /api/v2/sessions/:id/read": async ({ params, query }) => {
+          const q = Object.fromEntries(query);
+          const result = await readPlane.readConversation({
+            id: params.id,
+            conversationId: optionalInt(q.conversationId),
+            limit: optionalInt(q.limit),
+            minEntryId: optionalInt(q.minEntryId),
+            maxEntryId: optionalInt(q.maxEntryId),
+            order: q.order === "ascending" || q.order === "descending" ? q.order : undefined,
+          }, ctx);
+          if (!result) throw new HttpFailure(404, "session_missing");
+          return { kind: "json", value: result as unknown as import("@earendil-works/chord/json").JsonValue };
+        },
+        "GET /api/v2/sessions/:id/context": async ({ params, query }) => {
+          const q = Object.fromEntries(query);
+          const result = await readPlane.readContextInventory({
+            id: params.id,
+            conversationId: optionalInt(q.conversationId),
+          }, ctx);
+          if (!result) throw new HttpFailure(404, "session_missing");
+          return { kind: "json", value: result as unknown as import("@earendil-works/chord/json").JsonValue };
+        },
+        "GET /api/v2/sessions/:id/actors": async ({ params }) => ({
+          kind: "json",
+          value: (await readPlane.readActors(params.id)) as unknown as import("@earendil-works/chord/json").JsonValue,
+        }),
+        "GET /api/v2/sessions/:id/rooms": async ({ params, query }) => {
+          const q = Object.fromEntries(query);
+          return {
+            kind: "json",
+            value: (await readPlane.readRooms({
+              id: params.id,
+              actorId: q.actorId || undefined,
+              roomId: q.roomId || undefined,
+              before: optionalInt(q.before),
+              limit: optionalInt(q.limit),
+            })) as unknown as import("@earendil-works/chord/json").JsonValue,
+          };
+        },
+        "GET /api/v2/sessions/:id/compactions": async ({ params, query }) => {
+          const q = Object.fromEntries(query);
+          return {
+            kind: "json",
+            value: (await readPlane.listCompactions({
+              id: params.id,
+              conversationId: optionalInt(q.conversationId),
+              limit: optionalInt(q.limit),
+            })) as unknown as import("@earendil-works/chord/json").JsonValue,
+          };
+        },
+        "GET /api/v2/sessions/:id/usage": async ({ params, query }) => {
+          const q = Object.fromEntries(query);
+          const result = await readPlane.readUsageWindow({
+            id: params.id,
+            conversationId: optionalInt(q.conversationId),
+          }, ctx);
+          if (!result) throw new HttpFailure(404, "session_missing");
+          return { kind: "json", value: result as unknown as import("@earendil-works/chord/json").JsonValue };
         },
         ...mcpRoutes,
       },

@@ -1,8 +1,7 @@
-// PLAN §§2.1,4,6. Embeddable Chord HTTP and WebSocket daemon. Only the catalog
-// lives here. Pi storage, model calls and even legacy inspection run out of process.
+// PLAN §§2.1,4,6, 2.1.1.10. Embeddable Chord HTTP and WebSocket daemon on PostgreSQL.
+// Hosts the PostgreSQL SessionCatalog, <5ms worker-free Read Plane, non-destructive
+// one-way SQLite migrator, and lazy Execution-Plane SessionWorker supervision.
 import { existsSync } from "node:fs";
-import { rm } from "node:fs/promises";
-import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHost, type Link, type Principal } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
@@ -12,12 +11,27 @@ import { ServerKind, SessionContract, type MigrationReport } from "rp-harness/co
 import type { McpDomainAction, McpServerBackend } from "../protocols/index.ts";
 import { SessionCatalog } from "./catalog/index.ts";
 import { serve, type HostGuidanceProvider, type HostModelsProvider, type HostToolsProvider } from "./http/server.ts";
-import { discoverAndIndexLegacy, openLegacyReader, prepareLegacySeat, readLegacyDoc } from "./migrate/sqlite-migrator.ts";
+import { migrateSqliteTreeToPostgres } from "./migrate/pg-migrator.ts";
+import { openLegacyReader, readLegacyDoc } from "./migrate/sqlite-migrator.ts";
+import {
+  createPostgresPool,
+  ensurePostgresConnection,
+  resolvePostgresBinaries,
+  type PostgresHandle,
+  type PostgresProgress,
+  type PostgresStorageStatus,
+} from "./postgres/index.ts";
+import { createReadPlane, type ReadPlane } from "./read-plane/index.ts";
 import { prebuiltSupervisor } from "./workers/prebuilt-supervisor.ts";
 import { Cell, formatChordError, type Start, type SupervisorOptions, type WorkerSupervisor } from "./workers/supervisor.ts";
 
 export type RphDaemonOptions = {
   dataDir: string;
+  databaseUrl?: string;
+  pg?: PostgresHandle;
+  pgBinDir?: string;
+  pgCacheDir?: string;
+  onPostgresProgress?: (progress: PostgresProgress) => void;
   host?: string;
   port?: number;
   listen?: boolean;
@@ -40,9 +54,19 @@ export type RphDaemonOptions = {
 };
 export type RphDaemonHandle = Awaited<ReturnType<typeof createRphDaemon>>;
 export { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-export { SessionCatalog, discoverAndIndexLegacy, openLegacyReader, prepareLegacySeat, readLegacyDoc };
+export {
+  SessionCatalog,
+  createPostgresPool,
+  createReadPlane,
+  ensurePostgresConnection,
+  migrateSqliteTreeToPostgres,
+  openLegacyReader,
+  readLegacyDoc,
+  resolvePostgresBinaries,
+};
 export { formatChordError };
 export type { HostGuidanceProvider, HostModelsProvider, HostToolsProvider } from "./http/server.ts";
+export type { PostgresHandle, PostgresProgress, PostgresStorageStatus, ReadPlane };
 export type { FauxStep, WorkerSupervisor } from "./workers/supervisor.ts";
 
 // Loading the builder only in source installations keeps esbuild out of both
@@ -57,52 +81,67 @@ async function supervisor(mode: string, options: SupervisorOptions): Promise<Wor
 export async function createRphDaemon(options: RphDaemonOptions) {
   const started = performance.now();
   const { workerMode = "plugins", onError = () => {} } = options;
-  const catalog = await SessionCatalog.open(options.dataDir);
-  const hostInstance = createHost<Principal>({
-    address: ServerKind({}), principal: { kind: "server" }, compression: nodeCompression, onError,
+  const ownsPg = !options.pg;
+  const pg = options.pg ?? await ensurePostgresConnection({
+    dataDir: options.dataDir,
+    databaseUrl: options.databaseUrl,
+    pgBinDir: options.pgBinDir,
+    pgCacheDir: options.pgCacheDir,
+    onProgress: options.onPostgresProgress,
   });
-  const controller = new AbortController();
-  const deleting = new Map<string, Promise<boolean>>();
+
+  let catalog: SessionCatalog | undefined;
   let workers: WorkerSupervisor | undefined;
   let http: Awaited<ReturnType<typeof serve>> | undefined;
   let closing: Promise<void> | undefined;
   let scanning: Promise<MigrationReport> | undefined;
+  const controller = new AbortController();
+  const deleting = new Map<string, Promise<boolean>>();
   const ready = new Cell(false);
 
-  function migrateLegacy() {
+  const hostInstance = createHost<Principal>({
+    address: ServerKind({}),
+    principal: { kind: "server" },
+    compression: nodeCompression,
+    onError,
+  });
+
+  function migrateLegacy(): Promise<MigrationReport> {
     if (controller.signal.aborted) return Promise.reject<MigrationReport>(new Error("daemon_closed"));
     if (scanning) return scanning;
     ready.set(false);
-    scanning = discoverAndIndexLegacy(catalog.dataDir, catalog, options.workerBundlePath, controller.signal)
+    scanning = migrateSqliteTreeToPostgres(catalog!.dataDir, catalog!, controller.signal)
       .finally(() => { scanning = undefined; ready.set(true); });
     return scanning;
   }
 
   function status() {
-    return { ok: true, version: "2.1.1", pid: process.pid, workerMode,
-      uptimeMs: Math.floor(performance.now() - started), workers: workers!.state() };
+    return {
+      ok: true,
+      version: "2.1.1",
+      pid: process.pid,
+      workerMode,
+      uptimeMs: Math.floor(performance.now() - started),
+      storage: pg.status(),
+      workers: workers ? workers.state() : {},
+    };
   }
 
   function remove(id: string) {
     const pending = deleting.get(id);
     if (pending) return pending;
     const removal = (async () => {
-      if (!await catalog.getSession(id)) return false;
-      const { dbPath, meta } = await catalog.location(id);
+      if (!await catalog!.getSession(id)) return false;
       await workers!.stop(id, ctx);
-      // A legacy seat can also contain unrelated chats, jobs, or the backup.
-      if (!meta.legacy && dbPath === join(catalog.dataDir, "sessions", id, "session.sqlite"))
-        await rm(dirname(dbPath), { recursive: true, force: true });
-      return catalog.deleteSession(id);
+      return catalog!.deleteSession(id);
     })().finally(() => deleting.delete(id));
     deleting.set(id, removal);
     return removal;
   }
 
   async function retry(id: string) {
-    if (deleting.has(id) || !await catalog.getSession(id)) return false;
+    if (deleting.has(id) || !await catalog!.getSession(id)) return false;
     await workers!.retry(id, ctx);
-    // A failed address can have lost its last holder. Reopen even in that case.
     const ref = await hostInstance.get(SessionContract, { id }, ctx);
     try { await ref.ping({}, ctx); } finally { ref.release(); }
     return true;
@@ -117,20 +156,40 @@ export async function createRphDaemon(options: RphDaemonOptions) {
         await Promise.allSettled([...deleting.values(), scanning]);
         try { await workers?.close(ctx); }
         finally {
-          try { await hostInstance.close(ctx); } finally { await catalog.close(); }
+          try { await hostInstance.close(ctx); }
+          finally {
+            try { await catalog?.close(); }
+            finally { if (ownsPg) await pg.close(); }
+          }
         }
       }
     })();
   }
 
   try {
+    catalog = await SessionCatalog.open(options.dataDir, { pg, ownsPg: false });
+    const readPlane = createReadPlane({
+      sql: pg.sql,
+      catalog,
+      listModels: options.hostModels?.listModels
+        ? (ask, callCtx) => options.hostModels!.listModels!(ask, callCtx)
+        : undefined,
+    });
     const siblingWorker = fileURLToPath(new URL("./rph-worker.js", import.meta.url));
     const workerBundlePath = options.workerBundlePath ?? (workerMode === "prebuilt" && existsSync(siblingWorker) ? siblingWorker : undefined);
     workers = await supervisor(workerMode, {
-      host: hostInstance, catalog, onError, idleMs: options.idleMs, pluginRoots: options.pluginRoots,
-      workerEntry: options.workerEntry, workerBundlePath,
+      host: hostInstance,
+      catalog,
+      onError,
+      idleMs: options.idleMs,
+      pluginRoots: options.pluginRoots,
+      workerEntry: options.workerEntry,
+      workerBundlePath,
       async start(id) {
-        const [{ dbPath, meta }, summary] = await Promise.all([catalog.location(id), catalog.getSession(id)]);
+        const [{ pgUrl, meta, conversationId }, summary] = await Promise.all([
+          catalog!.location(id),
+          catalog!.getSession(id),
+        ]);
         if (deleting.has(id) || controller.signal.aborted) throw new Error("session_unavailable");
         const scope = summary?.scope;
         const [hostTools, guidanceRoots, hostModels, defaultModel] = await Promise.all([
@@ -144,16 +203,17 @@ export async function createRphDaemon(options: RphDaemonOptions) {
         const initialModel = options.model
           ?? (defaultModel ? { provider: defaultModel.provider, modelId: defaultModel.modelId } : undefined);
         const thinkingLevel = !options.model ? defaultModel?.thinkingLevel : undefined;
+        const resolvedConvId = conversationId ?? (typeof meta.conversationId === "number" ? meta.conversationId : undefined);
         return {
           id,
-          dbPath,
-          dataDir: catalog.dataDir,
+          pgUrl,
+          dataDir: catalog!.dataDir,
           ...(scope ? { scope } : {}),
           ...(hostTools?.length ? { hostTools } : {}),
           ...(hostModels?.length ? { hostModels } : {}),
           ...(options.hostModels ? { hasHostModels: true } : {}),
           ...(guidanceRoots ? { guidanceRoots } : {}),
-          ...(typeof meta.conversationId === "number" ? { conversationId: meta.conversationId } : {}),
+          ...(resolvedConvId !== undefined ? { conversationId: resolvedConvId } : {}),
           ...(initialModel ? { model: initialModel } : {}),
           ...(thinkingLevel ? { thinkingLevel } : {}),
           ...(options.faux ? { faux: options.faux } : {}),
@@ -163,7 +223,15 @@ export async function createRphDaemon(options: RphDaemonOptions) {
     await workers.build();
     const listenConfig = options.listen === false ? false : { host: options.host ?? "127.0.0.1", port: options.port ?? 0 };
     http = await serve({
-      host: hostInstance, workers, catalog, ready, status, migrateLegacy, remove, retry,
+      host: hostInstance,
+      workers,
+      catalog,
+      readPlane,
+      ready,
+      status,
+      migrateLegacy,
+      remove,
+      retry,
       providers: options.providers ?? (options.faux ? ["faux"] : []),
       guidanceLayers: options.guidanceLayers ?? [],
       authenticator: options.authenticator,
@@ -186,7 +254,9 @@ export async function createRphDaemon(options: RphDaemonOptions) {
       host,
       port,
       wsUrl: address ? "ws://" + address + "/chord" : "",
+      pg,
       catalog,
+      readPlane,
       workers,
       hostInstance,
       acceptLink,

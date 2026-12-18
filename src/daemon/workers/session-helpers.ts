@@ -1,5 +1,5 @@
-// PLAN §§2–4, 2.1.1.9. Pure helper builders for session-runtime: window inventory
-// projection, room tool router, and faux provider scripting, keeping session-runtime concise.
+// PLAN §§2–4, 2.1.1.10. Pure helper builders for session-runtime: window inventory
+// projection, room tool router, and faux provider scripting (including thinking blocks).
 import type { Context } from "@earendil-works/chord/context";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 import { defineExtension, section, type ConversationId, type Extension, type Harness } from "@earendil-works/pi-durable";
@@ -18,36 +18,19 @@ export function createListWindow(getModels: () => RphModels | undefined, getHarn
     try {
       const view = obs.value;
       const inv = contextInventory(view, models);
-      const byId = new Map<number, (typeof view.entries)[number]>(view.entries.map(e => [e.id, e]));
-      const entries = inv.items.flatMap(item => {
-        const entry = byId.get(item.entryId);
-        if (!entry || !entry.model?.length || entry.kind === "pi.system" || entry.kind === "rph.window" || entry.kind === "rph.excise") {
-          return [];
-        }
-        const first = entry.model[0]!;
-        const role = first.role;
-        const tool = role === "toolResult" && "toolName" in first && typeof first.toolName === "string" ? first.toolName : undefined;
-        const name = role === "toolResult" ? `call:${item.entryId}` : role === "user" ? `turn:${item.entryId}` : `work:${item.entryId}`;
-        const rawPreview = (() => {
-          if (typeof first.content === "string") return first.content;
-          if (!Array.isArray(first.content)) return "";
-          const textBlock = first.content.find(b => b && typeof b === "object" && "text" in b && typeof b.text === "string") as { text: string } | undefined;
-          if (textBlock?.text.trim()) return textBlock.text;
-          const calls = first.content
-            .filter(b => b && typeof b === "object" && b.type === "toolCall" && "name" in b && typeof b.name === "string")
-            .map(b => (b as { name: string }).name);
-          return calls.length ? `calls: ${calls.join(", ")}` : "";
-        })();
-        const preview = rawPreview.replace(/\s+/g, " ").trim().slice(0, 120);
-        return [{
-          entryId: item.entryId, name, kind: entry.kind, role,
-          ...(tool ? { tool } : {}),
-          state: item.omitted ? "let_go" as const : "carried" as const,
-          inContext: !item.omitted, omitted: item.omitted, tokens: item.tokens,
-          ...(preview ? { preview } : {}),
-          ...(item.attachment ? { attachment: item.attachment } : {}),
-        }];
-      });
+      const entries = inv.items.map(item => ({
+        entryId: item.entryId,
+        name: item.role === "toolResult" ? `call:${item.entryId}` : item.role === "user" ? `turn:${item.entryId}` : `work:${item.entryId}`,
+        kind: item.kind,
+        ...(item.role ? { role: item.role } : {}),
+        ...(item.tool ? { tool: item.tool } : {}),
+        state: item.omitted ? "let_go" as const : "carried" as const,
+        inContext: item.inContext,
+        omitted: item.omitted,
+        tokens: item.tokens,
+        ...(item.preview ? { preview: item.preview } : {}),
+        ...(item.attachment ? { attachment: item.attachment } : {}),
+      }));
       return {
         entries,
         ...(inv.tokens !== undefined ? { tokens: inv.tokens } : {}),
@@ -158,14 +141,14 @@ export function installFauxProvider(models: RphModels, fauxSpec: true | FauxStep
   const toFauxMessage = (step: FauxStep) => {
     if (typeof step === "string") return fauxAssistantMessage(step);
     if (step.error) return fauxAssistantMessage("", { stopReason: "error", errorMessage: step.error });
+    const blocks: Parameters<typeof fauxAssistantMessage>[0] = [];
+    if (step.thinking) blocks.push({ type: "thinking" as const, thinking: step.thinking });
+    if (step.text) blocks.push({ type: "text" as const, text: step.text });
     if (step.calls?.length) {
-      const blocks: Parameters<typeof fauxAssistantMessage>[0] = [
-        ...(step.text ? [{ type: "text" as const, text: step.text }] : []),
-        ...step.calls.map(c => fauxToolCall(c.name, c.args, c.id ? { id: c.id } : undefined)),
-      ];
+      blocks.push(...step.calls.map(c => fauxToolCall(c.name, c.args, c.id ? { id: c.id } : undefined)));
       return fauxAssistantMessage(blocks, { stopReason: "toolUse" });
     }
-    return fauxAssistantMessage(step.text ?? "");
+    return blocks.length ? fauxAssistantMessage(blocks) : fauxAssistantMessage("");
   };
   if (fauxSpec === true) {
     faux.setResponses(Array.from({ length: 32 }, () => echo));

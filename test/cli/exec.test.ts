@@ -106,7 +106,7 @@ test("migrate indexes a real Pi SQLite seat at the legacy filename", () => scrat
   await db.close(ctx);
   const result = await cli("migrate", dir, "--json");
   assert.equal(result.code, 0, result.out);
-  assert.deepEqual(JSON.parse(result.out), { discovered: 1, indexed: 1, errors: [] });
+  assert.deepEqual(JSON.parse(result.out), { discovered: 1, indexed: 1, imported: 1, skipped: 0, errors: [] });
 }));
 
 test("serve publishes a usable daemon, accepts remote exec and closes on SIGTERM", () => scratch(async dir => {

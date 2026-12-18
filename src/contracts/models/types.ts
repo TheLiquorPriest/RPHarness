@@ -1,5 +1,5 @@
-// PLAN §§3–4,6. Shared API for headless clients and host slots. Chord schemas define
-// RPC inputs and Pi Durable owns transcript gaps, live views, entries and task graphs.
+// PLAN §§3–4,6, 2.1.1.10. Shared API for headless clients, Read Plane, and host slots.
+// Chord schemas define RPC inputs; Pi Durable owns transcript gaps, live views, entries and task graphs.
 import type { Implementation, Static } from "@earendil-works/chord";
 import type { ConversationView, EntryRecord, TaskGraph, TranscriptItem, TranscriptView,
   UsageState } from "@earendil-works/pi-durable";
@@ -12,16 +12,87 @@ export type SessionSummary = Catalog["sessions"]["value"][number];
 export type SessionKindType = SessionSummary["kind"];
 export type WorkerStatusRecord = Catalog["workers"]["value"][string];
 export type WorkerStateStatus = WorkerStatusRecord["status"];
-export type ActorSummary = { id: string; name: string; conversationId: number };
+export type ActorSummary = { id: string; name: string; conversationId: number; standing?: boolean };
 export type RoomSummary = { id: string; members: string[]; parts: Record<string, string>;
   revision: number; messageCount: number };
 export type RoomMessage = { id: number; roomId: string; actorId: string; text: string; at: number };
 export type PendingApproval = { taskId: number; key: string; digest: string; tool: string; args: unknown; conversationId?: number; preview?: JsonObject };
 export type PendingQuestion = { taskId: number; key: string; question: string; choices?: string[]; conversationId?: number };
 export type AttachmentFidelityState = "required_read" | "required_outlined" | "reference" | "missing";
-export type ContextWindowItem = { entryId: number; tokens?: number; omitted: boolean;
-  attachment?: AttachmentFidelityState };
+
+export type ContextWindowItem = {
+  entryId: number;
+  kind: string;
+  role?: string;
+  tool?: string;
+  inContext: boolean;
+  omitted: boolean;
+  tokens?: number;
+  attachment?: AttachmentFidelityState;
+  preview: string;
+};
 export type ContextInventory = { items: ContextWindowItem[]; tokens?: number; capacity?: number };
+
+export type EntryProvenance = {
+  actorName?: string;
+  provider?: string;
+  connectionName?: string;
+  model?: string;
+  effort?: string;
+  timestamp?: number;
+  durationMs?: number;
+};
+
+export type ReadConversationResult = {
+  session: SessionSummary;
+  conversationId: number;
+  view: ConversationView;
+  entries: EntryRecord[];
+  hasEarlier: boolean;
+  taskGraph: TaskGraph;
+  actors: ActorSummary[];
+  rooms: RoomSummary[];
+  pendingApprovals: PendingApproval[];
+  pendingQuestions: PendingQuestion[];
+  contextInventory: ContextInventory;
+  activeRun: boolean;
+  provenance?: Record<string, EntryProvenance>;
+};
+
+export type StandingSummaryRead = {
+  session: SessionSummary;
+  conversationId: number;
+  actor: { id: string; name: string; standing: boolean; stretch: number };
+  model?: { provider: string; modelId: string; connectionName?: string };
+  effort?: string;
+  activeRun: boolean;
+  contextInventory: ContextInventory;
+  usage?: UsageState;
+  latestEntries: EntryRecord[];
+};
+
+export type CompactionSummaryItem = {
+  entryId: number;
+  conversationId: number;
+  head?: number;
+  at: number;
+  summary: string;
+  tokens?: number;
+  kind: string;
+};
+
+export type UsageWindowRead = {
+  sessionId: string;
+  conversationId: number;
+  usage?: UsageState;
+  contextInventory: ContextInventory;
+};
+
+export type RoomReadResult = {
+  rooms: RoomSummary[];
+  messages?: RoomMessage[];
+};
+
 export type ArtifactMeta = { id: string; kind: string; revision: number; locked: boolean };
 export type EffectiveObligation = {
   id: string;
@@ -53,7 +124,13 @@ export type ArtifactMutationResult = {
 };
 
 export type LegacySessionCandidate = SessionSummary & { dbPath: string; meta: Record<string, unknown> };
-export type MigrationReport = { discovered: number; indexed: number; errors: { path: string; code: string }[] };
+export type MigrationReport = {
+  discovered: number;
+  indexed: number;
+  imported?: number;
+  skipped?: number;
+  errors: { path: string; code: string }[];
+};
 export type SendInput = Static<typeof sendInput>;
 export type WindowOperation = Static<typeof windowOperation>;
 export type SubmissionHandle = Awaited<ReturnType<Session["submit"]>>;
@@ -95,16 +172,21 @@ export interface RphCatalogClient extends Methods<Catalog> {
   listModels?(ask?: { sessionId?: string; scope?: Record<string, string> }): Promise<HostModelInfo[]>;
   close(): Promise<void>;
 }
+export type RphChatMode = "assistant" | "actor" | "studio";
 export interface RphUiSlots<TNode = unknown> {
   renderToolCard?(entry: EntryRecord, session: SessionSnapshot): TNode;
   renderApprovalPreview?(approval: PendingApproval, session: SessionSnapshot): TNode;
   renderHeaderBadges?(session: SessionSnapshot): TNode;
   renderRoomStage?(room: RoomSummary, session: SessionSnapshot): TNode;
+  renderSidebarHeader?(): TNode;
 }
 export interface RphChatMountOptions<TNode = unknown> {
   client: RphSessionClient;
   theme?: string | Record<string, string>;
   slots?: RphUiSlots<TNode>;
+  mode?: RphChatMode;
+  speakerName?: string;
+  models?: readonly HostModelInfo[];
 }
 
 export type RphExecEvent =

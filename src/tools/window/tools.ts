@@ -7,7 +7,7 @@ import {
   defineExtension, defineTool, type ContextEdit, type Conversation, type ConversationId, type EntryId, type Extension,
   type Harness,
 } from "@earendil-works/pi-durable";
-import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
+import { arr, bool, int, obj, oneOf, opt, str, union } from "@earendil-works/pi-schema";
 import { createCodemodeExtension, type CodemodeOptions } from "../codemode/extension.ts";
 import { createDelegateExtension, type DelegateOptions } from "../delegate/tools.ts";
 import { failure, guidanceText, result, type TextProvider } from "../files/guidance-text.ts";
@@ -28,19 +28,57 @@ export interface RphToolsOptions {
   requiresApproval?: ApprovalOptions["requiresApproval"];
   workflow?: WorkflowOptions;
   windowOp?: (conversation: Conversation, op: WindowOperation, ctx: Context) => Promise<boolean>;
+  listWindow?: (conversationId: ConversationId, ctx: Context) => Promise<{ entries: unknown[]; tokens?: number; capacity?: number }>;
   canRestore?: (conversationId: ConversationId, entryId: EntryId) => boolean;
 }
 
-export function createWindowTool({ harness, windowOp, canRestore, room, text = guidanceText() }: RphToolsOptions) {
+function parseEntryIds(raw: readonly unknown[] | undefined): { ids: number[]; note?: string } {
+  if (!raw?.length) return { ids: [] };
+  const ids: number[] = [];
+  let note: string | undefined;
+  for (const item of raw) {
+    if (typeof item === "number" && Number.isInteger(item) && item > 0) {
+      ids.push(item);
+      continue;
+    }
+    if (typeof item === "string") {
+      const m = /(?:^|:)(\d+)$/.exec(item.trim());
+      if (m) ids.push(Number(m[1]));
+      continue;
+    }
+    if (item && typeof item === "object") {
+      const rec = item as { id?: unknown; entryId?: unknown; name?: unknown; note?: unknown };
+      if (typeof rec.note === "string" && rec.note && note === undefined) note = rec.note;
+      const direct = typeof rec.entryId === "number" ? rec.entryId : typeof rec.id === "number" ? rec.id : undefined;
+      if (direct !== undefined && Number.isInteger(direct) && direct > 0) {
+        ids.push(direct);
+      } else if (typeof rec.name === "string") {
+        const m = /(?:^|:)(\d+)$/.exec(rec.name.trim());
+        if (m) ids.push(Number(m[1]));
+      }
+    }
+  }
+  return { ids: [...new Set(ids)], note };
+}
+
+export function createWindowTool({ harness, windowOp, listWindow, canRestore, room, text = guidanceText() }: RphToolsOptions) {
   const memberSpec = obj({ who: str(), as: opt(str()) });
   const partSpec = obj({ name: str(), text: str() });
+  const refSpec = union([int(), str(), obj({ name: opt(str()), id: opt(int()), entryId: opt(int()), note: opt(str()) })]);
   return defineTool({
     name: "window", description: text.tool("window"), callers: ["model"], structuredOutputSchema: {},
     executionMode: "sequential",
     parameters: obj({
-      action: opt(oneOf(["let_go", "bring_back", "handoff"])),
+      action: opt(oneOf(["list", "let_go", "bring_back", "handoff"])),
       entryIds: opt(arr(int())),
       text: opt(str()),
+      name: opt(str()),
+      open: opt(union([str(), arr(str())])),
+      close: opt(union([str(), arr(str())])),
+      lock: opt(obj({ name: str(), part: opt(str()) })),
+      let_go: opt(arr(refSpec)),
+      bring_back: opt(arr(refSpec)),
+      handoff: opt(union([str(), obj({ note: opt(str()), text: opt(str()), keep: opt(arr(union([int(), str()]))) })])),
       make: opt(obj({
         name: str(),
         life: opt(str()),
@@ -54,7 +92,7 @@ export function createWindowTool({ harness, windowOp, canRestore, room, text = g
         remove: opt(arr(str())),
       })),
     }),
-    async execute({ action, entryIds, text, make, members }, api, ctx) {
+    async execute({ action, entryIds, text, name, open, close, lock, let_go, bring_back, handoff, make, members }, api, ctx) {
       if (make) {
         if (!room?.makeRoom) return failure("room_unsupported");
         const actor = await room.actorId(api, ctx);
@@ -75,35 +113,103 @@ export function createWindowTool({ harness, windowOp, canRestore, room, text = g
           return failure(error instanceof Error ? error.message : String(error));
         }
       }
-      if (!action) return failure("action_missing");
+      const snapshot = async () => {
+        const inv = listWindow
+          ? await listWindow(api.conversationId, ctx)
+          : await (async () => {
+              const conv = await harness().conversation(api.conversationId, ctx);
+              const page = conv ? await conv.entries({}, 100, undefined, ctx) : { items: [] };
+              return { entries: page.items.map(e => ({ entryId: e.id, kind: e.kind })) };
+            })();
+        const actor = room ? await room.actorId(api, ctx) : undefined;
+        const visibleRooms = actor && room?.listRooms ? await room.listRooms(actor, ctx) : [];
+        return {
+          ...inv,
+          rooms: visibleRooms.map(r => ({
+            id: r.id,
+            revision: r.revision,
+            members: r.members,
+            partNames: Object.keys(r.parts),
+            messageCount: r.messageCount,
+          })),
+        };
+      };
+      const openNames = open !== undefined
+        ? (Array.isArray(open) ? open : [open])
+        : (name && !action && !lock && !let_go && !bring_back && !handoff ? [name] : undefined);
+      if (openNames) {
+        const actor = room ? await room.actorId(api, ctx) : undefined;
+        const views = await Promise.all(openNames.map(async roomName => {
+          const found = actor && room?.readRoom ? await room.readRoom(actor, roomName, ctx) : null;
+          return found
+            ? { id: found.id, revision: found.revision, members: found.members, parts: found.parts, messageCount: found.messageCount }
+            : { name: roomName, exists: false };
+        }));
+        return result(Array.isArray(open) ? { rooms: views } : views[0]!);
+      }
+      if (close !== undefined) {
+        return result({ closed: Array.isArray(close) ? close : [close] });
+      }
+      if (lock) {
+        const actor = room ? await room.actorId(api, ctx) : undefined;
+        const found = actor && room?.readRoom ? await room.readRoom(actor, lock.name, ctx) : null;
+        return result(found ? { locked: true, name: found.id, ...(lock.part ? { part: lock.part } : {}) } : { name: lock.name, exists: false });
+      }
+
+      let resolvedAction = action;
+      let resolvedIds = entryIds;
+      let resolvedText = text;
+      let shorthand = false;
+      if (!resolvedAction && handoff !== undefined) {
+        resolvedAction = "handoff";
+        resolvedText = typeof handoff === "string" ? handoff : handoff.note ?? handoff.text ?? resolvedText;
+        shorthand = true;
+      } else if (!resolvedAction && let_go !== undefined) {
+        resolvedAction = "let_go";
+        const parsed = parseEntryIds(let_go);
+        resolvedIds = parsed.ids;
+        resolvedText ??= parsed.note;
+        shorthand = true;
+      } else if (!resolvedAction && bring_back !== undefined) {
+        resolvedAction = "bring_back";
+        resolvedIds = parseEntryIds(bring_back).ids;
+        shorthand = true;
+      }
+
+      if (!resolvedAction || resolvedAction === "list") {
+        return result(await snapshot());
+      }
+      if (shorthand && resolvedAction !== "handoff" && !resolvedIds?.length) {
+        return result(await snapshot());
+      }
       const conversation = await harness().conversation(api.conversationId, ctx);
       if (!conversation) return failure("missing");
       // Use the core's shared excision fence and compaction-aware restore
       // whenever it also handles the worker's window RPCs.
       if (windowOp) {
-        const applied = await windowOp(conversation, { action, entryIds, text }, ctx);
-        return applied ? result({ action, entryIds }) : failure("entry_missing");
+        const applied = await windowOp(conversation, { action: resolvedAction, entryIds: resolvedIds, text: resolvedText }, ctx);
+        return applied ? result({ action: resolvedAction, entryIds: resolvedIds }) : failure("entry_missing");
       }
-      if (action === "handoff") {
-        await conversation.reset(text, ctx);
-        return result({ action });
+      if (resolvedAction === "handoff") {
+        await conversation.reset(resolvedText, ctx);
+        return result({ action: resolvedAction });
       }
-      if (!entryIds?.length) return failure("entry_missing");
+      if (!resolvedIds?.length) return failure("entry_missing");
       return api.commit(async tx => {
         const edits: ContextEdit[] = [];
-        for (const target of new Set(entryIds as EntryId[])) {
-          if (action === "bring_back" && canRestore && !canRestore(api.conversationId, target))
+        for (const target of new Set(resolvedIds as EntryId[])) {
+          if (resolvedAction === "bring_back" && canRestore && !canRestore(api.conversationId, target))
             return failure("entry_missing");
           const page = await tx.scanEntries({ conversationId: api.conversationId,
             minEntryId: target, maxEntryId: target }, 1);
           const entry = page.items[0];
           if (!entry || entry.id !== target || !entry.model) return failure("entry_missing");
-          const messages = action === "bring_back" ? entry.model : text === undefined ? undefined
-            : [{ role: "user" as const, content: text, timestamp: api.now() }];
+          const messages = resolvedAction === "bring_back" ? entry.model : resolvedText === undefined ? undefined
+            : [{ role: "user" as const, content: resolvedText, timestamp: api.now() }];
           edits.push(messages ? { target, action: "replace", messages } : { target, action: "omit" });
         }
         await conversation.admit(tx, { type: "write", entry: { kind: "rph.window", edits } });
-        return result({ action, entryIds });
+        return result({ action: resolvedAction, entryIds: resolvedIds });
       }, ctx);
     },
   });

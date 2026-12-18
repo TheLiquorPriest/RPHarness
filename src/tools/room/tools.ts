@@ -41,6 +41,8 @@ export interface RoomRouter {
   makeRoom?(actorId: string, args: RoomMakeArgs, ctx: Context): Promise<RoomSummary>;
   changeMembers?(actorId: string, args: RoomMembersArgs, ctx: Context): Promise<RoomSummary>;
   writePart?(actorId: string, args: Static<typeof windowWrite>, ctx: Context): Promise<{ window: string; part: string; revision: number }>;
+  listRooms?(actorId: string, ctx: Context): Promise<RoomSummary[]>;
+  readRoom?(actorId: string, name: string, ctx: Context): Promise<RoomSummary | null>;
 }
 export function createRoomTools(router: RoomRouter, text = guidanceText()) {
   const sayTool = defineTool({ name: "say", description: text.tool("say"), parameters: say, callers: ["model"],

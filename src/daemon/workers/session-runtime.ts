@@ -265,6 +265,20 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
       return boundSession.harness;
     },
     windowOp: (conversation, op, callCtx) => windowOp(conversation, op, callCtx),
+    listWindow: async (conversationId, callCtx) => {
+      if (!boundSession) throw new Error("session_unbound");
+      const obs = await boundSession.harness.observeConversation(conversationId, { advance() {}, end() {} }, callCtx);
+      try {
+        const inv = contextInventory(obs.value, boundSession.models);
+        return {
+          entries: inv.items,
+          ...(inv.tokens !== undefined ? { tokens: inv.tokens } : {}),
+          ...(inv.capacity !== undefined ? { capacity: inv.capacity } : {}),
+        };
+      } finally {
+        obs.detach();
+      }
+    },
     registerActor: (tx, id, actor) => registerActor(tx, id, actor, false),
     room: {
       actorId: async (api, callCtx) => (await api.snapshot(ActorState, api.conversationId, callCtx))?.id,
@@ -325,6 +339,17 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
         if (!ok) throw new Error("room_revision_conflict");
         const updated = await boundSession.rooms.view(args.window, actor, callCtx);
         return { window: args.window, part: args.part, revision: updated.revision };
+      },
+      listRooms: async (actor, callCtx) => {
+        if (!boundSession) throw new Error("session_unbound");
+        const all = (await boundSession.harness.snapshot(Rooms, callCtx))?.byId ?? {};
+        return Object.values(all).filter(room => visibleRoom(room, actor));
+      },
+      readRoom: async (actor, name, callCtx) => {
+        if (!boundSession) throw new Error("session_unbound");
+        const all = (await boundSession.harness.snapshot(Rooms, callCtx))?.byId ?? {};
+        const direct = all[name] ?? all["room:" + name] ?? Object.values(all).find(r => r.id === name || r.id === "room:" + name || r.id.endsWith("/" + name));
+        return direct && visibleRoom(direct, actor) ? direct : null;
       },
     },
     files: {

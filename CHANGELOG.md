@@ -2,6 +2,16 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 2.1.1.6.00 "Frogmorton" (alpha), 18 Dec 2026
+
+**Mended**
+
+- Aligned the `window` tool (`src/tools/window/tools.ts`, `src/daemon/workers/session-runtime.ts`) with `guidance/.tools/window.md`: `window({})` and `window({ action: "list" })` return the conversation's live context inventory (`entries`, `tokens`, `capacity`) and visible shared rooms (`rooms`), `window({ open })` / `window({ name })` inspect visible shared rooms (or `{ name, exists: false }` when not yet created), and `let_go`, `bring_back`, `handoff`, `close`, and `lock` shorthands work without triggering `action_missing`.
+
+**For a host**
+
+- Pin `rp-harness` to tag `v2.1.1.6.00-alpha` (`2.1.1.6.00`) so standing agents inspecting their window or shared rooms via `window({})` or `window({ open })` receive live inventory and room snapshots directly.
+
 ## 2.1.1.5.00 "Stock" (alpha), 18 Dec 2026
 
 **Added**

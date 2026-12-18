@@ -171,6 +171,52 @@ test("window omits, replaces, restores immutable contributions, and resets at ha
   } finally { await s.close(); }
 });
 
+test("window lists entries and rooms on {}, action list, open, and let_go/bring_back shorthands", async () => {
+  const replyRoom = {
+    id: "room:reply",
+    members: ["lead"],
+    parts: { draft: "Harbor light." },
+    revision: 2,
+    messageCount: 1,
+  };
+  const s = await session({
+    listWindow: async () => ({ entries: [{ entryId: 1, omitted: false, tokens: 12 }], tokens: 12 }),
+    room: {
+      actorId: async () => "lead",
+      say: async () => ({ id: 1, roomId: "room:reply", actorId: "lead", text: "", at: 1 }),
+      listen: async () => undefined,
+      listRooms: async () => [replyRoom],
+      readRoom: async (_actor, name) => (name === "reply" || name === "room:reply" ? replyRoom : null),
+    },
+  });
+  try {
+    const sub = await s.start(done);
+    const first = await sub.wait(ctx);
+    assert(first.status === "done" && first.entry);
+
+    const listedEmpty = JSON.parse(await s.invoke("window", {}));
+    assert.equal(listedEmpty.tokens, 12);
+    assert.equal(listedEmpty.entries.length, 1);
+    assert.deepEqual(listedEmpty.rooms.map((r: { id: string }) => r.id), ["room:reply"]);
+
+    const listedExplicit = JSON.parse(await s.invoke("window", { action: "list" }));
+    assert.equal(listedExplicit.tokens, 12);
+
+    const opened = JSON.parse(await s.invoke("window", { open: ["reply", "author/notebook"] }));
+    assert.equal(opened.rooms[0].id, "room:reply");
+    assert.equal(opened.rooms[0].parts.draft, "Harbor light.");
+    assert.deepEqual(opened.rooms[1], { name: "author/notebook", exists: false });
+
+    const letGoRes = JSON.parse(await s.invoke("window", { let_go: [`call:${first.entry}`] }));
+    assert.equal(letGoRes.action, "let_go");
+    assert.deepEqual(letGoRes.entryIds, [first.entry]);
+
+    const bringBackRes = JSON.parse(await s.invoke("window", { bring_back: [String(first.entry)] }));
+    assert.equal(bringBackRes.action, "bring_back");
+    assert.deepEqual(bringBackRes.entryIds, [first.entry]);
+  } finally { await s.close(); }
+});
+
 test("foreground delegate owns a child until its SubmissionSettled answer", async () => {
   const s = await session();
   try {

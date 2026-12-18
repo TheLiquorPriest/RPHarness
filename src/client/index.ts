@@ -7,7 +7,7 @@ import { lifetime } from "./session/index.ts";
 export { createCatalogClient, type CatalogClient, type ConnectionStatus } from "./catalog/index.ts";
 
 export * from "rp-harness/contracts";
-export { openRoomClient, openSessionClient, type RoomClient, type SessionClient } from "./session/index.ts";
+export { lifetime, openRoomClient, openSessionClient, type RoomClient, type SessionClient } from "./session/index.ts";
 export { createTranscriptHandle } from "./transcript/index.ts";
 export type { ConversationView, EntryRecord, TaskGraph, TranscriptItem, TranscriptView } from "@earendil-works/pi-durable";
 export type { Link } from "@earendil-works/chord";

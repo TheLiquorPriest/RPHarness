@@ -39,6 +39,7 @@ export type RphDaemonOptions = {
   onError?(error: unknown): void;
 };
 export type RphDaemonHandle = Awaited<ReturnType<typeof createRphDaemon>>;
+export { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 export { SessionCatalog, discoverAndIndexLegacy, openLegacyReader, prepareLegacySeat, readLegacyDoc };
 export type { HostGuidanceProvider, HostModelsProvider, HostToolsProvider } from "./http/server.ts";
 export type { FauxStep, WorkerSupervisor } from "./workers/supervisor.ts";
@@ -180,6 +181,7 @@ export async function createRphDaemon(options: RphDaemonOptions) {
       hostInstance,
       acceptLink,
       handleMcp,
+      stopSession: (id: string) => workers!.stop(id, ctx),
       status,
       migrateLegacy,
       close,

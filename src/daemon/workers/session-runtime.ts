@@ -368,7 +368,7 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
       return fauxAssistantMessage(step.text ?? "");
     };
     if (start.faux === true) {
-      faux.setResponses([echo]);
+      faux.setResponses(Array.from({ length: 32 }, () => echo));
     } else if (start.faux.some(s => typeof s !== "string" && s.actor !== undefined)) {
       const queue = [...start.faux];
       const routed: FauxResponseFactory = context => {
@@ -400,7 +400,7 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
         const [step] = queue.splice(idx, 1);
         return toFauxMessage(step!);
       };
-      faux.setResponses([routed]);
+      faux.setResponses(Array.from({ length: Math.max(queue.length + 8, 32) }, () => routed));
     } else {
       faux.setResponses(start.faux.map(toFauxMessage));
     }

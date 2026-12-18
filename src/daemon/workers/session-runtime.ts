@@ -247,6 +247,56 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
         if (!boundSession) throw new Error("session_unbound");
         return boundSession.rooms.listen(args, api, callCtx);
       },
+      makeRoom: async (actor, args, callCtx) => {
+        if (!boundSession) throw new Error("session_unbound");
+        const existing = (await boundSession.harness.snapshot(Rooms, callCtx))?.byId["room:" + args.name];
+        if (existing && !existing.members.includes(actor)) throw new Error("room_member_required");
+        const norm = (who: string) => who.startsWith("@") ? who.slice(1) : who;
+        await boundSession.rooms.addMember(args.name, actor, callCtx);
+        for (const member of args.members ?? []) {
+          const target = norm(member.who);
+          if (target && target !== actor) await boundSession.rooms.addMember(args.name, target, callCtx);
+        }
+        for (const part of args.parts ?? []) {
+          const current = await boundSession.rooms.view(args.name, actor, callCtx);
+          const ok = await boundSession.rooms.updatePart(args.name, actor, part.name, part.text, current.revision, callCtx);
+          if (!ok) throw new Error("room_part_conflict");
+        }
+        return boundSession.rooms.view(args.name, actor, callCtx);
+      },
+      changeMembers: async (actor, args, callCtx) => {
+        if (!boundSession) throw new Error("session_unbound");
+        const norm = (who: string) => who.startsWith("@") ? who.slice(1) : who;
+        await boundSession.rooms.view(args.name, actor, callCtx);
+        for (const member of args.add ?? []) {
+          const target = norm(member.who);
+          if (target) await boundSession.rooms.addMember(args.name, target, callCtx);
+        }
+        for (const who of args.remove ?? []) {
+          const target = norm(who);
+          if (target) await boundSession.rooms.removeMember(args.name, target, callCtx);
+        }
+        return boundSession.rooms.view(args.name, actor, callCtx);
+      },
+      writePart: async (actor, args, callCtx) => {
+        if (!boundSession) throw new Error("session_unbound");
+        const room = await boundSession.rooms.view(args.window, actor, callCtx);
+        let nextText = args.text;
+        if (nextText === undefined && args.old !== undefined && args.new !== undefined) {
+          const existing = room.parts[args.part] ?? "";
+          if (!existing.includes(args.old)) throw new Error("part_text_not_found");
+          if (!args.all && existing.indexOf(args.old) !== existing.lastIndexOf(args.old)) {
+            throw new Error("part_text_not_unique");
+          }
+          nextText = args.all ? existing.replaceAll(args.old, args.new) : existing.replace(args.old, args.new);
+        }
+        if (nextText === undefined) throw new Error("part_text_missing");
+        const expected = args.revision ?? room.revision;
+        const ok = await boundSession.rooms.updatePart(args.window, actor, args.part, nextText, expected, callCtx);
+        if (!ok) throw new Error("room_revision_conflict");
+        const updated = await boundSession.rooms.view(args.window, actor, callCtx);
+        return { window: args.window, part: args.part, revision: updated.revision };
+      },
     },
     files: {
       roots: fileRoots,

@@ -7,7 +7,7 @@ import {
   defineExtension, defineTool, type ContextEdit, type Conversation, type ConversationId, type EntryId, type Extension,
   type Harness,
 } from "@earendil-works/pi-durable";
-import { arr, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
+import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { createCodemodeExtension, type CodemodeOptions } from "../codemode/extension.ts";
 import { createDelegateExtension, type DelegateOptions } from "../delegate/tools.ts";
 import { failure, guidanceText, result, type TextProvider } from "../files/guidance-text.ts";
@@ -31,12 +31,51 @@ export interface RphToolsOptions {
   canRestore?: (conversationId: ConversationId, entryId: EntryId) => boolean;
 }
 
-export function createWindowTool({ harness, windowOp, canRestore, text = guidanceText() }: RphToolsOptions) {
+export function createWindowTool({ harness, windowOp, canRestore, room, text = guidanceText() }: RphToolsOptions) {
+  const memberSpec = obj({ who: str(), as: opt(str()) });
+  const partSpec = obj({ name: str(), text: str() });
   return defineTool({
     name: "window", description: text.tool("window"), callers: ["model"], structuredOutputSchema: {},
     executionMode: "sequential",
-    parameters: obj({ action: oneOf(["let_go", "bring_back", "handoff"]), entryIds: opt(arr(int())), text: opt(str()) }),
-    async execute({ action, entryIds, text }, api, ctx) {
+    parameters: obj({
+      action: opt(oneOf(["let_go", "bring_back", "handoff"])),
+      entryIds: opt(arr(int())),
+      text: opt(str()),
+      make: opt(obj({
+        name: str(),
+        life: opt(str()),
+        members: opt(arr(memberSpec)),
+        parts: opt(arr(partSpec)),
+        weighty: opt(bool()),
+      })),
+      members: opt(obj({
+        name: str(),
+        add: opt(arr(memberSpec)),
+        remove: opt(arr(str())),
+      })),
+    }),
+    async execute({ action, entryIds, text, make, members }, api, ctx) {
+      if (make) {
+        if (!room?.makeRoom) return failure("room_unsupported");
+        const actor = await room.actorId(api, ctx);
+        if (!actor) return failure("actor_missing");
+        try {
+          return result(await room.makeRoom(actor, make, ctx));
+        } catch (error) {
+          return failure(error instanceof Error ? error.message : String(error));
+        }
+      }
+      if (members) {
+        if (!room?.changeMembers) return failure("room_unsupported");
+        const actor = await room.actorId(api, ctx);
+        if (!actor) return failure("actor_missing");
+        try {
+          return result(await room.changeMembers(actor, members, ctx));
+        } catch (error) {
+          return failure(error instanceof Error ? error.message : String(error));
+        }
+      }
+      if (!action) return failure("action_missing");
       const conversation = await harness().conversation(api.conversationId, ctx);
       if (!conversation) return failure("missing");
       // Use the core's shared excision fence and compaction-aware restore

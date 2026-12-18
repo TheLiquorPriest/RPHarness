@@ -1,5 +1,6 @@
 // PLAN §1, 2.1.1.2. Pure host data types shared across RPE and RPH boundaries.
 // Zero Node builtins, zero Pi runtime imports — safe for browser, worker, and CLI bundles.
+import type { Context } from "@earendil-works/chord/context";
 
 export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 export type JsonObject = { [key: string]: JsonValue };
@@ -143,6 +144,9 @@ export interface RunScope extends UserScope {
 export interface AgentRef {
   readonly id: string;
   readonly definition: string;
+  readonly key?: string;
+  readonly parent?: string;
+  readonly plays?: string;
   readonly role?: string;
   readonly character?: string;
   readonly ensemble?: string;
@@ -156,22 +160,29 @@ export interface Moved {
   readonly added?: { readonly tools?: readonly string[]; readonly families?: readonly string[] };
 }
 
-export type GuidanceKind = "agents" | "rules" | "tools" | "skills" | "prompts" | "workflows" | "profiles";
-export type FileKind = "shipped" | "yours" | "turn" | "session" | "note" | "other";
+export type GuidanceKind = "agents" | "rules" | "tools" | "skills" | "prompts" | "workflows" | "profiles" | "hooks";
+export type FileKind = "notes" | "generated" | "yours" | "shipped" | "turn" | "session" | "note" | "other";
 
 export interface Layer {
   readonly level: LayerLevel;
   readonly mount: string;
+  readonly folders?: Readonly<Partial<Record<GuidanceKind, string>>>;
   readonly config?: string;
-  readonly write: boolean;
+  readonly write?: boolean;
 }
 
 export interface Places {
+  readonly notes?: string;
+  readonly session: string;
   readonly turn?: string;
   readonly own?: string;
+  readonly windows?: string;
+  readonly writable: string[];
   readonly reads?: readonly string[];
   readonly writes?: readonly string[];
   readonly outOfReach?: readonly string[];
+  readonly unreached?: readonly string[];
+  readonly calls?: string;
 }
 
 export interface Range {
@@ -198,12 +209,27 @@ export interface FileText {
   readonly modified: number;
 }
 
-export type RefusalReason = "not_found" | "outside" | "read_only" | "conflict" | "too_large" | "binary" | "invalid" | "forbidden";
+export type RefusalReason =
+  | "not_found"
+  | "outside"
+  | "read_only"
+  | "conflict"
+  | "too_large"
+  | "binary"
+  | "invalid"
+  | "forbidden"
+  | "link"
+  | "mounted"
+  | "protected"
+  | "yours"
+  | "generated"
+  | "no-write";
 
 export interface Refused {
   readonly status: "refused";
   readonly reason: RefusalReason;
-  readonly path?: string;
+  readonly path: string;
+  readonly writable?: readonly string[];
   readonly message?: string;
 }
 
@@ -213,13 +239,15 @@ export type FileRead =
   | Refused;
 
 export type FileBytesRead =
-  | { readonly status: "read"; readonly path: string; readonly bytes: Uint8Array; readonly total: number; readonly hash: string; readonly modified: number }
-  | { readonly status: "missing"; readonly path: string }
+  | { readonly status: "bytes"; readonly path: string; readonly level: LayerLevel; readonly kind: FileKind; readonly data: Uint8Array; readonly size: number; readonly hash: string; readonly modified: number }
+  | { readonly status: "missing"; readonly path: string; readonly folder?: boolean }
   | Refused;
 
 export interface FileHit {
   readonly path: string;
+  readonly type?: "file" | "folder";
   readonly level?: LayerLevel;
+  readonly kind?: FileKind;
   readonly bytes?: number;
   readonly line?: number;
   readonly text?: string;
@@ -229,70 +257,74 @@ export interface FileHit {
 export interface FindStopped {
   readonly limit?: { readonly max: number };
   readonly late?: boolean;
+  readonly time?: { readonly ms: number };
+  readonly large?: { readonly files: number; readonly bytes: number } | number;
+  readonly cut?: { readonly lines: number; readonly chars: number } | number;
 }
 
 export type Found =
   | { readonly status: "found"; readonly hits: readonly FileHit[]; readonly stopped?: FindStopped }
   | Refused;
 
-export interface FileQuery {
-  readonly by: "glob" | "grep";
-  readonly pattern: string;
-  readonly path?: string;
-  readonly limit?: number;
-  readonly ignoreCase?: boolean;
-}
+export type FileQuery =
+  | { readonly by: "list"; readonly path?: string; readonly depth?: number; readonly limit?: number; readonly after?: string }
+  | { readonly by: "glob"; readonly pattern: string; readonly path?: string; readonly limit?: number }
+  | { readonly by: "grep"; readonly pattern: string; readonly path?: string; readonly glob?: string; readonly literal?: boolean; readonly ignoreCase?: boolean; readonly limit?: number };
 
-export interface FileOp {
-  readonly op: "write" | "append" | "delete" | "edit";
-  readonly text?: string;
-  readonly oldText?: string;
-  readonly newText?: string;
-  readonly expect?: string;
-  readonly level?: LayerLevel;
-}
+export type FileOp =
+  | { readonly op: "write"; readonly text: string }
+  | { readonly op: "append"; readonly text: string }
+  | { readonly op: "edit"; readonly old: string; readonly new: string; readonly all?: boolean }
+  | { readonly op: "delete" }
+  | { readonly op: "bytes"; readonly data: Uint8Array };
 
-export interface Writer {
-  readonly kind: "owner" | "agent" | "system";
-  readonly id?: string;
-  readonly definition?: string;
-}
+export type Writer = AgentRef | "harness";
+export type OwnerWrite = "owner";
 
 export interface Written {
   readonly status: "written";
   readonly path: string;
-  readonly level: LayerLevel;
-  readonly hash: string;
+  readonly kind: FileKind;
+  readonly op: FileOp["op"];
   readonly bytes: number;
+  readonly hash: string | null;
+  readonly before: string | null;
+  readonly level?: LayerLevel;
 }
 
 export interface Unapplied {
   readonly status: "unapplied";
   readonly reason: string;
   readonly path: string;
+  readonly matches?: number;
 }
 
-export type OwnerWrite = Written | Unapplied | Refused;
+export type FileWriteResult = Written | Unapplied | Refused;
 
 export interface CarriedKey {
-  readonly key: string;
+  readonly key: readonly string[];
   readonly level: LayerLevel;
+  readonly value: JsonValue;
   readonly at?: string;
 }
 
 export interface WatchTarget {
   readonly path: string;
   readonly level?: LayerLevel;
+  readonly recursive?: boolean;
+  readonly exclude?: { readonly hidden?: boolean; readonly names?: readonly string[] };
 }
 
-export interface FileChange {
-  readonly path: string;
-  readonly level?: LayerLevel;
-  readonly kind?: "write" | "delete" | "change";
-}
+export type FileChange =
+  | { readonly kind: "paths"; readonly paths: readonly string[] }
+  | { readonly kind: "overflow" }
+  | { readonly kind: "failed"; readonly error: unknown }
+  | { readonly path: string; readonly level?: LayerLevel; readonly kind?: "write" | "delete" | "change" };
 
 export interface FileWatcher {
-  close(): void;
+  readonly mode?: "native" | "polling" | string;
+  stop?(ctx: Context): Promise<unknown>;
+  close?(): void;
 }
 
 export interface ToolCall {
@@ -342,12 +374,12 @@ export interface FilesPort {
   carried?(scope: Scope | RunScope | UserScope): Promise<readonly CarriedKey[]>;
   read(scope: Scope | RunScope | UserScope, path: string, range?: Range): Promise<FileRead>;
   readBytes?(scope: Scope | RunScope | UserScope, path: string, span?: ByteSpan): Promise<FileBytesRead>;
-  find(scope: Scope | RunScope | UserScope, query: FileQuery): Promise<Found>;
-  write(scope: Scope | RunScope | UserScope, path: string, op: FileOp, by?: Writer): Promise<OwnerWrite>;
-  update?(scope: Scope | RunScope | UserScope, path: string, change: FileOp): Promise<OwnerWrite>;
-  watch?(scope: Scope | RunScope | UserScope, targets: readonly (string | WatchTarget)[], onChange: (change?: FileChange) => void): Promise<FileWatcher>;
-  turnDisk?(scope: Scope): Promise<string | undefined>;
-  sessionDisk?(scope: Scope | RunScope | UserScope): Promise<string | undefined>;
+  find(scope: Scope | UserScope, query: FileQuery, signal?: AbortSignal): Promise<Found | Refused>;
+  write(scope: Scope | RunScope | UserScope, path: string, op: FileOp, by: Writer | OwnerWrite): Promise<FileWriteResult>;
+  update?(scope: Scope, path: string, change: (old: string | null) => string): Promise<Written | Refused>;
+  watch?(scope: Scope | UserScope, targets: readonly WatchTarget[], onChange: (change: FileChange) => void): Promise<FileWatcher | Refused>;
+  turnDisk?(scope: Scope): Promise<string | null>;
+  sessionDisk?(scope: RunScope): Promise<string | null>;
 }
 
 export interface ModelsPort {

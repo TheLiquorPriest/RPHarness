@@ -2,7 +2,17 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
-## 2.1.1.11.00 "Scary" (alpha), 19 Dec 2026
+## 2.1.1.12.00 "Nobottle" (alpha), 19 Dec 2026
+
+**Mended**
+
+- Corrected the `2.1.1.11.00` changelog heading to match the canonical build name (`"Needlehole"`) in `names.json` so downstream host offline build-identity verification parses `CHANGELOG.md` cleanly.
+
+**For a host**
+
+- Pin `rp-harness` to tag `v2.1.1.12.00-alpha` (`2.1.1.12.00`); no code or API changes from `2.1.1.11.00`.
+
+## 2.1.1.11.00 "Needlehole" (alpha), 19 Dec 2026
 
 **Changed**
 

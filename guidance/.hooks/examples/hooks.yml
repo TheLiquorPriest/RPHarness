@@ -1,0 +1,52 @@
+# Examples for hosts that support command hooks. This file is inactive.
+# Use only commands the user has reviewed and enabled on the host.
+# Each command reads a JSON event from standard input. The event identifies
+# the hook, the session and the agent when applicable.
+# A command can supply context or explain why it blocked an action.
+
+# Provide the workspace schedule to the lead.
+turn-start:
+  - name: workspace-schedule
+    command: sh ./hooks/workspace-schedule.sh
+
+# Check a tool's name and arguments before it runs.
+before-tool:
+  - name: check-request
+    command: sh ./hooks/check-request.sh
+    timeout: 10
+
+# Record the outcome of a tool call.
+after-tool:
+  - name: record-outcome
+    command: sh ./hooks/record-outcome.sh
+
+# Check a report before delivery and record when it reaches the user.
+before-release:
+  - name: check-report
+    command: sh ./hooks/check-report.sh
+after-release:
+  - name: record-delivery
+    command: sh ./hooks/record-delivery.sh
+
+# Check for open review items at the end of an agent's run.
+run-end:
+  - name: open-items
+    command: sh ./hooks/open-items.sh
+
+# Record a handoff for the next session.
+session-close:
+  - name: handoff
+    command: sh ./hooks/handoff.sh
+
+# Identify decisions to preserve in the session summary.
+before-compaction:
+  - name: keep-decisions
+    command: sh ./hooks/keep-decisions.sh
+
+# Track a background job from its brief to its outcome.
+job-start:
+  - name: record-brief
+    command: sh ./hooks/record-brief.sh
+job-end:
+  - name: record-result
+    command: sh ./hooks/record-result.sh

@@ -1,0 +1,1 @@
+{"version":3,"file":"plugin-supervisor.d.ts","sourceRoot":"","sources":["../../../src/daemon/workers/plugin-supervisor.ts"],"names":[],"mappings":"AAQA,OAAO,EAAQ,KAAK,iBAAiB,EAAkB,KAAK,gBAAgB,EAAE,MAAM,iBAAiB,CAAC;AAEtG,wBAAgB,gBAAgB,CAAC,OAAO,EAAE,iBAAiB,GAAG,gBAAgB,CAkD7E"}

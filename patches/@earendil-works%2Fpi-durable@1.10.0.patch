@@ -1,0 +1,138 @@
+diff --git a/dist/entries.d.ts b/dist/entries.d.ts
+--- a/dist/entries.d.ts
++++ b/dist/entries.d.ts
+@@ -27,5 +27,3 @@
+  */
+-export declare const CompactionEntry: Entry<{
+-    reason: CompactionReason;
+-}>;
++export declare const CompactionEntry: Entry<{ reason: CompactionReason; [key: string]: JsonValue; }>;
+ //# sourceMappingURL=entries.d.ts.map
+\ No newline at end of file
+diff --git a/dist/harness/compaction.js b/dist/harness/compaction.js
+--- a/dist/harness/compaction.js
++++ b/dist/harness/compaction.js
+@@ -90,3 +90,3 @@
+             if (decision?.kind === "summary")
+-                return place(runtime, firstKept, decision.summary, context);
++                return place(runtime, firstKept, decision, context);
+             const request = {
+@@ -144,3 +144,3 @@
+             await runtime.commit(async (tx, current) => {
+-                await recordUsage(tx, runtime.conversationId, "models", `${message.provider}/${message.model}`, message.usage);
++                await recordUsage(tx, runtime.conversationId, "models", `${model.provider}/${model.id}`, message.usage);
+                 const live = await tx.doc(LiveDoc, runtime.conversationId);
+@@ -380,4 +380,4 @@
+ /** Place a summary supplied by a hook in its own commit. */
+-async function place(runtime, firstKept, summary, context) {
+-    await runtime.commit(async (tx, current) => placeSummary(tx, runtime, current, await tx.doc(LiveDoc, runtime.conversationId), firstKept, summary), context);
++async function place(runtime, firstKept, d, context) {
++    await runtime.commit(async (tx, current) => placeSummary(tx, runtime, current, await tx.doc(LiveDoc, runtime.conversationId), firstKept, d.summary, d), context);
+ }
+@@ -389,3 +389,3 @@
+  */
+-async function placeSummary(tx, runtime, current, live, firstKept, summary) {
++async function placeSummary(tx, runtime, current, live, firstKept, summary, given) {
+     removeCompactionStatus(live, runtime.taskId);
+@@ -396,4 +396,4 @@
+         head: firstKept,
+-        model: [{ role: "user", content: [{ type: "text", text }], timestamp: runtime.now() }],
+-        data: { reason: current.input.reason },
++        model: given?.model !== undefined ? structuredClone(given.model) : [{ role: "user", content: [{ type: "text", text }], timestamp: runtime.now() }],
++        data: { ...(given?.data === undefined ? {} : structuredClone(given.data)), reason: current.input.reason },
+     };
+diff --git a/dist/harness/generation.js b/dist/harness/generation.js
+--- a/dist/harness/generation.js
++++ b/dist/harness/generation.js
+@@ -134,3 +134,3 @@
+                 await convertPartial(tx, live, conversationId);
+-                live.generation = { attempt };
++                live.generation = { attempt, model: ref };
+                 return undefined;
+@@ -653,8 +653,9 @@
+     const overflow = message.stopReason === "error" && isContextOverflow(message);
+-    const compaction = overflow && compacted === undefined
+-        ? compactionPolicy(settings, ref, (await runtime.agent(context)).compaction)
+-        : undefined;
+-    if (compaction?.enabled === true) {
+-        const view = await runtime.context(conversationId, context, { at: cutoff });
+-        if (selectCut(view, compaction.keepRecentTokens) !== undefined) {
++    const compaction = compactionPolicy(settings, ref, (await runtime.agent(context)).compaction);
++    const compactable = compaction.enabled && selectCut(await runtime.context(conversationId, context, { at: cutoff }), compaction.keepRecentTokens) !== undefined;
++    let decided;
++    await runtime.hooks.each("onFailedAttempt", async (h) => { if (decided === undefined) { const d = await h({ attempt, message, overflow, compactable }, runtime, context); if (d !== undefined) decided = d; } });
++    if (decided?.retry === true && !(typeof decided.delayMs === "number" && Number.isFinite(decided.delayMs) && decided.delayMs >= 0)) decided = undefined;
++    if (decided === undefined && overflow && compacted === undefined && compactable) {
++        {
+             const text = message.errorMessage ?? "Context overflow";
+@@ -673,9 +674,5 @@
+     // An overflow is never retried: only a compaction can make the next request fit.
+-    const retry = message.stopReason === "error" &&
+-        !overflow &&
+-        isRetryableAssistantError(message) &&
+-        policy.enabled &&
+-        attempt <= policy.maxRetries;
++    const retry = decided !== undefined ? decided.retry : message.stopReason === "error" && !overflow && isRetryableAssistantError(message) && policy.enabled && attempt <= policy.maxRetries;
+     const from = runtime.now();
+-    const until = retry ? from + retryDelayMs(policy, attempt) : 0;
++    const until = retry ? from + (decided?.retry === true ? decided.delayMs : retryDelayMs(policy, attempt)) : 0;
+     await runtime.commit(async (tx) => {
+@@ -1078,3 +1075,4 @@
+ async function appendAssistant(tx, conversationId, message) {
+-    await recordUsage(tx, conversationId, "models", `${message.provider}/${message.model}`, message.usage);
++    const req = (await tx.doc(LiveDoc, conversationId)).generation?.model;
++    await recordUsage(tx, conversationId, "models", req ? `${req.provider}/${req.modelId}` : `${message.provider}/${message.model}`, message.usage);
+     return tx.appendEntry(AssistantEntry, conversationId, { model: [message] });
+diff --git a/dist/harness/live.d.ts b/dist/harness/live.d.ts
+--- a/dist/harness/live.d.ts
++++ b/dist/harness/live.d.ts
+@@ -6,3 +6,3 @@
+ import type { SchedulerOutcome } from "./scheduler.ts";
+-import type { CompactionReason, CompactionResult, ToolDiagnostic } from "./types.ts";
++import type { CompactionReason, CompactionResult, ModelRef, ToolDiagnostic } from "./types.ts";
+ /** What a running tool call publishes, shared by model-issued and nested calls. */
+@@ -150,2 +150,3 @@
+         attempt: number;
++        model?: ModelRef;
+         /** Committed throttled partial of the in-flight response. */
+diff --git a/dist/harness/types.d.ts b/dist/harness/types.d.ts
+--- a/dist/harness/types.d.ts
++++ b/dist/harness/types.d.ts
+@@ -1031,2 +1031,4 @@
+ /** Hooks of the built-in generation task. */
++export type FailedAttempt = { readonly attempt: number; readonly message?: AssistantMessage; readonly interrupted?: true; readonly overflow: boolean; readonly compactable: boolean };
++export type RetryDecision = { readonly retry: true; readonly delayMs: number; readonly input?: UserInput; readonly compact?: true } | { readonly retry: false };
+ export interface GenerationHooks {
+@@ -1051,2 +1053,3 @@
+     afterResponse(message: AssistantMessage, api: HookApi, context: Context): void | Promise<void>;
++    onFailedAttempt(failure: FailedAttempt, api: HookApi, context: Context): HookResult<RetryDecision>;
+     /**
+@@ -1168,2 +1171,4 @@
+         readonly summary: string;
++        readonly model?: readonly Message[];
++        readonly data?: JsonObject;
+     }>;
+diff --git a/dist/harness/usage.js b/dist/harness/usage.js
+--- a/dist/harness/usage.js
++++ b/dist/harness/usage.js
+@@ -40,2 +40,3 @@
+     total.cost.total += usage.cost.total;
++    if (usage.cost.totalFromProvider !== true) delete total.cost.totalFromProvider;
+ }
+diff --git a/dist/index.d.ts b/dist/index.d.ts
+--- a/dist/index.d.ts
++++ b/dist/index.d.ts
+@@ -28,2 +28,4 @@
+ export { ROOT_CONVERSATION_ID } from "./types.ts";
++export type { FailedAttempt, RetryDecision } from "./harness/types.ts";
++export { recordUsage } from "./harness/usage.ts";
+ //# sourceMappingURL=index.d.ts.map
+\ No newline at end of file
+diff --git a/dist/index.js b/dist/index.js
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -22,2 +22,3 @@
+ export { ROOT_CONVERSATION_ID } from "./types.js";
++export { recordUsage } from "./harness/usage.js";
+ //# sourceMappingURL=index.js.map
+\ No newline at end of file

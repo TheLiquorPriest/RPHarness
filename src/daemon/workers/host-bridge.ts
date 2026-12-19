@@ -1,0 +1,383 @@
+// PLAN §1, 2.1.1.2, 2.1.1.9. Worker-side Chord V8 IPC bridge for host tools, live credentials/model
+// endpoints, and 4-layer guidance roots. Supports multi-session multiplexing over one shared Harness
+// and reads native Pi-Durable ApprovalSignal verdicts before invoking confirm-lane host tools.
+import { randomUUID } from "node:crypto";
+import { linkSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { Host } from "@earendil-works/chord";
+import { BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
+import {
+  createAssistantMessageEventStream,
+  type Api,
+  type AssistantMessage,
+  type Model,
+} from "@earendil-works/pi-ai";
+import { MODEL_THINKING_LEVELS } from "@earendil-works/pi-ai/providers/model-schema";
+import { defineExtension, defineTool, type Extension } from "@earendil-works/pi-durable";
+import {
+  HostModelsContract,
+  HostToolsContract,
+  type HostModelAuth,
+  type HostModelInfo,
+  type HostModelResolved,
+  type HostToolSpec,
+  type JsonObject,
+  type JsonValue,
+} from "rp-harness/contracts";
+import { ActorState } from "../../core/index.ts";
+import { OPENAI_COMPATIBLE_PROVIDER, type RphModels, type SignInOptions } from "../../models/index.ts";
+import { canonicalModel, canonicalProvider } from "../../models/provider.ts";
+import { ApprovalSignal, type Start } from "./supervisor.ts";
+
+export interface HostBridgeContext {
+  dataDir?: string;
+  resolveSessionId(conversationId?: number, ctx?: Context): Promise<string> | string;
+  scopeFor(sessionId: string): Record<string, string> | undefined;
+  getHost(sessionId?: string): Host | undefined;
+}
+
+function defaultBridgeContext(start: Start, getHost?: () => Host | undefined): HostBridgeContext {
+  return {
+    dataDir: start.dataDir,
+    resolveSessionId: () => start.id,
+    scopeFor: () => start.scope,
+    getHost: () => getHost?.(),
+  };
+}
+
+function emptyUsage() {
+  return {
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    totalTokens: 0,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  };
+}
+
+function errorMessage(model: Model<Api>, error: unknown): AssistantMessage {
+  return {
+    role: "assistant",
+    content: [],
+    api: model.api,
+    provider: model.provider,
+    model: model.id,
+    usage: emptyUsage(),
+    stopReason: "error",
+    errorMessage: error instanceof Error ? error.message : String(error),
+    timestamp: Date.now(),
+  };
+}
+
+export function createHostToolsExtension(
+  startOrBridge: Start | HostBridgeContext,
+  specs: readonly HostToolSpec[],
+  getHost?: () => Host | undefined,
+  extensionName = "rph.host.tools",
+): Extension {
+  const bridge = "resolveSessionId" in startOrBridge
+    ? startOrBridge
+    : defaultBridgeContext(startOrBridge, getHost);
+  const tools = specs.map(spec =>
+    defineTool({
+      name: spec.name,
+      description: spec.description,
+      parameters: spec.inputSchema,
+      structuredOutputSchema: spec.outputSchema ?? {},
+      ...(spec.namespace ? { namespace: { name: spec.namespace, description: spec.namespace } } : {}),
+      ...(spec.deferred ? { deferred: true } : {}),
+      ...(spec.replay ? { replay: spec.replay } : {}),
+      async execute(args, api, ctx) {
+        const sessionId = await bridge.resolveSessionId(api.conversationId, ctx);
+        const host = bridge.getHost(sessionId);
+        if (!host) throw new Error("host_ipc_unavailable");
+        const actor = await api.snapshot(ActorState, api.conversationId, ctx);
+        const actorId = actor?.id ?? "lead";
+        const signal = await api.readSignal(ApprovalSignal, "approval-" + api.taskId, ctx);
+        const approved = signal?.kind === "value" && signal.value.approved === true;
+        const ref = await host.get(HostToolsContract, {}, ctx);
+        try {
+          const res = await ref.invoke({
+            sessionId,
+            conversationId: api.conversationId,
+            actorId,
+            callId: String(api.taskId),
+            tool: spec.name,
+            args: (args ?? {}) as JsonObject,
+            ...(approved ? { approved: true } : {}),
+          }, ctx);
+          const output = res.output
+            ? [...res.output]
+            : res.text !== undefined
+              ? [{ type: "text" as const, text: res.text }]
+              : [];
+          const details: JsonObject | undefined = res.details || res.receipt
+            ? { ...(res.details ?? {}), ...(res.receipt !== undefined ? { receipt: res.receipt } : {}) }
+            : undefined;
+          const structuredOutput: JsonValue | undefined = res.isError
+            ? res.structuredOutput
+            : res.structuredOutput !== undefined
+              ? res.structuredOutput
+              : res.receipt !== undefined
+                ? { ...(res.text !== undefined ? { text: res.text } : {}), receipt: res.receipt }
+                : res.text !== undefined
+                  ? { text: res.text }
+                  : {};
+          return {
+            ...(res.isError ? { isError: true } : {}),
+            output,
+            ...(details !== undefined ? { details } : {}),
+            ...(structuredOutput !== undefined ? { structuredOutput } : {}),
+          };
+        } finally {
+          ref.release();
+        }
+      },
+    }),
+  );
+  return defineExtension({ name: extensionName, tools });
+}
+
+async function resolveHostModel(
+  bridge: HostBridgeContext,
+  provider: string,
+  modelId: string,
+  signal?: AbortSignal,
+  sessionIdHint?: string,
+): Promise<HostModelResolved | null> {
+  const sessionId = sessionIdHint ?? await bridge.resolveSessionId();
+  const host = bridge.getHost(sessionId);
+  if (!host) return null;
+  const callCtx: Context = signal ? withAbortSignal(signal, BACKGROUND_CONTEXT) : BACKGROUND_CONTEXT;
+  const scope = bridge.scopeFor(sessionId);
+  const ref = await host.get(HostModelsContract, {}, callCtx);
+  try {
+    return await ref.resolve({
+      sessionId,
+      provider: canonicalProvider(provider),
+      modelId,
+      ...(scope ? { scope } : {}),
+    }, callCtx);
+  } finally {
+    ref.release();
+  }
+}
+
+// Pi's login callback is synchronous. Publish the complete installation ID
+// atomically when two workers start a device flow at the same time.
+export function getDeviceId(dataDir: string): string {
+  if (!dataDir) throw new Error("device_directory_missing");
+  const path = join(dataDir, "device-id");
+  const read = () => {
+    const id = readFileSync(path, "utf8").trim();
+    if (!id) throw new Error("device_id_empty");
+    return id;
+  };
+  try { return read(); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const id = randomUUID();
+  const temp = path + "." + id;
+  writeFileSync(temp, id, { mode: 0o600, flag: "wx" });
+  try {
+    linkSync(temp, path);
+    return id;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    return read();
+  } finally { unlinkSync(temp); }
+}
+
+// Keep the discriminated credential intact up to Pi's request boundary.
+// Older hosts can also supply Pi's already resolved transport fields.
+function modelAuth(info: HostModelResolved): HostModelAuth | undefined {
+  if (info.auth) return info.auth;
+  if (info.authKind === "none") return { kind: "none" };
+  if (info.authKind === "env" && info.env) return { kind: "env", env: info.env };
+  if (info.authKind === "oauth") {
+    if (!info.apiKey) throw new Error("oauth_access_unavailable");
+    return { kind: "oauth", provider: info.targetProvider ?? info.provider, accessToken: info.apiKey };
+  }
+  if (info.apiKey !== undefined) return { kind: "api_key", apiKey: info.apiKey };
+  if (info.env) return { kind: "env", env: info.env };
+}
+
+type HostAuth = Awaited<ReturnType<RphModels["getAuth"]>>;
+async function requestAuth(models: RphModels, info: HostModelResolved, target: string): Promise<HostAuth> {
+  const credential = modelAuth(info);
+  let { headers, baseUrl } = info;
+  let apiKey: string | undefined;
+  if (credential?.kind === "api_key") apiKey = credential.apiKey;
+  if (credential?.kind === "oauth") {
+    const oauth = models.getProvider(credential.provider)?.auth.oauth;
+    const auth = await oauth?.toAuth({ type: "oauth", access: credential.accessToken,
+      refresh: credential.refreshToken ?? "", expires: credential.expiresAt ?? 0,
+      accountId: credential.accountId, deviceId: credential.deviceId });
+    apiKey = auth?.apiKey ?? credential.accessToken;
+    baseUrl ??= auth?.baseUrl;
+    if (auth?.headers) headers = { ...auth.headers, ...headers };
+  }
+  if (credential?.kind === "none" && target === OPENAI_COMPATIBLE_PROVIDER) {
+    // Pi's OpenAI client requires a key even for local servers. Suppress
+    // the SDK's generated Authorization header on the actual request.
+    apiKey = "unused";
+    headers = { ...headers, Authorization: null };
+  }
+  const env = credential?.kind === "env" ? credential.env : info.auth ? undefined : info.env;
+  return { auth: { apiKey, headers, baseUrl }, env, source: credential?.kind };
+}
+
+export interface HostModelBridge {
+  register(info: HostModelInfo, keyProvider?: string): boolean;
+  registerAll(list: readonly HostModelInfo[]): void;
+  hydrate(ref?: { provider: string; modelId: string } | null, ctx?: Context, sessionId?: string): Promise<boolean>;
+  attempt(signal?: AbortSignal): HostAttempt | undefined;
+  getDeviceId(): string;
+  signIns(provider: string, options: Omit<SignInOptions, "getDeviceId">): Promise<void>;
+}
+type HostAttempt = { provider: string; modelId: string; fallback?: HostModelResolved["fallback"] };
+
+const DEFAULT_COMPAT_CONTEXT_WINDOW = 128_000;
+const DEFAULT_COMPAT_MAX_TOKENS = 4_096;
+const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+
+function hostModel(info: HostModelInfo, keyProvider: string, api: Api, baseUrl: string): Model<Api> {
+  return {
+    id: info.modelId,
+    provider: keyProvider,
+    name: info.name ?? (info.connectionName ? `${info.connectionName} · ${info.modelId}` : info.modelId),
+    api,
+    baseUrl,
+    reasoning: info.reasoning ?? false,
+    input: info.supportsImages === true ? ["text", "image"] : ["text"],
+    cost: info.cost ? { ...ZERO_COST, ...info.cost } : { ...ZERO_COST },
+    contextWindow: info.contextWindow ?? DEFAULT_COMPAT_CONTEXT_WINDOW,
+    maxTokens: info.maxTokens ?? DEFAULT_COMPAT_MAX_TOKENS,
+  };
+}
+
+export function bindHostModels(
+  models: RphModels,
+  startOrBridge: Start | HostBridgeContext,
+  getHost?: () => Host | undefined,
+): HostModelBridge {
+  const bridge = "resolveSessionId" in startOrBridge
+    ? startOrBridge
+    : defaultBridgeContext(startOrBridge, getHost);
+  const origGetModel = models.getModel.bind(models);
+  const getAuth = models.getAuth.bind(models);
+  const resolveAuth = models.resolveModelAuth.bind(models);
+  const login = models.login.bind(models);
+  let installation: string | undefined;
+  const deviceId = () => installation ??= getDeviceId(bridge.dataDir ?? "");
+  models.login = (provider, kind, interaction, options) => login(provider, kind, interaction,
+    kind === "oauth" ? { ...options, getDeviceId: options?.getDeviceId ?? deviceId } : options);
+  models.resolveModelAuth = async (provider, options) => {
+    const resolved = await resolveHostModel(bridge, provider, "", options?.signal);
+    return resolved ? modelAuth(resolved) : resolveAuth(provider, options);
+  };
+  const requests = new WeakMap<object, HostAuth>();
+  const attempts = new WeakMap<AbortSignal, HostAttempt>();
+  const origStream = models.stream.bind(models);
+  const origSimple = models.streamSimple.bind(models);
+  const hydrated = new Map<string, { model: Model<Api>; targetProvider: string }>();
+
+  function register(info: HostModelInfo, keyProvider = info.provider): boolean {
+    keyProvider = canonicalProvider(keyProvider);
+    if (!keyProvider || !info.modelId) return false;
+    const rawTarget = canonicalProvider(info.targetProvider || info.provider);
+    const saved = hydrated.get(`${keyProvider}\0${info.modelId}`);
+    const known = saved?.targetProvider === rawTarget ? saved.model : origGetModel(rawTarget, info.modelId);
+    const provider = models.getProvider(rawTarget);
+    // A provider with a single wire protocol can route an unlisted model.
+    // Only the exact catalog entry may supply capabilities, limits or price.
+    const protocols = !known || (info.api && info.api !== known.api)
+      ? new Set(provider?.getModels().map(m => m.api)) : undefined;
+    const api = info.api ?? known?.api ?? (rawTarget === OPENAI_COMPATIBLE_PROVIDER
+      ? "openai-completions" : protocols?.size === 1 ? protocols.values().next().value : undefined);
+    if (!api) return false;
+    const targetProvider = api === "openai-completions" && protocols && !protocols.has(api)
+      ? OPENAI_COMPATIBLE_PROVIDER : rawTarget;
+    const base = known?.api === api ? known : hostModel(info, keyProvider, api, provider?.baseUrl ?? "");
+    const levels = info.efforts;
+    const synthesized: Model<Api> = {
+      ...base,
+      id: info.modelId,
+      provider: keyProvider,
+      name: info.name ?? (info.connectionName ? `${info.connectionName} · ${info.modelId}` : info.modelId),
+      api,
+      contextWindow: info.contextWindow ?? base.contextWindow,
+      maxTokens: info.maxTokens ?? base.maxTokens,
+      reasoning: info.reasoning ?? levels?.some(level => level !== "off") ?? base.reasoning,
+      ...(levels?.length && { thinkingLevelMap: Object.fromEntries(MODEL_THINKING_LEVELS.map(level =>
+        [level, levels.includes(level) ? base.thinkingLevelMap?.[level] ?? level : null])) }),
+      input: info.supportsImages === true ? ["text", "image"] : info.supportsImages === false ? ["text"] : base.input,
+      cost: info.cost ? { ...base.cost, ...info.cost } : base.cost,
+    };
+    hydrated.set(`${keyProvider}\0${info.modelId}`, { model: synthesized, targetProvider });
+    return true;
+  }
+
+  function registerAll(list: readonly HostModelInfo[]): void {
+    for (const info of list) register(info);
+  }
+
+  async function hydrate(ref?: { provider: string; modelId: string } | null, callCtx?: Context, sessionId?: string): Promise<boolean> {
+    if (!ref?.provider || !ref?.modelId) return false;
+    const resolved = await resolveHostModel(bridge, ref.provider, ref.modelId, callCtx?.abortSignal, sessionId);
+    if (!resolved) return false;
+    return register(resolved, ref.provider);
+  }
+
+  models.getModel = (provider, id) => {
+    provider = canonicalProvider(provider);
+    const custom = hydrated.get(`${provider}\0${id}`);
+    if (custom) return { ...custom.model, estimate: models.calibration.estimate(`${provider}/${id}`) };
+    return origGetModel(provider, id);
+  };
+
+  models.getAuth = async (input, options) => {
+    if (typeof input !== "string" && requests.has(input)) return requests.get(input);
+    const provider = typeof input === "string" ? input : input.provider;
+    const id = typeof input === "string" ? "" : input.id;
+    const resolved = await resolveHostModel(bridge, provider, id, options?.signal);
+    if (resolved) return requestAuth(models, resolved, resolved.targetProvider ?? resolved.provider);
+    return typeof input === "string" ? getAuth(input, options) : getAuth(input, options);
+  };
+
+  function wrap<TOpts extends { signal?: AbortSignal }>(
+    invoke: (model: Model<Api>, context: Parameters<RphModels["stream"]>[1], options?: TOpts) => ReturnType<RphModels["stream"]>,
+  ) {
+    return (model: Model<Api>, context: Parameters<RphModels["stream"]>[1], options?: TOpts) => {
+      const out = createAssistantMessageEventStream();
+      void (async () => {
+        try {
+          const resolved = await resolveHostModel(bridge, model.provider, model.id, options?.signal);
+          if (resolved) register(resolved, model.provider);
+          const entry = hydrated.get(`${canonicalProvider(model.provider)}\0${model.id}`);
+          if (entry && !resolved) throw new Error("host_model_unavailable");
+          const targetProvider = entry?.targetProvider ?? canonicalProvider(resolved?.targetProvider ?? model.provider);
+          const effectiveModel = { ...model, ...entry?.model, provider: targetProvider };
+          if (resolved && options?.signal) attempts.set(options.signal, {
+            provider: model.provider, modelId: model.id, fallback: resolved.fallback && canonicalModel(resolved.fallback),
+          });
+          if (resolved) requests.set(effectiveModel, await requestAuth(models, resolved, targetProvider));
+          const inner = invoke(effectiveModel, context, options);
+          for await (const event of inner) out.push(event);
+          out.end();
+        } catch (error) {
+          out.push({ type: "error", reason: "error", error: errorMessage(model, error) });
+          out.end();
+        }
+      })();
+      return out;
+    };
+  }
+
+  models.stream = wrap<NonNullable<Parameters<RphModels["stream"]>[2]>>(origStream) as RphModels["stream"];
+  models.streamSimple = wrap(origSimple) as RphModels["streamSimple"];
+  return { register, registerAll, hydrate, getDeviceId: deviceId,
+    signIns: (provider, options) => models.signIns(provider, { ...options, getDeviceId: deviceId }),
+    attempt: signal => signal && attempts.get(signal) };
+}

@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "files": {
+    "test/cli/exec.test.ts": 4080,
+    "test/client/client.test.ts": 3688,
+    "test/core/worker.test.ts": 2743,
+    "test/cli/tui.test.ts": 2166,
+    "test/daemon/workers-isolation.test.ts": 2090,
+    "test/daemon/migrate.test.ts": 1364,
+    "test/daemon/daemon.test.ts": 1076,
+    "test/guidance/layers.test.ts": 995,
+    "test/tools/exec.test.ts": 731,
+    "test/tools/lifecycle.test.ts": 578,
+    "test/protocols/mcp-server.test.ts": 352,
+    "test/daemon/wave2-integration.test.ts": 336,
+    "test/core/session.test.ts": 325,
+    "test/protocols/acp.test.ts": 245,
+    "test/context/window.test.ts": 169,
+    "test/ui/ui.test.ts": 149,
+    "test/guidance/texts.test.ts": 91,
+    "test/protocols/mcp-client.test.ts": 79,
+    "test/models/models.test.ts": 73
+  }
+}

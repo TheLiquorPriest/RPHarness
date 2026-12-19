@@ -1,0 +1,84 @@
+diff --git a/dist/index.d.ts b/dist/index.d.ts
+--- a/dist/index.d.ts
++++ b/dist/index.d.ts
+@@ -15,2 +15,3 @@
+ export type { McpTransport, McpTransportCloseListener, McpTransportErrorListener, McpTransportMessageListener, McpTransportSendOptions, } from "./transports/transport.ts";
++export { McpMessageTooLargeError } from "./protocol/jsonrpc.ts";
+ //# sourceMappingURL=index.d.ts.map
+\ No newline at end of file
+diff --git a/dist/index.js b/dist/index.js
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -13,2 +13,3 @@
+ export { McpAuthRequiredError, McpHttpError, McpSessionExpiredError, StreamableHttpTransport, } from "./transports/streamable-http.js";
++export { McpMessageTooLargeError } from "./protocol/jsonrpc.js";
+ //# sourceMappingURL=index.js.map
+\ No newline at end of file
+diff --git a/dist/oauth/auth-provider.js b/dist/oauth/auth-provider.js
+--- a/dist/oauth/auth-provider.js
++++ b/dist/oauth/auth-provider.js
+@@ -28,3 +28,3 @@
+     /** Replace `staleToken`, the access token that expired or was rejected. */
+-    const refresh = (staleToken, fetch = globalThis.fetch, challenge) => {
++    const refresh = (staleToken, fetch = options.fetch ?? globalThis.fetch, challenge) => {
+         refreshing ??= store
+diff --git a/dist/oauth/client-settings.d.ts b/dist/oauth/client-settings.d.ts
+--- a/dist/oauth/client-settings.d.ts
++++ b/dist/oauth/client-settings.d.ts
+@@ -75,2 +75,3 @@
+     clientMetadataDocuments?: McpClientMetadataDocuments;
++    fetch?: McpFetch;
+ }
+diff --git a/dist/oauth/sign-in.js b/dist/oauth/sign-in.js
+--- a/dist/oauth/sign-in.js
++++ b/dist/oauth/sign-in.js
+@@ -51,3 +51,3 @@
+             return "REDIRECT";
+-        return refreshStoredTokens(options, state, { challenge, redirectUrl });
++        return refreshStoredTokens(options, state, { challenge, redirectUrl, fetch: options.fetch });
+     });
+@@ -161,3 +161,3 @@
+         serverUrl: options.serverUrl,
+-        fetch: timedFetch(),
++        fetch: timedFetch(options.fetch),
+         signal: options.signal,
+diff --git a/dist/protocol/jsonrpc.d.ts b/dist/protocol/jsonrpc.d.ts
+--- a/dist/protocol/jsonrpc.d.ts
++++ b/dist/protocol/jsonrpc.d.ts
+@@ -53,2 +53,3 @@
+ }
++export declare class McpMessageTooLargeError extends Error { readonly maxMessageBytes: number; constructor(maxMessageBytes: number); }
+ export declare class McpAbortError extends Error {
+diff --git a/dist/protocol/jsonrpc.js b/dist/protocol/jsonrpc.js
+--- a/dist/protocol/jsonrpc.js
++++ b/dist/protocol/jsonrpc.js
+@@ -38,2 +38,3 @@
+ }
++export class McpMessageTooLargeError extends Error { maxMessageBytes; constructor(maxMessageBytes) { super(`MCP message exceeds ${maxMessageBytes} bytes`); this.name = "McpMessageTooLargeError"; this.maxMessageBytes = maxMessageBytes; } }
+ export class McpAbortError extends Error {
+diff --git a/dist/transports/lines.js b/dist/transports/lines.js
+--- a/dist/transports/lines.js
++++ b/dist/transports/lines.js
+@@ -1,2 +1,2 @@
+-import { parseJsonRpcMessage } from "../protocol/jsonrpc.js";
++import { McpMessageTooLargeError, parseJsonRpcMessage } from "../protocol/jsonrpc.js";
+ import { DEFAULT_MAX_MESSAGE_BYTES } from "./transport.js";
+@@ -12,2 +12,3 @@
+     stdoutPendingBytes = 0;
++    discarding = false;
+     stderrBuffer = Buffer.alloc(0);
+@@ -31,2 +32,3 @@
+             const newline = data.indexOf(0x0a, start);
++            if (this.discarding) { if (newline < 0) return; this.discarding = false; start = newline + 1; continue; }
+             if (newline < 0) {
+@@ -40,3 +42,4 @@
+                     this.stdoutPendingBytes = 0;
+-                    this.options.onError(new Error(`MCP stdio message exceeds ${maxMessageBytes} bytes`));
++                    this.discarding = true;
++                    this.options.onError(new McpMessageTooLargeError(maxMessageBytes));
+                 }
+@@ -53,3 +56,3 @@
+             if (line.length > maxMessageBytes) {
+-                this.options.onError(new Error(`MCP stdio message exceeds ${maxMessageBytes} bytes`));
++                this.options.onError(new McpMessageTooLargeError(maxMessageBytes));
+                 continue;

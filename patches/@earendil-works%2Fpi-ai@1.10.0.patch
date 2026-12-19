@@ -1,0 +1,138 @@
+diff --git a/dist/api/anthropic-messages.js b/dist/api/anthropic-messages.js
+--- a/dist/api/anthropic-messages.js
++++ b/dist/api/anthropic-messages.js
+@@ -875,4 +875,4 @@
+     // Do not coerce to 0 here, or the thinking budget would become the entire max_tokens value.
+-    const adjusted = adjustMaxTokensForThinking(base.maxTokens, model.maxTokens, options.reasoning, options.thinkingBudgets);
+-    const maxTokens = clampMaxTokensToContext(model, context, adjusted.maxTokens);
++    const adjusted = adjustMaxTokensForThinking(base.maxTokens, model.maxTokens, options.reasoning, options.thinkingBudgets, options.minAnswerTokens);
++    const maxTokens = clampMaxTokensToContext(model, context, adjusted.maxTokens, options.contextMargin);
+     return stream(model, context, {
+@@ -881,3 +881,3 @@
+         thinkingEnabled: true,
+-        thinkingBudgetTokens: Math.min(adjusted.thinkingBudget, Math.max(0, maxTokens - 1024)),
++        thinkingBudgetTokens: Math.min(adjusted.thinkingBudget, Math.max(0, maxTokens - (options.minAnswerTokens ?? 1024))),
+     });
+@@ -1116,3 +1116,3 @@
+                 type: "enabled",
+-                budget_tokens: options.thinkingBudgetTokens || 1024,
++                budget_tokens: options.thinkingBudgetTokens ?? 1024,
+                 display,
+diff --git a/dist/api/bedrock-converse-stream.js b/dist/api/bedrock-converse-stream.js
+--- a/dist/api/bedrock-converse-stream.js
++++ b/dist/api/bedrock-converse-stream.js
+@@ -456,4 +456,4 @@
+         // Do not coerce to 0 here, or the thinking budget would become the entire maxTokens value.
+-        const adjusted = adjustMaxTokensForThinking(base.maxTokens, model.maxTokens, options.reasoning, options.thinkingBudgets);
+-        const maxTokens = clampMaxTokensToContext(model, context, adjusted.maxTokens);
++        const adjusted = adjustMaxTokensForThinking(base.maxTokens, model.maxTokens, options.reasoning, options.thinkingBudgets, options.minAnswerTokens);
++        const maxTokens = clampMaxTokensToContext(model, context, adjusted.maxTokens, options.contextMargin);
+         return stream(model, context, {
+@@ -464,3 +464,3 @@
+                 ...(options.thinkingBudgets || {}),
+-                [clampReasoning(options.reasoning)]: Math.min(adjusted.thinkingBudget, Math.max(0, maxTokens - 1024)),
++                [clampReasoning(options.reasoning)]: Math.min(adjusted.thinkingBudget, Math.max(0, maxTokens - (options.minAnswerTokens ?? 1024))),
+             },
+diff --git a/dist/api/openai-completions.js b/dist/api/openai-completions.js
+--- a/dist/api/openai-completions.js
++++ b/dist/api/openai-completions.js
+@@ -703,3 +703,3 @@
+     const ceiling = params.max_tokens ?? params.max_completion_tokens ?? model.maxTokens;
+-    const budget = clampThinkingBudgetToAnswerRoom(thinkingBudgetForLevel(options.reasoningEffort, options.thinkingBudgets), ceiling);
++    const budget = clampThinkingBudgetToAnswerRoom(thinkingBudgetForLevel(options.reasoningEffort, options.thinkingBudgets), ceiling, options.minAnswerTokens);
+     return budget > 0 ? budget : undefined;
+diff --git a/dist/api/simple-options.d.ts b/dist/api/simple-options.d.ts
+--- a/dist/api/simple-options.d.ts
++++ b/dist/api/simple-options.d.ts
+@@ -2,3 +2,3 @@
+ /** Fit maxTokens into the context window, leaving room for the input being counted higher than estimated. */
+-export declare function clampMaxTokensToContext(model: Model<Api>, context: TranscriptContext, maxTokens: number): number;
++export declare function clampMaxTokensToContext(model: Model<Api>, context: TranscriptContext, maxTokens: number, margin?: SimpleStreamOptions["contextMargin"]): number;
+ export declare function resolveSamplingParams(model: Model<Api>, thinkingLevel: ModelThinkingLevel, requestParams?: SamplingParams): SamplingParams | undefined;
+@@ -11,4 +11,4 @@
+ /** Cap a thinking budget so at least MIN_ANSWER_TOKENS remain under a shared response ceiling. */
+-export declare function clampThinkingBudgetToAnswerRoom(thinkingBudget: number, ceiling: number): number;
+-export declare function adjustMaxTokensForThinking(baseMaxTokens: number | undefined, modelMaxTokens: number, reasoningLevel: ThinkingLevel, customBudgets?: ThinkingBudgets): {
++export declare function clampThinkingBudgetToAnswerRoom(thinkingBudget: number, ceiling: number, minAnswerTokens?: number): number;
++export declare function adjustMaxTokensForThinking(baseMaxTokens: number | undefined, modelMaxTokens: number, reasoningLevel: ThinkingLevel, customBudgets?: ThinkingBudgets, minAnswerTokens?: number): {
+     maxTokens: number;
+diff --git a/dist/api/simple-options.js b/dist/api/simple-options.js
+--- a/dist/api/simple-options.js
++++ b/dist/api/simple-options.js
+@@ -12,11 +12,10 @@
+ /** Fit maxTokens into the context window, leaving room for the input being counted higher than estimated. */
+-export function clampMaxTokensToContext(model, context, maxTokens) {
+-    if (model.contextWindow <= 0)
+-        return Math.max(MIN_MAX_TOKENS, maxTokens);
+-    const input = estimateContextTokens(context).tokens;
+-    const margin = Math.max(CONTEXT_SAFETY_TOKENS, Math.ceil(input * CONTEXT_SAFETY_RATIO));
+-    let room = model.contextWindow - input - margin;
+-    if (room < MIN_OUTPUT_WITH_RATIO_MARGIN) {
+-        room = Math.min(MIN_OUTPUT_WITH_RATIO_MARGIN, model.contextWindow - input - CONTEXT_SAFETY_TOKENS);
+-    }
++export function clampMaxTokensToContext(model, context, maxTokens, m) {
++    if (model.contextWindow <= 0) return Math.max(MIN_MAX_TOKENS, maxTokens);
++    const est = estimateContextTokens(context);
++    const cpt = model.estimate?.charsPerToken;
++    const input = est.usageTokens + (cpt && cpt > 0 ? Math.ceil(est.trailingTokens * (3.5 / cpt)) : est.trailingTokens);
++    const tok = m?.tokens ?? CONTEXT_SAFETY_TOKENS, sh = m?.share ?? CONTEXT_SAFETY_RATIO, lr = m?.leastReply ?? MIN_OUTPUT_WITH_RATIO_MARGIN;
++    let room = model.contextWindow - input - Math.max(tok, Math.ceil(input * sh));
++    if (room < lr) room = Math.min(lr, model.contextWindow - input - tok);
+     return Math.min(maxTokens, Math.max(MIN_MAX_TOKENS, room));
+@@ -35,3 +34,3 @@
+         samplingParams,
+-        maxTokens: clampMaxTokensToContext(model, context, options?.maxTokens ?? model.maxTokens),
++        maxTokens: clampMaxTokensToContext(model, context, options?.maxTokens ?? model.maxTokens, options?.contextMargin),
+         signal: options?.signal,
+@@ -55,2 +54,3 @@
+         env: options?.env,
++        minAnswerTokens: options?.minAnswerTokens,
+     };
+@@ -74,4 +74,4 @@
+ /** Cap a thinking budget so at least MIN_ANSWER_TOKENS remain under a shared response ceiling. */
+-export function clampThinkingBudgetToAnswerRoom(thinkingBudget, ceiling) {
+-    return Math.min(thinkingBudget, Math.max(0, ceiling - MIN_ANSWER_TOKENS));
++export function clampThinkingBudgetToAnswerRoom(thinkingBudget, ceiling, minAnswerTokens) {
++    return Math.min(thinkingBudget, Math.max(0, ceiling - (minAnswerTokens ?? MIN_ANSWER_TOKENS)));
+ }
+@@ -79,3 +79,3 @@
+ // Undefined means no explicit caller cap. Use the model cap and fit thinking inside it.
+-baseMaxTokens, modelMaxTokens, reasoningLevel, customBudgets) {
++baseMaxTokens, modelMaxTokens, reasoningLevel, customBudgets, minAnswerTokens) {
+     let thinkingBudget = thinkingBudgetForLevel(reasoningLevel, customBudgets);
+@@ -83,3 +83,3 @@
+     if (maxTokens <= thinkingBudget) {
+-        thinkingBudget = clampThinkingBudgetToAnswerRoom(thinkingBudget, maxTokens);
++        thinkingBudget = clampThinkingBudgetToAnswerRoom(thinkingBudget, maxTokens, minAnswerTokens);
+     }
+diff --git a/dist/types.d.ts b/dist/types.d.ts
+--- a/dist/types.d.ts
++++ b/dist/types.d.ts
+@@ -167,2 +167,3 @@
+     metadata?: Record<string, unknown>;
++    minAnswerTokens?: number;
+ }
+@@ -262,2 +263,3 @@
+     thinkingBudgets?: ThinkingBudgets;
++    contextMargin?: { tokens?: number; share?: number; leastReply?: number };
+ }
+@@ -708,2 +710,3 @@
+     maxTokens: number;
++    estimate?: { charsPerToken?: number; imageChars?: number; imageTokens?: number };
+     /** Default sampling parameters for this model. See {@link StreamOptions.samplingParams}; per-request keys override these. */
+diff --git a/dist/utils/retry.d.ts b/dist/utils/retry.d.ts
+--- a/dist/utils/retry.d.ts
++++ b/dist/utils/retry.d.ts
+@@ -57,2 +57,3 @@
+ export declare function isRetryableAssistantError(message: AssistantMessage): boolean;
++export declare function isProviderLimitError(errorMessage: string): boolean;
+ //# sourceMappingURL=retry.d.ts.map
+\ No newline at end of file
+diff --git a/dist/utils/retry.js b/dist/utils/retry.js
+--- a/dist/utils/retry.js
++++ b/dist/utils/retry.js
+@@ -274,2 +274,3 @@
+ }
++export function isProviderLimitError(errorMessage) { return NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(errorMessage); }
+ //# sourceMappingURL=retry.js.map
+\ No newline at end of file

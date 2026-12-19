@@ -1,0 +1,53 @@
+// Review the catalog projection and provider dispatch on every Pi schema change.
+export const MODEL_FIELD_EXHAUSTIVENESS = {
+    id: true, name: true, api: true, provider: true, baseUrl: true, input: true,
+    inputLimits: true, cost: true, headers: true, rank: true, label: true, type: true,
+    reasoning: true, thinkingLevelMap: true, promptCache: true, contextWindow: true,
+    maxTokens: true, estimate: true, samplingParams: true, samplingParamsByThinkingLevel: true, compat: true,
+};
+export function canonicalProvider(provider) {
+    return provider.replace(/^connection:/, "");
+}
+export function canonicalModel(model) {
+    const provider = canonicalProvider(model.provider);
+    return provider === model.provider ? model : { ...model, provider };
+}
+export function matchModel(models, provider, modelId) {
+    if (!modelId)
+        return;
+    const key = provider && canonicalProvider(provider);
+    let fallback;
+    let ambiguous = false;
+    for (const m of models) {
+        if (m.modelId !== modelId)
+            continue;
+        if (canonicalProvider(m.provider) === key)
+            return m;
+        if (!key || (m.targetProvider && canonicalProvider(m.targetProvider) === key)) {
+            if (fallback)
+                ambiguous = true;
+            fallback = m;
+        }
+    }
+    if (!ambiguous)
+        return fallback;
+}
+// Only mutate freshly materialized values. Never rewrite free text, keys,
+// or unrelated provider fields in user data and historical provenance.
+export function normalizeModelProviders(value) {
+    if (!value || typeof value !== "object")
+        return false;
+    let changed = false;
+    const model = "model" in value && value.model;
+    if (model && typeof model === "object" && "provider" in model && typeof model.provider === "string"
+        && model.provider.startsWith("connection:")) {
+        model.provider = canonicalProvider(model.provider);
+        changed = true;
+    }
+    for (const child of Object.values(value)) {
+        if (normalizeModelProviders(child))
+            changed = true;
+    }
+    return changed;
+}
+//# sourceMappingURL=provider.js.map

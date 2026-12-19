@@ -1,0 +1,1 @@
+{"version":3,"file":"sandbox.d.ts","sourceRoot":"","sources":["../../../src/tools/codemode/sandbox.ts"],"names":[],"mappings":"AAGA,OAAO,EAA6C,qBAAqB,EAC3C,KAAK,sBAAsB,EAAE,MAAM,6BAA6B,CAAC;AAE/F,MAAM,MAAM,cAAc,GAAG,IAAI,CAAC,sBAAsB,EAAE,OAAO,GAAG,SAAS,CAAC,GAAG;IAC/E,eAAe,CAAC,EAAE,MAAM,CAAC;CAC1B,CAAC;AAEF,wBAAgB,aAAa,CAAC,OAAO,GAAE,cAAmB;;;EAuDzD"}

@@ -1,0 +1,350 @@
+// PLAN §§2–4, CONTRACT §§3–5,8. Pi Durable worker hooks, model selection,
+// window inventory, room routing and scripted Pi AI responses.
+import type { Context } from "@earendil-works/chord/context";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
+import { NOOP_TELEMETRY_CONTEXT } from "@earendil-works/pi-telemetry";
+import { AgentDoc, configure, defineExtension, GenerationTask, hook, section, ToolTask, type AgentChange,
+  type ConversationId, type Extension, type GenerationHooks, type Harness, type HookApi, type ModelRef,
+  type SubmissionDraft, type Tx } from "@earendil-works/pi-durable";
+import { contextInventory } from "../../context/index.ts";
+import { ActorState, Rooms, visibleRoom, type CoreSession } from "../../core/index.ts";
+import { mapping, type GuidanceResolver } from "../../guidance/index.ts";
+import { clampThinkingLevel, classifyFailure, createRetryExtension, type RetryPolicy, type RphModels } from "../../models/index.ts";
+import { canonicalModel } from "../../models/provider.ts";
+import { seatId } from "../../multiplex/adapter/index.ts";
+import { recordCodemodeRunSpan, recordToolCallSpan, RPH_SPAN_NAMES } from "../../telemetry/index.ts";
+import type { createRphFitImagesExtension } from "../../tools/images/processor.ts";
+import type { RoomRouter } from "../../tools/room/tools.ts";
+import type { HostModelBridge } from "./host-bridge.ts";
+import type { FauxStep, Start } from "./supervisor.ts";
+
+function resolveModel(models: RphModels, ref?: ModelRef | null) {
+  return ref ? models.getModel(ref.provider, ref.modelId) : undefined;
+}
+
+// Apply the model and effort together against the current document, including
+// a level inherited from the previous model. Pi decides the nearest effort.
+export async function configureSeat(models: RphModels, tx: Tx, id: ConversationId, change?: AgentChange) {
+  if (change) await configure(tx, id, change);
+  const agent = await tx.doc(AgentDoc, id);
+  const model = resolveModel(models, agent.model);
+  if (model) {
+    const level = clampThinkingLevel(model, agent.thinkingLevel ?? "off");
+    if (level !== (agent.thinkingLevel ?? "off")) await configure(tx, id, { thinkingLevel: level });
+  }
+  return model;
+}
+
+export async function readyModel(session: CoreSession, id: ConversationId, ctx: Context, host?: HostModelBridge) {
+  const { harness, models } = session;
+  const agent = await harness.snapshot(AgentDoc, id, ctx);
+  if (!agent?.model) return;
+  const ref = canonicalModel(agent.model);
+  let model = resolveModel(models, ref);
+  if (!model && await host?.hydrate(ref, ctx, session.mux.id)) model = resolveModel(models, ref);
+  const level = agent.thinkingLevel ?? "off";
+  if (model && clampThinkingLevel(model, level) !== level)
+    return harness.commit(tx => configureSeat(models, tx, id), ctx);
+  return model;
+}
+
+type Input = Omit<Extract<SubmissionDraft, { type: "input" }>, "type"> & { conversationId?: number };
+export function workerInput(session: CoreSession, images: ReturnType<typeof createRphFitImagesExtension>,
+  host?: HostModelBridge) {
+  return async ({ conversationId, content, ...options }: Input, ctx: Context) => {
+    const { harness, root } = session;
+    const conversation = conversationId === undefined || conversationId === root.id ? root :
+      await harness.conversation(conversationId as ConversationId, ctx);
+    if (!conversation) throw new Error("conversation_missing");
+    const model = await readyModel(session, conversation.id, ctx, host);
+    const fitted = await images.fitInput(content, model);
+    ctx.abortSignal?.throwIfAborted();
+    return conversation.submit({ type: "input", ...options, content: fitted }, ctx);
+  };
+}
+
+// Pi assigns a fresh signal to each phase invocation. The host can choose a
+// different fallback on every request, even on two seats using the same model.
+// Keep references only for the attempt and leave receipt redaction, CAS and
+// retry decisions to the existing RPH retry extension.
+export function hostRetry(getHarness: () => Harness, host: HostModelBridge, policy: RetryPolicy, models: RphModels) {
+  const requests = new WeakMap<HookApi, {
+    request: Parameters<GenerationHooks["beforeRequest"]>[0];
+    provider?: Parameters<GenerationHooks["beforeProviderRequest"]>[0];
+  }>();
+  return defineExtension({ name: "rph.retry", hooks: [hook(GenerationTask, {
+    beforeRequest(request, api) { requests.set(api, { request }); },
+    beforeProviderRequest(provider, api) {
+      const saved = requests.get(api);
+      if (saved) saved.provider = provider;
+    },
+    async onFailedAttempt(failure, api, ctx) {
+      const attempt = host.attempt(ctx.abortSignal);
+      const fallback = attempt?.fallback ?? policy.fallback;
+      const kind = failure.message && !failure.overflow && classifyFailure(failure.message);
+      const canSwitch = kind === "refusal" || kind === "rate_limit";
+      if (canSwitch && fallback && !resolveModel(models, fallback)) await host.hydrate(fallback, ctx);
+      const retry = createRetryExtension(getHarness, { ...policy, fallback });
+      const handlers = retry.hooks![0].handlers as Pick<GenerationHooks, "beforeRequest" | "beforeProviderRequest" | "onFailedAttempt">;
+      const saved = requests.get(api);
+      if (saved) await handlers.beforeRequest(saved.request, api, ctx);
+      if (saved?.provider) await handlers.beforeProviderRequest(saved.provider, api, ctx);
+      // Some providers never call onPayload. Keep the actual connection for
+      // the retry CAS even when the error names its underlying transport.
+      const message = attempt && failure.message
+        ? { ...failure.message, provider: attempt.provider, model: attempt.modelId } : failure.message;
+      const decision = await handlers.onFailedAttempt({ ...failure, message }, api, ctx);
+      if (decision?.retry && canSwitch && fallback)
+        await getHarness().commit(tx => configureSeat(models, tx, api.conversationId), ctx);
+      return decision;
+    },
+  })] });
+}
+
+export function sessionTelemetry(sessionId: string, models: RphModels) {
+  const seats = new WeakMap<AbortSignal, string>();
+  const starts = new WeakMap<HookApi, number>();
+  const actor = async (api: HookApi, ctx: Context) =>
+    seatId((await api.snapshot(ActorState, api.conversationId, ctx))?.id || String(api.conversationId));
+  // Apply the telemetry identifier policy to attributes added after projection.
+  const identifier = (id: string) => /^[\w.:/@+~-]+$/.test(id) && !/^(?:sk-|Bearer\b|https?:\/\/|eyJ[\w-]+\.)/i.test(id)
+    ? id : "redacted";
+  const stream = models.streamSimple.bind(models);
+  models.streamSimple = (model, context, options) => {
+    const parent = options?.telemetry;
+    const seatId = options?.signal && seats.get(options.signal);
+    if (!parent || !seatId) return stream(model, context, options);
+    // Enrich the one span recorded by createRphModels. Pi's provider session
+    // ID is a cache key and must never be replaced by a telemetry identifier.
+    return stream(model, context, { ...options, telemetry: {
+      propagation: parent.propagation, metrics: parent.metrics,
+      addLink: parent.addLink.bind(parent), addEvent: parent.addEvent.bind(parent),
+      setAttributes: parent.setAttributes.bind(parent), setStatus: parent.setStatus.bind(parent),
+      startSpan: (span, run) => parent.startSpan(span.name !== RPH_SPAN_NAMES.MODEL_CALL ? span :
+        { ...span, attributes: { ...span.attributes, sessionId: identifier(sessionId), seatId: identifier(seatId) } }, run),
+    } });
+  };
+  return defineExtension({ name: "rph.telemetry", hooks: [
+    hook(GenerationTask, {
+      async beforeRequest(_, api, ctx) {
+        if (ctx.telemetry !== NOOP_TELEMETRY_CONTEXT && ctx.abortSignal) seats.set(ctx.abortSignal, await actor(api, ctx));
+      },
+    }),
+    hook(ToolTask, {
+      beforeTool(_, api, ctx) { if (ctx.telemetry !== NOOP_TELEMETRY_CONTEXT) starts.set(api, performance.now()); },
+      async afterTool(call, outcome, api, ctx) {
+        if (ctx.telemetry === NOOP_TELEMETRY_CONTEXT) return;
+        const started = starts.get(api);
+        const details = outcome.details;
+        const replayedSteps = details && typeof details === "object" && "replayedSteps" in details &&
+          typeof details.replayedSteps === "number" ? details.replayedSteps : 0;
+        const attributes = { sessionId, seatId: await actor(api, ctx), tool: call.name, replayedSteps,
+          durationMs: started === undefined ? 0 : performance.now() - started, isError: outcome.isError === true };
+        await recordToolCallSpan(ctx.telemetry, attributes);
+        if (call.name === "codemode") await recordCodemodeRunSpan(ctx.telemetry, attributes);
+      },
+    }),
+  ] });
+}
+
+export function createListWindow(getModels: () => RphModels | undefined, getHarness: () => Harness | undefined) {
+  return async (conversationId: ConversationId, callCtx: Context) => {
+    const models = getModels();
+    const harness = getHarness();
+    if (!models || !harness) throw new Error("session_unbound");
+    const obs = await harness.observeConversation(conversationId, { advance() {}, end() {} }, callCtx);
+    try {
+      const view = obs.value;
+      const inv = contextInventory(view, models);
+      const entries = inv.items.map(item => ({
+        entryId: item.entryId,
+        name: item.role === "toolResult" ? `call:${item.entryId}` : item.role === "user" ? `turn:${item.entryId}` : `work:${item.entryId}`,
+        kind: item.kind,
+        ...(item.role ? { role: item.role } : {}),
+        ...(item.tool ? { tool: item.tool } : {}),
+        state: item.omitted ? "let_go" as const : "carried" as const,
+        inContext: item.inContext,
+        omitted: item.omitted,
+        tokens: item.tokens,
+        ...(item.preview ? { preview: item.preview } : {}),
+        ...(item.attachment ? { attachment: item.attachment } : {}),
+      }));
+      return {
+        entries,
+        ...(inv.tokens !== undefined ? { tokens: inv.tokens } : {}),
+        ...(inv.capacity !== undefined ? { capacity: inv.capacity } : {}),
+      };
+    } finally {
+      obs.detach();
+    }
+  };
+}
+
+export function createSessionRoomRouter(getSession: () => CoreSession | undefined): RoomRouter {
+  const requireSession = () => {
+    const bound = getSession();
+    if (!bound) throw new Error("session_unbound");
+    return bound;
+  };
+  const norm = (who: string) => (who.startsWith("@") ? who.slice(1) : who);
+  return {
+    actorId: async (api, callCtx) => (await api.snapshot(ActorState, api.conversationId, callCtx))?.id,
+    say: (actor, args, callCtx) => requireSession().rooms.say(actor, args, callCtx),
+    listen: (args, api, callCtx) => requireSession().rooms.listen(args, api, callCtx),
+    makeRoom: async (actor, args, callCtx) => {
+      const bound = requireSession();
+      const existing = (await bound.harness.snapshot(Rooms, callCtx))?.byId["room:" + args.name];
+      if (existing && !existing.members.includes(actor)) throw new Error("room_member_required");
+      await bound.rooms.addMember(args.name, actor, callCtx);
+      for (const member of args.members ?? []) {
+        const target = norm(member.who);
+        if (target && target !== actor) await bound.rooms.addMember(args.name, target, callCtx);
+      }
+      for (const part of args.parts ?? []) {
+        const current = await bound.rooms.view(args.name, actor, callCtx);
+        const ok = await bound.rooms.updatePart(args.name, actor, part.name, part.text, current.revision, callCtx);
+        if (!ok) throw new Error("room_part_conflict");
+      }
+      return bound.rooms.view(args.name, actor, callCtx);
+    },
+    changeMembers: async (actor, args, callCtx) => {
+      const bound = requireSession();
+      await bound.rooms.view(args.name, actor, callCtx);
+      for (const member of args.add ?? []) {
+        const target = norm(member.who);
+        if (target) await bound.rooms.addMember(args.name, target, callCtx);
+      }
+      for (const who of args.remove ?? []) {
+        const target = norm(who);
+        if (target) await bound.rooms.removeMember(args.name, target, callCtx);
+      }
+      return bound.rooms.view(args.name, actor, callCtx);
+    },
+    writePart: async (actor, args, callCtx) => {
+      const bound = requireSession();
+      const room = await bound.rooms.view(args.window, actor, callCtx);
+      let nextText = args.text;
+      if (nextText === undefined && args.old !== undefined && args.new !== undefined) {
+        const existing = room.parts[args.part] ?? "";
+        if (!existing.includes(args.old)) throw new Error("part_text_not_found");
+        if (!args.all && existing.indexOf(args.old) !== existing.lastIndexOf(args.old)) {
+          throw new Error("part_text_not_unique");
+        }
+        nextText = args.all ? existing.replaceAll(args.old, args.new) : existing.replace(args.old, args.new);
+      }
+      if (nextText === undefined) throw new Error("part_text_missing");
+      const expected = args.revision ?? room.revision;
+      const ok = await bound.rooms.updatePart(args.window, actor, args.part, nextText, expected, callCtx);
+      if (!ok) throw new Error("room_revision_conflict");
+      const updated = await bound.rooms.view(args.window, actor, callCtx);
+      return { window: args.window, part: args.part, revision: updated.revision };
+    },
+    listRooms: async (actor, callCtx) => {
+      const bound = requireSession();
+      const all = (await bound.harness.snapshot(Rooms, callCtx))?.byId ?? {};
+      return Object.values(all).filter(room => visibleRoom(room, actor));
+    },
+    readRoom: async (actor, name, callCtx) => {
+      const bound = requireSession();
+      const all = (await bound.harness.snapshot(Rooms, callCtx))?.byId ?? {};
+      const direct = all[name] ?? all["room:" + name]
+        ?? Object.values(all).find(r => r.id === name || r.id === "room:" + name || r.id.endsWith("/" + name));
+      return direct && visibleRoom(direct, actor) ? direct : null;
+    },
+  };
+}
+
+export function createFauxActorTagExtension(faux: Start["faux"]): Extension[] {
+  if (!Array.isArray(faux)) return [];
+  return [defineExtension({
+    name: "rph.faux.actor",
+    sections: [
+      section("rph.faux.actor", async ({ read, conversationId }, callCtx) => {
+        const actor = await read.snapshot(ActorState, conversationId, callCtx);
+        return actor?.id ? `<!-- rph-actor:${actor.id}|${actor.name} -->` : undefined;
+      }, { tag: false }),
+    ],
+  })];
+}
+
+export function installFauxProvider(models: RphModels, fauxSpec: true | FauxStep[]): NonNullable<Start["model"]> {
+  const faux = fauxProvider({ tokensPerSecond: 100000, models: [{ id: "faux-1", name: "Faux Model", reasoning: true }] });
+  models.setProvider(faux.provider);
+  const model = { provider: faux.provider.id, modelId: faux.models[0].id };
+  const echo: FauxResponseFactory = context => {
+    faux.appendResponses([echo]);
+    const content = context.messages.at(-1)?.content;
+    return fauxAssistantMessage(typeof content === "string" ? content : "");
+  };
+  const toFauxMessage = (step: FauxStep) => {
+    if (typeof step === "string") return fauxAssistantMessage(step);
+    if (step.error) return fauxAssistantMessage("", { stopReason: "error", errorMessage: step.error });
+    const blocks: Parameters<typeof fauxAssistantMessage>[0] = [];
+    if (step.thinking) blocks.push({ type: "thinking" as const, thinking: step.thinking });
+    if (step.text) blocks.push({ type: "text" as const, text: step.text });
+    if (step.calls?.length) {
+      blocks.push(...step.calls.map(c => fauxToolCall(c.name, c.args, c.id ? { id: c.id } : undefined)));
+      return fauxAssistantMessage(blocks, { stopReason: "toolUse" });
+    }
+    return blocks.length ? fauxAssistantMessage(blocks) : fauxAssistantMessage("");
+  };
+  if (fauxSpec === true) {
+    faux.setResponses(Array.from({ length: 32 }, () => echo));
+  } else if (fauxSpec.some(s => typeof s !== "string" && s.actor !== undefined)) {
+    const queue = [...fauxSpec];
+    const routed: FauxResponseFactory = context => {
+      faux.appendResponses([routed]);
+      const sys = context.messages
+        .filter(m => m.role === "system")
+        .flatMap(m => {
+          const parts: string[] = [];
+          if (typeof m.content === "string" && m.content) parts.push(m.content);
+          else if (Array.isArray(m.content)) {
+            for (const b of m.content) if ("text" in b && typeof b.text === "string") parts.push(b.text);
+          }
+          if ("sections" in m && m.sections && typeof m.sections === "object") {
+            for (const val of Object.values(m.sections as Record<string, unknown>)) {
+              if (typeof val === "string") parts.push(val);
+            }
+          }
+          return parts;
+        })
+        .join("\n");
+      const match = /<!-- rph-actor:([^|]+)\|([^>]*?) -->/.exec(sys);
+      const actorId = match?.[1];
+      const actorName = match?.[2];
+      let idx = (actorId || actorName)
+        ? queue.findIndex(s => typeof s !== "string" && s.actor !== undefined && (s.actor === actorId || s.actor === actorName))
+        : -1;
+      if (idx === -1) idx = queue.findIndex(s => typeof s === "string" || s.actor === undefined);
+      if (idx === -1) return fauxAssistantMessage("");
+      const [step] = queue.splice(idx, 1);
+      return toFauxMessage(step!);
+    };
+    faux.setResponses(Array.from({ length: Math.max(queue.length + 8, 32) }, () => routed));
+  } else {
+    faux.setResponses(fauxSpec.map(toFauxMessage));
+  }
+  return model;
+}
+
+export async function workerSettings(guidance: GuidanceResolver) {
+  const config = (await guidance.resolve("config.yml"))?.header;
+  const compaction = mapping(config?.compaction) ? config.compaction : {};
+  const results = mapping(config?.results) ? config.results : {};
+  const calls = mapping(config?.calls) ? config.calls : {};
+  const natural = (value: unknown): value is number => typeof value === "number" && Number.isInteger(value) && value >= 0;
+  const fallback = calls.refusalFallback;
+  return {
+    compaction: Object.fromEntries(["reserveTokens", "keepRecentTokens", "backgroundTokens"]
+      .filter(key => natural(compaction[key])).map(key => [key, compaction[key] as number])),
+    attachments: natural(results.doorTokens) ? { doorTokens: results.doorTokens } : {},
+    retry: {
+      ...(natural(calls.retries) ? { retries: calls.retries } : {}),
+      ...(natural(calls.refusalRetries) ? { refusalRetries: calls.refusalRetries } : {}),
+      ...(natural(calls.retryWaitSeconds) ? { delayMs: calls.retryWaitSeconds * 1000 } : {}),
+      ...(mapping(fallback) && typeof fallback.provider === "string" && typeof fallback.modelId === "string"
+        ? { fallback: { provider: fallback.provider, modelId: fallback.modelId } } : {}),
+    },
+  };
+}

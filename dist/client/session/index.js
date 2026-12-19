@@ -1,0 +1,182 @@
+import { BACKGROUND_CONTEXT, withCancel } from "@earendil-works/chord/context";
+import { ConfigContract, ConversationContract, RoomContract, SessionContract } from "rp-harness/contracts";
+import { createTranscriptHandle } from "../transcript/index.js";
+export function statusOf(ref) {
+    switch (ref.state.value.kind) {
+        case "live": return "live";
+        case "loading": return "disconnected";
+        default: return "failed";
+    }
+}
+// All pending gets, watches and calls belong to this reference's lifetime. Cancelling
+// the parent also releases children still opening, including a collapsed task card.
+export function lifetime(parent = BACKGROUND_CONTEXT) {
+    const { context, cancel } = withCancel(parent);
+    const cleanup = new Set();
+    const listeners = new Set();
+    const signal = context.abortSignal;
+    function own(dispose) {
+        if (signal.aborted)
+            dispose();
+        else
+            cleanup.add(dispose);
+    }
+    signal.addEventListener("abort", () => {
+        listeners.clear();
+        for (const dispose of cleanup)
+            dispose();
+        cleanup.clear();
+    }, { once: true });
+    async function observe(sources, read, changed) {
+        const watches = await Promise.all(sources.map(source => source.watch(context)));
+        signal.throwIfAborted();
+        let snapshot = read();
+        // Keep the last complete snapshot through short browser rebinds.
+        // Failures publish immediately and repeated notifications cannot extend it.
+        let grace;
+        own(() => clearTimeout(grace));
+        function refresh(expired = false) {
+            if (signal.aborted)
+                return;
+            const next = read();
+            if (!expired && typeof document !== "undefined" && snapshot.status === "live"
+                && (next.status === "disconnected" || next.status === "connecting")) {
+                grace ??= setTimeout(() => refresh(true), 1500);
+                return;
+            }
+            clearTimeout(grace);
+            grace = undefined;
+            const keys = Object.keys(next);
+            if (keys.every(key => Object.is(snapshot[key], next[key])))
+                return;
+            const previous = snapshot;
+            snapshot = next;
+            changed?.(next, previous);
+            for (const listener of listeners)
+                listener();
+        }
+        // Read a complete revision after attaching. Several properties can change in
+        // one Chord batch, and their callbacks must not publish mixed revisions.
+        for (const watch of watches)
+            watch.start(async () => refresh());
+        return {
+            refresh,
+            getSnapshot: () => snapshot,
+            subscribe(listener) {
+                if (!signal.aborted)
+                    listeners.add(listener);
+                return () => listeners.delete(listener);
+            },
+        };
+    }
+    return { context, own, observe, cancel, close: async () => cancel() };
+}
+export async function openRoomClient(host, id, roomId, parent) {
+    const { context, own, observe, close } = lifetime(parent);
+    try {
+        const ref = await host.get(RoomContract, { id, roomId }, context);
+        own(() => ref.release());
+        const { getSnapshot, subscribe } = await observe([ref.room, ref.state], () => ({ room: ref.room.value, status: statusOf(ref) }));
+        return {
+            getSnapshot, subscribe, close,
+            postMessage: (args) => ref.postMessage(args, context),
+            listMessages: (args = {}) => ref.listMessages(args, context),
+            updatePart: (args) => ref.updatePart(args, context),
+            addMember: (args) => ref.addMember(args, context),
+            removeMember: (args) => ref.removeMember(args, context),
+        };
+    }
+    catch (error) {
+        await close();
+        throw error;
+    }
+}
+export async function openSessionClient(host, id, parent, sessionScope, transcript) {
+    const root = lifetime(parent);
+    try {
+        const ref = await host.get(SessionContract, { id }, root.context);
+        root.own(() => ref.release());
+        return await bindSession(host, id, root, ref, sessionScope, transcript);
+    }
+    catch (error) {
+        await root.close();
+        throw error;
+    }
+}
+async function bindSession(host, id, scope, ref, sessionScope, sharedTranscript, child) {
+    const { context, observe, own, close } = scope;
+    const current = child?.ref ?? ref;
+    const target = child ? { conversationId: child.conversationId } : {};
+    const shared = child ? [] : [ref.pid, ref.taskGraph, ref.actors, ref.rooms, ref.multiplexSummary, ref.pendingApprovals, ref.pendingQuestions];
+    const read = () => {
+        const source = child?.parent.getSnapshot();
+        return {
+            id, pid: source?.pid ?? ref.pid.value,
+            view: current.view.value, contextInventory: current.contextInventory.value,
+            status: source && source.status !== "live" ? source.status : statusOf(current),
+            taskGraph: source?.taskGraph ?? ref.taskGraph.value, rooms: source?.rooms ?? ref.rooms.value,
+            multiplexSummary: source?.multiplexSummary ?? ref.multiplexSummary.value,
+            actors: source?.actors ?? ref.actors.value,
+            pendingQuestions: source?.pendingQuestions ?? ref.pendingQuestions.value,
+            pendingApprovals: source?.pendingApprovals ?? ref.pendingApprovals.value,
+        };
+    };
+    const transcript = sharedTranscript ?? createTranscriptHandle((query, limit, ctx) => ref.entries({ ...target, ...query, limit }, ctx), current.view.value, undefined, context);
+    const store = await observe([...shared, current.state, current.view, current.contextInventory], read, (next, prev) => { if (next.view !== prev.view)
+        transcript.merge(next.view); });
+    if (child)
+        own(child.parent.subscribe(store.refresh));
+    transcript.merge(store.getSnapshot().view);
+    const client = {
+        getSnapshot: store.getSnapshot, subscribe: store.subscribe, close, transcript,
+        openRoom: roomId => openRoomClient(host, id, roomId, context),
+        async openChild(conversationId, transcript) {
+            const branch = lifetime(context);
+            try {
+                const branchRef = await host.get(ConversationContract, { id, conversationId }, branch.context);
+                branch.own(() => branchRef.release());
+                return await bindSession(host, id, branch, ref, sessionScope, transcript, { ref: branchRef, parent: client, conversationId });
+            }
+            catch (error) {
+                await branch.close();
+                throw error;
+            }
+        },
+        ping: args => ref.ping(args, context),
+        submit: args => ref.submit({ ...target, ...args }, context),
+        continueRun: args => ref.continueRun({ ...target, ...args }, context),
+        abort: args => ref.abort({ ...target, ...args }, context),
+        entries: args => ref.entries({ ...target, ...args }, context),
+        configure: args => ref.configure({ ...target, ...args }, context),
+        ensureActor: args => ref.ensureActor(args, context),
+        registerSeat: args => ref.registerSeat(args, context),
+        reportSeatFault: args => ref.reportSeatFault(args, context),
+        retrySeat: args => ref.retrySeat(args, context),
+        createChannel: args => ref.createChannel(args, context),
+        drainStage: args => ref.drainStage(args, context),
+        promoteArtifacts: args => ref.promoteArtifacts(args, context),
+        discardBranch: args => ref.discardBranch(args, context),
+        fork: args => ref.fork("entryId" in args ? { ...target, ...args } : args, context),
+        compact: args => ref.compact({ ...target, ...args }, context),
+        windowOp: args => ref.windowOp({ ...target, ...args }, context),
+        excise: args => ref.excise({ ...target, ...args }, context),
+        setWorkflow: args => ref.setWorkflow({ ...target, ...args }, context),
+        listArtifacts: args => ref.listArtifacts({ ...target, ...args }, context),
+        readArtifact: args => ref.readArtifact({ ...target, ...args }, context),
+        mutateArtifact: args => ref.mutateArtifact("artifactId" in args ? args : { ...target, ...args }, context),
+        listRoomsForActor: args => ref.listRoomsForActor(args, context),
+        answerApproval: args => ref.answerApproval(args, context),
+        answerQuestion: args => ref.answerQuestion(args, context),
+        async listModels() {
+            const cfg = await host.get(ConfigContract, {}, context);
+            try {
+                return await cfg.listModels({ sessionId: id, scope: sessionScope?.() }, context);
+            }
+            finally {
+                cfg.release();
+            }
+        },
+    };
+    return client;
+}
+//# sourceMappingURL=index.js.map

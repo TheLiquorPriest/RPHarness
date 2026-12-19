@@ -35,13 +35,17 @@ export async function readLegacyDoc(db: SqliteExecutor, id: number): Promise<{ v
   );
   if (!base) throw new Error("missing_document_base");
   let value = JSON.parse(base.content) as JsonObject;
-  for (const delta of await db.all<{ content: string; version: number }>(
-    "SELECT content,version FROM document_revisions WHERE document_id=? AND seq>? ORDER BY seq",
-    id,
-    base.seq,
-  )) {
+  // A single long-lived document can itself have a multi-GB delta history.
+  let seq = base.seq;
+  while (true) {
+    const delta = await db.get<{ content: string; seq: number; version: number }>(
+      "SELECT content,seq,version FROM document_revisions WHERE document_id=? AND seq>? ORDER BY seq LIMIT 1",
+      id, seq,
+    );
+    if (!delta) break;
     if (delta.version !== base.version) throw new Error("invalid_document_delta");
     value = apply(value as unknown as ChordJsonValue, JSON.parse(delta.content)) as unknown as JsonObject;
+    seq = delta.seq;
   }
   return { value, version: base.version };
 }

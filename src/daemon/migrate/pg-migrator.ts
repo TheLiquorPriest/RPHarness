@@ -8,8 +8,10 @@ import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import type { LegacySessionCandidate, MigrationReport } from "rp-harness/contracts";
 import { ensurePostgresDurableSchema } from "../../storage/postgres/index.ts";
 import type { SessionCatalog } from "../catalog/index.ts";
-import { deriveTitleAndPreview, importPartitionToPostgres, readWholeSqliteSeat, type SqliteTableDump } from "./pg-partition.ts";
-import { openLegacyReader, readLegacyDoc } from "./sqlite-migrator.ts";
+import { importPartitionToPostgres } from "./pg-partition.ts";
+import { indexDocuments } from "./pg-documents.ts";
+import { withSqliteSeat, type Seat } from "./pg-seat.ts";
+import { openLegacyReader } from "./sqlite-migrator.ts";
 
 type Metadata = {
   first?: string; title?: string; state?: string; agent?: string;
@@ -48,8 +50,10 @@ export async function migrateSqliteTreeToPostgres(
   await ensurePostgresDurableSchema(catalog.sql);
 
   const indexPath = join(root, "index.sqlite");
+  const indexSeatKey = (path: string) => `index-seat:${indexPath}#${path}`;
+  const hasIndex = existsSync(indexPath);
   const importedDbPaths = new Set<string>();
-  if (existsSync(indexPath)) {
+  if (hasIndex) {
     const sourceKey = `index:${indexPath}`;
     if (await catalog.hasMigrationImport(sourceKey)) {
       report.skipped = (report.skipped ?? 0) + 1;
@@ -57,11 +61,12 @@ export async function migrateSqliteTreeToPostgres(
       try {
         const idxDb = await openLegacyReader(indexPath);
         try {
-          const retired = await idxDb.all<{ id: string }>("SELECT id FROM retired_legacy").catch(() => []);
+          const tables = new Set((await idxDb.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table'")).map(r => r.name));
+          const retired = tables.has("retired_legacy") ? await idxDb.all<{ id: string }>("SELECT id FROM retired_legacy") : [];
           for (const row of retired) {
             await catalog.sql`INSERT INTO rph_catalog_retired_legacy (id) VALUES (${row.id}) ON CONFLICT (id) DO NOTHING`;
           }
-          const cfg = await idxDb.get<{ settings: string }>("SELECT settings FROM config WHERE id = 1").catch(() => undefined);
+          const cfg = tables.has("config") ? await idxDb.get<{ settings: string }>("SELECT settings FROM config WHERE id = 1") : undefined;
           if (cfg?.settings) {
             const current = await catalog.settings();
             if (Object.keys(current).length === 0) await catalog.updateSettings(JSON.parse(cfg.settings));
@@ -69,48 +74,81 @@ export async function migrateSqliteTreeToPostgres(
           const rows = await idxDb.all<{
             id: string; kind: LegacySessionCandidate["kind"]; title: string; scope_json: string;
             db_path: string; archived: number; created_at: number; updated_at: number; meta_json: string;
-          }>("SELECT id, kind, title, scope_json, db_path, archived, created_at, updated_at, meta_json FROM sessions").catch(() => []);
+          }>("SELECT id, kind, title, scope_json, db_path, archived, created_at, updated_at, meta_json FROM sessions");
 
           const byDb = new Map<string, typeof rows>();
           for (const row of rows) {
-            const list = byDb.get(row.db_path) ?? [];
+            const path = resolve(row.db_path);
+            const list = byDb.get(path) ?? [];
             list.push(row);
-            byDb.set(row.db_path, list);
+            byDb.set(path, list);
           }
+          let complete = true;
           for (const [dbPath, group] of byDb) {
             if (signal?.aborted) return report;
-            importedDbPaths.add(resolve(dbPath));
-            let dump: SqliteTableDump | undefined;
-            if (existsSync(dbPath)) {
-              try {
-                const seatDb = await openLegacyReader(dbPath);
-                try { dump = await readWholeSqliteSeat(seatDb); } finally { await seatDb.close(); }
-              } catch { report.errors.push({ path: dbPath, code: "seat_unreadable" }); }
+            importedDbPaths.add(dbPath);
+            const seatKey = indexSeatKey(dbPath);
+            if (await catalog.hasMigrationImport(seatKey)) {
+              report.skipped = (report.skipped ?? 0) + 1;
+              continue;
             }
             const isolatePartition = group.length > 1 || basename(dbPath) === "rph.sqlite";
-            for (const row of group) {
-              report.discovered++;
-              const meta = JSON.parse(row.meta_json) as Record<string, unknown>;
-              const convId = typeof meta.conversationId === "number" ? meta.conversationId : undefined;
-              let title = row.title;
-              let preview = "";
-              if (dump) {
-                const res = await importPartitionToPostgres(catalog.sql, row.id, dump, { targetConversationId: convId, isolatePartition });
-                const derived = deriveTitleAndPreview(res.entries, title, row.created_at, row.kind);
-                title = derived.title;
-                preview = derived.preview;
-                report.imported = (report.imported ?? 0) + 1;
+            async function importGroup(seat?: Seat) {
+              if (seat && isolatePartition) {
+                seat.sessions = new Set(group.map(row => row.id));
+                seat.index = await indexDocuments(seat);
               }
-              if (await catalog.upsertSession({
-                id: row.id, kind: row.kind, title, preview, scope: JSON.parse(row.scope_json), dbPath,
-                archived: Boolean(row.archived), createdAt: row.created_at, updatedAt: row.updated_at,
-                ...(convId !== undefined ? { conversationId: convId } : {}), meta,
-              }, true)) report.indexed++;
+              for (const row of group) {
+                signal?.throwIfAborted();
+                report.discovered++;
+                const meta = JSON.parse(row.meta_json) as Record<string, unknown>;
+                const scope = JSON.parse(row.scope_json);
+                let convId = typeof meta.conversationId === "number" ? meta.conversationId : undefined;
+                let title = row.title, preview = "";
+                if (seat) {
+                  if (isolatePartition && convId === undefined) {
+                    convId = seat.bindings.get(row.id) ?? seat.keys[String(meta.key ?? row.id)];
+                    if (convId === undefined && group.length === 1) {
+                      const keyed = new Set(Object.values(seat.keys));
+                      if (keyed.size === 1) convId = keyed.values().next().value;
+                      else if (seat.conversations.size === 1) convId = seat.conversations.keys().next().value;
+                    }
+                  }
+                  const result = await importPartitionToPostgres(catalog.sql, row.id, seat, {
+                    targetConversationId: convId, isolatePartition, signal,
+                  });
+                  ({ title, preview } = result.deriveTitleAndPreview(title, row.created_at, row.kind));
+                  report.imported = (report.imported ?? 0) + 1;
+                }
+                if (await catalog.upsertSession({
+                  id: row.id, kind: row.kind, title, preview, scope, dbPath,
+                  archived: Boolean(row.archived), createdAt: row.created_at, updatedAt: row.updated_at,
+                  ...(convId !== undefined ? { conversationId: convId } : {}), meta,
+                }, true)) report.indexed++;
+              }
+            }
+            try {
+              // Only a genuinely absent file represents an unopened catalog session.
+              const exists = await stat(dbPath).catch(error => {
+                if (error.code !== "ENOENT") throw error;
+                return undefined;
+              });
+              if (exists) {
+                await withSqliteSeat(dbPath, importGroup);
+                await catalog.recordMigrationImport(seatKey, dbPath, { sessions: group.length });
+              } else await importGroup();
+            } catch {
+              if (signal?.aborted) return report;
+              complete = false;
+              report.errors.push({ path: dbPath, code: "seat_unreadable" });
             }
           }
-          await catalog.recordMigrationImport(sourceKey, indexPath, { sessions: rows.length });
+          if (complete) await catalog.recordMigrationImport(sourceKey, indexPath, { sessions: rows.length });
         } finally { await idxDb.close(); }
-      } catch { report.errors.push({ path: indexPath, code: "index_unreadable" }); }
+      } catch {
+        report.errors.push({ path: indexPath, code: "index_unreadable" });
+        return report; // The seat paths are unknown. Do not rediscover them under new IDs.
+      }
     }
   }
 
@@ -139,111 +177,105 @@ export async function migrateSqliteTreeToPostgres(
     const absPath = resolve(dbPath);
     if (importedDbPaths.has(absPath)) continue;
     const sourceKey = `seat:${absPath}`;
-    if (await catalog.hasMigrationImport(sourceKey)) { report.skipped = (report.skipped ?? 0) + 1; continue; }
+    if ((hasIndex && await catalog.hasMigrationImport(indexSeatKey(absPath))) || await catalog.hasMigrationImport(sourceKey)) {
+      report.skipped = (report.skipped ?? 0) + 1;
+      continue;
+    }
     try {
-      const db = await openLegacyReader(absPath);
-      let dump: SqliteTableDump | undefined;
-      const keys: Record<string, number> = Object.create(null);
-      try {
-        dump = await readWholeSqliteSeat(db);
-        if (dump) {
-          for (const row of await db.all<{ id: number; key_value: string }>(
-            "SELECT id, key_value FROM documents WHERE scope_kind='session' AND owner_id=0 AND kind='rph.key' AND retired_at IS NULL ORDER BY id",
-          )) {
-            const { value } = await readLegacyDoc(db, row.id);
-            if (typeof value.id === "number") keys[row.key_value] = value.id;
-          }
-        }
-      } finally { await db.close(); }
-      if (!dump) continue;
+      await withSqliteSeat(absPath, async seat => {
+        const { keys } = seat;
+        const dir = dirname(absPath);
+        const name = segment(basename(dir));
+        const info = await stat(absPath);
+        const isNative = basename(absPath) === "session.sqlite" && basename(dirname(dir)) === "sessions";
 
-      const dir = dirname(absPath);
-      const name = segment(basename(dir));
-      const info = await stat(absPath);
-      const isNative = basename(absPath) === "session.sqlite" && basename(dirname(dir)) === "sessions";
-
-      if (isNative) {
-        const sessionId = basename(dir);
-        report.discovered++;
-        const res = await importPartitionToPostgres(catalog.sql, sessionId, dump, { isolatePartition: false });
-        const derived = deriveTitleAndPreview(res.entries, "", Math.floor(info.birthtimeMs), "chat");
-        if (await catalog.upsertSession({
-          id: sessionId, kind: "chat", title: derived.title, preview: derived.preview, scope: {},
-          dbPath: absPath, archived: false, createdAt: Math.floor(info.birthtimeMs), updatedAt: Math.floor(info.mtimeMs),
-          meta: { migratedFrom: "session.sqlite" },
-        }, true)) report.indexed++;
-        report.imported = (report.imported ?? 0) + 1;
-        await catalog.recordMigrationImport(sourceKey, absPath, { sessionId, imported: 1 });
-        continue;
-      }
-
-      const keyEntries = Object.entries(keys);
-      const distinctConvIds = new Set(keyEntries.map(([, cid]) => cid));
-      const multiKeyed = distinctConvIds.size > 1 && keyEntries.some(([k]) => k.startsWith("talk:") || k.startsWith("standing:") || k.startsWith("job:"));
-
-      if (multiKeyed) {
-        const seenConv = new Set<number>();
-        let splitCount = 0;
-        for (const [k, convId] of keyEntries) {
-          if (seenConv.has(convId)) continue;
-          seenConv.add(convId);
+        if (isNative) {
+          const sessionId = basename(dir);
           report.discovered++;
-          const [prefix, scopePart, agentPart] = k.split(":");
-          const sessionKey = agentPart && (prefix === "talk" || prefix === "agent") ? scopePart : (scopePart ?? name);
-          const chatDir = basename(dirname(dir)) === "sessions" || name.startsWith("st-") ? undefined : name;
-          const talk = metadata.get(`talks/${chatDir}/${sessionKey}`) ?? metadata.get(`talks/${sessionKey}`);
-          const job = metadata.get(`jobs/${sessionKey}`);
-          const rec = talk ?? job;
-          const kind: LegacySessionCandidate["kind"] = k.startsWith("standing:") ? "standing"
-            : talk || k.startsWith("talk:") ? "assistant"
-            : job || k.startsWith("job:") ? "job" : "chat";
-          const sessionId = "legacy-" + createHash("sha256").update(`${relative(root, absPath)}#${k}`).digest("hex").slice(0, 32);
-          const chat = rec?.chat ?? chatDir;
-          const createdAt = rec?.opened ?? rec?.started ?? Math.floor(info.birthtimeMs);
-          const updatedAt = rec?.last ?? Math.floor(info.mtimeMs);
-          const res = await importPartitionToPostgres(catalog.sql, sessionId, dump, { targetConversationId: convId, isolatePartition: true });
-          const derived = deriveTitleAndPreview(res.entries, rec?.first ?? rec?.title ?? sessionKey, createdAt, kind);
+          const res = await importPartitionToPostgres(catalog.sql, sessionId, seat, { signal, isolatePartition: false });
+          const derived = res.deriveTitleAndPreview("", Math.floor(info.birthtimeMs), "chat");
           if (await catalog.upsertSession({
-            id: sessionId, kind, title: derived.title, preview: derived.preview,
-            scope: { ...(chat ? { chat } : {}), ...(k.startsWith("standing:") ? { key: k.slice("standing:".length) } : {}) },
-            dbPath: absPath, createdAt, updatedAt, archived: rec?.state === "closed", conversationId: convId,
-            meta: { legacy: true, key: k, session: sessionKey, agent: rec?.agent },
+            id: sessionId, kind: "chat", title: derived.title, preview: derived.preview, scope: {},
+            dbPath: absPath, archived: false, createdAt: Math.floor(info.birthtimeMs), updatedAt: Math.floor(info.mtimeMs),
+            meta: { migratedFrom: "session.sqlite" },
           }, true)) report.indexed++;
           report.imported = (report.imported ?? 0) + 1;
-          splitCount++;
+          await catalog.recordMigrationImport(sourceKey, absPath, { sessionId, imported: 1 });
+          return;
         }
-        await catalog.recordMigrationImport(sourceKey, absPath, { splitSessions: splitCount });
-      } else {
-        report.discovered++;
-        const primaryKey = Object.keys(keys).find(k => k.startsWith("standing:") || k.startsWith("talk:")) ?? Object.keys(keys)[0];
-        const [prefix, scopePart, agentPart] = primaryKey?.split(":") ?? [];
-        const session = agentPart && (prefix === "talk" || prefix === "agent") ? scopePart : name;
-        const chatDir = basename(dirname(dir)) === "sessions" || name.startsWith("st-") ? undefined : name;
-        const talk = metadata.get(`talks/${chatDir}/${session}`) ?? metadata.get(`talks/${session}`);
-        const job = metadata.get(`jobs/${session}`);
-        const rec = talk ?? job;
-        const kind: LegacySessionCandidate["kind"] = primaryKey?.startsWith("standing:") || name.startsWith("st-") ? "standing"
-          : talk || primaryKey?.startsWith("talk:") ? "assistant"
-          : job || primaryKey?.startsWith("job:") ? "job" : "chat";
-        const sessionId = "legacy-" + createHash("sha256").update(relative(root, absPath)).digest("hex").slice(0, 32);
-        const chat = rec?.chat ?? chatDir;
-        const conversationId = (talk?.agent && keys[`talk:${session}:${talk.agent}`]) || (primaryKey ? keys[primaryKey] : undefined);
-        const createdAt = rec?.opened ?? rec?.started ?? Math.floor(info.birthtimeMs);
-        const updatedAt = rec?.last ?? Math.floor(info.mtimeMs);
-        const res = await importPartitionToPostgres(catalog.sql, sessionId, dump, { targetConversationId: conversationId, isolatePartition: false });
-        const derived = deriveTitleAndPreview(res.entries, rec?.first ?? rec?.title ?? name, createdAt, kind);
-        if (await catalog.upsertSession({
-          id: sessionId, kind, title: derived.title, preview: derived.preview,
-          scope: chat ? { chat } : {}, dbPath: absPath, createdAt, updatedAt, archived: rec?.state === "closed",
-          ...(conversationId !== undefined ? { conversationId } : {}),
-          meta: { legacy: true, keys, session, agent: rec?.agent, sanitizedGenerations: res.sanitizedGenerations, sanitizedAborted: res.sanitizedAborted },
-        }, true)) report.indexed++;
-        report.imported = (report.imported ?? 0) + 1;
-        await catalog.recordMigrationImport(sourceKey, absPath, {
-          sessionId, sanitizedGenerations: res.sanitizedGenerations, sanitizedAborted: res.sanitizedAborted,
-        });
-      }
-    } catch { report.errors.push({ path: absPath, code: "seat_unreadable" }); }
+
+        const keyEntries = Object.entries(keys);
+        const distinctConvIds = new Set(keyEntries.map(([, cid]) => cid));
+        const multiKeyed = distinctConvIds.size > 1 && keyEntries.some(([k]) => k.startsWith("talk:") || k.startsWith("standing:") || k.startsWith("job:"));
+
+        if (multiKeyed) {
+          const seenConv = new Set<number>();
+          let splitCount = 0;
+          for (const [k, convId] of keyEntries) {
+            signal?.throwIfAborted();
+            if (seenConv.has(convId)) continue;
+            seenConv.add(convId);
+            report.discovered++;
+            const [prefix, scopePart, agentPart] = k.split(":");
+            const sessionKey = agentPart && (prefix === "talk" || prefix === "agent") ? scopePart : (scopePart ?? name);
+            const chatDir = basename(dirname(dir)) === "sessions" || name.startsWith("st-") ? undefined : name;
+            const talk = metadata.get(`talks/${chatDir}/${sessionKey}`) ?? metadata.get(`talks/${sessionKey}`);
+            const job = metadata.get(`jobs/${sessionKey}`);
+            const rec = talk ?? job;
+            const kind: LegacySessionCandidate["kind"] = k.startsWith("standing:") ? "standing"
+              : talk || k.startsWith("talk:") ? "assistant"
+              : job || k.startsWith("job:") ? "job" : "chat";
+            const sessionId = "legacy-" + createHash("sha256").update(`${relative(root, absPath)}#${k}`).digest("hex").slice(0, 32);
+            const chat = rec?.chat ?? chatDir;
+            const createdAt = rec?.opened ?? rec?.started ?? Math.floor(info.birthtimeMs);
+            const updatedAt = rec?.last ?? Math.floor(info.mtimeMs);
+            const res = await importPartitionToPostgres(catalog.sql, sessionId, seat, { signal, targetConversationId: convId, isolatePartition: true });
+            const derived = res.deriveTitleAndPreview(rec?.first ?? rec?.title ?? sessionKey, createdAt, kind);
+            if (await catalog.upsertSession({
+              id: sessionId, kind, title: derived.title, preview: derived.preview,
+              scope: { ...(chat ? { chat } : {}), ...(k.startsWith("standing:") ? { key: k.slice("standing:".length) } : {}) },
+              dbPath: absPath, createdAt, updatedAt, archived: rec?.state === "closed", conversationId: convId,
+              meta: { legacy: true, key: k, session: sessionKey, agent: rec?.agent },
+            }, true)) report.indexed++;
+            report.imported = (report.imported ?? 0) + 1;
+            splitCount++;
+          }
+          await catalog.recordMigrationImport(sourceKey, absPath, { splitSessions: splitCount });
+        } else {
+          report.discovered++;
+          const primaryKey = Object.keys(keys).find(k => k.startsWith("standing:") || k.startsWith("talk:")) ?? Object.keys(keys)[0];
+          const [prefix, scopePart, agentPart] = primaryKey?.split(":") ?? [];
+          const session = agentPart && (prefix === "talk" || prefix === "agent") ? scopePart : name;
+          const chatDir = basename(dirname(dir)) === "sessions" || name.startsWith("st-") ? undefined : name;
+          const talk = metadata.get(`talks/${chatDir}/${session}`) ?? metadata.get(`talks/${session}`);
+          const job = metadata.get(`jobs/${session}`);
+          const rec = talk ?? job;
+          const kind: LegacySessionCandidate["kind"] = primaryKey?.startsWith("standing:") || name.startsWith("st-") ? "standing"
+            : talk || primaryKey?.startsWith("talk:") ? "assistant"
+            : job || primaryKey?.startsWith("job:") ? "job" : "chat";
+          const sessionId = "legacy-" + createHash("sha256").update(relative(root, absPath)).digest("hex").slice(0, 32);
+          const chat = rec?.chat ?? chatDir;
+          const conversationId = (talk?.agent && keys[`talk:${session}:${talk.agent}`]) || (primaryKey ? keys[primaryKey] : undefined);
+          const createdAt = rec?.opened ?? rec?.started ?? Math.floor(info.birthtimeMs);
+          const updatedAt = rec?.last ?? Math.floor(info.mtimeMs);
+          const res = await importPartitionToPostgres(catalog.sql, sessionId, seat, { signal, targetConversationId: conversationId, isolatePartition: false });
+          const derived = res.deriveTitleAndPreview(rec?.first ?? rec?.title ?? name, createdAt, kind);
+          if (await catalog.upsertSession({
+            id: sessionId, kind, title: derived.title, preview: derived.preview,
+            scope: chat ? { chat } : {}, dbPath: absPath, createdAt, updatedAt, archived: rec?.state === "closed",
+            ...(conversationId !== undefined ? { conversationId } : {}),
+            meta: { legacy: true, keys, session, agent: rec?.agent, sanitizedGenerations: res.sanitizedGenerations, sanitizedAborted: res.sanitizedAborted },
+          }, true)) report.indexed++;
+          report.imported = (report.imported ?? 0) + 1;
+          await catalog.recordMigrationImport(sourceKey, absPath, {
+            sessionId, sanitizedGenerations: res.sanitizedGenerations, sanitizedAborted: res.sanitizedAborted,
+          });
+        }
+      });
+    } catch {
+      if (signal?.aborted) return report;
+      report.errors.push({ path: absPath, code: "seat_unreadable" });
+    }
   }
 
   return report;

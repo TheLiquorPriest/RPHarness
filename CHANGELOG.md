@@ -2,6 +2,21 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 2.1.1.12.01 "Nobottle" (alpha), 19 Dec 2026
+
+**Changed**
+
+- Indexed legacy SQLite seat documents from lightweight headers without loading `documents.record` payloads up front, skipped unowned `rph.read-index` cache rows without parsing them, streamed selected partition documents in `<= 250`-row / `<= 4 MiB` pages, and batched `document_revisions` replay (`readLegacyDocs`) in `<= 200`-document chunks across seat keys, document routing, and partition imports.
+
+**Mended**
+
+- Sealed `0`-conversation and unmatched shared `rph.sqlite` seats cleanly during `index.sqlite` migration so both seat and index completion receipts record without `missing_partition_target` errors and warm restarts skip re-import in milliseconds.
+- Imported catalog-registered `.sqlite` sessions located outside the harness data directory (such as direct upgrades from earlier hosts) on `migrateLegacy()` with per-session completion receipts checked in a single query.
+
+**For a host**
+
+- Pin `rp-harness` to tag `v2.1.1.12.01-alpha` (`2.1.1.12.01`); no host API or settings changes from `2.1.1.12.00`.
+
 ## 2.1.1.12.00 "Nobottle" (alpha), 19 Dec 2026
 
 **Mended**

@@ -2,6 +2,21 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 2.1.1.11.00 "Scary" (alpha), 19 Dec 2026
+
+**Changed**
+
+- Replaced whole-database in-memory SQLite seat loading in the PostgreSQL migrator with bounded-memory SQL-paged streaming (`<= 250` rows and `<= 4 MiB` UTF-8 bytes per batch across entries, tasks, submissions, and document revisions, plus single-step delta replay in `readLegacyDoc`), keeping multi-gigabyte `rph.sqlite` imports well within tight service memory limits.
+
+**Mended**
+
+- Isolated `scope_kind = "session"` documents when partitioning shared multi-session SQLite files into PostgreSQL so `rph.key` maps and unrelated sibling session documents (`rph.said`, `rph.helper-outcome`, `rph.inbox`, `rph.standing`, `rph.stretch`, `rph.shared.head`, and room documents) never duplicate into every session partition.
+- Tracked per-seat import completion receipts in `migrateSqliteTreeToPostgres` and skipped catalog upserts and index sealing when an existing seat database fails to open or import, so transient errors never permanently seal empty sessions and remain cleanly retryable on restart.
+
+**For a host**
+
+- Pin `rp-harness` to tag `v2.1.1.11.00-alpha` (`2.1.1.11.00`); no host API changes from `2.1.1.10.00`.
+
 ## 2.1.1.10.00 "Overhill" (alpha), 19 Dec 2026
 
 **Added**

@@ -2,14 +2,15 @@
 // RPH families once, using explicit ownership, never text or substring matches.
 import type { JsonObject } from "@earendil-works/pi-durable";
 import type { JsonValue } from "rp-harness/contracts";
-import type { Document, Seat } from "./pg-seat.ts";
-import { readLegacyDoc } from "./sqlite-migrator.ts";
+import type { DocumentHeader, Seat } from "./pg-seat.ts";
+import { chunks, documentMetadataPages } from "./pg-pages.ts";
+import { readLegacyDocs } from "./sqlite-migrator.ts";
 
 export const legacyKinds = new Set([
   "rph.said", "rph.helper-outcome", "rph.inbox", "rph.standing", "rph.stretch", "rph.shared.head",
 ]);
 type Owner = number | string;
-type Part = { doc: Document; version: number; field: string; key: string; value: JsonValue };
+type Part = { doc: DocumentHeader; version: number; field: string; key: string; value: JsonValue };
 export type Replacement = { version: number; value: JsonObject };
 export type DocumentIndex = Awaited<ReturnType<typeof indexDocuments>>;
 
@@ -51,7 +52,7 @@ function references(value: unknown): Owner[] {
 }
 
 export async function indexDocuments(seat: Seat) {
-  const docs = new Map<Owner, Document[]>();
+  const docs = new Map<Owner, DocumentHeader[]>();
   const parts = new Map<Owner, Part[]>();
   const aliases = new Map<number, string[]>();
   const actors = new Map<string, number>();
@@ -82,9 +83,7 @@ export async function indexDocuments(seat: Seat) {
     return name && (seat.sessions.has(name) || names.get(name)) ? name : undefined;
   }
 
-  function metadata(doc: Document): Owner[] {
-    if (doc.owner_id) return [doc.owner_id];
-    const record = JSON.parse(doc.record) as JsonObject;
+  function recordOwners(doc: DocumentHeader, record: JsonObject): Owner[] {
     const explicit = references(record);
     if (explicit.length) return explicit;
     for (const key of [record.scope_key, record.document_key, doc.key_value, record.key]) {
@@ -94,13 +93,23 @@ export async function indexDocuments(seat: Seat) {
     return [];
   }
 
-  const session: Document[] = [];
+  const session: DocumentHeader[] = [];
+  const unowned = new Map<number, DocumentHeader>();
+  const metadata = new Map<number, Owner[]>();
   for (const doc of seat.documents) {
     if (doc.scope_kind === "conversation") add(docs, doc.owner_id, doc);
     else if (doc.scope_kind === "task") {
       const owner = seat.taskOwners.get(doc.owner_id);
       if (owner !== undefined) add(docs, owner, doc);
-    } else if (doc.scope_kind === "session" && doc.kind !== "rph.key") session.push(doc);
+    } else if (doc.scope_kind === "session") {
+      if (doc.kind === "rph.key" || (doc.kind === "rph.read-index" && doc.owner_id === 0)) continue;
+      session.push(doc);
+      if (doc.owner_id) metadata.set(doc.id, [doc.owner_id]);
+      else unowned.set(doc.id, doc);
+    }
+  }
+  for await (const page of documentMetadataPages(seat.db, [...unowned.keys()])) {
+    for (const { id, record } of page) metadata.set(id, recordOwners(unowned.get(id)!, JSON.parse(record)));
   }
 
   function roomOwners(value: JsonObject): Owner[] {
@@ -114,10 +123,12 @@ export async function indexDocuments(seat: Seat) {
 
   // Split indexes by row. Never copy their unfiltered historical revisions.
   const indexes = ["rph.actors", "rph.rooms", "rph.pending-approvals", "rph.pending-questions", "rph.session.bindings"];
+  const active = session.filter(doc => doc.retired_at === null && indexes.includes(doc.kind));
+  const values = await readLegacyDocs(seat.db, active.map(doc => doc.id));
   for (const kind of indexes) {
-    for (const doc of session) {
-      if (doc.kind !== kind || doc.retired_at !== null) continue;
-      const { value, version } = await readLegacyDoc(seat.db, doc.id);
+    for (const doc of active) {
+      if (doc.kind !== kind) continue;
+      const { value, version } = values.get(doc.id)!;
       if (kind === "rph.session.bindings") {
         for (const [key, id] of Object.entries(value.bySession ?? {})) {
           if (typeof id !== "number") continue;
@@ -131,7 +142,7 @@ export async function indexDocuments(seat: Seat) {
       }
       const field = kind.startsWith("rph.pending-") ? "byTask" : "byId";
       if (kind === "rph.rooms" && !object(value.byId)) {
-        for (const owner of [...metadata(doc), ...references(value)]) add(docs, owner, doc);
+        for (const owner of [...metadata.get(doc.id)!, ...references(value)]) add(docs, owner, doc);
         continue;
       }
       for (const [key, item] of Object.entries(value[field] ?? {})) {
@@ -155,17 +166,8 @@ export async function indexDocuments(seat: Seat) {
 
   // Standing indexes identify inbox and stretch documents whose keys are opaque.
   // Likewise room message/part keys refer back to their owning room.
-  async function route(doc: Document) {
-    let owners = metadata(doc);
-    if (!owners.length && doc.kind === "rph.room.message") owners = rooms.get(doc.key_value.replace(/:\d+$/, "")) ?? [];
-    if (!owners.length && doc.kind === "rph.room.part" && doc.key_value.startsWith("[")) {
-      owners = rooms.get("room:" + JSON.parse(doc.key_value)[0]) ?? [];
-    }
-    if (!owners.length) owners = standing.get(doc.kind + ":" + doc.key_value) ?? [];
-    if (doc.retired_at === null && (doc.kind === "rph.standing" ||
-      (!owners.length && (legacyKinds.has(doc.kind) ||
-        ["rph.room", "rph.room.inbox", "rph.delegate", "rph.evidence", "rph.actor.state"].includes(doc.kind))))) {
-      const { value } = await readLegacyDoc(seat.db, doc.id);
+  function route(doc: DocumentHeader, owners: Owner[], value?: JsonObject) {
+    if (value !== undefined) {
       // Older migrations projected withdrawn turns into session inboxes. Their
       // saved address has the same precedence as the original document key.
       if (!owners.length && object(value.legacySource)) {
@@ -187,13 +189,35 @@ export async function indexDocuments(seat: Seat) {
     if (doc.kind === "rph.room") rooms.set(doc.key_value, owners);
     for (const owner of new Set(owners)) add(docs, owner, doc);
   }
-  for (const doc of session) if (doc.kind === "rph.standing" || doc.kind === "rph.room") await route(doc);
-  for (const doc of session) if (!indexes.includes(doc.kind) && doc.kind !== "rph.standing" && doc.kind !== "rph.room") await route(doc);
+  const parents = session.filter(doc => doc.kind === "rph.standing" || doc.kind === "rph.room");
+  const parentValues = await readLegacyDocs(seat.db, parents
+    .filter(doc => doc.retired_at === null && (doc.kind === "rph.standing" || !metadata.get(doc.id)!.length))
+    .map(doc => doc.id));
+  for (const doc of parents) route(doc, metadata.get(doc.id)!, parentValues.get(doc.id)?.value);
+
+  const unresolved: DocumentHeader[] = [];
+  for (const doc of session) {
+    if (indexes.includes(doc.kind) || doc.kind === "rph.standing" || doc.kind === "rph.room") continue;
+    let owners = metadata.get(doc.id)!;
+    if (!owners.length && doc.kind === "rph.room.message") owners = rooms.get(doc.key_value.replace(/:\d+$/, "")) ?? [];
+    if (!owners.length && doc.kind === "rph.room.part" && doc.key_value.startsWith("[")) {
+      owners = rooms.get("room:" + JSON.parse(doc.key_value)[0]) ?? [];
+    }
+    if (!owners.length) owners = standing.get(doc.kind + ":" + doc.key_value) ?? [];
+    if (!owners.length && doc.retired_at === null && (legacyKinds.has(doc.kind) ||
+      ["rph.room.inbox", "rph.delegate", "rph.evidence", "rph.actor.state"].includes(doc.kind))) {
+      unresolved.push(doc);
+    } else route(doc, owners);
+  }
+  for (const group of chunks(unresolved)) {
+    const states = await readLegacyDocs(seat.db, group.map(doc => doc.id));
+    for (const doc of group) route(doc, [], states.get(doc.id)!.value);
+  }
 
   function select(sessionId: string, target: number, convSet: Set<number>) {
     const owners = new Set<Owner>([sessionId, ...convSet]);
     for (const id of convSet) for (const key of aliases.get(id) ?? []) owners.add(key);
-    const selected = new Set<Document>();
+    const selected = new Set<DocumentHeader>();
     const replacements = new Map<number, Replacement>();
     for (const owner of owners) {
       for (const doc of docs.get(owner) ?? []) selected.add(doc);

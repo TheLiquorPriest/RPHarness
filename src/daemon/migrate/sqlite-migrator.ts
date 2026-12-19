@@ -7,6 +7,7 @@ import type { JsonValue as ChordJsonValue } from "@earendil-works/chord/json";
 import type { SqliteExecutor } from "@earendil-works/chord/sqlite";
 import { openNodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 import type { JsonObject } from "@earendil-works/pi-durable";
+import { chunks, placeholders, revisionContentPages, type Revision } from "./pg-pages.ts";
 
 const readOnly = { mode: "read-only" } as const;
 const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
@@ -48,4 +49,37 @@ export async function readLegacyDoc(db: SqliteExecutor, id: number): Promise<{ v
     seq = delta.seq;
   }
   return { value, version: base.version };
+}
+
+// Pi Durable materializes one document per call. For migration, find the same
+// base and tail for a group before asking Chord to load any revision bodies.
+export async function readLegacyDocs(
+  db: SqliteExecutor, documentIds: readonly number[],
+): Promise<Map<number, { value: JsonObject; version: number }>> {
+  const result = new Map<number, { value: JsonObject; version: number }>();
+  for (const ids of chunks([...new Set(documentIds)])) {
+    const rows = await db.all<Omit<Revision, "content"> & { bytes: number }>(
+      `SELECT document_id, seq, kind, version, octet_length(content) AS bytes FROM document_revisions
+       WHERE document_id IN (${placeholders(ids)}) ORDER BY document_id ASC, seq ASC`, ...ids,
+    );
+    const bases = new Map<number, typeof rows[number]>();
+    for (const row of rows) if (row.kind === "base") bases.set(row.document_id, row);
+    if (bases.size !== ids.length) throw new Error("missing_document_base");
+    const current = rows.filter(row => {
+      const base = bases.get(row.document_id)!;
+      if (row.seq < base.seq) return false;
+      if (row.version !== base.version) throw new Error("invalid_document_delta");
+      return true;
+    });
+    for await (const page of revisionContentPages(db, current)) {
+      for (const { document_id, kind, version, content } of page) {
+        if (kind === "base") result.set(document_id, { value: JSON.parse(content), version });
+        else {
+          const doc = result.get(document_id)!;
+          doc.value = apply(doc.value as unknown as ChordJsonValue, JSON.parse(content)) as unknown as JsonObject;
+        }
+      }
+    }
+  }
+  return result;
 }

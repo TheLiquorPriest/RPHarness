@@ -18,6 +18,34 @@ type Metadata = {
   opened?: number; started?: number; last?: number; session?: string; id?: string; chat?: string;
 };
 
+type CatalogSeat = {
+  id: string; kind: LegacySessionCandidate["kind"]; title: string; created_at: string;
+  conversation_id: string | null; meta: Record<string, unknown>;
+};
+
+async function seatExists(path: string) {
+  try {
+    await stat(path);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return false;
+  }
+}
+
+async function indexGroup(seat: Seat, group: { id: string }[]) {
+  seat.sessions = new Set(group.map(row => row.id));
+  seat.index = await indexDocuments(seat);
+}
+
+function resolveConversation(seat: Seat, id: string, key: unknown, single: boolean) {
+  const match = seat.bindings.get(id) ?? seat.keys[String(key ?? id)];
+  if (match !== undefined || !single) return match;
+  const keyed = new Set(Object.values(seat.keys));
+  if (keyed.size === 1) return keyed.values().next().value;
+  if (seat.conversations.size === 1) return seat.conversations.keys().next().value;
+}
+
 const segment = (key: string) => (key.startsWith("x--") ? Buffer.from(key.slice(3), "hex").toString() : key);
 
 async function* walkFiles(dir: string, depth = 0): AsyncGenerator<string> {
@@ -52,10 +80,13 @@ export async function migrateSqliteTreeToPostgres(
   const indexPath = join(root, "index.sqlite");
   const indexSeatKey = (path: string) => `index-seat:${indexPath}#${path}`;
   const hasIndex = existsSync(indexPath);
+  const receipts = new Set((await catalog.sql<{ source_key: string }[]>`
+    SELECT source_key FROM rph_pg_migration_import
+  `).map(row => row.source_key));
   const importedDbPaths = new Set<string>();
   if (hasIndex) {
     const sourceKey = `index:${indexPath}`;
-    if (await catalog.hasMigrationImport(sourceKey)) {
+    if (receipts.has(sourceKey)) {
       report.skipped = (report.skipped ?? 0) + 1;
     } else {
       try {
@@ -88,16 +119,13 @@ export async function migrateSqliteTreeToPostgres(
             if (signal?.aborted) return report;
             importedDbPaths.add(dbPath);
             const seatKey = indexSeatKey(dbPath);
-            if (await catalog.hasMigrationImport(seatKey)) {
+            if (receipts.has(seatKey)) {
               report.skipped = (report.skipped ?? 0) + 1;
               continue;
             }
             const isolatePartition = group.length > 1 || basename(dbPath) === "rph.sqlite";
             async function importGroup(seat?: Seat) {
-              if (seat && isolatePartition) {
-                seat.sessions = new Set(group.map(row => row.id));
-                seat.index = await indexDocuments(seat);
-              }
+              if (seat && isolatePartition) await indexGroup(seat, group);
               for (const row of group) {
                 signal?.throwIfAborted();
                 report.discovered++;
@@ -105,15 +133,11 @@ export async function migrateSqliteTreeToPostgres(
                 const scope = JSON.parse(row.scope_json);
                 let convId = typeof meta.conversationId === "number" ? meta.conversationId : undefined;
                 let title = row.title, preview = "";
-                if (seat) {
-                  if (isolatePartition && convId === undefined) {
-                    convId = seat.bindings.get(row.id) ?? seat.keys[String(meta.key ?? row.id)];
-                    if (convId === undefined && group.length === 1) {
-                      const keyed = new Set(Object.values(seat.keys));
-                      if (keyed.size === 1) convId = keyed.values().next().value;
-                      else if (seat.conversations.size === 1) convId = seat.conversations.keys().next().value;
-                    }
-                  }
+                if (seat && isolatePartition && convId === undefined) {
+                  convId = resolveConversation(seat, row.id, meta.key, group.length === 1);
+                }
+                // An unopened session can share an existing file without a partition.
+                if (seat && (!isolatePartition || convId !== undefined)) {
                   const result = await importPartitionToPostgres(catalog.sql, row.id, seat, {
                     targetConversationId: convId, isolatePartition, signal,
                   });
@@ -128,12 +152,7 @@ export async function migrateSqliteTreeToPostgres(
               }
             }
             try {
-              // Only a genuinely absent file represents an unopened catalog session.
-              const exists = await stat(dbPath).catch(error => {
-                if (error.code !== "ENOENT") throw error;
-                return undefined;
-              });
-              if (exists) {
+              if (await seatExists(dbPath)) {
                 await withSqliteSeat(dbPath, importGroup);
                 await catalog.recordMigrationImport(seatKey, dbPath, { sessions: group.length });
               } else await importGroup();
@@ -177,10 +196,11 @@ export async function migrateSqliteTreeToPostgres(
     const absPath = resolve(dbPath);
     if (importedDbPaths.has(absPath)) continue;
     const sourceKey = `seat:${absPath}`;
-    if ((hasIndex && await catalog.hasMigrationImport(indexSeatKey(absPath))) || await catalog.hasMigrationImport(sourceKey)) {
+    if (receipts.has(indexSeatKey(absPath)) || receipts.has(sourceKey)) {
       report.skipped = (report.skipped ?? 0) + 1;
       continue;
     }
+    importedDbPaths.add(absPath);
     try {
       await withSqliteSeat(absPath, async seat => {
         const { keys } = seat;
@@ -278,5 +298,55 @@ export async function migrateSqliteTreeToPostgres(
     }
   }
 
+  // Hosts can register seats outside the tree. Check the catalog once, without
+  // a PostgreSQL round trip or a filesystem lookup for each completed session.
+  if (signal?.aborted) return report;
+  const registered = await catalog.sql<CatalogSeat[]>`
+    SELECT id, kind, title, preview, scope, archived, created_at, updated_at, conversation_id, meta
+    FROM rph_catalog_sessions WHERE meta->>'dbPath' LIKE '%.sqlite'
+  `;
+  const pending = new Map<string, CatalogSeat[]>();
+  for (const row of registered) {
+    if (typeof row.meta.dbPath !== "string") continue;
+    const path = resolve(row.meta.dbPath);
+    if (importedDbPaths.has(path) || receipts.has(`seat:${path}#${row.id}`) ||
+      receipts.has(indexSeatKey(path)) || receipts.has(`seat:${path}`)) continue;
+    const group = pending.get(path) ?? [];
+    group.push(row);
+    pending.set(path, group);
+  }
+  for (const [absPath, group] of pending) {
+    if (signal?.aborted) return report;
+    try {
+      if (!await seatExists(absPath)) continue;
+      await withSqliteSeat(absPath, async seat => {
+        const isolatePartition = group.length > 1 || basename(absPath) === "rph.sqlite";
+        if (isolatePartition) await indexGroup(seat, group);
+        for (const row of group) {
+          signal?.throwIfAborted();
+          report.discovered++;
+          const { meta } = row;
+          const convId = row.conversation_id !== null ? Number(row.conversation_id)
+            : typeof meta.conversationId === "number" ? meta.conversationId
+            : resolveConversation(seat, row.id, meta.key, group.length === 1);
+          if (!isolatePartition || convId !== undefined) {
+            const result = await importPartitionToPostgres(catalog.sql, row.id, seat, {
+              targetConversationId: convId, isolatePartition, signal,
+            });
+            const derived = result.deriveTitleAndPreview(row.title, Number(row.created_at), row.kind);
+            await catalog.touchSession(row.id, {
+              autoTitle: derived.title, preview: derived.preview,
+              ...(convId !== undefined ? { conversationId: convId } : {}),
+            });
+            report.imported = (report.imported ?? 0) + 1;
+          }
+          await catalog.recordMigrationImport(`seat:${absPath}#${row.id}`, absPath, { sessionId: row.id });
+        }
+      });
+    } catch {
+      if (signal?.aborted) return report;
+      report.errors.push({ path: absPath, code: "seat_unreadable" });
+    }
+  }
   return report;
 }

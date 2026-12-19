@@ -2,14 +2,15 @@
 // Keep the ownership graph and document addresses, never entry or revision bodies.
 import type { SqliteExecutor } from "@earendil-works/chord/sqlite";
 import type { ConversationRecord } from "@earendil-works/pi-durable";
-import { openLegacyReader, readLegacyDoc } from "./sqlite-migrator.ts";
+import { openLegacyReader, readLegacyDocs } from "./sqlite-migrator.ts";
 import { indexDocuments, type DocumentIndex, type Replacement } from "./pg-documents.ts";
 
 type Conversation = { id: number; owner_conversation_id: number | null; owner_task_id: number | null; record: string };
-export type Document = {
+export type DocumentHeader = {
   id: number; kind: string; family: number; key_value: string; scope_kind: string;
-  owner_id: number; created_at: number; retired_at: number | null; record: string;
+  owner_id: number; created_at: number; retired_at: number | null;
 };
+export type Document = DocumentHeader & { record: string };
 
 export type Seat = {
   db: SqliteExecutor;
@@ -21,7 +22,7 @@ export type Seat = {
   tasks: Map<number, number[]>;
   taskOwners: Map<number, number>;
   submissions: Map<number, number[]>;
-  documents: Document[];
+  documents: DocumentHeader[];
   keys: Record<string, number>;
   bindings: Map<string, number>;
   sessions: Set<string>;
@@ -44,8 +45,8 @@ async function readSeat(db: SqliteExecutor): Promise<Seat> {
     conversations: new Map(), parents: new Map(), children: new Map(),
     tasks: new Map(), taskOwners: new Map(), submissions: new Map(),
     keys: Object.create(null), bindings: new Map(), sessions: new Set(),
-    documents: await db.all<Document>(
-      "SELECT id, kind, family, key_value, scope_kind, owner_id, created_at, retired_at, record FROM documents ORDER BY id",
+    documents: await db.all<DocumentHeader>(
+      "SELECT id, kind, family, key_value, scope_kind, owner_id, created_at, retired_at FROM documents ORDER BY id",
     ),
   };
   for (const table of ["tasks", "submissions"] as const) {
@@ -61,12 +62,11 @@ async function readSeat(db: SqliteExecutor): Promise<Seat> {
     const owner = row.owner_conversation_id ?? (row.owner_task_id === null ? undefined : seat.taskOwners.get(row.owner_task_id));
     if (owner !== undefined) addTo(seat.children, owner, row.id);
   }
-  for (const doc of seat.documents) {
-    if (doc.scope_kind !== "session" || doc.retired_at !== null) continue;
-    if (doc.kind === "rph.key") {
-      const { value } = await readLegacyDoc(db, doc.id);
-      if (typeof value.id === "number") seat.keys[doc.key_value] = value.id;
-    }
+  const keys = seat.documents.filter(doc => doc.scope_kind === "session" && doc.kind === "rph.key" && doc.retired_at === null);
+  const values = await readLegacyDocs(db, keys.map(doc => doc.id));
+  for (const doc of keys) {
+    const { value } = values.get(doc.id)!;
+    if (typeof value.id === "number") seat.keys[doc.key_value] = value.id;
   }
   return seat;
 }

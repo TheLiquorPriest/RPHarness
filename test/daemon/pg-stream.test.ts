@@ -8,15 +8,19 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { openNodeSqliteDatabase, openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { migrateSqliteTreeToPostgres, SessionCatalog } from "../../src/daemon/index.ts";
+import { readLegacyDocs } from "../../src/daemon/migrate/sqlite-migrator.ts";
 
-async function fixture(run: (catalog: SessionCatalog, file: string) => Promise<void>) {
+async function fixture(
+  run: (catalog: SessionCatalog, file: string) => Promise<void>,
+  sessions: [string, number?][] = [["north", 1], ["south", 10]],
+) {
   const root = await mkdtemp(join(tmpdir(), "pg-stream-"));
   try {
     const file = join(root, "rph.sqlite");
     const index = await openNodeSqliteDatabase(join(root, "index.sqlite"));
     try {
       await index.exec("CREATE TABLE sessions(id, kind, title, scope_json, db_path, archived, created_at, updated_at, meta_json)");
-      for (const [session, id] of [["north", 1], ["south", 10]]) {
+      for (const [session, id] of sessions) {
         await index.run("INSERT INTO sessions VALUES (?, 'chat', '', '{}', ?, 0, 1, 2, ?)",
           session, file, JSON.stringify({ conversationId: id }));
       }
@@ -63,6 +67,12 @@ async function seed(file: string, large = false) {
         legacySource: { id: 13, key: "1:turn", owner: 0 }, items: [{ data: { session: "south", text: "north only" } }],
       });
       await doc(22, "rph.shared.head", "opaque-head", { value: { cut: { scope: { sessionId: "south" } } } });
+      await doc(23, "rph.inbox", "sealed", { text: "mail" });
+      await doc(24, "rph.room.message", "room:c:1", { text: "message" });
+      await doc(25, "rph.standing", "guide", { conversationId: 1, inbox: ["sealed"] });
+      await doc(26, "rph.room", "room:c", { members: ["lead:10"] });
+      await doc(27, "rph.actor.state", "actor:lead:10", { id: "lead:10", name: "lead:10" }, 10);
+      await doc(28, "pi.live", "", { generation: { attempt: 2, gate: { held: true } } }, 1);
       revisions.push(JSON.stringify({ seq: 1 }));
       for (let i = 0; i < (large ? 260 : 2); i++) {
         const text = large && i >= 1 && i <= 3 ? "界".repeat(720000) : "line " + i;
@@ -83,6 +93,114 @@ async function seed(file: string, large = false) {
   } finally { await db.close(); }
   return { entries, revisions };
 }
+
+test("shared seats skip unowned read-index bodies and project only the latest base and deltas", () =>
+  fixture(async (catalog, file) => {
+    await seed(file);
+    const db = await openNodeSqliteDatabase(file);
+    try {
+      // Make SQLite itself fail if any query requests a sentinel record, even for sizing.
+      await db.exec(`
+        PRAGMA ignore_check_constraints=ON;
+        WITH RECURSIVE cache(i) AS (VALUES(1000) UNION ALL SELECT i+1 FROM cache WHERE i<3047)
+        INSERT INTO documents SELECT i,'rph.read-index',1,printf('%064x',i),'session',0,1,NULL,'not JSON' FROM cache;
+        PRAGMA ignore_check_constraints=OFF;
+        UPDATE durable_metadata SET next_id='3048';
+        ALTER TABLE documents RENAME TO source_documents;
+        CREATE VIEW documents AS SELECT id,kind,family,key_value,scope_kind,owner_id,created_at,retired_at,
+          CASE WHEN kind='rph.read-index' THEN json(record) ELSE record END AS record FROM source_documents;
+        INSERT INTO document_revisions VALUES
+          (14,3,'base',2,'{"items":[],"marker":"latest"}'),
+          (14,4,'delta',2,'[["s",["items"],[{"conversationId":1}]]]'),
+          (14,5,'delta',2,'[["s",["items",0,"text"],"updated"]]');
+      `);
+      await assert.rejects(db.get("SELECT record FROM documents WHERE id=1000"), /malformed JSON/i);
+    } finally { await db.close(); }
+    const report = await migrateSqliteTreeToPostgres(catalog.dataDir, catalog);
+    assert.deepEqual(report.errors, []);
+    assert.equal(report.imported, 2);
+    assert.equal((await catalog.sql`SELECT id FROM rph_documents WHERE kind IN ('rph.read-index','rph.key')`).length, 0);
+    const rows = await catalog.sql`SELECT d.session_id, r.content FROM rph_documents d JOIN rph_document_revisions r
+      ON d.session_id=r.session_id AND d.id=r.document_id WHERE d.key_value='legacy:rph.said:14'`;
+    assert.deepEqual(rows.map(r => r.session_id), ["north"]);
+    assert.deepEqual(JSON.parse(rows[0].content).items, [{ conversationId: 1, text: "updated" }]);
+    assert.equal(JSON.parse(rows[0].content).marker, "latest");
+  }));
+
+test("batched Pi document replay crosses ID and delta pages and rejects incomplete histories", async () => {
+  const db = await openNodeSqliteDatabase(":memory:");
+  try {
+    await db.exec(`
+      CREATE TABLE document_revisions(document_id, seq, kind, version, content, PRIMARY KEY(document_id, seq));
+      WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<201)
+      INSERT INTO document_revisions SELECT i,1,'base',1,json_object('n',i) FROM ids;
+      WITH RECURSIVE tail(i) AS (VALUES(2) UNION ALL SELECT i+1 FROM tail WHERE i<252)
+      INSERT INTO document_revisions SELECT 1,i,'delta',1,printf('[["s",["n"],%d]]',i) FROM tail;
+    `);
+    const ids = Array.from({ length: 201 }, (_, i) => i + 1);
+    assert.equal((await readLegacyDocs(db, [])).size, 0);
+    const values = await readLegacyDocs(db, [...ids, 1]);
+    assert.equal(values.size, 201);
+    assert.deepEqual(values.get(1), { version: 1, value: { n: 252 } });
+    assert.equal(values.get(201)?.value.n, 201);
+    await assert.rejects(readLegacyDocs(db, [1, 202]), /missing_document_base/);
+    await db.run("UPDATE document_revisions SET version=2 WHERE document_id=1 AND seq=252");
+    await assert.rejects(readLegacyDocs(db, [1]), /invalid_document_delta/);
+  } finally { await db.close(); }
+});
+
+test("an unopened session on an empty shared seat seals both receipts and skips on restart", () =>
+  fixture(async (catalog, file) => {
+    await (await openNodeSqliteStorage(file)).close(ctx);
+    const index = join(catalog.dataDir, "index.sqlite");
+    const migrate = () => migrateSqliteTreeToPostgres(catalog.dataDir, catalog);
+    const first = await migrate();
+    assert.deepEqual(first.errors, []);
+    assert.equal(first.imported, 0);
+    assert.equal(first.indexed, 1);
+    const session = await catalog.getSession("unopened");
+    assert.ok(session);
+    assert.equal(session.conversationId, undefined);
+    assert.ok(await catalog.hasMigrationImport(`index-seat:${index}#${file}`));
+    assert.ok(await catalog.hasMigrationImport(`index:${index}`));
+    const start = performance.now();
+    const again = await migrate();
+    const ms = performance.now() - start;
+    assert.ok(ms < 20, `warm migration took ${ms} ms`);
+    assert.deepEqual(again.errors, []);
+    assert.equal(again.imported, 0);
+    assert.equal(again.discovered, 0);
+  }, [["unopened"]]));
+
+test("catalog-only SQLite paths import the registered partition once and leave missing seats unopened", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pg-registered-"));
+  try {
+    const file = join(root, "chats", "char", "folder", "rph.sqlite");
+    await seed(file);
+    const catalog = await SessionCatalog.open(join(root, "data"));
+    try {
+      const migrate = () => migrateSqliteTreeToPostgres(catalog.dataDir, catalog);
+      for (const [id, dbPath] of [["registered", file], ["lazy", join(root, "missing.sqlite")]]) {
+        await catalog.upsertSession({ id, dbPath, kind: "chat", title: "", scope: {}, archived: false,
+          createdAt: 1, updatedAt: 2, meta: { key: "talk:south:guide" } });
+      }
+      const first = await migrate();
+      assert.deepEqual(first.errors, []);
+      assert.equal(first.imported, 1);
+      const session = await catalog.getSession("registered");
+      assert.equal(session?.title, "other");
+      assert.equal(session?.preview, "other");
+      assert.equal(session?.conversationId, 10);
+      assert.deepEqual((await catalog.sql`SELECT id FROM rph_conversations WHERE session_id='registered'`).map(r => Number(r.id)), [10]);
+      assert.deepEqual((await catalog.sql`SELECT id FROM rph_entries WHERE session_id='registered'`).map(r => Number(r.id)), [500]);
+      assert.ok(await catalog.hasMigrationImport(`seat:${file}#registered`));
+      assert.equal((await catalog.listMigrationImports()).length, 1);
+      const again = await migrate();
+      assert.deepEqual(again.errors, []);
+      assert.equal(again.imported, 0);
+    } finally { await catalog.close(); }
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
 
 test("shared SQLite partitions isolate legacy documents and preserve paged UTF-8 history in bounded inserts", () =>
   fixture(async (catalog, file) => {
@@ -125,6 +243,10 @@ test("shared SQLite partitions isolate legacy documents and preserve paged UTF-8
       assert.equal(rows.some(r => r.key_value === "actor:10"), !north);
       assert.equal(rows.some(r => r.key_value === "parcel"), north);
       assert.equal(rows.some(r => r.key_value === "opaque-head"), !north);
+      assert.equal(rows.some(r => r.key_value === "sealed"), north);
+      assert.equal(rows.some(r => r.key_value === "room:c:1"), !north);
+      if (north) assert.deepEqual(JSON.parse(rows.find(r => r.kind === "pi.live")!.content), { generation: { attempt: 2 } });
+      else assert.deepEqual(JSON.parse(rows.find(r => r.key_value === "actor:lead:10")!.content), { id: "lead", name: "lead" });
       const actors = JSON.parse(rows.find(r => r.kind === "rph.actors")!.content).byId;
       assert.deepEqual(Object.keys(actors), ["actor:lead"]);
       assert.equal(actors["actor:lead"].conversationId, north ? 1 : 10);

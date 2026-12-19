@@ -5,9 +5,9 @@ import type { JsonValue, LegacySessionCandidate } from "rp-harness/contracts";
 import type { Sql } from "postgres";
 import { autoTitleFromText, isRawMachineTitle, previewFromEntry } from "../../context/window/zoom.ts";
 import { legacyKinds, type Replacement } from "./pg-documents.ts";
-import { entryPages, insertRows, MAX_BYTES, MAX_ROWS, recordPages, revisionPages, type Entry, type Revision } from "./pg-pages.ts";
+import { chunks, entryPages, insertRows, MAX_BYTES, MAX_ROWS, recordPages, revisionPages, type Entry, type Revision } from "./pg-pages.ts";
 import { partition, type Document, type Seat } from "./pg-seat.ts";
-import { readLegacyDoc } from "./sqlite-migrator.ts";
+import { readLegacyDocs } from "./sqlite-migrator.ts";
 
 const obsoleteCheckpointKeys = ["gated", "retryNow", "deferredStartedAt", "deferredDeadline", "pollIntervalMs", "immediate"];
 const LEGACY_TASK_KINDS = new Set(["rph.said", "rph.helper", "rph.end", "rph.job", "rph.work", "rph.kept"]);
@@ -99,6 +99,7 @@ export async function importPartitionToPostgres(
       .map(d => d.kind + ":" + d.key_value));
     const projected: Document[] = [];
     const rewritten: Revision[] = [];
+    const rewrittenIds = new Set<number>();
     let pendingBytes = 0;
     async function flush() {
       await insertRows(tx, "documents", sessionId, projected);
@@ -107,6 +108,7 @@ export async function importPartitionToPostgres(
     }
     async function base(id: number, { value, version }: Replacement) {
       const content = JSON.stringify(value);
+      rewrittenIds.add(id);
       rewritten.push({ document_id: id, seq: nextSeq++, kind: "base", version, content });
       pendingBytes += Buffer.byteLength(content);
       if (rewritten.length >= MAX_ROWS || pendingBytes >= MAX_BYTES) await flush();
@@ -156,46 +158,47 @@ export async function importPartitionToPostgres(
       await insertRows(tx, "entries", sessionId, extraEntries);
     }
 
-    await insertRows(tx, "documents", sessionId, documents);
-    const unchanged: number[] = [];
-    for (const doc of documents) {
+    const documentIds = documents.map(doc => doc.id);
+    for await (const page of recordPages(db, "documents", documentIds)) {
       signal?.throwIfAborted();
-      const replacement = replacements.get(doc.id);
-      if (replacement) {
-        await base(doc.id, replacement);
-        continue;
-      }
-      if (doc.retired_at === null) {
+      await insertRows(tx, "documents", sessionId, page);
+    }
+    const candidates = documents.filter(doc => replacements.has(doc.id) || (doc.retired_at === null &&
+      (doc.kind === "pi.live" || (isolatePartition && doc.kind === "rph.actor.state" && doc.owner_id === target)
+        || legacyKinds.has(doc.kind))));
+    for (const group of chunks(candidates)) {
+      signal?.throwIfAborted();
+      const states = await readLegacyDocs(db, group.filter(doc => !replacements.has(doc.id)).map(doc => doc.id));
+      for (const doc of group) {
+        const replacement = replacements.get(doc.id);
+        if (replacement) {
+          await base(doc.id, replacement);
+          continue;
+        }
+        const { value, version } = states.get(doc.id)!;
         if (doc.kind === "pi.live") {
-          const { value, version } = await readLegacyDoc(db, doc.id);
           if (value.generation && typeof value.generation === "object" && "gate" in value.generation) {
             delete value.generation.gate;
             await base(doc.id, { value, version });
-            continue;
           }
-        } else if (isolatePartition && doc.kind === "rph.actor.state" && doc.owner_id === target) {
-          const { value, version } = await readLegacyDoc(db, doc.id);
+        } else if (doc.kind === "rph.actor.state") {
           if (typeof value.id === "string" && value.id.startsWith("lead:")) {
             if (value.name === value.id) value.name = "lead";
             value.id = "lead";
             await base(doc.id, { value, version });
-            continue;
           }
-        } else if (legacyKinds.has(doc.kind)) {
-          const { value } = await readLegacyDoc(db, doc.id);
-          if ((doc.kind !== "rph.said" || (Array.isArray(value.items) && value.items.length)) &&
-              (doc.kind !== "rph.helper-outcome" || value.outcome)) {
-            const kind = doc.kind === "rph.shared.head" ? "rph.room"
-              : doc.kind === "rph.standing" || doc.kind === "rph.stretch" ? "rph.actor.state" : "rph.room.inbox";
-            await project(kind, `legacy:${doc.kind}:${doc.id}`, {
-              ...value, legacySource: { id: doc.id, owner: doc.owner_id, key: doc.key_value },
-            });
-          }
+        } else if ((doc.kind !== "rph.said" || (Array.isArray(value.items) && value.items.length)) &&
+                   (doc.kind !== "rph.helper-outcome" || value.outcome)) {
+          const kind = doc.kind === "rph.shared.head" ? "rph.room"
+            : doc.kind === "rph.standing" || doc.kind === "rph.stretch" ? "rph.actor.state" : "rph.room.inbox";
+          await project(kind, `legacy:${doc.kind}:${doc.id}`, {
+            ...value, legacySource: { id: doc.id, owner: doc.owner_id, key: doc.key_value },
+          });
         }
       }
-      unchanged.push(doc.id);
     }
     await flush();
+    const unchanged = documentIds.filter(id => !rewrittenIds.has(id));
     for await (const revisions of revisionPages(db, unchanged)) {
       signal?.throwIfAborted();
       await insertRows(tx, "document_revisions", sessionId, revisions);

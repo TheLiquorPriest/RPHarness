@@ -2,6 +2,25 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 2.1.1.10.00 "Overhill" (alpha), 19 Dec 2026
+
+**Added**
+
+- Added native `PostgresStorage` on `porsager/postgres` as the default Pi Durable storage backend (32/32 Pi Durable storage conformance tests passing on Bun and Node with zero Pi patches), isolating every session by `session_id` under MVCC row locks and removing cross-session lock and actor contention.
+- Added zero-DBA PostgreSQL cluster management (`<dataDir>/pg` local cluster lifecycle with `DATABASE_URL` server-mode support), PostgreSQL-backed `SessionCatalog`, and a `< 5 ms` Worker-Free Read Plane (`readConversation`, `readContextWindow`, `readStandingSummary`, `readRooms`, `readApprovals`, `readQuestions`) so passive browsing and inspection never spawn `SessionWorker` processes.
+- Added an idempotent, non-destructive one-way SQLite-to-PostgreSQL migrator (`migrateLegacy`) that imports legacy SQLite catalogs and session databases into PostgreSQL while leaving original SQLite files untouched.
+- Added native Pi `openai-compatible` Chat Completions provider registration (`openAICompletionsApi`) in `src/models/index.ts` and `host-bridge.ts` dispatch so OpenAI-compatible Chat Completions endpoints run natively without being rewritten to the OpenAI Responses API.
+- Added `mode="assistant" | "actor" | "studio"` feature gating, Read-Plane passive conversation opening (`useConversationRead`), non-blocking `<Library />` error recovery, collapsible streaming and persisted Thinking blocks, `Display Name · Connection · Model · Effort · MM/DD/YYYY, h:mm AM/PM` provenance headers (`rph.provenance`), paired human-readable tool step cards, enriched full-window `ContextDrawer` with per-item drop/restore and fresh-window controls, and `rph tui` parity across `rp-harness/ui` and the CLI.
+
+**Mended**
+
+- Wired headless assistant provenance recording into the session-runtime turn lifecycle across root, child-actor, and background conversations (without backfilling inherited entries on forks), and paired completed tool calls with their results in `rph tui` so settled calls print `Completed` rather than `Interrupted`.
+- Fixed Read-Plane pending approval and question document reads to query hyphenated document kinds (`rph.pending-approvals`, `rph.pending-questions`) and `.byTask`, and added PID-reuse checks to stale postmaster cleanup.
+
+**For a host**
+
+- Pin `rp-harness` to tag `v2.1.1.10.00-alpha` (`2.1.1.10.00`), supply a PostgreSQL `databaseUrl` (or let the managed local cluster start automatically), use `host.daemon.readPlane` for worker-free passive reads, and pass `mode="assistant" | "actor" | "studio"`, `speakerName`, and `models` into `rp-harness/ui` desks.
+
 ## 2.1.1.9.00 "Woodhall" (alpha), 18 Dec 2026
 
 **Added**

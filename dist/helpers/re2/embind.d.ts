@@ -1,0 +1,100 @@
+import type { WrappedRE2Interface } from "re2-wasm/build/wasm/re2.js";
+export type Match = ReturnType<WrappedRE2Interface["match"]>;
+export declare class WasmMemoryError extends RangeError {
+}
+export declare function bindings(): {
+    imports: {
+        env: {
+            _emval_new_object: () => number;
+            _emval_new_array: () => number;
+            _emval_incref(id: number): void;
+            _emval_decref: (id: number) => void;
+            _emval_set_property(object: number, key: number, value: number): void;
+            memory: WebAssembly.Memory;
+            abort: () => never;
+            __assert_fail: () => never;
+            __cxa_throw: () => never;
+            __cxa_allocate_exception: () => never;
+            __cxa_atexit: () => never;
+            _emval_call: () => never;
+            setTempRet0: () => never;
+            strftime_l: () => never;
+            emscripten_resize_heap(): never;
+            emscripten_memcpy_big(dest: number, src: number, count: number): void;
+            pthread_rwlock_init(address: number): number;
+            pthread_rwlock_destroy(address: number): number;
+            pthread_rwlock_rdlock: (address: number) => number;
+            pthread_rwlock_wrlock: (address: number) => number;
+            pthread_rwlock_unlock(address: number): number;
+            environ_sizes_get(count: number, size: number): number;
+            environ_get(address: number): number;
+            fd_close: () => never;
+            fd_seek: () => never;
+            fd_write: () => never;
+            _embind_register_integer: (type: number, name: number) => void;
+            _embind_register_bool: (type: number, name: number) => void;
+            _embind_register_float: (type: number, name: number) => void;
+            _embind_register_std_string: (type: number, name: number) => void;
+            _embind_register_std_wstring: (type: number, _layout: number, name: number) => void;
+            _embind_register_memory_view: (type: number, _layout: number, name: number) => void;
+            _embind_register_void: (type: number, name: number) => void;
+            _embind_register_emval: (type: number, name: number) => void;
+            _embind_register_class(...args: number[]): void;
+            _embind_register_smart_ptr(...args: number[]): void;
+            _embind_register_class_constructor(...args: number[]): void;
+            _embind_register_class_function(...args: number[]): void;
+            _emval_new_cstring(ptr: number): number;
+            _emval_take_value(type: number, ptr: number): number;
+        };
+        wasi_snapshot_preview1: {
+            _emval_new_object: () => number;
+            _emval_new_array: () => number;
+            _emval_incref(id: number): void;
+            _emval_decref: (id: number) => void;
+            _emval_set_property(object: number, key: number, value: number): void;
+            memory: WebAssembly.Memory;
+            abort: () => never;
+            __assert_fail: () => never;
+            __cxa_throw: () => never;
+            __cxa_allocate_exception: () => never;
+            __cxa_atexit: () => never;
+            _emval_call: () => never;
+            setTempRet0: () => never;
+            strftime_l: () => never;
+            emscripten_resize_heap(): never;
+            emscripten_memcpy_big(dest: number, src: number, count: number): void;
+            pthread_rwlock_init(address: number): number;
+            pthread_rwlock_destroy(address: number): number;
+            pthread_rwlock_rdlock: (address: number) => number;
+            pthread_rwlock_wrlock: (address: number) => number;
+            pthread_rwlock_unlock(address: number): number;
+            environ_sizes_get(count: number, size: number): number;
+            environ_get(address: number): number;
+            fd_close: () => never;
+            fd_seek: () => never;
+            fd_write: () => never;
+            _embind_register_integer: (type: number, name: number) => void;
+            _embind_register_bool: (type: number, name: number) => void;
+            _embind_register_float: (type: number, name: number) => void;
+            _embind_register_std_string: (type: number, name: number) => void;
+            _embind_register_std_wstring: (type: number, _layout: number, name: number) => void;
+            _embind_register_memory_view: (type: number, _layout: number, name: number) => void;
+            _embind_register_void: (type: number, name: number) => void;
+            _embind_register_emval: (type: number, name: number) => void;
+            _embind_register_class(...args: number[]): void;
+            _embind_register_smart_ptr(...args: number[]): void;
+            _embind_register_class_constructor(...args: number[]): void;
+            _embind_register_class_function(...args: number[]): void;
+            _emval_new_cstring(ptr: number): number;
+            _emval_take_value(type: number, ptr: number): number;
+        };
+    };
+    connect: (instance: WebAssembly.Instance) => {
+        compile(source: string, ignoreCase: boolean, multiline: boolean, dotAll: boolean): string | {
+            self: number;
+            dispose: () => number;
+        };
+        scan(self: number, input: string, length: number, captures: boolean, visit: (next: (offset: number) => Match) => void): void;
+    };
+};
+//# sourceMappingURL=embind.d.ts.map

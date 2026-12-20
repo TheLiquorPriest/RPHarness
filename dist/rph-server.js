@@ -1178,6 +1178,460 @@ function getIdentityHeaders(target, identity) {
 var NVIDIA_NIM_HOST = "integrate.api.nvidia.com", OPENCODE_HOST = "opencode.ai";
 var init_identity = () => {};
 
+// node_modules/@earendil-works/pi-ai/dist/utils/event-stream.js
+class FifoQueue {
+  incoming = [];
+  outgoing = [];
+  get length() {
+    return this.incoming.length + this.outgoing.length;
+  }
+  enqueue(value) {
+    this.incoming.push(value);
+  }
+  dequeue() {
+    if (this.outgoing.length === 0) {
+      while (this.incoming.length > 0) {
+        this.outgoing.push(this.incoming.pop());
+      }
+    }
+    return this.outgoing.pop();
+  }
+}
+var EventStream, AssistantMessageEventStream;
+var init_event_stream = __esm(() => {
+  EventStream = class EventStream {
+    queue = new FifoQueue;
+    waiting = new FifoQueue;
+    done = false;
+    finalResultPromise;
+    resolveFinalResult;
+    isComplete;
+    extractResult;
+    constructor(isComplete, extractResult) {
+      this.isComplete = isComplete;
+      this.extractResult = extractResult;
+      this.finalResultPromise = new Promise((resolve) => {
+        this.resolveFinalResult = resolve;
+      });
+    }
+    push(event) {
+      if (this.done)
+        return;
+      if (this.isComplete(event)) {
+        this.done = true;
+        this.resolveFinalResult(this.extractResult(event));
+      }
+      const waiter = this.waiting.dequeue();
+      if (waiter) {
+        waiter({ value: event, done: false });
+      } else {
+        this.queue.enqueue(event);
+      }
+    }
+    end(result) {
+      this.done = true;
+      if (result !== undefined) {
+        this.resolveFinalResult(result);
+      }
+      while (this.waiting.length > 0) {
+        const waiter = this.waiting.dequeue();
+        waiter({ value: undefined, done: true });
+      }
+    }
+    async* [Symbol.asyncIterator]() {
+      while (true) {
+        if (this.queue.length > 0) {
+          yield this.queue.dequeue();
+        } else if (this.done) {
+          return;
+        } else {
+          const result = await new Promise((resolve) => this.waiting.enqueue(resolve));
+          if (result.done)
+            return;
+          yield result.value;
+        }
+      }
+    }
+    result() {
+      return this.finalResultPromise;
+    }
+  };
+  AssistantMessageEventStream = class AssistantMessageEventStream extends EventStream {
+    #startedAt = Date.now();
+    #startedAtMonotonic = performance.now();
+    constructor() {
+      super((event) => event.type === "done" || event.type === "error", (event) => {
+        if (event.type === "done") {
+          return event.message;
+        } else if (event.type === "error") {
+          return event.error;
+        }
+        throw new Error("Unexpected event type for final result");
+      });
+    }
+    push(event) {
+      if (event.type === "done")
+        this.#time(event.message);
+      else if (event.type === "error")
+        this.#time(event.error);
+      super.push(event);
+    }
+    end(result) {
+      if (result !== undefined)
+        this.#time(result);
+      super.end(result);
+    }
+    #time(message) {
+      if (this.done || message.durationMs !== undefined || message.timestamp < this.#startedAt)
+        return;
+      message.durationMs = Math.max(0, Math.round(performance.now() - this.#startedAtMonotonic));
+    }
+  };
+});
+
+// node_modules/@earendil-works/pi-ai/dist/api/lazy.js
+function createSetupErrorMessage(model, error, timestamp, stopReason) {
+  return {
+    role: "assistant",
+    content: [],
+    api: model.api,
+    provider: model.provider,
+    model: model.id,
+    usage: {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }
+    },
+    stopReason,
+    errorMessage: error instanceof Error ? error.message : String(error),
+    timestamp
+  };
+}
+function hasResult(source) {
+  return typeof source.result === "function";
+}
+async function forwardStream(target, source, observer, observeResult) {
+  let result;
+  for await (const event of source) {
+    target.push(event);
+    observer?.onEvent?.(event);
+    if (event.type === "done")
+      result = event.message;
+    else if (event.type === "error")
+      result = event.error;
+  }
+  if (hasResult(source))
+    result = await source.result();
+  target.end(result);
+  observeResult(result);
+}
+function lazyStream(model, setup, observer, signal) {
+  const startedAt = Date.now();
+  const outer = new AssistantMessageEventStream;
+  let observedResult = false;
+  const observeResult = (result) => {
+    if (observedResult)
+      return;
+    observedResult = true;
+    observer?.onResult?.(result);
+  };
+  setup().then((inner) => forwardStream(outer, inner, observer, observeResult)).catch((error) => {
+    const reason = signal?.aborted ? "aborted" : "error";
+    const message = createSetupErrorMessage(model, error, startedAt, reason);
+    const event = { type: "error", reason, error: message };
+    outer.push(event);
+    observer?.onEvent?.(event);
+    outer.end(message);
+    observeResult(message);
+  });
+  return outer;
+}
+function lazyApi(load, capabilities) {
+  const api = {
+    stream: (model, context, options) => lazyStream(model, async () => (await load()).stream(model, context, options), undefined, options?.signal),
+    streamSimple: (model, context, options) => lazyStream(model, async () => (await load()).streamSimple(model, context, options), undefined, options?.signal)
+  };
+  if (capabilities?.fetchDeferred) {
+    api.fetchDeferred = (model, handle, options) => lazyStream(model, async () => {
+      const implementation = await load();
+      if (!implementation.fetchDeferred)
+        throw new Error("API does not support deferred responses");
+      return implementation.fetchDeferred(model, handle, options);
+    }, undefined, options?.signal);
+  }
+  if (capabilities?.cancelDeferred) {
+    api.cancelDeferred = async (model, handle, options) => {
+      const implementation = await load();
+      if (!implementation.cancelDeferred)
+        throw new Error("API cannot cancel deferred responses");
+      await implementation.cancelDeferred(model, handle, options);
+    };
+  }
+  return api;
+}
+var init_lazy = __esm(() => {
+  init_event_stream();
+});
+
+// node_modules/@earendil-works/pi-ai/dist/utils/diagnostics.js
+function formatThrownValue(value) {
+  if (value instanceof Error)
+    return value.message || value.name;
+  if (typeof value === "string")
+    return value;
+  return String(value);
+}
+function appendAssistantMessageDiagnostic(message, diagnostic) {
+  message.diagnostics = [...message.diagnostics ?? [], diagnostic];
+}
+
+// node_modules/@earendil-works/pi-ai/dist/utils/models-error.js
+function withCauseDetail(message, cause) {
+  if (cause === undefined || cause === null)
+    return message;
+  const detail = formatThrownValue(cause).trim();
+  if (!detail || message.includes(detail))
+    return message;
+  return `${message}: ${detail}`;
+}
+var ModelsError;
+var init_models_error = __esm(() => {
+  ModelsError = class ModelsError extends Error {
+    code;
+    constructor(code, message, options) {
+      super(withCauseDetail(message, options?.cause), options);
+      this.name = "ModelsError";
+      this.code = code;
+    }
+  };
+});
+
+// node_modules/@earendil-works/pi-ai/dist/auth/resolve.js
+var DEFAULT_OAUTH_MINIMUM_VALIDITY_MS;
+var init_resolve = __esm(() => {
+  init_models_error();
+  DEFAULT_OAUTH_MINIMUM_VALIDITY_MS = 5 * 60 * 1000;
+});
+
+// node_modules/@earendil-works/pi-ai/dist/utils/model-operations.js
+function getModelType(model) {
+  return model.type ?? "chat";
+}
+function isModelType(model, type) {
+  return getModelType(model) === type;
+}
+function imageErrorResult(model, error, aborted = false) {
+  return {
+    api: model.api,
+    provider: model.provider,
+    model: model.id,
+    output: [],
+    stopReason: aborted ? "aborted" : "error",
+    errorMessage: error instanceof Error ? error.message : String(error),
+    timestamp: Date.now()
+  };
+}
+function classifierErrorResult(model, error, aborted = false) {
+  return {
+    api: model.api,
+    provider: model.provider,
+    model: model.id,
+    answers: {},
+    stopReason: aborted ? "aborted" : "error",
+    errorMessage: error instanceof Error ? error.message : String(error),
+    timestamp: Date.now()
+  };
+}
+var init_model_operations = () => {};
+
+// node_modules/@earendil-works/pi-ai/dist/models.js
+function hasKnownModelType(model) {
+  return Object.hasOwn(KNOWN_MODEL_TYPES, getModelType(model));
+}
+function createProvider(input) {
+  const single = input.api && typeof input.api.stream === "function" ? input.api : undefined;
+  const byApi = single || !input.api ? undefined : input.api;
+  const images = input.images;
+  const classifiers = input.classifiers;
+  const streams = single ? [single] : Object.values(byApi ?? {}).filter((entry) => entry !== undefined);
+  const imageImplementations = Object.values(images ?? {}).filter((entry) => entry !== undefined);
+  const classifierImplementations = Object.values(classifiers ?? {}).filter((entry) => entry !== undefined);
+  if (streams.length === 0 && imageImplementations.length === 0 && classifierImplementations.length === 0) {
+    throw new Error(`Provider ${input.id}: at least one of "api", "images", or "classifiers" is required.`);
+  }
+  const baselineModels = input.models;
+  const fetchModels = input.fetchModels;
+  const chatModelsOf = (models) => models.filter((model) => isModelType(model, "chat"));
+  let allModels = baselineModels;
+  let chatModels = chatModelsOf(allModels);
+  const setDynamicModels = (dynamicModels) => {
+    const merged = [...baselineModels];
+    const indexByKey = new Map;
+    const keyOf = (model) => `${getModelType(model)}\x00${model.id}`;
+    merged.forEach((model, index) => {
+      const key = keyOf(model);
+      if (!indexByKey.has(key))
+        indexByKey.set(key, index);
+    });
+    for (const model of dynamicModels) {
+      const key = keyOf(model);
+      const index = indexByKey.get(key);
+      if (index !== undefined) {
+        merged[index] = model;
+      } else {
+        indexByKey.set(key, merged.length);
+        merged.push(model);
+      }
+    }
+    allModels = merged;
+    chatModels = chatModelsOf(merged);
+  };
+  const apiFor = (model) => single ?? byApi?.[model.api];
+  const dispatch = (model, run, signal) => {
+    const streams = apiFor(model);
+    if (!streams) {
+      return lazyStream(model, async () => {
+        throw new ModelsError("stream", `Provider ${input.id} has no API implementation for "${model.api}"`);
+      }, undefined, signal);
+    }
+    return run(streams);
+  };
+  const provider = {
+    id: input.id,
+    name: input.name ?? input.id,
+    baseUrl: input.baseUrl,
+    headers: input.headers,
+    auth: input.auth,
+    getModels: () => chatModels,
+    getAllModels: () => allModels,
+    refreshModels: fetchModels ? async (context) => {
+      if (context.stored) {
+        const restored = context.stored.models.filter((model) => model.provider === input.id).map((model) => model);
+        if (!await context.publish({
+          update: () => setDynamicModels(restored)
+        })) {
+          return;
+        }
+      }
+      if (!context.allowNetwork || context.signal.aborted)
+        return;
+      const fetched = await fetchModels(context);
+      if (context.signal.aborted)
+        return;
+      const refreshed = fetched.filter(hasKnownModelType);
+      await context.publish({
+        persist: { models: refreshed, checkedAt: Date.now() },
+        update: () => setDynamicModels(refreshed)
+      });
+    } : undefined,
+    filterModels: input.filterModels,
+    filterAllModels: input.filterAllModels,
+    stream: (model, context, options) => dispatch(model, (streams) => streams.stream(model, context, options), options?.signal),
+    streamSimple: (model, context, options) => dispatch(model, (streams) => streams.streamSimple(model, context, options), options?.signal)
+  };
+  if (streams.some((entry) => entry.fetchDeferred !== undefined)) {
+    provider.fetchDeferred = (model, handle, options) => lazyStream(model, async () => {
+      const implementation = apiFor(model);
+      if (!implementation?.fetchDeferred) {
+        throw new ModelsError("provider", `Provider ${input.id} does not support deferred responses for "${model.api}"`);
+      }
+      return implementation.fetchDeferred(model, handle, options);
+    }, undefined, options?.signal);
+  }
+  if (streams.some((entry) => entry.cancelDeferred !== undefined)) {
+    provider.cancelDeferred = async (model, handle, options) => {
+      const implementation = apiFor(model);
+      if (!implementation?.cancelDeferred) {
+        throw new ModelsError("provider", `Provider ${input.id} cannot cancel deferred responses for "${model.api}"`);
+      }
+      await implementation.cancelDeferred(model, handle, options);
+    };
+  }
+  if (images && imageImplementations.length > 0) {
+    provider.generateImages = async (model, context, options) => {
+      const implementation = images[model.api];
+      if (!implementation) {
+        return imageErrorResult(model, new ModelsError("provider", `Provider ${input.id} has no image generation implementation for "${model.api}"`));
+      }
+      return implementation.generateImages(model, context, options);
+    };
+  }
+  if (classifiers && classifierImplementations.length > 0) {
+    provider.classify = async (model, context, options) => {
+      const implementation = classifiers[model.api];
+      if (!implementation) {
+        return classifierErrorResult(model, new ModelsError("provider", `Provider ${input.id} has no classifier implementation for "${model.api}"`));
+      }
+      return implementation.classify(model, context, options);
+    };
+  }
+  return provider;
+}
+function calculateCost(model, usage) {
+  const inputTokens = usage.input + usage.cacheRead + usage.cacheWrite;
+  let rates = model.cost;
+  let matchedThreshold = -1;
+  for (const tier of model.cost.tiers ?? []) {
+    if (inputTokens > tier.inputTokensAbove && tier.inputTokensAbove > matchedThreshold) {
+      rates = tier;
+      matchedThreshold = tier.inputTokensAbove;
+    }
+  }
+  const longWrite = usage.cacheWrite1h ?? 0;
+  const shortWrite = usage.cacheWrite - longWrite;
+  const imageRate = model.cost.imageOutput;
+  const imageTokens = imageRate === undefined ? 0 : Math.min(usage.output, usage.imageOutput ?? usage.output);
+  usage.cost.input = rates.input / 1e6 * usage.input;
+  usage.cost.output = (rates.output * (usage.output - imageTokens) + (imageRate ?? 0) * imageTokens) / 1e6;
+  usage.cost.cacheRead = rates.cacheRead / 1e6 * usage.cacheRead;
+  usage.cost.cacheWrite = (rates.cacheWrite * shortWrite + rates.input * 2 * longWrite) / 1e6;
+  usage.cost.total = usage.cost.input + usage.cost.output + usage.cost.cacheRead + usage.cost.cacheWrite;
+  usage.cost.totalFromProvider = false;
+  return usage.cost;
+}
+function getSupportedThinkingLevels(model) {
+  if (!model.reasoning)
+    return ["off"];
+  return EXTENDED_THINKING_LEVELS.filter((level) => {
+    const mapped = model.thinkingLevelMap?.[level];
+    if (mapped === null)
+      return false;
+    if (level === "xhigh" || level === "max")
+      return mapped !== undefined;
+    return true;
+  });
+}
+function clampThinkingLevel(model, level) {
+  const availableLevels = getSupportedThinkingLevels(model);
+  if (availableLevels.includes(level))
+    return level;
+  const requestedIndex = EXTENDED_THINKING_LEVELS.indexOf(level);
+  if (requestedIndex === -1)
+    return availableLevels[0] ?? "off";
+  for (let i = requestedIndex;i < EXTENDED_THINKING_LEVELS.length; i++) {
+    const candidate = EXTENDED_THINKING_LEVELS[i];
+    if (availableLevels.includes(candidate))
+      return candidate;
+  }
+  for (let i = requestedIndex - 1;i >= 0; i--) {
+    const candidate = EXTENDED_THINKING_LEVELS[i];
+    if (availableLevels.includes(candidate))
+      return candidate;
+  }
+  return availableLevels[0] ?? "off";
+}
+var KNOWN_MODEL_TYPES, EXTENDED_THINKING_LEVELS;
+var init_models = __esm(() => {
+  init_lazy();
+  init_resolve();
+  init_model_operations();
+  KNOWN_MODEL_TYPES = { chat: true, image: true, classifier: true };
+  EXTENDED_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+});
+
 // node_modules/ws/lib/constants.js
 var require_constants = __commonJS(function(exports, module) {
   var BINARY_TYPES = ["nodebuffer", "arraybuffer", "fragments"];
@@ -4127,204 +4581,6 @@ var init_wrapper = __esm(() => {
   import_subprotocol = __toESM(require_subprotocol(), 1);
   import_websocket2 = __toESM(require_websocket(), 1);
   import_websocket_server = __toESM(require_websocket_server(), 1);
-});
-
-// node_modules/@earendil-works/pi-ai/dist/utils/event-stream.js
-class FifoQueue {
-  incoming = [];
-  outgoing = [];
-  get length() {
-    return this.incoming.length + this.outgoing.length;
-  }
-  enqueue(value) {
-    this.incoming.push(value);
-  }
-  dequeue() {
-    if (this.outgoing.length === 0) {
-      while (this.incoming.length > 0) {
-        this.outgoing.push(this.incoming.pop());
-      }
-    }
-    return this.outgoing.pop();
-  }
-}
-var EventStream, AssistantMessageEventStream;
-var init_event_stream = __esm(() => {
-  EventStream = class EventStream {
-    queue = new FifoQueue;
-    waiting = new FifoQueue;
-    done = false;
-    finalResultPromise;
-    resolveFinalResult;
-    isComplete;
-    extractResult;
-    constructor(isComplete, extractResult) {
-      this.isComplete = isComplete;
-      this.extractResult = extractResult;
-      this.finalResultPromise = new Promise((resolve) => {
-        this.resolveFinalResult = resolve;
-      });
-    }
-    push(event) {
-      if (this.done)
-        return;
-      if (this.isComplete(event)) {
-        this.done = true;
-        this.resolveFinalResult(this.extractResult(event));
-      }
-      const waiter = this.waiting.dequeue();
-      if (waiter) {
-        waiter({ value: event, done: false });
-      } else {
-        this.queue.enqueue(event);
-      }
-    }
-    end(result) {
-      this.done = true;
-      if (result !== undefined) {
-        this.resolveFinalResult(result);
-      }
-      while (this.waiting.length > 0) {
-        const waiter = this.waiting.dequeue();
-        waiter({ value: undefined, done: true });
-      }
-    }
-    async* [Symbol.asyncIterator]() {
-      while (true) {
-        if (this.queue.length > 0) {
-          yield this.queue.dequeue();
-        } else if (this.done) {
-          return;
-        } else {
-          const result = await new Promise((resolve) => this.waiting.enqueue(resolve));
-          if (result.done)
-            return;
-          yield result.value;
-        }
-      }
-    }
-    result() {
-      return this.finalResultPromise;
-    }
-  };
-  AssistantMessageEventStream = class AssistantMessageEventStream extends EventStream {
-    #startedAt = Date.now();
-    #startedAtMonotonic = performance.now();
-    constructor() {
-      super((event) => event.type === "done" || event.type === "error", (event) => {
-        if (event.type === "done") {
-          return event.message;
-        } else if (event.type === "error") {
-          return event.error;
-        }
-        throw new Error("Unexpected event type for final result");
-      });
-    }
-    push(event) {
-      if (event.type === "done")
-        this.#time(event.message);
-      else if (event.type === "error")
-        this.#time(event.error);
-      super.push(event);
-    }
-    end(result) {
-      if (result !== undefined)
-        this.#time(result);
-      super.end(result);
-    }
-    #time(message) {
-      if (this.done || message.durationMs !== undefined || message.timestamp < this.#startedAt)
-        return;
-      message.durationMs = Math.max(0, Math.round(performance.now() - this.#startedAtMonotonic));
-    }
-  };
-});
-
-// node_modules/@earendil-works/pi-ai/dist/api/lazy.js
-function createSetupErrorMessage(model, error, timestamp, stopReason) {
-  return {
-    role: "assistant",
-    content: [],
-    api: model.api,
-    provider: model.provider,
-    model: model.id,
-    usage: {
-      input: 0,
-      output: 0,
-      cacheRead: 0,
-      cacheWrite: 0,
-      totalTokens: 0,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }
-    },
-    stopReason,
-    errorMessage: error instanceof Error ? error.message : String(error),
-    timestamp
-  };
-}
-function hasResult(source) {
-  return typeof source.result === "function";
-}
-async function forwardStream(target, source, observer, observeResult) {
-  let result;
-  for await (const event of source) {
-    target.push(event);
-    observer?.onEvent?.(event);
-    if (event.type === "done")
-      result = event.message;
-    else if (event.type === "error")
-      result = event.error;
-  }
-  if (hasResult(source))
-    result = await source.result();
-  target.end(result);
-  observeResult(result);
-}
-function lazyStream(model, setup, observer, signal) {
-  const startedAt = Date.now();
-  const outer = new AssistantMessageEventStream;
-  let observedResult = false;
-  const observeResult = (result) => {
-    if (observedResult)
-      return;
-    observedResult = true;
-    observer?.onResult?.(result);
-  };
-  setup().then((inner) => forwardStream(outer, inner, observer, observeResult)).catch((error) => {
-    const reason = signal?.aborted ? "aborted" : "error";
-    const message = createSetupErrorMessage(model, error, startedAt, reason);
-    const event = { type: "error", reason, error: message };
-    outer.push(event);
-    observer?.onEvent?.(event);
-    outer.end(message);
-    observeResult(message);
-  });
-  return outer;
-}
-function lazyApi(load, capabilities) {
-  const api = {
-    stream: (model, context, options) => lazyStream(model, async () => (await load()).stream(model, context, options), undefined, options?.signal),
-    streamSimple: (model, context, options) => lazyStream(model, async () => (await load()).streamSimple(model, context, options), undefined, options?.signal)
-  };
-  if (capabilities?.fetchDeferred) {
-    api.fetchDeferred = (model, handle, options) => lazyStream(model, async () => {
-      const implementation = await load();
-      if (!implementation.fetchDeferred)
-        throw new Error("API does not support deferred responses");
-      return implementation.fetchDeferred(model, handle, options);
-    }, undefined, options?.signal);
-  }
-  if (capabilities?.cancelDeferred) {
-    api.cancelDeferred = async (model, handle, options) => {
-      const implementation = await load();
-      if (!implementation.cancelDeferred)
-        throw new Error("API cannot cancel deferred responses");
-      await implementation.cancelDeferred(model, handle, options);
-    };
-  }
-  return api;
-}
-var init_lazy = __esm(() => {
-  init_event_stream();
 });
 
 // node_modules/@earendil-works/pi-ai/dist/api/bedrock-converse-stream.lazy.js
@@ -20946,7 +21202,7 @@ function resolveResourceRequestOptions92(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
 var Models;
-var init_models = __esm(() => {
+var init_models2 = __esm(() => {
   init_pagination();
   init_path();
   Models = class Models extends APIResource {
@@ -24257,7 +24513,7 @@ var init_resources = __esm(() => {
   init_graders2();
   init_images();
   init_live();
-  init_models();
+  init_models2();
   init_moderations();
   init_realtime2();
   init_responses2();
@@ -25621,7 +25877,7 @@ var init_client = __esm(() => {
   init_embeddings2();
   init_files4();
   init_images();
-  init_models();
+  init_models2();
   init_moderations();
   init_videos();
   init_admin();
@@ -26051,262 +26307,6 @@ var init_openai = __esm(() => {
   init_error();
   init_azure();
   init_bedrock2();
-});
-
-// node_modules/@earendil-works/pi-ai/dist/utils/diagnostics.js
-function formatThrownValue(value) {
-  if (value instanceof Error)
-    return value.message || value.name;
-  if (typeof value === "string")
-    return value;
-  return String(value);
-}
-function appendAssistantMessageDiagnostic(message, diagnostic) {
-  message.diagnostics = [...message.diagnostics ?? [], diagnostic];
-}
-
-// node_modules/@earendil-works/pi-ai/dist/utils/models-error.js
-function withCauseDetail(message, cause) {
-  if (cause === undefined || cause === null)
-    return message;
-  const detail = formatThrownValue(cause).trim();
-  if (!detail || message.includes(detail))
-    return message;
-  return `${message}: ${detail}`;
-}
-var ModelsError;
-var init_models_error = __esm(() => {
-  ModelsError = class ModelsError extends Error {
-    code;
-    constructor(code, message, options) {
-      super(withCauseDetail(message, options?.cause), options);
-      this.name = "ModelsError";
-      this.code = code;
-    }
-  };
-});
-
-// node_modules/@earendil-works/pi-ai/dist/auth/resolve.js
-var DEFAULT_OAUTH_MINIMUM_VALIDITY_MS;
-var init_resolve = __esm(() => {
-  init_models_error();
-  DEFAULT_OAUTH_MINIMUM_VALIDITY_MS = 5 * 60 * 1000;
-});
-
-// node_modules/@earendil-works/pi-ai/dist/utils/model-operations.js
-function getModelType(model) {
-  return model.type ?? "chat";
-}
-function isModelType(model, type) {
-  return getModelType(model) === type;
-}
-function imageErrorResult(model, error, aborted = false) {
-  return {
-    api: model.api,
-    provider: model.provider,
-    model: model.id,
-    output: [],
-    stopReason: aborted ? "aborted" : "error",
-    errorMessage: error instanceof Error ? error.message : String(error),
-    timestamp: Date.now()
-  };
-}
-function classifierErrorResult(model, error, aborted = false) {
-  return {
-    api: model.api,
-    provider: model.provider,
-    model: model.id,
-    answers: {},
-    stopReason: aborted ? "aborted" : "error",
-    errorMessage: error instanceof Error ? error.message : String(error),
-    timestamp: Date.now()
-  };
-}
-var init_model_operations = () => {};
-
-// node_modules/@earendil-works/pi-ai/dist/models.js
-function hasKnownModelType(model) {
-  return Object.hasOwn(KNOWN_MODEL_TYPES, getModelType(model));
-}
-function createProvider(input) {
-  const single = input.api && typeof input.api.stream === "function" ? input.api : undefined;
-  const byApi = single || !input.api ? undefined : input.api;
-  const images = input.images;
-  const classifiers = input.classifiers;
-  const streams = single ? [single] : Object.values(byApi ?? {}).filter((entry) => entry !== undefined);
-  const imageImplementations = Object.values(images ?? {}).filter((entry) => entry !== undefined);
-  const classifierImplementations = Object.values(classifiers ?? {}).filter((entry) => entry !== undefined);
-  if (streams.length === 0 && imageImplementations.length === 0 && classifierImplementations.length === 0) {
-    throw new Error(`Provider ${input.id}: at least one of "api", "images", or "classifiers" is required.`);
-  }
-  const baselineModels = input.models;
-  const fetchModels = input.fetchModels;
-  const chatModelsOf = (models) => models.filter((model) => isModelType(model, "chat"));
-  let allModels = baselineModels;
-  let chatModels = chatModelsOf(allModels);
-  const setDynamicModels = (dynamicModels) => {
-    const merged = [...baselineModels];
-    const indexByKey = new Map;
-    const keyOf = (model) => `${getModelType(model)}\x00${model.id}`;
-    merged.forEach((model, index) => {
-      const key = keyOf(model);
-      if (!indexByKey.has(key))
-        indexByKey.set(key, index);
-    });
-    for (const model of dynamicModels) {
-      const key = keyOf(model);
-      const index = indexByKey.get(key);
-      if (index !== undefined) {
-        merged[index] = model;
-      } else {
-        indexByKey.set(key, merged.length);
-        merged.push(model);
-      }
-    }
-    allModels = merged;
-    chatModels = chatModelsOf(merged);
-  };
-  const apiFor = (model) => single ?? byApi?.[model.api];
-  const dispatch = (model, run, signal) => {
-    const streams = apiFor(model);
-    if (!streams) {
-      return lazyStream(model, async () => {
-        throw new ModelsError("stream", `Provider ${input.id} has no API implementation for "${model.api}"`);
-      }, undefined, signal);
-    }
-    return run(streams);
-  };
-  const provider = {
-    id: input.id,
-    name: input.name ?? input.id,
-    baseUrl: input.baseUrl,
-    headers: input.headers,
-    auth: input.auth,
-    getModels: () => chatModels,
-    getAllModels: () => allModels,
-    refreshModels: fetchModels ? async (context) => {
-      if (context.stored) {
-        const restored = context.stored.models.filter((model) => model.provider === input.id).map((model) => model);
-        if (!await context.publish({
-          update: () => setDynamicModels(restored)
-        })) {
-          return;
-        }
-      }
-      if (!context.allowNetwork || context.signal.aborted)
-        return;
-      const fetched = await fetchModels(context);
-      if (context.signal.aborted)
-        return;
-      const refreshed = fetched.filter(hasKnownModelType);
-      await context.publish({
-        persist: { models: refreshed, checkedAt: Date.now() },
-        update: () => setDynamicModels(refreshed)
-      });
-    } : undefined,
-    filterModels: input.filterModels,
-    filterAllModels: input.filterAllModels,
-    stream: (model, context, options) => dispatch(model, (streams) => streams.stream(model, context, options), options?.signal),
-    streamSimple: (model, context, options) => dispatch(model, (streams) => streams.streamSimple(model, context, options), options?.signal)
-  };
-  if (streams.some((entry) => entry.fetchDeferred !== undefined)) {
-    provider.fetchDeferred = (model, handle, options) => lazyStream(model, async () => {
-      const implementation = apiFor(model);
-      if (!implementation?.fetchDeferred) {
-        throw new ModelsError("provider", `Provider ${input.id} does not support deferred responses for "${model.api}"`);
-      }
-      return implementation.fetchDeferred(model, handle, options);
-    }, undefined, options?.signal);
-  }
-  if (streams.some((entry) => entry.cancelDeferred !== undefined)) {
-    provider.cancelDeferred = async (model, handle, options) => {
-      const implementation = apiFor(model);
-      if (!implementation?.cancelDeferred) {
-        throw new ModelsError("provider", `Provider ${input.id} cannot cancel deferred responses for "${model.api}"`);
-      }
-      await implementation.cancelDeferred(model, handle, options);
-    };
-  }
-  if (images && imageImplementations.length > 0) {
-    provider.generateImages = async (model, context, options) => {
-      const implementation = images[model.api];
-      if (!implementation) {
-        return imageErrorResult(model, new ModelsError("provider", `Provider ${input.id} has no image generation implementation for "${model.api}"`));
-      }
-      return implementation.generateImages(model, context, options);
-    };
-  }
-  if (classifiers && classifierImplementations.length > 0) {
-    provider.classify = async (model, context, options) => {
-      const implementation = classifiers[model.api];
-      if (!implementation) {
-        return classifierErrorResult(model, new ModelsError("provider", `Provider ${input.id} has no classifier implementation for "${model.api}"`));
-      }
-      return implementation.classify(model, context, options);
-    };
-  }
-  return provider;
-}
-function calculateCost(model, usage) {
-  const inputTokens = usage.input + usage.cacheRead + usage.cacheWrite;
-  let rates = model.cost;
-  let matchedThreshold = -1;
-  for (const tier of model.cost.tiers ?? []) {
-    if (inputTokens > tier.inputTokensAbove && tier.inputTokensAbove > matchedThreshold) {
-      rates = tier;
-      matchedThreshold = tier.inputTokensAbove;
-    }
-  }
-  const longWrite = usage.cacheWrite1h ?? 0;
-  const shortWrite = usage.cacheWrite - longWrite;
-  const imageRate = model.cost.imageOutput;
-  const imageTokens = imageRate === undefined ? 0 : Math.min(usage.output, usage.imageOutput ?? usage.output);
-  usage.cost.input = rates.input / 1e6 * usage.input;
-  usage.cost.output = (rates.output * (usage.output - imageTokens) + (imageRate ?? 0) * imageTokens) / 1e6;
-  usage.cost.cacheRead = rates.cacheRead / 1e6 * usage.cacheRead;
-  usage.cost.cacheWrite = (rates.cacheWrite * shortWrite + rates.input * 2 * longWrite) / 1e6;
-  usage.cost.total = usage.cost.input + usage.cost.output + usage.cost.cacheRead + usage.cost.cacheWrite;
-  usage.cost.totalFromProvider = false;
-  return usage.cost;
-}
-function getSupportedThinkingLevels(model) {
-  if (!model.reasoning)
-    return ["off"];
-  return EXTENDED_THINKING_LEVELS.filter((level) => {
-    const mapped = model.thinkingLevelMap?.[level];
-    if (mapped === null)
-      return false;
-    if (level === "xhigh" || level === "max")
-      return mapped !== undefined;
-    return true;
-  });
-}
-function clampThinkingLevel(model, level) {
-  const availableLevels = getSupportedThinkingLevels(model);
-  if (availableLevels.includes(level))
-    return level;
-  const requestedIndex = EXTENDED_THINKING_LEVELS.indexOf(level);
-  if (requestedIndex === -1)
-    return availableLevels[0] ?? "off";
-  for (let i = requestedIndex;i < EXTENDED_THINKING_LEVELS.length; i++) {
-    const candidate = EXTENDED_THINKING_LEVELS[i];
-    if (availableLevels.includes(candidate))
-      return candidate;
-  }
-  for (let i = requestedIndex - 1;i >= 0; i--) {
-    const candidate = EXTENDED_THINKING_LEVELS[i];
-    if (availableLevels.includes(candidate))
-      return candidate;
-  }
-  return availableLevels[0] ?? "off";
-}
-var KNOWN_MODEL_TYPES, EXTENDED_THINKING_LEVELS;
-var init_models2 = __esm(() => {
-  init_lazy();
-  init_resolve();
-  init_model_operations();
-  KNOWN_MODEL_TYPES = { chat: true, image: true, classifier: true };
-  EXTENDED_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 });
 
 // node_modules/@earendil-works/pi-ai/dist/utils/error-body.js
@@ -27075,7 +27075,7 @@ function adjustMaxTokensForThinking(baseMaxTokens, modelMaxTokens, reasoningLeve
 }
 var CONTEXT_SAFETY_TOKENS = 4096, CONTEXT_SAFETY_RATIO = 0.15, MIN_OUTPUT_WITH_RATIO_MARGIN = 32768, MIN_MAX_TOKENS = 1, MIN_ANSWER_TOKENS = 1024, DEFAULT_THINKING_BUDGETS;
 var init_simple_options = __esm(() => {
-  init_models2();
+  init_models();
   init_estimate();
   DEFAULT_THINKING_BUDGETS = {
     minimal: 1024,
@@ -28357,7 +28357,7 @@ ${rawMetadata}`;
 };
 var init_openai_completions = __esm(() => {
   init_openai();
-  init_models2();
+  init_models();
   init_error_body();
   init_event_stream();
   init_identity();
@@ -91370,7 +91370,8 @@ var HostModelAuthSchema = union([
   obj({ kind: lit("none") })
 ]);
 var model = { provider: name2, modelId: name2 };
-var effort = oneOf(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+var EffortSchema = oneOf(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+var effort = EffortSchema;
 var info = {
   ...model,
   targetProvider: opt(str()),
@@ -91545,6 +91546,77 @@ var ArtifactMutationResultSchema = obj({
   currentRevision: opt(natural2),
   error: opt(str())
 });
+var HostGuidanceOverlayFileSchema = obj({
+  content: str(),
+  off: opt(bool()),
+  mode: opt(oneOf(["replace", "append"]))
+});
+var HostGuidanceOverlayResultSchema = union([
+  obj({ unchanged: lit(true), revision: str() }),
+  obj({ unchanged: lit(false), revision: str(), files: chordRecords(map(HostGuidanceOverlayFileSchema)) })
+]);
+var ActorModelRefSchema = obj(model);
+var ActorSamplingSchema = obj({
+  temperature: opt(num()),
+  topP: opt(num()),
+  topK: opt(natural2),
+  minP: opt(num()),
+  maxTokens: opt(positive2),
+  presencePenalty: opt(num()),
+  frequencyPenalty: opt(num()),
+  repetitionPenalty: opt(num()),
+  seed: opt(int()),
+  stop: opt(arr(str()))
+});
+var ActorLimitsSchema = obj({
+  maxTurns: opt(positive2),
+  maxTokens: opt(positive2),
+  maxOutputTokens: opt(positive2),
+  minAnswerTokens: opt(natural2),
+  timeoutMs: opt(positive2)
+});
+var ActorToolsSpecSchema = union([
+  arr(name2),
+  obj({ remove: arr(name2) }),
+  chordRecords(map(oneOf(["on", "off", "deferred"])))
+]);
+var ActorSummarySchema = obj({
+  id: name2,
+  role: opt(name2),
+  name: str(),
+  conversationId: positive2,
+  standing: opt(bool()),
+  model: opt(ActorModelRefSchema),
+  thinkingLevel: opt(EffortSchema),
+  sampling: opt(ActorSamplingSchema),
+  limits: opt(ActorLimitsSchema)
+});
+var ensureActorFields = {
+  role: opt(union([name2, nul()])),
+  name: opt(str()),
+  standing: opt(bool()),
+  systemPrompt: opt(str()),
+  model: opt(union([ActorModelRefSchema, nul()])),
+  thinkingLevel: opt(union([EffortSchema, nul()])),
+  sampling: opt(union([ActorSamplingSchema, nul()])),
+  limits: opt(union([ActorLimitsSchema, nul()])),
+  tools: opt(union([ActorToolsSpecSchema, nul()]))
+};
+var EnsureActorInputSchema = union([
+  obj({ id: name2, actorId: opt(name2), ...ensureActorFields }),
+  obj({ actorId: name2, id: opt(name2), ...ensureActorFields })
+]);
+var EnsureActorOutputSchema = obj({
+  id: name2,
+  role: opt(name2),
+  name: str(),
+  conversationId: positive2,
+  standing: bool(),
+  model: opt(ActorModelRefSchema),
+  thinkingLevel: opt(EffortSchema),
+  sampling: opt(ActorSamplingSchema),
+  limits: opt(ActorLimitsSchema)
+});
 
 // dist/contracts/chord.js
 var ServerKind = hostKind("rph.server", {});
@@ -91607,7 +91679,7 @@ var CatalogContract = remote("rph.catalog", {
       order: opt(oneOf2("ascending", "descending"))
     }), union2([unknown2(), nul2()])),
     readContextInventory: method(obj2({ ...readTarget }), union2([unknown2(), nul2()])),
-    readActors: method(byId, unknown2()),
+    readActors: method(byId, arr2(ActorSummarySchema)),
     readRooms: method(obj2({
       id: str2(),
       actorId: opt(str2()),
@@ -91653,7 +91725,7 @@ var SessionContract = remote("rph.session", {
     pid: num2(),
     view: unknown2(),
     taskGraph: unknown2(),
-    actors: unknown2(),
+    actors: arr2(ActorSummarySchema),
     rooms: arr2(RoomSummarySchema),
     multiplexSummary: MultiplexSummarySchema,
     pendingApprovals: unknown2(),
@@ -91674,7 +91746,8 @@ var SessionContract = remote("rph.session", {
       cursor: opt(map2(unknown2()))
     }), unknown2()),
     configure: method(sessionConfiguration, bool2()),
-    ensureActor: method(obj2({ id: str2(), name: opt(str2()), standing: opt(bool2()), systemPrompt: opt(str2()), model: opt(union2([model2, nul2()])) }), obj2({ id: str2(), name: str2(), conversationId: int2(), standing: bool2() })),
+    ensureActor: method(EnsureActorInputSchema, EnsureActorOutputSchema),
+    invalidateGuidance: method(obj2({ revision: str2() }), bool2()),
     fork: method(SessionForkSchema, ForkResultSchema),
     registerSeat: method(chordRecords(RegisterSeatInputSchema), MuxSeatRecordSchema),
     reportSeatFault: method(SeatFaultRecordSchema, int2()),
@@ -91789,7 +91862,8 @@ var HostGuidanceContract = remote("rph.host.guidance", {
   ...server,
   state: {},
   methods: {
-    roots: method(obj2({ sessionId: str2(), scope: opt(scope) }), hostGuidanceRoots)
+    roots: method(obj2({ sessionId: str2(), scope: opt(scope) }), hostGuidanceRoots),
+    overlay: method(obj2({ sessionId: str2(), scope: opt(scope), actorRole: opt(str2()), knownRevision: opt(str2()) }), union2([HostGuidanceOverlayResultSchema, nul2()]))
   }
 });
 // dist/contracts/models/types.js
@@ -97809,15 +97883,7 @@ function multiplexReads(sql) {
   return read;
 }
 
-// src/core/actors/registry.ts
-var current = {
-  version: 1,
-  scope: "conversation",
-  history: "latest",
-  fork: "initial",
-  checkpointWhen: () => true
-};
-var rewind = { ...current, history: "rewindable", fork: "asOf" };
+// src/core/actors/state.ts
 var Actors = defineDoc({
   kind: "rph.actors",
   version: 1,
@@ -97826,10 +97892,23 @@ var Actors = defineDoc({
   checkpointWhen: () => true
 });
 var ActorState = defineDoc({
-  ...current,
+  version: 1,
+  scope: "conversation",
+  history: "latest",
+  fork: "initial",
+  checkpointWhen: () => true,
   kind: "rph.actor.state",
   initial: () => ({ id: "", name: "", standing: false, stretch: 0 })
 });
+
+// src/core/actors/registry.ts
+var rewind = {
+  version: 1,
+  scope: "conversation",
+  history: "rewindable",
+  fork: "asOf",
+  checkpointWhen: () => true
+};
 var Todo = defineDoc({
   ...rewind,
   kind: "rph.todo",
@@ -97897,6 +97976,10 @@ async function recordEvidence(tx, conversationId, key, items) {
   if (items.length)
     await tx.doc(Evidence, conversationId + ":" + key, { conversationId, items });
 }
+// src/guidance/loader/composition.ts
+var indexes = new WeakMap;
+var suppressed = Object.freeze({ disabled: true, body: "", header: Object.freeze({}) });
+
 // src/guidance/loader/roots.ts
 var layers = ["session", "workspace", "global", "shipped"];
 var builtins = new Set(layers);
@@ -97965,6 +98048,10 @@ function visibleRoom(room, actor) {
 // src/models/provider.ts
 function canonicalProvider(provider) {
   return provider.replace(/^connection:/, "");
+}
+function canonicalModel(model) {
+  const provider = canonicalProvider(model.provider);
+  return provider === model.provider ? model : { ...model, provider };
 }
 function matchModel(models, provider, modelId) {
   if (!modelId)
@@ -98244,11 +98331,42 @@ function createReadPlane(options) {
     };
   }
   async function readActors(id) {
-    const doc = await materializeDoc(sql, id, "rph.actors", "session", 0);
-    const byId = doc?.byId;
-    if (!byId)
-      return [];
-    return Object.values(byId);
+    const latest = (kind) => sql`
+      SELECT (SELECT r.content::json FROM rph_document_revisions r
+        WHERE r.session_id = d.session_id AND r.document_id = d.id AND r.kind = 'base'
+        ORDER BY r.seq DESC LIMIT 1) AS doc
+      FROM rph_documents d
+      WHERE d.session_id = ${id} AND d.kind = ${kind} AND d.family = 0 AND d.key_value = ''
+        AND d.retired_at IS NULL AND ${kind === "rph.actors" ? sql`d.scope_kind = 'session' AND d.owner_id = 0` : sql`d.scope_kind = 'conversation' AND d.owner_id = (a.summary ->> 'conversationId')::bigint`}
+      ORDER BY d.created_at DESC LIMIT 1
+    `;
+    const rows = await sql`
+      SELECT a.summary, s.doc AS state, p.doc -> 'model' AS model, p.doc ->> 'thinkingLevel' AS effort,
+        p.doc -> 'maxTurns' AS turns
+      FROM (${latest("rph.actors")}) roster
+      CROSS JOIN LATERAL json_each(roster.doc -> 'byId') WITH ORDINALITY a(key, summary, ordinal)
+      LEFT JOIN LATERAL (${latest("rph.actor.state")}) s ON true
+      LEFT JOIN LATERAL (${latest("pi.agent")}) p ON true
+      ORDER BY a.ordinal
+    `;
+    return rows.map(({ summary, state, model, effort, turns }) => {
+      const role = summary.role ?? state?.role;
+      const effectiveModel = summary.model ?? state?.model ?? model;
+      const thinkingLevel = summary.thinkingLevel ?? state?.thinkingLevel ?? effort;
+      const sampling = summary.sampling ?? state?.sampling;
+      const limits = summary.limits ?? state?.limits ?? (turns ? { maxTurns: turns } : undefined);
+      return {
+        id: summary.id,
+        name: summary.name,
+        conversationId: summary.conversationId,
+        standing: summary.standing ?? state?.standing ?? false,
+        ...role && { role },
+        ...effectiveModel && { model: canonicalModel(effectiveModel) },
+        ...thinkingLevel && { thinkingLevel },
+        ...sampling && { sampling },
+        ...limits && { limits }
+      };
+    });
   }
   async function readRooms(args, projection) {
     const viewerSeatId = seatId(args.actorId ?? "lead");
@@ -111992,7 +112110,7 @@ function omit2(obj, ...keys) {
 }
 
 // node_modules/@earendil-works/pi-ai/dist/api/bedrock-converse-stream.js
-init_models2();
+init_models();
 init_error_body();
 init_event_stream();
 init_identity();
@@ -115531,7 +115649,7 @@ function registerBunOAuthFlows() {
 }
 
 // src/models/index.ts
-init_models2();
+init_models();
 // src/models/retry/refusal.ts
 var RefusalReceiptDoc = defineDocFamily({
   kind: "rph.refusal.receipts",
@@ -116731,7 +116849,8 @@ async function serve(services, listen) {
     if (services.hostGuidance) {
       const hostGuidance = services.hostGuidance;
       server.serve(HostGuidanceContract, () => ({
-        roots: (ask, callCtx) => hostGuidance.roots(ask, callCtx)
+        roots: (ask, callCtx) => hostGuidance.roots(ask, callCtx),
+        overlay: (ask, callCtx) => hostGuidance.overlay ? hostGuidance.overlay(ask, callCtx) : Promise.resolve(null)
       }));
     }
     if (listen === false)
@@ -118582,6 +118701,7 @@ async function createRphDaemon(options) {
           ...hostTools?.length ? { hostTools } : {},
           ...hostModels?.length ? { hostModels } : {},
           ...options.hostModels ? { hasHostModels: true } : {},
+          ...options.hostGuidance?.overlay ? { hasHostGuidanceOverlay: true } : {},
           ...guidanceRoots ? { guidanceRoots } : {},
           ...resolvedConvId !== undefined ? { conversationId: resolvedConvId } : {},
           ...initialModel ? { model: initialModel } : {},

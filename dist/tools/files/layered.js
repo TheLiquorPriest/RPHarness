@@ -1,11 +1,13 @@
-// PLAN §§2–3,7 W4. Pi Durable supplies tool execution. Its single-root
-// coding tools cannot resolve overlays or hide unreached paths across layers.
+// CONTRACT §§3.3, 5.2, 8.2. Pi Durable supplies tool execution and Pi Schema
+// validates calls. Its single-root tools cannot resolve revisioned overlays
+// or hide unreached paths across layers.
 import { createHash } from "node:crypto";
 import { lstat, mkdir, open, opendir, realpath, rename, unlink } from "node:fs/promises";
 import { constants } from "node:fs";
 import { join, matchesGlob, resolve, sep } from "node:path";
 import { defineTool } from "@earendil-works/pi-durable";
 import { int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
+import { compose, indexOverlay, parseEntry, serialize, spellings } from "../../guidance/loader/composition.js";
 import { layerOrder } from "../../guidance/loader/roots.js";
 import { failure, guidanceText, result } from "./guidance-text.js";
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -36,14 +38,23 @@ function parseRule(rule, names) {
 function insidePeer(target, peers) {
     return peers.some(peer => target === peer || target.startsWith(peer + sep));
 }
-export function createLayeredFileTools({ roots, unreached = [], allowedTopDirs, text = guidanceText(), findLimit }) {
+export function createLayeredFileTools({ roots, overlay, unreached = [], allowedTopDirs, text = guidanceText(), findLimit }) {
     const order = layerOrder(roots);
-    const names = new Set(order);
-    const layerParam = opt(oneOf(order));
-    const parsedRules = unreached.map(rule => typeof rule === "string" ? parseRule(rule, names) : rule);
+    const overlayRoots = order.filter(name => !["global", "workspace", "session", "overlay"].includes(name));
+    const diskNames = new Set(order);
+    const names = overlay ? new Set([...order, "overlay"]) : diskNames;
+    const layerParam = opt(oneOf([...names]));
+    const rules = (layers) => unreached.map(rule => typeof rule === "string" ? parseRule(rule, layers) : rule);
+    const diskRules = rules(diskNames);
+    const overlayRules = overlay ? rules(names) : diskRules;
+    async function currentOverlay(ctx) {
+        const files = await overlay?.getFiles(undefined, ctx);
+        return files && indexOverlay(files);
+    }
     function visible(path, layer) {
         if (!names.has(layer) || !path || /[\\:\0]/.test(path) || path.normalize("NFC") !== path)
             return false;
+        const parsedRules = layer === "overlay" ? overlayRules : diskRules;
         const parts = path.split("/");
         if (allowedTopDirs && Object.hasOwn(allowedTopDirs, layer)) {
             const top = parts[0].toLowerCase();
@@ -68,7 +79,9 @@ export function createLayeredFileTools({ roots, unreached = [], allowedTopDirs, 
         }
         return true;
     }
-    async function resolveLayerRoot(layer) {
+    async function resolveLayerRoot(layer, active) {
+        if (active && !overlayRoots.includes(layer))
+            return;
         const root = await realpath(resolve(roots[layer])).catch(error => {
             if (!missing(error))
                 throw error;
@@ -79,9 +92,11 @@ export function createLayeredFileTools({ roots, unreached = [], allowedTopDirs, 
         for (const other of order) {
             if (other === layer)
                 continue;
-            const peer = await realpath(resolve(roots[other])).catch(error => {
+            // Keep nested peer paths out of walks without probing inactive roots.
+            const path = resolve(roots[other]);
+            const peer = active && !overlayRoots.includes(other) ? path : await realpath(path).catch(error => {
                 if (missing(error))
-                    return resolve(roots[other]);
+                    return path;
                 throw error;
             });
             if (root === peer)
@@ -94,10 +109,10 @@ export function createLayeredFileTools({ roots, unreached = [], allowedTopDirs, 
     // Reject aliases (including symlinks and case aliases) component by component.
     // An outer layer may never read, walk, or write into a deeper peer layer's root,
     // while an inner layer may write freely inside its own root.
-    async function locate(layer, path, create = false) {
+    async function locate(layer, path, active, create = false) {
         if (!visible(path, layer))
             return;
-        const resolved = await resolveLayerRoot(layer);
+        const resolved = await resolveLayerRoot(layer, active);
         if (!resolved)
             return;
         const { root, childPeers } = resolved;
@@ -130,11 +145,11 @@ export function createLayeredFileTools({ roots, unreached = [], allowedTopDirs, 
             throw new Error("missing");
         return target;
     }
-    async function read(path, only) {
-        for (const layer of only ? [only] : order) {
+    async function readDisk(path, layers, active) {
+        for (const layer of layers) {
             if (!roots[layer] || !visible(path, layer))
                 continue;
-            const target = await locate(layer, path);
+            const target = await locate(layer, path, active);
             if (!target)
                 continue;
             const handle = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -147,26 +162,73 @@ export function createLayeredFileTools({ roots, unreached = [], allowedTopDirs, 
             }
         }
     }
+    function overlayEntry(files, path) {
+        for (const name of spellings(path).reverse()) {
+            const marker = files.get(name + ".disabled");
+            if (marker && !marker.off)
+                return { name, disabled: true };
+            const entry = files.get(name);
+            if (entry)
+                return { name, disabled: entry.off === true, entry };
+        }
+    }
+    async function read(path, only, files) {
+        if (!files)
+            return readDisk(path, only ? [only] : order, false);
+        const match = overlayEntry(files, path);
+        if (match?.disabled || path.endsWith(".disabled"))
+            return;
+        if (match && (!only || only === "overlay") && visible(path, "overlay") && visible(match.name, "overlay")) {
+            const next = parseEntry(match.name, match.entry);
+            if (next.disabled)
+                return;
+            let body = match.entry.content;
+            if (next.append) {
+                let base;
+                for (const name of spellings(path).reverse()) {
+                    base = await readDisk(name, ["shipped"], true);
+                    if (base)
+                        break;
+                }
+                const inherited = base && compose(undefined, parseEntry(path, { content: base.text }, true));
+                const merged = compose(inherited, next);
+                if (merged.disabled)
+                    return;
+                body = serialize(merged, next.yaml);
+            }
+            return { layer: "overlay", digest: digest(body), text: body };
+        }
+        if (only === "overlay")
+            return;
+        return readDisk(path, only ? [only] : overlayRoots, true);
+    }
     const file_read = defineTool({
         name: "file_read", description: text.tool("file_read"), replay: "safe",
         parameters: obj({ path: str(), layer: layerParam }), structuredOutputSchema: {},
-        async execute({ path, layer }) {
-            if (layer ? !visible(path, layer) : !order.some(l => visible(path, l)))
+        async execute({ path, layer }, _api, ctx) {
+            if (layer ? !visible(path, layer) : ![...names].some(l => visible(path, l)))
                 return failure("missing");
-            const found = await read(path, layer).catch(() => undefined);
+            const files = await currentOverlay(ctx);
+            const found = await read(path, layer, files).catch(() => undefined);
             return found ? result(found) : failure("missing");
         },
     });
     const file_write = defineTool({
         name: "file_write", description: text.tool("file_write"), structuredOutputSchema: {},
         parameters: obj({ path: str(), text: str(), expectedDigest: opt(str()), layer: layerParam }),
-        async execute({ path, text: body, expectedDigest, layer = order[0] }) {
-            if (!layer || !roots[layer] || !visible(path, layer))
+        async execute({ path, text: body, expectedDigest, layer }, _api, ctx) {
+            const files = await currentOverlay(ctx);
+            layer ??= files ? "overlay" : order[0];
+            if (!layer || !visible(path, layer))
+                return failure("missing");
+            if (files && layer === "overlay")
+                return failure("read_only");
+            if (!roots[layer])
                 return failure("missing");
             if (layer === "shipped")
                 return failure("read_only");
             try {
-                const target = await locate(layer, path, true);
+                const target = await locate(layer, path, !!files, true);
                 if (!target)
                     return failure("missing");
                 // Exclusive staging serializes the compare and rename across workers.
@@ -175,7 +237,7 @@ export function createLayeredFileTools({ roots, unreached = [], allowedTopDirs, 
                 let moved = false;
                 try {
                     if (expectedDigest !== undefined) {
-                        const current = await read(path, layer) ?? await read(path);
+                        const current = await read(path, layer, files) ?? await read(path, undefined, files);
                         if (expectedDigest !== current?.digest)
                             return failure("digest_mismatch");
                     }
@@ -221,15 +283,37 @@ export function createLayeredFileTools({ roots, unreached = [], allowedTopDirs, 
         parameters: obj({ glob: opt(str()), limit: opt(int({ minimum: 1 })) }),
         async execute({ glob = "**/*", limit = findLimit }, _api, ctx) {
             const found = new Map();
-            search: for (const layer of order) {
-                const resolved = await resolveLayerRoot(layer);
+            const files = await currentOverlay(ctx);
+            if (files)
+                for (const path of files.keys()) {
+                    ctx.abortSignal?.throwIfAborted();
+                    if (path.endsWith(".disabled") || !visible(path, "overlay") || !matches(path, glob))
+                        continue;
+                    const match = overlayEntry(files, path);
+                    if (!match || match.name !== path || match.disabled || parseEntry(path, match.entry).disabled)
+                        continue;
+                    found.set(path, "overlay");
+                    if (found.size === limit)
+                        break;
+                }
+            search: for (const layer of files ? overlayRoots : order) {
+                if (found.size === limit)
+                    break;
+                const resolved = await resolveLayerRoot(layer, !!files);
                 if (!resolved)
                     continue;
                 for await (const path of walk(layer, resolved.root, resolved.childPeers)) {
                     ctx.abortSignal?.throwIfAborted();
                     if (found.has(path) || !matches(path, glob))
                         continue;
-                    if (!await locate(layer, path).catch(() => undefined))
+                    if (files) {
+                        if (path.endsWith(".disabled"))
+                            continue;
+                        const match = overlayEntry(files, path);
+                        if (match && (match.disabled || visible(match.name, "overlay")))
+                            continue;
+                    }
+                    if (!await locate(layer, path, !!files).catch(() => undefined))
                         continue;
                     found.set(path, layer);
                     if (found.size === limit)

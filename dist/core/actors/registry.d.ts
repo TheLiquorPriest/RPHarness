@@ -1,15 +1,8 @@
+import type { Models } from "@earendil-works/pi-ai";
 import { type AgentChange, type Conversation, type ConversationId, type EntryId, type Harness, type JsonObject, type Tx } from "@earendil-works/pi-durable";
 import type { Context } from "@earendil-works/chord/context";
-import type { ActorSummary } from "rp-harness/contracts";
-export declare const Actors: import("@earendil-works/pi-durable").SessionDocToken<{
-    byId: Record<string, ActorSummary>;
-}>;
-export declare const ActorState: import("@earendil-works/pi-durable").ConversationDocToken<{
-    id: string;
-    name: string;
-    standing: boolean;
-    stretch: number;
-}>;
+import type { ActorLimits, ActorSampling, ActorToolsSpec, Effort } from "rp-harness/contracts";
+export { Actors, ActorState } from "./state.ts";
 export declare const Todo: import("@earendil-works/pi-durable").RewindableConversationDocToken<JsonObject>;
 export declare const Workflow: import("@earendil-works/pi-durable").RewindableConversationDocToken<JsonObject>;
 export type Actor = {
@@ -17,15 +10,20 @@ export type Actor = {
     name?: string;
     standing?: boolean;
     agent?: AgentChange;
+    role?: string | null;
+    thinkingLevel?: Effort | null;
+    sampling?: ActorSampling | null;
+    limits?: ActorLimits | null;
+    tools?: ActorToolsSpec | null;
 };
 /**
  * Conversation-safe root binding for both single-session databases and carried-forward
  * multi-conversation legacy seats. Preserves any existing actor identity on `conversationId`
  * (zero `actor_mismatch`) and never overwrites a sibling conversation's `"actor:lead"` slot.
  */
-export declare function ensureRootActor(tx: Tx, conversationId: ConversationId, actor: Actor): Promise<string>;
-export declare function registerActor(tx: Tx, conversationId: ConversationId, actor: Actor, listed?: boolean, rebind?: boolean): Promise<void>;
-export declare function createActorRegistry(harness: Harness, root: Conversation): {
+export declare function ensureRootActor(tx: Tx, conversationId: ConversationId, actor: Actor, models?: Models): Promise<string>;
+export declare function registerActor(tx: Tx, conversationId: ConversationId, actor: Actor, listed?: boolean, rebind?: boolean, models?: Models): Promise<void>;
+export declare function createActorRegistry(harness: Harness, root: Conversation, models?: Models): {
     ensure: (actor: Actor, ctx: Context) => Promise<Conversation>;
     ensureRoot: (actor: Actor, ctx: Context) => Promise<string>;
     find: (id: string, ctx: Context) => Promise<Conversation | undefined>;

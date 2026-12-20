@@ -1,7 +1,8 @@
-import type { Host } from "@earendil-works/chord";
+import { type Host } from "@earendil-works/chord";
 import { type Context } from "@earendil-works/chord/context";
 import { type Extension } from "@earendil-works/pi-durable";
-import { type HostModelInfo, type HostModelResolved, type HostToolSpec } from "rp-harness/contracts";
+import { type HostGuidanceOverlayFile, type HostModelInfo, type HostModelResolved, type HostToolSpec } from "rp-harness/contracts";
+import type { GuidanceOverlaySource } from "../../guidance/index.ts";
 import { type RphModels, type SignInOptions } from "../../models/index.ts";
 import { type Start } from "./supervisor.ts";
 export interface HostBridgeContext {
@@ -10,6 +11,12 @@ export interface HostBridgeContext {
     scopeFor(sessionId: string): Record<string, string> | undefined;
     getHost(sessionId?: string): Host | undefined;
 }
+export interface HostGuidanceOverlayBridge extends GuidanceOverlaySource {
+    invalidate(revision?: string): boolean;
+    getFiles(actorRole?: string, ctx?: Context): Promise<Readonly<Record<string, HostGuidanceOverlayFile>> | null>;
+    isActive(): boolean;
+}
+export declare function createHostGuidanceOverlay(bridge: HostBridgeContext): HostGuidanceOverlayBridge;
 export declare function createHostToolsExtension(startOrBridge: Start | HostBridgeContext, specs: readonly HostToolSpec[], getHost?: () => Host | undefined, extensionName?: string): Extension;
 export declare function getDeviceId(dataDir: string): string;
 export interface HostModelBridge {

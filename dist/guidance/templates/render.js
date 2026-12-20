@@ -196,6 +196,7 @@ export function parseFrontmatter(source) {
         throw new Error("frontmatter_open");
     const header = match?.index === 0 ? parseYaml(match[1]) : {};
     const body = match?.index === 0 ? text.slice(match[0].length) : text;
-    return { header, body, disabled: header.disabled === true || header.enabled === false || /^<!--\s*disabled\s*-->$/i.test(body.trim()) };
+    return { header, body, disabled: header.off === true || header.disabled === true ||
+            header.enabled === false || /^<!--\s*disabled\s*-->$/i.test(body.trim()) };
 }
 //# sourceMappingURL=render.js.map

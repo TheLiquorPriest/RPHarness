@@ -1531,9 +1531,32 @@ var init_lazy = __esm(() => {
   init_event_stream();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/bedrock-converse-stream.lazy.js
-function setBedrockProviderModule(module) {
-  bedrockModuleLoader = async () => module;
+// node_modules/@earendil-works/pi-ai/dist/auth/context.js
+function getProcessEnv() {
+  const proc = globalThis.process;
+  return proc?.env;
+}
+function defaultProviderAuthContext() {
+  return {
+    async env(name) {
+      const value = getProcessEnv()?.[name];
+      return typeof value === "string" && value.trim().length > 0 ? value : undefined;
+    },
+    async fileExists(path) {
+      try {
+        const fs = await importNodeModule("node:fs/promises");
+        let resolved = path;
+        if (resolved.startsWith("~")) {
+          const os = await importNodeModule("node:os");
+          resolved = os.homedir() + resolved.slice(1);
+        }
+        await fs.access(resolved);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+  };
 }
 var __rewriteRelativeImportExtension = function(path, preserveJsx) {
   if (typeof path === "string" && /^\.\.?\//.test(path)) {
@@ -1542,9 +1565,1212 @@ var __rewriteRelativeImportExtension = function(path, preserveJsx) {
     });
   }
   return path;
+}, importNodeModule = (specifier) => import(__rewriteRelativeImportExtension(specifier));
+
+// node_modules/@earendil-works/pi-ai/dist/utils/abort.js
+function abortReason(signal) {
+  if (signal.reason !== undefined)
+    return signal.reason;
+  const error = new Error("The operation was aborted");
+  error.name = "AbortError";
+  return error;
+}
+function operationSignal(signal) {
+  return signal ?? new AbortController().signal;
+}
+function raceWithAbortSignal(operation, signal) {
+  if (signal.aborted) {
+    operation.catch(() => {});
+    return Promise.reject(abortReason(signal));
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => signal.removeEventListener("abort", onAbort);
+    const onAbort = () => {
+      if (settled)
+        return;
+      settled = true;
+      cleanup();
+      reject(abortReason(signal));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    operation.then((value) => {
+      if (settled)
+        return;
+      settled = true;
+      cleanup();
+      resolve(value);
+    }, (error) => {
+      if (settled)
+        return;
+      settled = true;
+      cleanup();
+      reject(error);
+    });
+    if (signal.aborted)
+      onAbort();
+  });
+}
+
+// node_modules/@earendil-works/pi-ai/dist/auth/credential-store.js
+class InMemoryCredentialStore {
+  credentials = new Map;
+  chains = new Map;
+  enqueue(providerId, task, options) {
+    const signal = operationSignal(options?.signal);
+    const previous = this.chains.get(providerId) ?? Promise.resolve();
+    const queued = (async () => {
+      await previous.catch(() => {});
+      signal.throwIfAborted();
+      return task();
+    })();
+    const tail = queued.catch(() => {});
+    this.chains.set(providerId, tail);
+    tail.then(() => {
+      if (this.chains.get(providerId) === tail)
+        this.chains.delete(providerId);
+    });
+    return raceWithAbortSignal(queued, signal);
+  }
+  async read(providerId, options) {
+    options?.signal?.throwIfAborted();
+    return this.credentials.get(providerId);
+  }
+  async list(options) {
+    options?.signal?.throwIfAborted();
+    return [...this.credentials].map(([providerId, credential]) => ({ providerId, type: credential.type }));
+  }
+  modify(providerId, fn, options) {
+    return this.enqueue(providerId, async () => {
+      const current = this.credentials.get(providerId);
+      const next = await fn(current);
+      options?.signal?.throwIfAborted();
+      if (next !== undefined)
+        this.credentials.set(providerId, next);
+      return next ?? current;
+    }, options);
+  }
+  delete(providerId, options) {
+    return this.enqueue(providerId, async () => {
+      this.credentials.delete(providerId);
+    }, options);
+  }
+}
+var init_credential_store = () => {};
+
+// node_modules/@earendil-works/pi-ai/dist/utils/diagnostics.js
+function formatThrownValue(value) {
+  if (value instanceof Error)
+    return value.message || value.name;
+  if (typeof value === "string")
+    return value;
+  return String(value);
+}
+function extractDiagnosticError(error) {
+  if (!(error instanceof Error))
+    return { name: "ThrownValue", message: formatThrownValue(error) };
+  const code = error.code;
+  return {
+    name: error.name || undefined,
+    message: error.message || error.name,
+    stack: error.stack,
+    code: typeof code === "string" || typeof code === "number" ? code : undefined
+  };
+}
+function createAssistantMessageDiagnostic(type, error, details) {
+  return { type, timestamp: Date.now(), error: extractDiagnosticError(error), details };
+}
+function appendAssistantMessageDiagnostic(message, diagnostic) {
+  message.diagnostics = [...message.diagnostics ?? [], diagnostic];
+}
+
+// node_modules/@earendil-works/pi-ai/dist/utils/models-error.js
+function withCauseDetail(message, cause) {
+  if (cause === undefined || cause === null)
+    return message;
+  const detail = formatThrownValue(cause).trim();
+  if (!detail || message.includes(detail))
+    return message;
+  return `${message}: ${detail}`;
+}
+var ModelsError;
+var init_models_error = __esm(() => {
+  ModelsError = class ModelsError extends Error {
+    code;
+    constructor(code, message, options) {
+      super(withCauseDetail(message, options?.cause), options);
+      this.name = "ModelsError";
+      this.code = code;
+    }
+  };
+});
+
+// node_modules/@earendil-works/pi-ai/dist/auth/resolve.js
+function resolveProviderAuth(provider, credentials, authContext, overrides) {
+  const signal = operationSignal(overrides?.signal);
+  return raceWithAbortSignal(resolveProviderAuthWithSignal(provider, credentials, authContext, overrides, signal), signal);
+}
+async function resolveProviderAuthWithSignal(provider, credentials, authContext, overrides, signal) {
+  signal.throwIfAborted();
+  const requestAuthContext = overrides?.env ? overlayEnvAuthContext(authContext, overrides.env) : authContext;
+  if (overrides?.apiKey !== undefined && provider.auth.apiKey) {
+    return resolveApiKey(requestAuthContext, provider.auth.apiKey, provider.id, {
+      type: "api_key",
+      key: overrides.apiKey,
+      env: overrides.env
+    }, signal);
+  }
+  const stored = await readCredential(credentials, provider.id, signal);
+  if (stored) {
+    if (stored.type === "oauth" && provider.auth.oauth) {
+      return resolveStoredOAuth(credentials, provider.id, provider.auth.oauth, stored, signal, overrides?.minOAuthValidityMs);
+    }
+    if (stored.type === "api_key" && provider.auth.apiKey) {
+      const credential = overrides?.env ? { ...stored, env: { ...stored.env, ...overrides.env } } : stored;
+      return resolveApiKey(requestAuthContext, provider.auth.apiKey, provider.id, credential, signal);
+    }
+    return;
+  }
+  return provider.auth.apiKey ? resolveApiKey(requestAuthContext, provider.auth.apiKey, provider.id, undefined, signal) : undefined;
+}
+function overlayEnvAuthContext(base, env) {
+  return {
+    env: async (name) => env[name] || await base.env(name),
+    fileExists: (path) => base.fileExists(path)
+  };
+}
+async function refreshStoredOAuthCredential(credentials, providerId, oauth, needsRefresh, signal) {
+  let post;
+  const lockWait = new AbortController;
+  const cancelLockWait = () => lockWait.abort(signal.reason);
+  signal.addEventListener("abort", cancelLockWait, { once: true });
+  if (signal.aborted)
+    cancelLockWait();
+  try {
+    post = await credentials.modify(providerId, async (current) => {
+      signal.removeEventListener("abort", cancelLockWait);
+      signal.throwIfAborted();
+      if (current?.type !== "oauth")
+        return;
+      if (!needsRefresh(current))
+        return;
+      try {
+        return await oauth.refresh(current, AbortSignal.timeout(DEFAULT_OAUTH_REFRESH_TIMEOUT_MS));
+      } catch (error) {
+        throw new ModelsError("oauth", `OAuth refresh failed for ${providerId}`, { cause: error });
+      }
+    }, { signal: lockWait.signal });
+  } catch (error) {
+    if (error instanceof ModelsError)
+      throw error;
+    signal.throwIfAborted();
+    throw new ModelsError("auth", `Credential store modify failed for ${providerId}`, { cause: error });
+  } finally {
+    signal.removeEventListener("abort", cancelLockWait);
+  }
+  return post?.type === "oauth" ? post : undefined;
+}
+async function resolveStoredOAuth(credentials, providerId, oauth, stored, signal, minOAuthValidityMs) {
+  const minimumValidityMs = Math.max(DEFAULT_OAUTH_MINIMUM_VALIDITY_MS, minOAuthValidityMs ?? 0);
+  const expiresSoon = (credential) => Date.now() + minimumValidityMs >= credential.expires;
+  let credential = stored;
+  if (expiresSoon(credential)) {
+    const post = await refreshStoredOAuthCredential(credentials, providerId, oauth, expiresSoon, signal);
+    if (!post)
+      return;
+    credential = post;
+    if (minOAuthValidityMs !== undefined && expiresSoon(credential)) {
+      throw new ModelsError("oauth", `OAuth refresh returned a token that expires too soon for ${providerId}`);
+    }
+  }
+  try {
+    return { auth: await oauth.toAuth(credential), source: "OAuth" };
+  } catch (error) {
+    throw new ModelsError("oauth", `OAuth auth derivation failed for ${providerId}`, { cause: error });
+  }
+}
+async function resolveApiKey(authContext, apiKey, providerId, credential, signal) {
+  try {
+    return await apiKey.resolve({ ctx: authContext, credential, signal });
+  } catch (error) {
+    throw new ModelsError("auth", `API key auth failed for provider ${providerId}`, { cause: error });
+  }
+}
+async function readCredential(credentials, providerId, signal) {
+  try {
+    return await credentials.read(providerId, { signal });
+  } catch (error) {
+    throw new ModelsError("auth", `Credential store read failed for ${providerId}`, { cause: error });
+  }
+}
+var DEFAULT_OAUTH_MINIMUM_VALIDITY_MS, DEFAULT_OAUTH_REFRESH_TIMEOUT_MS = 15000;
+var init_resolve = __esm(() => {
+  init_models_error();
+  init_models_error();
+  DEFAULT_OAUTH_MINIMUM_VALIDITY_MS = 5 * 60 * 1000;
+});
+
+// node_modules/@earendil-works/pi-ai/dist/models-store.js
+class InMemoryModelsStore {
+  entries = new Map;
+  async read(providerId, options) {
+    options?.signal?.throwIfAborted();
+    const entry = this.entries.get(providerId);
+    return entry ? structuredClone(entry) : undefined;
+  }
+  async write(providerId, entry, options) {
+    options?.signal?.throwIfAborted();
+    this.entries.set(providerId, structuredClone(entry));
+  }
+  async delete(providerId, options) {
+    options?.signal?.throwIfAborted();
+    this.entries.delete(providerId);
+  }
+}
+
+// node_modules/@earendil-works/pi-ai/dist/telemetry.js
+function createInstruments(adapter) {
+  const metrics = createTypedMetrics(adapter, [AI_TELEMETRY_SCHEMA]);
+  return {
+    requestDuration: metrics.histogram("pi.ai.request.duration"),
+    firstChunkDuration: metrics.histogram("pi.ai.first_chunk.duration"),
+    tokens: metrics.counter("pi.ai.tokens"),
+    cost: metrics.counter("pi.ai.cost")
+  };
+}
+function observeModelRequest(requestedModel, options, poll) {
+  const started = performance.now();
+  const attributes = { provider: requestedModel.provider, model: requestedModel.id };
+  const adapter = options?.telemetry?.metrics ?? NOOP_TELEMETRY_METRICS;
+  let instruments = instrumentCache.get(adapter);
+  if (!instruments) {
+    instruments = createInstruments(adapter);
+    instrumentCache.set(adapter, instruments);
+  }
+  const { requestDuration, firstChunkDuration, tokens, cost } = instruments;
+  let span;
+  let finish;
+  let first = true;
+  const toolChars = new Map;
+  const finished = new Promise((resolve) => {
+    finish = resolve;
+  });
+  const run = (activeSpan) => {
+    span = activeSpan;
+    return finished;
+  };
+  const startAttributes = {
+    ...attributes,
+    api: requestedModel.api,
+    ...typeof options?.reasoning === "string" ? { reasoning: options.reasoning } : {}
+  };
+  const start = createTypedSpanStarter(options?.telemetry ?? NOOP_TELEMETRY_CONTEXT, [AI_TELEMETRY_SCHEMA]);
+  if (poll)
+    start("pi.ai.poll", startAttributes, run);
+  else
+    start("pi.ai.request", startAttributes, run);
+  return {
+    onEvent(event) {
+      if (first) {
+        first = false;
+        span.addEvent("pi.ai.first_chunk");
+        firstChunkDuration.record(performance.now() - started, attributes, span);
+      }
+      if (event.type === "toolcall_delta") {
+        toolChars.set(event.contentIndex, (toolChars.get(event.contentIndex) ?? 0) + event.delta.length);
+      } else if (event.type === "text_end" || event.type === "thinking_end") {
+        span.addEvent("pi.ai.block", {
+          type: event.type === "text_end" ? "text" : "thinking",
+          index: event.contentIndex,
+          chars: event.content.length
+        });
+      } else if (event.type === "toolcall_end") {
+        const chars = toolChars.get(event.contentIndex) ?? 0;
+        toolChars.delete(event.contentIndex);
+        span.addEvent("pi.ai.block", {
+          type: "tool_call",
+          index: event.contentIndex,
+          chars,
+          tool: event.toolCall.name
+        });
+      }
+    },
+    onResult(message) {
+      if (message) {
+        span.setAttributes({
+          stop: message.stopReason,
+          "usage.input": message.usage.input,
+          "usage.output": message.usage.output,
+          "usage.cache_read": message.usage.cacheRead,
+          "usage.cache_write": message.usage.cacheWrite,
+          "cost.total": message.usage.cost.total,
+          "response.id": message.responseId
+        });
+        if (message.stopReason === "error") {
+          span.setStatus({
+            status: "error",
+            error: { name: "provider_error", message: ownedSlice2(message.errorMessage ?? "", 0, 500) }
+          });
+        }
+        requestDuration.record(performance.now() - started, { ...attributes, stop: message.stopReason }, span);
+        if (!poll || message.stopReason !== "pending" && message.stopReason !== "deferred") {
+          tokens.add(message.usage.input, { ...attributes, kind: "input" });
+          tokens.add(message.usage.output, { ...attributes, kind: "output" });
+          tokens.add(message.usage.cacheRead, { ...attributes, kind: "cache_read" });
+          tokens.add(message.usage.cacheWrite, { ...attributes, kind: "cache_write" });
+          cost.add(message.usage.cost.total, attributes);
+        }
+      }
+      finish();
+    }
+  };
+}
+var provider, model3, stop, request, AI_TELEMETRY_SCHEMA, instrumentCache;
+var init_telemetry = __esm(() => {
+  init_dist();
+  provider = { type: "string", description: "Provider identifier.", required: true };
+  model3 = { type: "string", description: "Requested model identifier.", required: true };
+  stop = {
+    type: "string",
+    description: "Normalized stop reason.",
+    values: ["pending", "stop", "length", "toolUse", "error", "aborted", "deferred"]
+  };
+  request = {
+    description: "One logical model request, including authentication and provider setup.",
+    parents: { kind: "any" },
+    startAttributes: {
+      provider,
+      api: { type: "string", description: "API identifier.", required: true },
+      model: model3,
+      reasoning: { type: "string", description: "Scalar requested reasoning level.", required: false }
+    },
+    endAttributes: {
+      stop,
+      "usage.input": { type: "number", description: "Uncached input tokens." },
+      "usage.output": { type: "number", description: "Output tokens." },
+      "usage.cache_read": { type: "number", description: "Cache-read tokens." },
+      "usage.cache_write": { type: "number", description: "Cache-write tokens." },
+      "cost.total": { type: "number", description: "Total request cost in USD." },
+      "response.id": { type: "string", description: "Provider response identifier.", cardinality: "high" }
+    },
+    events: {
+      "pi.ai.first_chunk": { description: "First normalized stream event delivered.", attributes: {} },
+      "pi.ai.block": {
+        description: "A completed content block; content is never recorded.",
+        attributes: {
+          type: {
+            type: "string",
+            description: "Block kind.",
+            values: ["text", "thinking", "tool_call"],
+            required: true
+          },
+          index: { type: "number", description: "Content block index.", required: true },
+          chars: { type: "number", description: "UTF-16 character count.", required: true },
+          tool: { type: "string", description: "Tool name, for tool-call blocks only.", required: false }
+        }
+      }
+    },
+    status: {
+      default: "ok",
+      errorWhen: "Stop reason is error: provider_error with at most 500 error-message characters. Aborted stays ok."
+    }
+  };
+  AI_TELEMETRY_SCHEMA = defineTelemetrySchema({
+    version: 1,
+    spans: {
+      "pi.ai.request": request,
+      "pi.ai.poll": { ...request, description: "One deferred-response poll, not the deferred request's lifetime." }
+    },
+    metrics: {
+      "pi.ai.request.duration": {
+        kind: "histogram",
+        description: "Logical request or poll duration.",
+        unit: "ms",
+        attributes: { provider, model: model3, stop: { ...stop, required: true } }
+      },
+      "pi.ai.first_chunk.duration": {
+        kind: "histogram",
+        description: "Time to the first normalized stream event.",
+        unit: "ms",
+        attributes: { provider, model: model3 }
+      },
+      "pi.ai.tokens": {
+        kind: "counter",
+        description: "Reported model token usage; pending and deferred polls are excluded.",
+        unit: "token",
+        attributes: {
+          provider,
+          model: model3,
+          kind: {
+            type: "string",
+            description: "Token usage category.",
+            values: ["input", "output", "cache_read", "cache_write"],
+            required: true
+          }
+        }
+      },
+      "pi.ai.cost": {
+        kind: "counter",
+        description: "Reported model cost; pending and deferred polls are excluded.",
+        unit: "USD",
+        attributes: { provider, model: model3 }
+      }
+    }
+  });
+  instrumentCache = new WeakMap;
+});
+
+// node_modules/@earendil-works/pi-ai/dist/utils/model-operations.js
+function getModelType(model) {
+  return model.type ?? "chat";
+}
+function isModelType(model, type) {
+  return getModelType(model) === type;
+}
+function assertChatModel(model) {
+  if (!isModelType(model, "chat")) {
+    throw new ModelsError("provider", `Model ${model.provider}/${model.id} is not a chat model`);
+  }
+}
+function assertImageModel(model) {
+  if (!isModelType(model, "image")) {
+    throw new ModelsError("provider", `Model ${model.provider}/${model.id} is not an image model`);
+  }
+}
+function assertClassifierModel(model) {
+  if (!isModelType(model, "classifier")) {
+    throw new ModelsError("provider", `Model ${model.provider}/${model.id} is not a classifier model`);
+  }
+}
+function assertClassifierInputSupported(model, context) {
+  if (context.images?.length && !model.input.includes("image")) {
+    throw new ModelsError("provider", `Model ${model.provider}/${model.id} does not accept image input`);
+  }
+}
+function imageErrorResult(model, error, aborted = false) {
+  return {
+    api: model.api,
+    provider: model.provider,
+    model: model.id,
+    output: [],
+    stopReason: aborted ? "aborted" : "error",
+    errorMessage: error instanceof Error ? error.message : String(error),
+    timestamp: Date.now()
+  };
+}
+function classifierErrorResult(model, error, aborted = false) {
+  return {
+    api: model.api,
+    provider: model.provider,
+    model: model.id,
+    answers: {},
+    stopReason: aborted ? "aborted" : "error",
+    errorMessage: error instanceof Error ? error.message : String(error),
+    timestamp: Date.now()
+  };
+}
+var init_model_operations = __esm(() => {
+  init_models_error();
+});
+
+// node_modules/@earendil-works/pi-ai/dist/models.js
+function hasKnownModelType(model) {
+  return Object.hasOwn(KNOWN_MODEL_TYPES, getModelType(model));
+}
+function withKnownModelTypes(entry) {
+  return { ...entry, models: entry.models.filter(hasKnownModelType) };
+}
+function mergeHeaders(base, override) {
+  if (!base && !override)
+    return;
+  const merged = { ...base };
+  for (const [name, value] of Object.entries(override ?? {})) {
+    const lowerName = name.toLowerCase();
+    for (const existingName of Object.keys(merged)) {
+      if (existingName.toLowerCase() === lowerName)
+        delete merged[existingName];
+    }
+    merged[name] = value;
+  }
+  return merged;
+}
+
+class ModelsImpl {
+  providers = new Map;
+  credentials;
+  modelsStore;
+  authContext;
+  identity;
+  refreshGenerations = new Map;
+  refreshControllers = new Map;
+  publicationChains = new Map;
+  constructor(options) {
+    this.credentials = options?.credentials ?? new InMemoryCredentialStore;
+    this.modelsStore = options?.modelsStore ?? new InMemoryModelsStore;
+    this.authContext = options?.authContext ?? defaultProviderAuthContext();
+    this.identity = options?.identity;
+  }
+  setProvider(provider) {
+    this.supersedeProviderRefresh(provider.id);
+    this.providers.set(provider.id, provider);
+  }
+  deleteProvider(id) {
+    this.supersedeProviderRefresh(id);
+    this.providers.delete(id);
+  }
+  clearProviders() {
+    for (const id of new Set([...this.providers.keys(), ...this.refreshControllers.keys()])) {
+      this.supersedeProviderRefresh(id);
+    }
+    this.providers.clear();
+  }
+  getProviders() {
+    return Array.from(this.providers.values());
+  }
+  getProvider(id) {
+    return this.providers.get(id);
+  }
+  getModels(provider) {
+    if (provider !== undefined) {
+      const entry = this.providers.get(provider);
+      if (!entry)
+        return [];
+      try {
+        return entry.getModels();
+      } catch {
+        return [];
+      }
+    }
+    const models = [];
+    for (const entry of this.providers.values()) {
+      try {
+        models.push(...entry.getModels());
+      } catch {}
+    }
+    return models;
+  }
+  getAllModels(provider) {
+    if (provider !== undefined) {
+      const entry = this.providers.get(provider);
+      if (!entry)
+        return [];
+      try {
+        return entry.getAllModels?.() ?? entry.getModels();
+      } catch {
+        return [];
+      }
+    }
+    const models = [];
+    for (const entry of this.providers.values()) {
+      try {
+        models.push(...entry.getAllModels?.() ?? entry.getModels());
+      } catch {}
+    }
+    return models;
+  }
+  getModelsOfType(type, provider) {
+    return this.getAllModels(provider).filter((model) => isModelType(model, type));
+  }
+  getModel(provider, id) {
+    return this.getModels(provider).find((model) => model.id === id);
+  }
+  getModelOfType(type, provider, id) {
+    return this.getModelsOfType(type, provider).find((model) => model.id === id);
+  }
+  supersedeProviderRefresh(providerId) {
+    const generation = (this.refreshGenerations.get(providerId) ?? 0) + 1;
+    this.refreshGenerations.set(providerId, generation);
+    const previous = this.refreshControllers.get(providerId);
+    if (previous) {
+      this.refreshControllers.delete(providerId);
+      previous.abort();
+    }
+    return generation;
+  }
+  beginProviderRefresh(providerId) {
+    const generation = this.supersedeProviderRefresh(providerId);
+    const controller = new AbortController;
+    this.refreshControllers.set(providerId, controller);
+    return { generation, controller };
+  }
+  publishProviderModels(providerId, generation, signal, publication) {
+    const previous = this.publicationChains.get(providerId) ?? Promise.resolve();
+    const queued = (async () => {
+      await previous.catch(() => {});
+      if (signal.aborted || this.refreshGenerations.get(providerId) !== generation)
+        return false;
+      if (publication.persist === null) {
+        await this.modelsStore.delete(providerId, { signal });
+      } else if (publication.persist !== undefined) {
+        await this.modelsStore.write(providerId, structuredClone(publication.persist), { signal });
+      }
+      if (signal.aborted || this.refreshGenerations.get(providerId) !== generation)
+        return false;
+      publication.update?.();
+      return true;
+    })();
+    const tail = queued.catch(() => {});
+    this.publicationChains.set(providerId, tail);
+    tail.then(() => {
+      if (this.publicationChains.get(providerId) === tail)
+        this.publicationChains.delete(providerId);
+    });
+    return raceWithAbortSignal(queued, signal);
+  }
+  async runProviderRefreshPhase(provider, credential, allowNetwork, force, generation, signal) {
+    const stored = await this.modelsStore.read(provider.id, { signal });
+    await provider.refreshModels({
+      credential,
+      stored: stored ? withKnownModelTypes(structuredClone(stored)) : undefined,
+      publish: (publication) => this.publishProviderModels(provider.id, generation, signal, publication),
+      allowNetwork,
+      force: allowNetwork ? force : undefined,
+      signal,
+      baseUrl: provider.baseUrl
+    });
+  }
+  async refresh(options = {}) {
+    const allowNetwork = options.allowNetwork ?? true;
+    const callerSignal = operationSignal(options.signal);
+    const errors = new Map;
+    if (callerSignal.aborted)
+      return { aborted: true, errors };
+    const selected = options.providers ? new Set(options.providers) : undefined;
+    const refreshable = Array.from(this.providers.values()).filter((provider) => provider.refreshModels !== undefined && (!selected || selected.has(provider.id)));
+    const refresh = Promise.all(refreshable.map(async (provider) => {
+      const { generation, controller } = this.beginProviderRefresh(provider.id);
+      const signal = AbortSignal.any([callerSignal, controller.signal]);
+      const operation = (async () => {
+        let storedCredential;
+        let credentialError;
+        try {
+          storedCredential = await this.readCredential(provider.id, signal);
+        } catch (error) {
+          credentialError = error;
+        }
+        await this.runProviderRefreshPhase(provider, storedCredential, false, undefined, generation, signal);
+        if (credentialError !== undefined)
+          throw credentialError;
+        if (!allowNetwork || signal.aborted)
+          return;
+        const network = await this.resolveNetworkRefresh(provider, storedCredential, signal);
+        if (!network)
+          return;
+        await this.runProviderRefreshPhase(provider, network.credential, true, options.force, generation, signal);
+      })();
+      try {
+        await raceWithAbortSignal(operation, signal);
+      } catch (error) {
+        if (!signal.aborted) {
+          errors.set(provider.id, error instanceof Error ? error : new ModelsError("model_source", `Model refresh failed for ${provider.id}`, { cause: error }));
+        }
+      } finally {
+        if (this.refreshControllers.get(provider.id) === controller) {
+          this.refreshControllers.delete(provider.id);
+        }
+      }
+    }));
+    try {
+      await raceWithAbortSignal(refresh, callerSignal);
+    } catch (error) {
+      if (!callerSignal.aborted)
+        throw error;
+    }
+    return { aborted: callerSignal.aborted, errors: new Map(errors) };
+  }
+  async resolveNetworkRefresh(provider, stored, signal) {
+    if (provider.refreshModelsAuth === "configured") {
+      return await this.checkProviderAuth(provider, stored, signal) ? {} : undefined;
+    }
+    const credential = await this.resolveRefreshCredential(provider, stored, signal);
+    return credential ? { credential } : undefined;
+  }
+  async resolveRefreshCredential(provider, stored, signal) {
+    if (stored?.type === "oauth") {
+      const oauth = provider.auth.oauth;
+      if (!oauth)
+        return;
+      if (Date.now() < stored.expires)
+        return stored;
+      if (signal.aborted)
+        return;
+      return refreshStoredOAuthCredential(this.credentials, provider.id, oauth, (current) => Date.now() >= current.expires, signal);
+    }
+    const apiKey = provider.auth.apiKey;
+    if (!apiKey)
+      return;
+    const credential = stored?.type === "api_key" ? stored : undefined;
+    const result = await apiKey.resolve({ ctx: this.authContext, credential, signal });
+    if (!result)
+      return;
+    return { type: "api_key", key: result.auth.apiKey, env: result.env };
+  }
+  async readCredential(providerId, signal) {
+    try {
+      return await this.credentials.read(providerId, { signal });
+    } catch (error) {
+      throw new ModelsError("auth", `Credential store read failed for ${providerId}`, { cause: error });
+    }
+  }
+  async checkProviderAuth(provider, credential, signal) {
+    if (credential?.type === "oauth") {
+      return provider.auth.oauth ? { source: "OAuth", type: "oauth" } : undefined;
+    }
+    const apiKey = provider.auth.apiKey;
+    if (!apiKey)
+      return;
+    if (apiKey.check) {
+      try {
+        return await apiKey.check({
+          ctx: this.authContext,
+          credential: credential?.type === "api_key" ? credential : undefined,
+          signal
+        });
+      } catch (error) {
+        throw new ModelsError("auth", `API key auth check failed for provider ${provider.id}`, { cause: error });
+      }
+    }
+    const resolution = await resolveProviderAuth(provider, this.credentials, this.authContext, { signal });
+    return resolution ? { source: resolution.source, type: "api_key" } : undefined;
+  }
+  checkAuth(providerId, options) {
+    const signal = operationSignal(options?.signal);
+    const check = (async () => {
+      signal.throwIfAborted();
+      const provider = this.providers.get(providerId);
+      if (!provider)
+        return;
+      return this.checkProviderAuth(provider, await this.readCredential(providerId, signal), signal);
+    })();
+    return raceWithAbortSignal(check, signal);
+  }
+  async getAuthenticatedProviders(providerId, signal) {
+    signal.throwIfAborted();
+    const providers = providerId ? [this.providers.get(providerId)].filter((entry) => entry !== undefined) : this.getProviders();
+    const checks = await Promise.all(providers.map(async (provider) => {
+      const credential = await this.readCredential(provider.id, signal);
+      return { provider, credential, auth: await this.checkProviderAuth(provider, credential, signal) };
+    }));
+    return checks.filter((entry) => entry.auth !== undefined);
+  }
+  getAvailable(providerId, options) {
+    const signal = operationSignal(options?.signal);
+    const available = (async () => {
+      const providers = await this.getAuthenticatedProviders(providerId, signal);
+      return providers.flatMap(({ provider, credential }) => {
+        const models = provider.getModels();
+        return provider.filterModels?.(models, credential) ?? models;
+      });
+    })();
+    return raceWithAbortSignal(available, signal);
+  }
+  async getAvailableOfType(type, providerId, options) {
+    return (await this.getAllAvailable(providerId, options)).filter((model) => isModelType(model, type));
+  }
+  getAllAvailable(providerId, options) {
+    const signal = operationSignal(options?.signal);
+    const available = (async () => {
+      const providers = await this.getAuthenticatedProviders(providerId, signal);
+      return providers.flatMap(({ provider, credential }) => {
+        const models = provider.getAllModels?.() ?? provider.getModels();
+        if (provider.filterAllModels)
+          return provider.filterAllModels(models, credential);
+        if (!provider.filterModels)
+          return models;
+        const availableChatIds = new Set(provider.filterModels(provider.getModels(), credential).map((model) => model.id));
+        return models.filter((model) => !isModelType(model, "chat") || availableChatIds.has(model.id));
+      });
+    })();
+    return raceWithAbortSignal(available, signal);
+  }
+  async getAuth(providerOrModel, overrides) {
+    const signal = operationSignal(overrides?.signal);
+    const providerId = typeof providerOrModel === "string" ? providerOrModel : providerOrModel.provider;
+    const provider = this.providers.get(providerId);
+    if (!provider)
+      return;
+    const result = await resolveProviderAuth(provider, this.credentials, this.authContext, { ...overrides, signal });
+    if (!result || typeof providerOrModel === "string" || !providerOrModel.headers)
+      return result;
+    return {
+      ...result,
+      auth: {
+        ...result.auth,
+        headers: mergeHeaders(result.auth.headers, providerOrModel.headers)
+      }
+    };
+  }
+  async login(providerId, type, interaction, options) {
+    const signal = operationSignal(interaction.signal);
+    signal.throwIfAborted();
+    const provider = this.providers.get(providerId);
+    if (!provider)
+      throw new ModelsError("provider", `Unknown provider: ${providerId}`);
+    const method = type === "oauth" ? provider.auth.oauth : provider.auth.apiKey;
+    if (!method?.login) {
+      throw new ModelsError("auth", `${provider.name} does not support ${type} login`);
+    }
+    const loginOperation = method.login({ ...interaction, signal }, options);
+    const credential = await raceWithAbortSignal(loginOperation, signal);
+    let mutationStarted = false;
+    let markMutationStarted;
+    const started = new Promise((resolve) => {
+      markMutationStarted = resolve;
+    });
+    const mutation = this.credentials.modify(providerId, async () => {
+      mutationStarted = true;
+      markMutationStarted?.();
+      return credential;
+    }, { signal });
+    mutation.catch(() => {});
+    try {
+      await new Promise((resolve, reject) => {
+        const onAbort = () => {
+          if (!mutationStarted)
+            reject(signal.reason);
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        Promise.race([started, mutation]).then(() => {
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        }, (error) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(error);
+        });
+        if (signal.aborted)
+          onAbort();
+      });
+      await mutation;
+    } catch (error) {
+      signal.throwIfAborted();
+      throw new ModelsError("auth", `Credential store modify failed for ${providerId}`, { cause: error });
+    }
+    return credential;
+  }
+  async logout(providerId, options) {
+    const signal = operationSignal(options?.signal);
+    signal.throwIfAborted();
+    try {
+      await this.credentials.delete(providerId, { signal });
+    } catch (error) {
+      signal.throwIfAborted();
+      throw new ModelsError("auth", `Credential store delete failed for ${providerId}`, { cause: error });
+    }
+  }
+  requireProvider(model) {
+    const provider = this.providers.get(model.provider);
+    if (!provider) {
+      throw new ModelsError("provider", `Unknown provider: ${model.provider}`);
+    }
+    return provider;
+  }
+  requireChatProvider(model) {
+    assertChatModel(model);
+    return this.requireProvider(model);
+  }
+  async applyAuth(model, options) {
+    this.requireProvider(model);
+    const resolution = await this.getAuth(model, {
+      apiKey: options?.apiKey,
+      env: options?.env,
+      signal: options?.signal
+    });
+    if (!resolution) {
+      throw new ModelsError("auth", `Provider is not configured: ${model.provider}`);
+    }
+    const auth = resolution.auth;
+    const apiKey = options?.apiKey ?? auth.apiKey;
+    const requestModel = auth.baseUrl ? { ...model, baseUrl: auth.baseUrl } : model;
+    const sessionId = options && "sessionId" in options && typeof options.sessionId === "string" ? options.sessionId : undefined;
+    let headers = mergeHeaders(mergeHeaders(getOpenCodeSessionHeaders(requestModel, sessionId), auth.headers), options?.headers);
+    if (options?.transformHeaders)
+      headers = await options.transformHeaders(headers ?? {});
+    const env = resolution.env || options?.env ? { ...resolution.env ?? {}, ...options?.env ?? {} } : undefined;
+    const identity = mergeClientIdentity(this.identity, options?.identity);
+    const { transformHeaders: _transformHeaders, ...providerOptions } = options ?? {};
+    const requestOptions = {
+      ...providerOptions,
+      apiKey,
+      headers,
+      env,
+      ...identity === undefined ? {} : { identity }
+    };
+    return { requestModel, requestOptions };
+  }
+  stream(model, context, options) {
+    const transcript = normalizeContext(context);
+    return lazyStream(model, async () => {
+      const provider = this.requireChatProvider(model);
+      const { requestModel, requestOptions } = await this.applyAuth(model, options);
+      return provider.stream(requestModel, transcript, requestOptions);
+    }, observeModelRequest(model, options, false), options?.signal);
+  }
+  async complete(model, context, options) {
+    return this.stream(model, context, options).result();
+  }
+  streamSimple(model, context, options) {
+    const transcript = normalizeContext(context);
+    return lazyStream(model, async () => {
+      const provider = this.requireChatProvider(model);
+      const { requestModel, requestOptions } = await this.applyAuth(model, options);
+      return provider.streamSimple(requestModel, transcript, requestOptions);
+    }, observeModelRequest(model, options, false), options?.signal);
+  }
+  async completeSimple(model, context, options) {
+    return this.streamSimple(model, context, options).result();
+  }
+  streamDeferred(model, handle, options) {
+    return lazyStream(model, async () => {
+      const provider = this.requireChatProvider(model);
+      if (!provider.fetchDeferred) {
+        throw new ModelsError("provider", `Provider ${model.provider} does not support deferred responses`);
+      }
+      const { requestModel, requestOptions } = await this.applyAuth(model, options);
+      return provider.fetchDeferred(requestModel, handle, requestOptions);
+    }, observeModelRequest(model, options, true), options?.signal);
+  }
+  async fetchDeferred(model, handle, options) {
+    return this.streamDeferred(model, handle, options).result();
+  }
+  async cancelDeferred(model, handle, options) {
+    const provider = this.requireChatProvider(model);
+    if (!provider.cancelDeferred) {
+      throw new ModelsError("provider", `Provider ${model.provider} does not support deferred responses`);
+    }
+    const { requestModel, requestOptions } = await this.applyAuth(model, options);
+    await provider.cancelDeferred(requestModel, handle, requestOptions);
+  }
+  async generateImages(model, context, options) {
+    try {
+      assertImageModel(model);
+      const provider = this.requireProvider(model);
+      if (!provider.generateImages) {
+        throw new ModelsError("provider", `Provider ${model.provider} does not support image generation`);
+      }
+      const { requestModel, requestOptions } = await this.applyAuth(model, options);
+      return await provider.generateImages(requestModel, context, requestOptions);
+    } catch (error) {
+      return imageErrorResult(model, error, options?.signal?.aborted);
+    }
+  }
+  async classify(model, context, options) {
+    try {
+      assertClassifierModel(model);
+      assertClassifierInputSupported(model, context);
+      const provider = this.requireProvider(model);
+      if (!provider.classify) {
+        throw new ModelsError("provider", `Provider ${model.provider} does not support classification`);
+      }
+      const { requestModel, requestOptions } = await this.applyAuth(model, options);
+      return await provider.classify(requestModel, context, requestOptions);
+    } catch (error) {
+      return classifierErrorResult(model, error, options?.signal?.aborted);
+    }
+  }
+}
+function createModels(options) {
+  return new ModelsImpl(options);
+}
+function createProvider(input) {
+  const single = input.api && typeof input.api.stream === "function" ? input.api : undefined;
+  const byApi = single || !input.api ? undefined : input.api;
+  const images = input.images;
+  const classifiers = input.classifiers;
+  const streams = single ? [single] : Object.values(byApi ?? {}).filter((entry) => entry !== undefined);
+  const imageImplementations = Object.values(images ?? {}).filter((entry) => entry !== undefined);
+  const classifierImplementations = Object.values(classifiers ?? {}).filter((entry) => entry !== undefined);
+  if (streams.length === 0 && imageImplementations.length === 0 && classifierImplementations.length === 0) {
+    throw new Error(`Provider ${input.id}: at least one of "api", "images", or "classifiers" is required.`);
+  }
+  const baselineModels = input.models;
+  const fetchModels = input.fetchModels;
+  const chatModelsOf = (models) => models.filter((model) => isModelType(model, "chat"));
+  let allModels = baselineModels;
+  let chatModels = chatModelsOf(allModels);
+  const setDynamicModels = (dynamicModels) => {
+    const merged = [...baselineModels];
+    const indexByKey = new Map;
+    const keyOf = (model) => `${getModelType(model)}\x00${model.id}`;
+    merged.forEach((model, index) => {
+      const key = keyOf(model);
+      if (!indexByKey.has(key))
+        indexByKey.set(key, index);
+    });
+    for (const model of dynamicModels) {
+      const key = keyOf(model);
+      const index = indexByKey.get(key);
+      if (index !== undefined) {
+        merged[index] = model;
+      } else {
+        indexByKey.set(key, merged.length);
+        merged.push(model);
+      }
+    }
+    allModels = merged;
+    chatModels = chatModelsOf(merged);
+  };
+  const apiFor = (model) => single ?? byApi?.[model.api];
+  const dispatch = (model, run, signal) => {
+    const streams = apiFor(model);
+    if (!streams) {
+      return lazyStream(model, async () => {
+        throw new ModelsError("stream", `Provider ${input.id} has no API implementation for "${model.api}"`);
+      }, undefined, signal);
+    }
+    return run(streams);
+  };
+  const provider = {
+    id: input.id,
+    name: input.name ?? input.id,
+    baseUrl: input.baseUrl,
+    headers: input.headers,
+    auth: input.auth,
+    getModels: () => chatModels,
+    getAllModels: () => allModels,
+    refreshModels: fetchModels ? async (context) => {
+      if (context.stored) {
+        const restored = context.stored.models.filter((model) => model.provider === input.id).map((model) => model);
+        if (!await context.publish({
+          update: () => setDynamicModels(restored)
+        })) {
+          return;
+        }
+      }
+      if (!context.allowNetwork || context.signal.aborted)
+        return;
+      const fetched = await fetchModels(context);
+      if (context.signal.aborted)
+        return;
+      const refreshed = fetched.filter(hasKnownModelType);
+      await context.publish({
+        persist: { models: refreshed, checkedAt: Date.now() },
+        update: () => setDynamicModels(refreshed)
+      });
+    } : undefined,
+    filterModels: input.filterModels,
+    filterAllModels: input.filterAllModels,
+    stream: (model, context, options) => dispatch(model, (streams) => streams.stream(model, context, options), options?.signal),
+    streamSimple: (model, context, options) => dispatch(model, (streams) => streams.streamSimple(model, context, options), options?.signal)
+  };
+  if (streams.some((entry) => entry.fetchDeferred !== undefined)) {
+    provider.fetchDeferred = (model, handle, options) => lazyStream(model, async () => {
+      const implementation = apiFor(model);
+      if (!implementation?.fetchDeferred) {
+        throw new ModelsError("provider", `Provider ${input.id} does not support deferred responses for "${model.api}"`);
+      }
+      return implementation.fetchDeferred(model, handle, options);
+    }, undefined, options?.signal);
+  }
+  if (streams.some((entry) => entry.cancelDeferred !== undefined)) {
+    provider.cancelDeferred = async (model, handle, options) => {
+      const implementation = apiFor(model);
+      if (!implementation?.cancelDeferred) {
+        throw new ModelsError("provider", `Provider ${input.id} cannot cancel deferred responses for "${model.api}"`);
+      }
+      await implementation.cancelDeferred(model, handle, options);
+    };
+  }
+  if (images && imageImplementations.length > 0) {
+    provider.generateImages = async (model, context, options) => {
+      const implementation = images[model.api];
+      if (!implementation) {
+        return imageErrorResult(model, new ModelsError("provider", `Provider ${input.id} has no image generation implementation for "${model.api}"`));
+      }
+      return implementation.generateImages(model, context, options);
+    };
+  }
+  if (classifiers && classifierImplementations.length > 0) {
+    provider.classify = async (model, context, options) => {
+      const implementation = classifiers[model.api];
+      if (!implementation) {
+        return classifierErrorResult(model, new ModelsError("provider", `Provider ${input.id} has no classifier implementation for "${model.api}"`));
+      }
+      return implementation.classify(model, context, options);
+    };
+  }
+  return provider;
+}
+function calculateCost(model, usage) {
+  const inputTokens = usage.input + usage.cacheRead + usage.cacheWrite;
+  let rates = model.cost;
+  let matchedThreshold = -1;
+  for (const tier of model.cost.tiers ?? []) {
+    if (inputTokens > tier.inputTokensAbove && tier.inputTokensAbove > matchedThreshold) {
+      rates = tier;
+      matchedThreshold = tier.inputTokensAbove;
+    }
+  }
+  const longWrite = usage.cacheWrite1h ?? 0;
+  const shortWrite = usage.cacheWrite - longWrite;
+  const imageRate = model.cost.imageOutput;
+  const imageTokens = imageRate === undefined ? 0 : Math.min(usage.output, usage.imageOutput ?? usage.output);
+  usage.cost.input = rates.input / 1e6 * usage.input;
+  usage.cost.output = (rates.output * (usage.output - imageTokens) + (imageRate ?? 0) * imageTokens) / 1e6;
+  usage.cost.cacheRead = rates.cacheRead / 1e6 * usage.cacheRead;
+  usage.cost.cacheWrite = (rates.cacheWrite * shortWrite + rates.input * 2 * longWrite) / 1e6;
+  usage.cost.total = usage.cost.input + usage.cost.output + usage.cost.cacheRead + usage.cost.cacheWrite;
+  usage.cost.totalFromProvider = false;
+  return usage.cost;
+}
+function getSupportedThinkingLevels(model) {
+  if (!model.reasoning)
+    return ["off"];
+  return EXTENDED_THINKING_LEVELS.filter((level) => {
+    const mapped = model.thinkingLevelMap?.[level];
+    if (mapped === null)
+      return false;
+    if (level === "xhigh" || level === "max")
+      return mapped !== undefined;
+    return true;
+  });
+}
+function clampThinkingLevel(model, level) {
+  const availableLevels = getSupportedThinkingLevels(model);
+  if (availableLevels.includes(level))
+    return level;
+  const requestedIndex = EXTENDED_THINKING_LEVELS.indexOf(level);
+  if (requestedIndex === -1)
+    return availableLevels[0] ?? "off";
+  for (let i = requestedIndex;i < EXTENDED_THINKING_LEVELS.length; i++) {
+    const candidate = EXTENDED_THINKING_LEVELS[i];
+    if (availableLevels.includes(candidate))
+      return candidate;
+  }
+  for (let i = requestedIndex - 1;i >= 0; i--) {
+    const candidate = EXTENDED_THINKING_LEVELS[i];
+    if (availableLevels.includes(candidate))
+      return candidate;
+  }
+  return availableLevels[0] ?? "off";
+}
+var KNOWN_MODEL_TYPES, EXTENDED_THINKING_LEVELS;
+var init_models = __esm(() => {
+  init_lazy();
+  init_credential_store();
+  init_resolve();
+  init_telemetry();
+  init_identity();
+  init_model_operations();
+  init_transcript();
+  init_model_operations();
+  KNOWN_MODEL_TYPES = { chat: true, image: true, classifier: true };
+  EXTENDED_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+});
+
+// node_modules/@earendil-works/pi-ai/dist/api/bedrock-converse-stream.lazy.js
+function setBedrockProviderModule(module) {
+  bedrockModuleLoader = async () => module;
+}
+var __rewriteRelativeImportExtension2 = function(path, preserveJsx) {
+  if (typeof path === "string" && /^\.\.?\//.test(path)) {
+    return path.replace(/\.(tsx)$|((?:\.d)?)((?:\.[^./]+?)?)\.([cm]?)ts$/i, function(m, tsx, d, ext, cm) {
+      return tsx ? preserveJsx ? ".jsx" : ".js" : d && (!ext || !cm) ? m : d + ext + "." + cm.toLowerCase() + "js";
+    });
+  }
+  return path;
 }, importNodeOnlyApi = (specifier) => {
   const runtimeSpecifier = import.meta.url.endsWith(".js") ? specifier.replace(/\.ts$/, ".js") : specifier;
-  return import(__rewriteRelativeImportExtension(new URL(runtimeSpecifier, import.meta.url).href));
+  return import(__rewriteRelativeImportExtension2(new URL(runtimeSpecifier, import.meta.url).href));
 }, bedrockModuleLoader, bedrockConverseStreamApi = () => lazyApi(async () => bedrockModuleLoader ? await bedrockModuleLoader() : await importNodeOnlyApi("./bedrock-converse-stream.ts"));
 var init_bedrock_converse_stream_lazy = __esm(() => {
   init_lazy();
@@ -18167,7 +19393,7 @@ function resolveResourceRequestOptions92(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
 var Models;
-var init_models = __esm(() => {
+var init_models2 = __esm(() => {
   init_pagination();
   init_path();
   Models = class Models extends APIResource {
@@ -21478,7 +22704,7 @@ var init_resources = __esm(() => {
   init_graders2();
   init_images();
   init_live();
-  init_models();
+  init_models2();
   init_moderations();
   init_realtime2();
   init_responses2();
@@ -22842,7 +24068,7 @@ var init_client = __esm(() => {
   init_embeddings2();
   init_files4();
   init_images();
-  init_models();
+  init_models2();
   init_moderations();
   init_videos();
   init_admin();
@@ -23361,1232 +24587,6 @@ var init_openai = __esm(() => {
   init_error();
   init_azure();
   init_bedrock2();
-});
-
-// node_modules/@earendil-works/pi-ai/dist/auth/context.js
-function getProcessEnv() {
-  const proc = globalThis.process;
-  return proc?.env;
-}
-function defaultProviderAuthContext() {
-  return {
-    async env(name) {
-      const value = getProcessEnv()?.[name];
-      return typeof value === "string" && value.trim().length > 0 ? value : undefined;
-    },
-    async fileExists(path) {
-      try {
-        const fs = await importNodeModule("node:fs/promises");
-        let resolved = path;
-        if (resolved.startsWith("~")) {
-          const os = await importNodeModule("node:os");
-          resolved = os.homedir() + resolved.slice(1);
-        }
-        await fs.access(resolved);
-        return true;
-      } catch {
-        return false;
-      }
-    }
-  };
-}
-var __rewriteRelativeImportExtension2 = function(path, preserveJsx) {
-  if (typeof path === "string" && /^\.\.?\//.test(path)) {
-    return path.replace(/\.(tsx)$|((?:\.d)?)((?:\.[^./]+?)?)\.([cm]?)ts$/i, function(m, tsx, d, ext, cm) {
-      return tsx ? preserveJsx ? ".jsx" : ".js" : d && (!ext || !cm) ? m : d + ext + "." + cm.toLowerCase() + "js";
-    });
-  }
-  return path;
-}, importNodeModule = (specifier) => import(__rewriteRelativeImportExtension2(specifier));
-
-// node_modules/@earendil-works/pi-ai/dist/utils/abort.js
-function abortReason(signal) {
-  if (signal.reason !== undefined)
-    return signal.reason;
-  const error = new Error("The operation was aborted");
-  error.name = "AbortError";
-  return error;
-}
-function operationSignal(signal) {
-  return signal ?? new AbortController().signal;
-}
-function raceWithAbortSignal(operation, signal) {
-  if (signal.aborted) {
-    operation.catch(() => {});
-    return Promise.reject(abortReason(signal));
-  }
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const cleanup = () => signal.removeEventListener("abort", onAbort);
-    const onAbort = () => {
-      if (settled)
-        return;
-      settled = true;
-      cleanup();
-      reject(abortReason(signal));
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-    operation.then((value) => {
-      if (settled)
-        return;
-      settled = true;
-      cleanup();
-      resolve(value);
-    }, (error) => {
-      if (settled)
-        return;
-      settled = true;
-      cleanup();
-      reject(error);
-    });
-    if (signal.aborted)
-      onAbort();
-  });
-}
-
-// node_modules/@earendil-works/pi-ai/dist/auth/credential-store.js
-class InMemoryCredentialStore {
-  credentials = new Map;
-  chains = new Map;
-  enqueue(providerId, task, options) {
-    const signal = operationSignal(options?.signal);
-    const previous = this.chains.get(providerId) ?? Promise.resolve();
-    const queued = (async () => {
-      await previous.catch(() => {});
-      signal.throwIfAborted();
-      return task();
-    })();
-    const tail = queued.catch(() => {});
-    this.chains.set(providerId, tail);
-    tail.then(() => {
-      if (this.chains.get(providerId) === tail)
-        this.chains.delete(providerId);
-    });
-    return raceWithAbortSignal(queued, signal);
-  }
-  async read(providerId, options) {
-    options?.signal?.throwIfAborted();
-    return this.credentials.get(providerId);
-  }
-  async list(options) {
-    options?.signal?.throwIfAborted();
-    return [...this.credentials].map(([providerId, credential]) => ({ providerId, type: credential.type }));
-  }
-  modify(providerId, fn, options) {
-    return this.enqueue(providerId, async () => {
-      const current = this.credentials.get(providerId);
-      const next = await fn(current);
-      options?.signal?.throwIfAborted();
-      if (next !== undefined)
-        this.credentials.set(providerId, next);
-      return next ?? current;
-    }, options);
-  }
-  delete(providerId, options) {
-    return this.enqueue(providerId, async () => {
-      this.credentials.delete(providerId);
-    }, options);
-  }
-}
-var init_credential_store = () => {};
-
-// node_modules/@earendil-works/pi-ai/dist/utils/diagnostics.js
-function formatThrownValue(value) {
-  if (value instanceof Error)
-    return value.message || value.name;
-  if (typeof value === "string")
-    return value;
-  return String(value);
-}
-function extractDiagnosticError(error) {
-  if (!(error instanceof Error))
-    return { name: "ThrownValue", message: formatThrownValue(error) };
-  const code = error.code;
-  return {
-    name: error.name || undefined,
-    message: error.message || error.name,
-    stack: error.stack,
-    code: typeof code === "string" || typeof code === "number" ? code : undefined
-  };
-}
-function createAssistantMessageDiagnostic(type, error, details) {
-  return { type, timestamp: Date.now(), error: extractDiagnosticError(error), details };
-}
-function appendAssistantMessageDiagnostic(message, diagnostic) {
-  message.diagnostics = [...message.diagnostics ?? [], diagnostic];
-}
-
-// node_modules/@earendil-works/pi-ai/dist/utils/models-error.js
-function withCauseDetail(message, cause) {
-  if (cause === undefined || cause === null)
-    return message;
-  const detail = formatThrownValue(cause).trim();
-  if (!detail || message.includes(detail))
-    return message;
-  return `${message}: ${detail}`;
-}
-var ModelsError;
-var init_models_error = __esm(() => {
-  ModelsError = class ModelsError extends Error {
-    code;
-    constructor(code, message, options) {
-      super(withCauseDetail(message, options?.cause), options);
-      this.name = "ModelsError";
-      this.code = code;
-    }
-  };
-});
-
-// node_modules/@earendil-works/pi-ai/dist/auth/resolve.js
-function resolveProviderAuth(provider, credentials, authContext, overrides) {
-  const signal = operationSignal(overrides?.signal);
-  return raceWithAbortSignal(resolveProviderAuthWithSignal(provider, credentials, authContext, overrides, signal), signal);
-}
-async function resolveProviderAuthWithSignal(provider, credentials, authContext, overrides, signal) {
-  signal.throwIfAborted();
-  const requestAuthContext = overrides?.env ? overlayEnvAuthContext(authContext, overrides.env) : authContext;
-  if (overrides?.apiKey !== undefined && provider.auth.apiKey) {
-    return resolveApiKey(requestAuthContext, provider.auth.apiKey, provider.id, {
-      type: "api_key",
-      key: overrides.apiKey,
-      env: overrides.env
-    }, signal);
-  }
-  const stored = await readCredential(credentials, provider.id, signal);
-  if (stored) {
-    if (stored.type === "oauth" && provider.auth.oauth) {
-      return resolveStoredOAuth(credentials, provider.id, provider.auth.oauth, stored, signal, overrides?.minOAuthValidityMs);
-    }
-    if (stored.type === "api_key" && provider.auth.apiKey) {
-      const credential = overrides?.env ? { ...stored, env: { ...stored.env, ...overrides.env } } : stored;
-      return resolveApiKey(requestAuthContext, provider.auth.apiKey, provider.id, credential, signal);
-    }
-    return;
-  }
-  return provider.auth.apiKey ? resolveApiKey(requestAuthContext, provider.auth.apiKey, provider.id, undefined, signal) : undefined;
-}
-function overlayEnvAuthContext(base, env) {
-  return {
-    env: async (name) => env[name] || await base.env(name),
-    fileExists: (path) => base.fileExists(path)
-  };
-}
-async function refreshStoredOAuthCredential(credentials, providerId, oauth, needsRefresh, signal) {
-  let post;
-  const lockWait = new AbortController;
-  const cancelLockWait = () => lockWait.abort(signal.reason);
-  signal.addEventListener("abort", cancelLockWait, { once: true });
-  if (signal.aborted)
-    cancelLockWait();
-  try {
-    post = await credentials.modify(providerId, async (current) => {
-      signal.removeEventListener("abort", cancelLockWait);
-      signal.throwIfAborted();
-      if (current?.type !== "oauth")
-        return;
-      if (!needsRefresh(current))
-        return;
-      try {
-        return await oauth.refresh(current, AbortSignal.timeout(DEFAULT_OAUTH_REFRESH_TIMEOUT_MS));
-      } catch (error) {
-        throw new ModelsError("oauth", `OAuth refresh failed for ${providerId}`, { cause: error });
-      }
-    }, { signal: lockWait.signal });
-  } catch (error) {
-    if (error instanceof ModelsError)
-      throw error;
-    signal.throwIfAborted();
-    throw new ModelsError("auth", `Credential store modify failed for ${providerId}`, { cause: error });
-  } finally {
-    signal.removeEventListener("abort", cancelLockWait);
-  }
-  return post?.type === "oauth" ? post : undefined;
-}
-async function resolveStoredOAuth(credentials, providerId, oauth, stored, signal, minOAuthValidityMs) {
-  const minimumValidityMs = Math.max(DEFAULT_OAUTH_MINIMUM_VALIDITY_MS, minOAuthValidityMs ?? 0);
-  const expiresSoon = (credential) => Date.now() + minimumValidityMs >= credential.expires;
-  let credential = stored;
-  if (expiresSoon(credential)) {
-    const post = await refreshStoredOAuthCredential(credentials, providerId, oauth, expiresSoon, signal);
-    if (!post)
-      return;
-    credential = post;
-    if (minOAuthValidityMs !== undefined && expiresSoon(credential)) {
-      throw new ModelsError("oauth", `OAuth refresh returned a token that expires too soon for ${providerId}`);
-    }
-  }
-  try {
-    return { auth: await oauth.toAuth(credential), source: "OAuth" };
-  } catch (error) {
-    throw new ModelsError("oauth", `OAuth auth derivation failed for ${providerId}`, { cause: error });
-  }
-}
-async function resolveApiKey(authContext, apiKey, providerId, credential, signal) {
-  try {
-    return await apiKey.resolve({ ctx: authContext, credential, signal });
-  } catch (error) {
-    throw new ModelsError("auth", `API key auth failed for provider ${providerId}`, { cause: error });
-  }
-}
-async function readCredential(credentials, providerId, signal) {
-  try {
-    return await credentials.read(providerId, { signal });
-  } catch (error) {
-    throw new ModelsError("auth", `Credential store read failed for ${providerId}`, { cause: error });
-  }
-}
-var DEFAULT_OAUTH_MINIMUM_VALIDITY_MS, DEFAULT_OAUTH_REFRESH_TIMEOUT_MS = 15000;
-var init_resolve = __esm(() => {
-  init_models_error();
-  init_models_error();
-  DEFAULT_OAUTH_MINIMUM_VALIDITY_MS = 5 * 60 * 1000;
-});
-
-// node_modules/@earendil-works/pi-ai/dist/models-store.js
-class InMemoryModelsStore {
-  entries = new Map;
-  async read(providerId, options) {
-    options?.signal?.throwIfAborted();
-    const entry = this.entries.get(providerId);
-    return entry ? structuredClone(entry) : undefined;
-  }
-  async write(providerId, entry, options) {
-    options?.signal?.throwIfAborted();
-    this.entries.set(providerId, structuredClone(entry));
-  }
-  async delete(providerId, options) {
-    options?.signal?.throwIfAborted();
-    this.entries.delete(providerId);
-  }
-}
-
-// node_modules/@earendil-works/pi-ai/dist/telemetry.js
-function createInstruments(adapter) {
-  const metrics = createTypedMetrics(adapter, [AI_TELEMETRY_SCHEMA]);
-  return {
-    requestDuration: metrics.histogram("pi.ai.request.duration"),
-    firstChunkDuration: metrics.histogram("pi.ai.first_chunk.duration"),
-    tokens: metrics.counter("pi.ai.tokens"),
-    cost: metrics.counter("pi.ai.cost")
-  };
-}
-function observeModelRequest(requestedModel, options, poll) {
-  const started = performance.now();
-  const attributes = { provider: requestedModel.provider, model: requestedModel.id };
-  const adapter = options?.telemetry?.metrics ?? NOOP_TELEMETRY_METRICS;
-  let instruments = instrumentCache.get(adapter);
-  if (!instruments) {
-    instruments = createInstruments(adapter);
-    instrumentCache.set(adapter, instruments);
-  }
-  const { requestDuration, firstChunkDuration, tokens, cost } = instruments;
-  let span;
-  let finish;
-  let first = true;
-  const toolChars = new Map;
-  const finished = new Promise((resolve) => {
-    finish = resolve;
-  });
-  const run = (activeSpan) => {
-    span = activeSpan;
-    return finished;
-  };
-  const startAttributes = {
-    ...attributes,
-    api: requestedModel.api,
-    ...typeof options?.reasoning === "string" ? { reasoning: options.reasoning } : {}
-  };
-  const start = createTypedSpanStarter(options?.telemetry ?? NOOP_TELEMETRY_CONTEXT, [AI_TELEMETRY_SCHEMA]);
-  if (poll)
-    start("pi.ai.poll", startAttributes, run);
-  else
-    start("pi.ai.request", startAttributes, run);
-  return {
-    onEvent(event) {
-      if (first) {
-        first = false;
-        span.addEvent("pi.ai.first_chunk");
-        firstChunkDuration.record(performance.now() - started, attributes, span);
-      }
-      if (event.type === "toolcall_delta") {
-        toolChars.set(event.contentIndex, (toolChars.get(event.contentIndex) ?? 0) + event.delta.length);
-      } else if (event.type === "text_end" || event.type === "thinking_end") {
-        span.addEvent("pi.ai.block", {
-          type: event.type === "text_end" ? "text" : "thinking",
-          index: event.contentIndex,
-          chars: event.content.length
-        });
-      } else if (event.type === "toolcall_end") {
-        const chars = toolChars.get(event.contentIndex) ?? 0;
-        toolChars.delete(event.contentIndex);
-        span.addEvent("pi.ai.block", {
-          type: "tool_call",
-          index: event.contentIndex,
-          chars,
-          tool: event.toolCall.name
-        });
-      }
-    },
-    onResult(message) {
-      if (message) {
-        span.setAttributes({
-          stop: message.stopReason,
-          "usage.input": message.usage.input,
-          "usage.output": message.usage.output,
-          "usage.cache_read": message.usage.cacheRead,
-          "usage.cache_write": message.usage.cacheWrite,
-          "cost.total": message.usage.cost.total,
-          "response.id": message.responseId
-        });
-        if (message.stopReason === "error") {
-          span.setStatus({
-            status: "error",
-            error: { name: "provider_error", message: ownedSlice2(message.errorMessage ?? "", 0, 500) }
-          });
-        }
-        requestDuration.record(performance.now() - started, { ...attributes, stop: message.stopReason }, span);
-        if (!poll || message.stopReason !== "pending" && message.stopReason !== "deferred") {
-          tokens.add(message.usage.input, { ...attributes, kind: "input" });
-          tokens.add(message.usage.output, { ...attributes, kind: "output" });
-          tokens.add(message.usage.cacheRead, { ...attributes, kind: "cache_read" });
-          tokens.add(message.usage.cacheWrite, { ...attributes, kind: "cache_write" });
-          cost.add(message.usage.cost.total, attributes);
-        }
-      }
-      finish();
-    }
-  };
-}
-var provider, model3, stop, request, AI_TELEMETRY_SCHEMA, instrumentCache;
-var init_telemetry = __esm(() => {
-  init_dist();
-  provider = { type: "string", description: "Provider identifier.", required: true };
-  model3 = { type: "string", description: "Requested model identifier.", required: true };
-  stop = {
-    type: "string",
-    description: "Normalized stop reason.",
-    values: ["pending", "stop", "length", "toolUse", "error", "aborted", "deferred"]
-  };
-  request = {
-    description: "One logical model request, including authentication and provider setup.",
-    parents: { kind: "any" },
-    startAttributes: {
-      provider,
-      api: { type: "string", description: "API identifier.", required: true },
-      model: model3,
-      reasoning: { type: "string", description: "Scalar requested reasoning level.", required: false }
-    },
-    endAttributes: {
-      stop,
-      "usage.input": { type: "number", description: "Uncached input tokens." },
-      "usage.output": { type: "number", description: "Output tokens." },
-      "usage.cache_read": { type: "number", description: "Cache-read tokens." },
-      "usage.cache_write": { type: "number", description: "Cache-write tokens." },
-      "cost.total": { type: "number", description: "Total request cost in USD." },
-      "response.id": { type: "string", description: "Provider response identifier.", cardinality: "high" }
-    },
-    events: {
-      "pi.ai.first_chunk": { description: "First normalized stream event delivered.", attributes: {} },
-      "pi.ai.block": {
-        description: "A completed content block; content is never recorded.",
-        attributes: {
-          type: {
-            type: "string",
-            description: "Block kind.",
-            values: ["text", "thinking", "tool_call"],
-            required: true
-          },
-          index: { type: "number", description: "Content block index.", required: true },
-          chars: { type: "number", description: "UTF-16 character count.", required: true },
-          tool: { type: "string", description: "Tool name, for tool-call blocks only.", required: false }
-        }
-      }
-    },
-    status: {
-      default: "ok",
-      errorWhen: "Stop reason is error: provider_error with at most 500 error-message characters. Aborted stays ok."
-    }
-  };
-  AI_TELEMETRY_SCHEMA = defineTelemetrySchema({
-    version: 1,
-    spans: {
-      "pi.ai.request": request,
-      "pi.ai.poll": { ...request, description: "One deferred-response poll, not the deferred request's lifetime." }
-    },
-    metrics: {
-      "pi.ai.request.duration": {
-        kind: "histogram",
-        description: "Logical request or poll duration.",
-        unit: "ms",
-        attributes: { provider, model: model3, stop: { ...stop, required: true } }
-      },
-      "pi.ai.first_chunk.duration": {
-        kind: "histogram",
-        description: "Time to the first normalized stream event.",
-        unit: "ms",
-        attributes: { provider, model: model3 }
-      },
-      "pi.ai.tokens": {
-        kind: "counter",
-        description: "Reported model token usage; pending and deferred polls are excluded.",
-        unit: "token",
-        attributes: {
-          provider,
-          model: model3,
-          kind: {
-            type: "string",
-            description: "Token usage category.",
-            values: ["input", "output", "cache_read", "cache_write"],
-            required: true
-          }
-        }
-      },
-      "pi.ai.cost": {
-        kind: "counter",
-        description: "Reported model cost; pending and deferred polls are excluded.",
-        unit: "USD",
-        attributes: { provider, model: model3 }
-      }
-    }
-  });
-  instrumentCache = new WeakMap;
-});
-
-// node_modules/@earendil-works/pi-ai/dist/utils/model-operations.js
-function getModelType(model) {
-  return model.type ?? "chat";
-}
-function isModelType(model, type) {
-  return getModelType(model) === type;
-}
-function assertChatModel(model) {
-  if (!isModelType(model, "chat")) {
-    throw new ModelsError("provider", `Model ${model.provider}/${model.id} is not a chat model`);
-  }
-}
-function assertImageModel(model) {
-  if (!isModelType(model, "image")) {
-    throw new ModelsError("provider", `Model ${model.provider}/${model.id} is not an image model`);
-  }
-}
-function assertClassifierModel(model) {
-  if (!isModelType(model, "classifier")) {
-    throw new ModelsError("provider", `Model ${model.provider}/${model.id} is not a classifier model`);
-  }
-}
-function assertClassifierInputSupported(model, context) {
-  if (context.images?.length && !model.input.includes("image")) {
-    throw new ModelsError("provider", `Model ${model.provider}/${model.id} does not accept image input`);
-  }
-}
-function imageErrorResult(model, error, aborted = false) {
-  return {
-    api: model.api,
-    provider: model.provider,
-    model: model.id,
-    output: [],
-    stopReason: aborted ? "aborted" : "error",
-    errorMessage: error instanceof Error ? error.message : String(error),
-    timestamp: Date.now()
-  };
-}
-function classifierErrorResult(model, error, aborted = false) {
-  return {
-    api: model.api,
-    provider: model.provider,
-    model: model.id,
-    answers: {},
-    stopReason: aborted ? "aborted" : "error",
-    errorMessage: error instanceof Error ? error.message : String(error),
-    timestamp: Date.now()
-  };
-}
-var init_model_operations = __esm(() => {
-  init_models_error();
-});
-
-// node_modules/@earendil-works/pi-ai/dist/models.js
-function hasKnownModelType(model) {
-  return Object.hasOwn(KNOWN_MODEL_TYPES, getModelType(model));
-}
-function withKnownModelTypes(entry) {
-  return { ...entry, models: entry.models.filter(hasKnownModelType) };
-}
-function mergeHeaders(base, override) {
-  if (!base && !override)
-    return;
-  const merged = { ...base };
-  for (const [name, value] of Object.entries(override ?? {})) {
-    const lowerName = name.toLowerCase();
-    for (const existingName of Object.keys(merged)) {
-      if (existingName.toLowerCase() === lowerName)
-        delete merged[existingName];
-    }
-    merged[name] = value;
-  }
-  return merged;
-}
-
-class ModelsImpl {
-  providers = new Map;
-  credentials;
-  modelsStore;
-  authContext;
-  identity;
-  refreshGenerations = new Map;
-  refreshControllers = new Map;
-  publicationChains = new Map;
-  constructor(options) {
-    this.credentials = options?.credentials ?? new InMemoryCredentialStore;
-    this.modelsStore = options?.modelsStore ?? new InMemoryModelsStore;
-    this.authContext = options?.authContext ?? defaultProviderAuthContext();
-    this.identity = options?.identity;
-  }
-  setProvider(provider) {
-    this.supersedeProviderRefresh(provider.id);
-    this.providers.set(provider.id, provider);
-  }
-  deleteProvider(id) {
-    this.supersedeProviderRefresh(id);
-    this.providers.delete(id);
-  }
-  clearProviders() {
-    for (const id of new Set([...this.providers.keys(), ...this.refreshControllers.keys()])) {
-      this.supersedeProviderRefresh(id);
-    }
-    this.providers.clear();
-  }
-  getProviders() {
-    return Array.from(this.providers.values());
-  }
-  getProvider(id) {
-    return this.providers.get(id);
-  }
-  getModels(provider) {
-    if (provider !== undefined) {
-      const entry = this.providers.get(provider);
-      if (!entry)
-        return [];
-      try {
-        return entry.getModels();
-      } catch {
-        return [];
-      }
-    }
-    const models = [];
-    for (const entry of this.providers.values()) {
-      try {
-        models.push(...entry.getModels());
-      } catch {}
-    }
-    return models;
-  }
-  getAllModels(provider) {
-    if (provider !== undefined) {
-      const entry = this.providers.get(provider);
-      if (!entry)
-        return [];
-      try {
-        return entry.getAllModels?.() ?? entry.getModels();
-      } catch {
-        return [];
-      }
-    }
-    const models = [];
-    for (const entry of this.providers.values()) {
-      try {
-        models.push(...entry.getAllModels?.() ?? entry.getModels());
-      } catch {}
-    }
-    return models;
-  }
-  getModelsOfType(type, provider) {
-    return this.getAllModels(provider).filter((model) => isModelType(model, type));
-  }
-  getModel(provider, id) {
-    return this.getModels(provider).find((model) => model.id === id);
-  }
-  getModelOfType(type, provider, id) {
-    return this.getModelsOfType(type, provider).find((model) => model.id === id);
-  }
-  supersedeProviderRefresh(providerId) {
-    const generation = (this.refreshGenerations.get(providerId) ?? 0) + 1;
-    this.refreshGenerations.set(providerId, generation);
-    const previous = this.refreshControllers.get(providerId);
-    if (previous) {
-      this.refreshControllers.delete(providerId);
-      previous.abort();
-    }
-    return generation;
-  }
-  beginProviderRefresh(providerId) {
-    const generation = this.supersedeProviderRefresh(providerId);
-    const controller = new AbortController;
-    this.refreshControllers.set(providerId, controller);
-    return { generation, controller };
-  }
-  publishProviderModels(providerId, generation, signal, publication) {
-    const previous = this.publicationChains.get(providerId) ?? Promise.resolve();
-    const queued = (async () => {
-      await previous.catch(() => {});
-      if (signal.aborted || this.refreshGenerations.get(providerId) !== generation)
-        return false;
-      if (publication.persist === null) {
-        await this.modelsStore.delete(providerId, { signal });
-      } else if (publication.persist !== undefined) {
-        await this.modelsStore.write(providerId, structuredClone(publication.persist), { signal });
-      }
-      if (signal.aborted || this.refreshGenerations.get(providerId) !== generation)
-        return false;
-      publication.update?.();
-      return true;
-    })();
-    const tail = queued.catch(() => {});
-    this.publicationChains.set(providerId, tail);
-    tail.then(() => {
-      if (this.publicationChains.get(providerId) === tail)
-        this.publicationChains.delete(providerId);
-    });
-    return raceWithAbortSignal(queued, signal);
-  }
-  async runProviderRefreshPhase(provider, credential, allowNetwork, force, generation, signal) {
-    const stored = await this.modelsStore.read(provider.id, { signal });
-    await provider.refreshModels({
-      credential,
-      stored: stored ? withKnownModelTypes(structuredClone(stored)) : undefined,
-      publish: (publication) => this.publishProviderModels(provider.id, generation, signal, publication),
-      allowNetwork,
-      force: allowNetwork ? force : undefined,
-      signal,
-      baseUrl: provider.baseUrl
-    });
-  }
-  async refresh(options = {}) {
-    const allowNetwork = options.allowNetwork ?? true;
-    const callerSignal = operationSignal(options.signal);
-    const errors = new Map;
-    if (callerSignal.aborted)
-      return { aborted: true, errors };
-    const selected = options.providers ? new Set(options.providers) : undefined;
-    const refreshable = Array.from(this.providers.values()).filter((provider) => provider.refreshModels !== undefined && (!selected || selected.has(provider.id)));
-    const refresh = Promise.all(refreshable.map(async (provider) => {
-      const { generation, controller } = this.beginProviderRefresh(provider.id);
-      const signal = AbortSignal.any([callerSignal, controller.signal]);
-      const operation = (async () => {
-        let storedCredential;
-        let credentialError;
-        try {
-          storedCredential = await this.readCredential(provider.id, signal);
-        } catch (error) {
-          credentialError = error;
-        }
-        await this.runProviderRefreshPhase(provider, storedCredential, false, undefined, generation, signal);
-        if (credentialError !== undefined)
-          throw credentialError;
-        if (!allowNetwork || signal.aborted)
-          return;
-        const network = await this.resolveNetworkRefresh(provider, storedCredential, signal);
-        if (!network)
-          return;
-        await this.runProviderRefreshPhase(provider, network.credential, true, options.force, generation, signal);
-      })();
-      try {
-        await raceWithAbortSignal(operation, signal);
-      } catch (error) {
-        if (!signal.aborted) {
-          errors.set(provider.id, error instanceof Error ? error : new ModelsError("model_source", `Model refresh failed for ${provider.id}`, { cause: error }));
-        }
-      } finally {
-        if (this.refreshControllers.get(provider.id) === controller) {
-          this.refreshControllers.delete(provider.id);
-        }
-      }
-    }));
-    try {
-      await raceWithAbortSignal(refresh, callerSignal);
-    } catch (error) {
-      if (!callerSignal.aborted)
-        throw error;
-    }
-    return { aborted: callerSignal.aborted, errors: new Map(errors) };
-  }
-  async resolveNetworkRefresh(provider, stored, signal) {
-    if (provider.refreshModelsAuth === "configured") {
-      return await this.checkProviderAuth(provider, stored, signal) ? {} : undefined;
-    }
-    const credential = await this.resolveRefreshCredential(provider, stored, signal);
-    return credential ? { credential } : undefined;
-  }
-  async resolveRefreshCredential(provider, stored, signal) {
-    if (stored?.type === "oauth") {
-      const oauth = provider.auth.oauth;
-      if (!oauth)
-        return;
-      if (Date.now() < stored.expires)
-        return stored;
-      if (signal.aborted)
-        return;
-      return refreshStoredOAuthCredential(this.credentials, provider.id, oauth, (current) => Date.now() >= current.expires, signal);
-    }
-    const apiKey = provider.auth.apiKey;
-    if (!apiKey)
-      return;
-    const credential = stored?.type === "api_key" ? stored : undefined;
-    const result = await apiKey.resolve({ ctx: this.authContext, credential, signal });
-    if (!result)
-      return;
-    return { type: "api_key", key: result.auth.apiKey, env: result.env };
-  }
-  async readCredential(providerId, signal) {
-    try {
-      return await this.credentials.read(providerId, { signal });
-    } catch (error) {
-      throw new ModelsError("auth", `Credential store read failed for ${providerId}`, { cause: error });
-    }
-  }
-  async checkProviderAuth(provider, credential, signal) {
-    if (credential?.type === "oauth") {
-      return provider.auth.oauth ? { source: "OAuth", type: "oauth" } : undefined;
-    }
-    const apiKey = provider.auth.apiKey;
-    if (!apiKey)
-      return;
-    if (apiKey.check) {
-      try {
-        return await apiKey.check({
-          ctx: this.authContext,
-          credential: credential?.type === "api_key" ? credential : undefined,
-          signal
-        });
-      } catch (error) {
-        throw new ModelsError("auth", `API key auth check failed for provider ${provider.id}`, { cause: error });
-      }
-    }
-    const resolution = await resolveProviderAuth(provider, this.credentials, this.authContext, { signal });
-    return resolution ? { source: resolution.source, type: "api_key" } : undefined;
-  }
-  checkAuth(providerId, options) {
-    const signal = operationSignal(options?.signal);
-    const check = (async () => {
-      signal.throwIfAborted();
-      const provider = this.providers.get(providerId);
-      if (!provider)
-        return;
-      return this.checkProviderAuth(provider, await this.readCredential(providerId, signal), signal);
-    })();
-    return raceWithAbortSignal(check, signal);
-  }
-  async getAuthenticatedProviders(providerId, signal) {
-    signal.throwIfAborted();
-    const providers = providerId ? [this.providers.get(providerId)].filter((entry) => entry !== undefined) : this.getProviders();
-    const checks = await Promise.all(providers.map(async (provider) => {
-      const credential = await this.readCredential(provider.id, signal);
-      return { provider, credential, auth: await this.checkProviderAuth(provider, credential, signal) };
-    }));
-    return checks.filter((entry) => entry.auth !== undefined);
-  }
-  getAvailable(providerId, options) {
-    const signal = operationSignal(options?.signal);
-    const available = (async () => {
-      const providers = await this.getAuthenticatedProviders(providerId, signal);
-      return providers.flatMap(({ provider, credential }) => {
-        const models = provider.getModels();
-        return provider.filterModels?.(models, credential) ?? models;
-      });
-    })();
-    return raceWithAbortSignal(available, signal);
-  }
-  async getAvailableOfType(type, providerId, options) {
-    return (await this.getAllAvailable(providerId, options)).filter((model) => isModelType(model, type));
-  }
-  getAllAvailable(providerId, options) {
-    const signal = operationSignal(options?.signal);
-    const available = (async () => {
-      const providers = await this.getAuthenticatedProviders(providerId, signal);
-      return providers.flatMap(({ provider, credential }) => {
-        const models = provider.getAllModels?.() ?? provider.getModels();
-        if (provider.filterAllModels)
-          return provider.filterAllModels(models, credential);
-        if (!provider.filterModels)
-          return models;
-        const availableChatIds = new Set(provider.filterModels(provider.getModels(), credential).map((model) => model.id));
-        return models.filter((model) => !isModelType(model, "chat") || availableChatIds.has(model.id));
-      });
-    })();
-    return raceWithAbortSignal(available, signal);
-  }
-  async getAuth(providerOrModel, overrides) {
-    const signal = operationSignal(overrides?.signal);
-    const providerId = typeof providerOrModel === "string" ? providerOrModel : providerOrModel.provider;
-    const provider = this.providers.get(providerId);
-    if (!provider)
-      return;
-    const result = await resolveProviderAuth(provider, this.credentials, this.authContext, { ...overrides, signal });
-    if (!result || typeof providerOrModel === "string" || !providerOrModel.headers)
-      return result;
-    return {
-      ...result,
-      auth: {
-        ...result.auth,
-        headers: mergeHeaders(result.auth.headers, providerOrModel.headers)
-      }
-    };
-  }
-  async login(providerId, type, interaction, options) {
-    const signal = operationSignal(interaction.signal);
-    signal.throwIfAborted();
-    const provider = this.providers.get(providerId);
-    if (!provider)
-      throw new ModelsError("provider", `Unknown provider: ${providerId}`);
-    const method = type === "oauth" ? provider.auth.oauth : provider.auth.apiKey;
-    if (!method?.login) {
-      throw new ModelsError("auth", `${provider.name} does not support ${type} login`);
-    }
-    const loginOperation = method.login({ ...interaction, signal }, options);
-    const credential = await raceWithAbortSignal(loginOperation, signal);
-    let mutationStarted = false;
-    let markMutationStarted;
-    const started = new Promise((resolve) => {
-      markMutationStarted = resolve;
-    });
-    const mutation = this.credentials.modify(providerId, async () => {
-      mutationStarted = true;
-      markMutationStarted?.();
-      return credential;
-    }, { signal });
-    mutation.catch(() => {});
-    try {
-      await new Promise((resolve, reject) => {
-        const onAbort = () => {
-          if (!mutationStarted)
-            reject(signal.reason);
-        };
-        signal.addEventListener("abort", onAbort, { once: true });
-        Promise.race([started, mutation]).then(() => {
-          signal.removeEventListener("abort", onAbort);
-          resolve();
-        }, (error) => {
-          signal.removeEventListener("abort", onAbort);
-          reject(error);
-        });
-        if (signal.aborted)
-          onAbort();
-      });
-      await mutation;
-    } catch (error) {
-      signal.throwIfAborted();
-      throw new ModelsError("auth", `Credential store modify failed for ${providerId}`, { cause: error });
-    }
-    return credential;
-  }
-  async logout(providerId, options) {
-    const signal = operationSignal(options?.signal);
-    signal.throwIfAborted();
-    try {
-      await this.credentials.delete(providerId, { signal });
-    } catch (error) {
-      signal.throwIfAborted();
-      throw new ModelsError("auth", `Credential store delete failed for ${providerId}`, { cause: error });
-    }
-  }
-  requireProvider(model) {
-    const provider = this.providers.get(model.provider);
-    if (!provider) {
-      throw new ModelsError("provider", `Unknown provider: ${model.provider}`);
-    }
-    return provider;
-  }
-  requireChatProvider(model) {
-    assertChatModel(model);
-    return this.requireProvider(model);
-  }
-  async applyAuth(model, options) {
-    this.requireProvider(model);
-    const resolution = await this.getAuth(model, {
-      apiKey: options?.apiKey,
-      env: options?.env,
-      signal: options?.signal
-    });
-    if (!resolution) {
-      throw new ModelsError("auth", `Provider is not configured: ${model.provider}`);
-    }
-    const auth = resolution.auth;
-    const apiKey = options?.apiKey ?? auth.apiKey;
-    const requestModel = auth.baseUrl ? { ...model, baseUrl: auth.baseUrl } : model;
-    const sessionId = options && "sessionId" in options && typeof options.sessionId === "string" ? options.sessionId : undefined;
-    let headers = mergeHeaders(mergeHeaders(getOpenCodeSessionHeaders(requestModel, sessionId), auth.headers), options?.headers);
-    if (options?.transformHeaders)
-      headers = await options.transformHeaders(headers ?? {});
-    const env = resolution.env || options?.env ? { ...resolution.env ?? {}, ...options?.env ?? {} } : undefined;
-    const identity = mergeClientIdentity(this.identity, options?.identity);
-    const { transformHeaders: _transformHeaders, ...providerOptions } = options ?? {};
-    const requestOptions = {
-      ...providerOptions,
-      apiKey,
-      headers,
-      env,
-      ...identity === undefined ? {} : { identity }
-    };
-    return { requestModel, requestOptions };
-  }
-  stream(model, context, options) {
-    const transcript = normalizeContext(context);
-    return lazyStream(model, async () => {
-      const provider = this.requireChatProvider(model);
-      const { requestModel, requestOptions } = await this.applyAuth(model, options);
-      return provider.stream(requestModel, transcript, requestOptions);
-    }, observeModelRequest(model, options, false), options?.signal);
-  }
-  async complete(model, context, options) {
-    return this.stream(model, context, options).result();
-  }
-  streamSimple(model, context, options) {
-    const transcript = normalizeContext(context);
-    return lazyStream(model, async () => {
-      const provider = this.requireChatProvider(model);
-      const { requestModel, requestOptions } = await this.applyAuth(model, options);
-      return provider.streamSimple(requestModel, transcript, requestOptions);
-    }, observeModelRequest(model, options, false), options?.signal);
-  }
-  async completeSimple(model, context, options) {
-    return this.streamSimple(model, context, options).result();
-  }
-  streamDeferred(model, handle, options) {
-    return lazyStream(model, async () => {
-      const provider = this.requireChatProvider(model);
-      if (!provider.fetchDeferred) {
-        throw new ModelsError("provider", `Provider ${model.provider} does not support deferred responses`);
-      }
-      const { requestModel, requestOptions } = await this.applyAuth(model, options);
-      return provider.fetchDeferred(requestModel, handle, requestOptions);
-    }, observeModelRequest(model, options, true), options?.signal);
-  }
-  async fetchDeferred(model, handle, options) {
-    return this.streamDeferred(model, handle, options).result();
-  }
-  async cancelDeferred(model, handle, options) {
-    const provider = this.requireChatProvider(model);
-    if (!provider.cancelDeferred) {
-      throw new ModelsError("provider", `Provider ${model.provider} does not support deferred responses`);
-    }
-    const { requestModel, requestOptions } = await this.applyAuth(model, options);
-    await provider.cancelDeferred(requestModel, handle, requestOptions);
-  }
-  async generateImages(model, context, options) {
-    try {
-      assertImageModel(model);
-      const provider = this.requireProvider(model);
-      if (!provider.generateImages) {
-        throw new ModelsError("provider", `Provider ${model.provider} does not support image generation`);
-      }
-      const { requestModel, requestOptions } = await this.applyAuth(model, options);
-      return await provider.generateImages(requestModel, context, requestOptions);
-    } catch (error) {
-      return imageErrorResult(model, error, options?.signal?.aborted);
-    }
-  }
-  async classify(model, context, options) {
-    try {
-      assertClassifierModel(model);
-      assertClassifierInputSupported(model, context);
-      const provider = this.requireProvider(model);
-      if (!provider.classify) {
-        throw new ModelsError("provider", `Provider ${model.provider} does not support classification`);
-      }
-      const { requestModel, requestOptions } = await this.applyAuth(model, options);
-      return await provider.classify(requestModel, context, requestOptions);
-    } catch (error) {
-      return classifierErrorResult(model, error, options?.signal?.aborted);
-    }
-  }
-}
-function createModels(options) {
-  return new ModelsImpl(options);
-}
-function createProvider(input) {
-  const single = input.api && typeof input.api.stream === "function" ? input.api : undefined;
-  const byApi = single || !input.api ? undefined : input.api;
-  const images = input.images;
-  const classifiers = input.classifiers;
-  const streams = single ? [single] : Object.values(byApi ?? {}).filter((entry) => entry !== undefined);
-  const imageImplementations = Object.values(images ?? {}).filter((entry) => entry !== undefined);
-  const classifierImplementations = Object.values(classifiers ?? {}).filter((entry) => entry !== undefined);
-  if (streams.length === 0 && imageImplementations.length === 0 && classifierImplementations.length === 0) {
-    throw new Error(`Provider ${input.id}: at least one of "api", "images", or "classifiers" is required.`);
-  }
-  const baselineModels = input.models;
-  const fetchModels = input.fetchModels;
-  const chatModelsOf = (models) => models.filter((model) => isModelType(model, "chat"));
-  let allModels = baselineModels;
-  let chatModels = chatModelsOf(allModels);
-  const setDynamicModels = (dynamicModels) => {
-    const merged = [...baselineModels];
-    const indexByKey = new Map;
-    const keyOf = (model) => `${getModelType(model)}\x00${model.id}`;
-    merged.forEach((model, index) => {
-      const key = keyOf(model);
-      if (!indexByKey.has(key))
-        indexByKey.set(key, index);
-    });
-    for (const model of dynamicModels) {
-      const key = keyOf(model);
-      const index = indexByKey.get(key);
-      if (index !== undefined) {
-        merged[index] = model;
-      } else {
-        indexByKey.set(key, merged.length);
-        merged.push(model);
-      }
-    }
-    allModels = merged;
-    chatModels = chatModelsOf(merged);
-  };
-  const apiFor = (model) => single ?? byApi?.[model.api];
-  const dispatch = (model, run, signal) => {
-    const streams = apiFor(model);
-    if (!streams) {
-      return lazyStream(model, async () => {
-        throw new ModelsError("stream", `Provider ${input.id} has no API implementation for "${model.api}"`);
-      }, undefined, signal);
-    }
-    return run(streams);
-  };
-  const provider = {
-    id: input.id,
-    name: input.name ?? input.id,
-    baseUrl: input.baseUrl,
-    headers: input.headers,
-    auth: input.auth,
-    getModels: () => chatModels,
-    getAllModels: () => allModels,
-    refreshModels: fetchModels ? async (context) => {
-      if (context.stored) {
-        const restored = context.stored.models.filter((model) => model.provider === input.id).map((model) => model);
-        if (!await context.publish({
-          update: () => setDynamicModels(restored)
-        })) {
-          return;
-        }
-      }
-      if (!context.allowNetwork || context.signal.aborted)
-        return;
-      const fetched = await fetchModels(context);
-      if (context.signal.aborted)
-        return;
-      const refreshed = fetched.filter(hasKnownModelType);
-      await context.publish({
-        persist: { models: refreshed, checkedAt: Date.now() },
-        update: () => setDynamicModels(refreshed)
-      });
-    } : undefined,
-    filterModels: input.filterModels,
-    filterAllModels: input.filterAllModels,
-    stream: (model, context, options) => dispatch(model, (streams) => streams.stream(model, context, options), options?.signal),
-    streamSimple: (model, context, options) => dispatch(model, (streams) => streams.streamSimple(model, context, options), options?.signal)
-  };
-  if (streams.some((entry) => entry.fetchDeferred !== undefined)) {
-    provider.fetchDeferred = (model, handle, options) => lazyStream(model, async () => {
-      const implementation = apiFor(model);
-      if (!implementation?.fetchDeferred) {
-        throw new ModelsError("provider", `Provider ${input.id} does not support deferred responses for "${model.api}"`);
-      }
-      return implementation.fetchDeferred(model, handle, options);
-    }, undefined, options?.signal);
-  }
-  if (streams.some((entry) => entry.cancelDeferred !== undefined)) {
-    provider.cancelDeferred = async (model, handle, options) => {
-      const implementation = apiFor(model);
-      if (!implementation?.cancelDeferred) {
-        throw new ModelsError("provider", `Provider ${input.id} cannot cancel deferred responses for "${model.api}"`);
-      }
-      await implementation.cancelDeferred(model, handle, options);
-    };
-  }
-  if (images && imageImplementations.length > 0) {
-    provider.generateImages = async (model, context, options) => {
-      const implementation = images[model.api];
-      if (!implementation) {
-        return imageErrorResult(model, new ModelsError("provider", `Provider ${input.id} has no image generation implementation for "${model.api}"`));
-      }
-      return implementation.generateImages(model, context, options);
-    };
-  }
-  if (classifiers && classifierImplementations.length > 0) {
-    provider.classify = async (model, context, options) => {
-      const implementation = classifiers[model.api];
-      if (!implementation) {
-        return classifierErrorResult(model, new ModelsError("provider", `Provider ${input.id} has no classifier implementation for "${model.api}"`));
-      }
-      return implementation.classify(model, context, options);
-    };
-  }
-  return provider;
-}
-function calculateCost(model, usage) {
-  const inputTokens = usage.input + usage.cacheRead + usage.cacheWrite;
-  let rates = model.cost;
-  let matchedThreshold = -1;
-  for (const tier of model.cost.tiers ?? []) {
-    if (inputTokens > tier.inputTokensAbove && tier.inputTokensAbove > matchedThreshold) {
-      rates = tier;
-      matchedThreshold = tier.inputTokensAbove;
-    }
-  }
-  const longWrite = usage.cacheWrite1h ?? 0;
-  const shortWrite = usage.cacheWrite - longWrite;
-  const imageRate = model.cost.imageOutput;
-  const imageTokens = imageRate === undefined ? 0 : Math.min(usage.output, usage.imageOutput ?? usage.output);
-  usage.cost.input = rates.input / 1e6 * usage.input;
-  usage.cost.output = (rates.output * (usage.output - imageTokens) + (imageRate ?? 0) * imageTokens) / 1e6;
-  usage.cost.cacheRead = rates.cacheRead / 1e6 * usage.cacheRead;
-  usage.cost.cacheWrite = (rates.cacheWrite * shortWrite + rates.input * 2 * longWrite) / 1e6;
-  usage.cost.total = usage.cost.input + usage.cost.output + usage.cost.cacheRead + usage.cost.cacheWrite;
-  usage.cost.totalFromProvider = false;
-  return usage.cost;
-}
-function getSupportedThinkingLevels(model) {
-  if (!model.reasoning)
-    return ["off"];
-  return EXTENDED_THINKING_LEVELS.filter((level) => {
-    const mapped = model.thinkingLevelMap?.[level];
-    if (mapped === null)
-      return false;
-    if (level === "xhigh" || level === "max")
-      return mapped !== undefined;
-    return true;
-  });
-}
-function clampThinkingLevel(model, level) {
-  const availableLevels = getSupportedThinkingLevels(model);
-  if (availableLevels.includes(level))
-    return level;
-  const requestedIndex = EXTENDED_THINKING_LEVELS.indexOf(level);
-  if (requestedIndex === -1)
-    return availableLevels[0] ?? "off";
-  for (let i = requestedIndex;i < EXTENDED_THINKING_LEVELS.length; i++) {
-    const candidate = EXTENDED_THINKING_LEVELS[i];
-    if (availableLevels.includes(candidate))
-      return candidate;
-  }
-  for (let i = requestedIndex - 1;i >= 0; i--) {
-    const candidate = EXTENDED_THINKING_LEVELS[i];
-    if (availableLevels.includes(candidate))
-      return candidate;
-  }
-  return availableLevels[0] ?? "off";
-}
-var KNOWN_MODEL_TYPES, EXTENDED_THINKING_LEVELS;
-var init_models2 = __esm(() => {
-  init_lazy();
-  init_credential_store();
-  init_resolve();
-  init_telemetry();
-  init_identity();
-  init_model_operations();
-  init_transcript();
-  init_model_operations();
-  KNOWN_MODEL_TYPES = { chat: true, image: true, classifier: true };
-  EXTENDED_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 });
 
 // node_modules/@earendil-works/pi-ai/dist/utils/error-body.js
@@ -25355,7 +25355,7 @@ function adjustMaxTokensForThinking(baseMaxTokens, modelMaxTokens, reasoningLeve
 }
 var CONTEXT_SAFETY_TOKENS = 4096, CONTEXT_SAFETY_RATIO = 0.15, MIN_OUTPUT_WITH_RATIO_MARGIN = 32768, MIN_MAX_TOKENS = 1, MIN_ANSWER_TOKENS = 1024, DEFAULT_THINKING_BUDGETS;
 var init_simple_options = __esm(() => {
-  init_models2();
+  init_models();
   init_estimate();
   DEFAULT_THINKING_BUDGETS = {
     minimal: 1024,
@@ -26637,7 +26637,7 @@ ${rawMetadata}`;
 };
 var init_openai_completions = __esm(() => {
   init_openai();
-  init_models2();
+  init_models();
   init_error_body();
   init_event_stream();
   init_identity();
@@ -67828,7 +67828,7 @@ var claudeCodeVersion = "2.1.322", claudeCodeTools, ccToolLookup, toClaudeCodeNa
 var init_anthropic_messages = __esm(() => {
   init_sdk();
   init_env_api_keys();
-  init_models2();
+  init_models();
   init_session_resources();
   init_error_body();
   init_event_stream();
@@ -68028,7 +68028,7 @@ function parsePiUsage(value, model) {
   return usage;
 }
 var init_json_request = __esm(() => {
-  init_models2();
+  init_models();
   init_identity();
   init_provider_retry();
 });
@@ -68091,7 +68091,7 @@ function parseOpenRouterImageUsage(value, model, options) {
   return usage;
 }
 var init_openrouter_images_shared = __esm(() => {
-  init_models2();
+  init_models();
   init_json_request();
 });
 
@@ -68320,7 +68320,7 @@ function parseClassifierUsage(value, model) {
   return usage;
 }
 var init_classifier_shared = __esm(() => {
-  init_models2();
+  init_models();
   init_json_request();
 });
 
@@ -68555,7 +68555,7 @@ var OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
 var init_openrouter2 = __esm(() => {
   init_anthropic_messages_lazy();
   init_openai_completions_lazy();
-  init_models2();
+  init_models();
   init_openrouter_models();
 });
 
@@ -69287,7 +69287,7 @@ function amazonBedrockProvider() {
 var bedrockAuth;
 var init_amazon_bedrock2 = __esm(() => {
   init_bedrock_converse_stream_lazy();
-  init_models2();
+  init_models();
   init_amazon_bedrock_models();
   bedrockAuth = {
     name: "AWS credentials or bearer token",
@@ -69379,7 +69379,7 @@ function antLingProvider() {
 }
 var init_ant_ling2 = __esm(() => {
   init_openai_completions_lazy();
-  init_models2();
+  init_models();
   init_ant_ling_models();
 });
 
@@ -69454,7 +69454,7 @@ function anthropicProvider(settings) {
 var init_anthropic2 = __esm(() => {
   init_anthropic_messages_lazy();
   init_env_api_keys();
-  init_models2();
+  init_models();
   init_anthropic_models();
 });
 
@@ -70238,7 +70238,7 @@ function mapStopReason4(status, incompleteReason) {
   }
 }
 var init_openai_responses_shared = __esm(() => {
-  init_models2();
+  init_models();
   init_streaming_json();
   init_transcript();
   init_constrained_sampling();
@@ -70408,7 +70408,7 @@ var AZURE_TOOL_CALL_PROVIDERS, OPENAI_RESPONSES_MIN_OUTPUT_TOKENS = 16, stream5 
 };
 var init_azure_openai_responses = __esm(() => {
   init_openai();
-  init_models2();
+  init_models();
   init_error_body();
   init_event_stream();
   init_identity();
@@ -70466,7 +70466,7 @@ var init_azure3 = __esm(() => {
   init_azure_openai_responses_lazy();
   init_lazy();
   init_openai_completions_lazy();
-  init_models2();
+  init_models();
   init_azure_models();
 });
 
@@ -70484,7 +70484,7 @@ function basetenProvider() {
 }
 var init_baseten2 = __esm(() => {
   init_openai_completions_lazy();
-  init_models2();
+  init_models();
   init_baseten_models();
 });
 
@@ -70501,7 +70501,7 @@ function cerebrasProvider() {
 }
 var init_cerebras2 = __esm(() => {
   init_openai_completions_lazy();
-  init_models2();
+  init_models();
   init_cerebras_models();
 });
 
@@ -70789,7 +70789,7 @@ ${CHATGPT_WORKSPACE_LIMIT_HINT}`;
 };
 var init_openai_responses = __esm(() => {
   init_openai();
-  init_models2();
+  init_models();
   init_error_body();
   init_event_stream();
   init_identity();
@@ -70923,7 +70923,7 @@ var init_cloudflare_ai_gateway2 = __esm(() => {
   init_anthropic_messages_lazy();
   init_openai_completions_lazy();
   init_openai_responses_lazy();
-  init_models2();
+  init_models();
   init_cloudflare_ai_gateway_models();
 });
 
@@ -70996,7 +70996,7 @@ function cloudflareWorkersAIProvider() {
 }
 var init_cloudflare_workers_ai2 = __esm(() => {
   init_openai_completions_lazy();
-  init_models2();
+  init_models();
   init_cloudflare_workers_ai_models();
 });
 
@@ -71013,7 +71013,7 @@ function deepseekProvider() {
 }
 var init_deepseek2 = __esm(() => {
   init_openai_completions_lazy();
-  init_models2();
+  init_models();
   init_deepseek_models();
 });
 
@@ -71034,7 +71034,7 @@ function fireworksProvider() {
 var init_fireworks2 = __esm(() => {
   init_anthropic_messages_lazy();
   init_openai_completions_lazy();
-  init_models2();
+  init_models();
   init_fireworks_models();
 });
 
@@ -71244,7 +71244,7 @@ var init_github_copilot2 = __esm(() => {
   init_anthropic_messages_lazy();
   init_openai_completions_lazy();
   init_openai_responses_lazy();
-  init_models2();
+  init_models();
   init_github_copilot_models();
 });
 
@@ -115898,7 +115898,7 @@ function retryGoogleRequest(request, model, options) {
 var GOOGLE_SDK_THINKING_LEVEL_MAP, base64SignaturePattern, JSON_SCHEMA_META_DECLARATIONS, JSON_SCHEMA_NAME_MAPS, JSON_SCHEMA_SUBSCHEMAS;
 var init_google_shared = __esm(() => {
   init_node3();
-  init_models2();
+  init_models();
   init_provider_retry();
   init_transcript();
   init_constrained_sampling();
@@ -116258,7 +116258,7 @@ var toolCallCounter = 0, stream7 = (model, context, options) => {
 };
 var init_google_generative_ai = __esm(() => {
   init_node3();
-  init_models2();
+  init_models();
   init_error_body();
   init_event_stream();
   init_identity();
@@ -116286,7 +116286,7 @@ function googleProvider() {
 }
 var init_google2 = __esm(() => {
   init_google_generative_ai_lazy();
-  init_models2();
+  init_models();
   init_google_models();
 });
 
@@ -116664,7 +116664,7 @@ var API_VERSION = "v1", GCP_VERTEX_CREDENTIALS_MARKER = "gcp-vertex-credentials"
 };
 var init_google_vertex2 = __esm(() => {
   init_node3();
-  init_models2();
+  init_models();
   init_error_body();
   init_event_stream();
   init_identity();
@@ -116692,7 +116692,7 @@ function googleVertexProvider() {
 var VERTEX_ADC_PATH = "~/.config/gcloud/application_default_credentials.json", vertexAuth;
 var init_google_vertex3 = __esm(() => {
   init_google_vertex_lazy();
-  init_models2();
+  init_models();
   init_google_vertex_models();
   vertexAuth = {
     name: "Google Cloud credentials",
@@ -116780,7 +116780,7 @@ function groqProvider() {
 }
 var init_groq2 = __esm(() => {
   init_openai_completions_lazy();
-  init_models2();
+  init_models();
   init_groq_models();
 });
 
@@ -116797,7 +116797,7 @@ function huggingfaceProvider() {
 }
 var init_huggingface2 = __esm(() => {
   init_openai_completions_lazy();
-  init_models2();
+  init_models();
   init_huggingface_models();
 });
 
@@ -116822,7 +116822,7 @@ function kimiCodingProvider() {
 }
 var init_kimi_coding2 = __esm(() => {
   init_openai_completions_lazy();
-  init_models2();
+  init_models();
   init_kimi_coding_models();
 });
 
@@ -116847,7 +116847,7 @@ function metaProvider() {
 }
 var init_meta2 = __esm(() => {
   init_openai_responses_lazy();
-  init_models2();
+  init_models();
   init_meta_models();
 });
 
@@ -116864,7 +116864,7 @@ function minimaxProvider() {
 }
 var init_minimax2 = __esm(() => {
   init_anthropic_messages_lazy();
-  init_models2();
+  init_models();
   init_minimax_models();
 });
 
@@ -116881,7 +116881,7 @@ function minimaxCnProvider() {
 }
 var init_minimax_cn2 = __esm(() => {
   init_anthropic_messages_lazy();
-  init_models2();
+  init_models();
   init_minimax_cn_models();
 });
 
@@ -117568,7 +117568,7 @@ var MISTRAL_TOOL_CALL_ID_LENGTH = 9, MAX_MISTRAL_ERROR_BODY_CHARS = 4000, stream
   });
 }, MistralHttpError, MISTRAL_STREAM_DONE;
 var init_mistral_conversations = __esm(() => {
-  init_models2();
+  init_models();
   init_error_body();
   init_event_stream();
   init_identity();
@@ -117608,7 +117608,7 @@ function mistralProvider() {
 }
 var init_mistral2 = __esm(() => {
   init_mistral_conversations_lazy();
-  init_models2();
+  init_models();
   init_mistral_models();
 });
 
@@ -117625,7 +117625,7 @@ function moonshotaiProvider() {
 }
 var init_moonshotai2 = __esm(() => {
   init_openai_completions_lazy();
-  init_models2();
+  init_models();
   init_moonshotai_models();
 });
 
@@ -117642,7 +117642,7 @@ function moonshotaiCnProvider() {
 }
 var init_moonshotai_cn2 = __esm(() => {
   init_openai_completions_lazy();
-  init_models2();
+  init_models();
   init_moonshotai_cn_models();
 });
 
@@ -117659,7 +117659,7 @@ function nvidiaProvider() {
 }
 var init_nvidia2 = __esm(() => {
   init_openai_completions_lazy();
-  init_models2();
+  init_models();
   init_nvidia_models();
 });
 
@@ -117691,7 +117691,7 @@ function openaiProvider() {
 }
 var init_openai3 = __esm(() => {
   init_openai_responses_lazy();
-  init_models2();
+  init_models();
   init_openai_models();
 });
 
@@ -118843,7 +118843,7 @@ var DEFAULT_CODEX_BASE_URL = "https://chatgpt.com/backend-api", JWT_CLAIM_PATH2 
   });
 }, CodexApiError, CodexProtocolError, ProviderStreamEventCallbackError, OPENAI_BETA_RESPONSES_WEBSOCKETS = "responses_websockets=2026-02-06", SESSION_WEBSOCKET_CACHE_TTL_MS, SESSION_WEBSOCKET_MAX_AGE_MS, websocketSessionCache, websocketDebugStats, websocketSseFallbackSessions, _cachedWebsocket = null, WebSocketCloseError;
 var init_openai_codex_responses = __esm(() => {
-  init_models2();
+  init_models();
   init_session_resources();
   init_error_body();
   init_event_stream();
@@ -118937,7 +118937,7 @@ function openaiCodexProvider() {
 }
 var init_openai_codex2 = __esm(() => {
   init_openai_codex_responses_lazy();
-  init_models2();
+  init_models();
   init_openai_codex_models();
 });
 
@@ -118984,7 +118984,7 @@ var init_opencode2 = __esm(() => {
   init_google_generative_ai_lazy();
   init_openai_completions_lazy();
   init_openai_responses_lazy();
-  init_models2();
+  init_models();
   init_opencode_models();
 });
 
@@ -119009,7 +119009,7 @@ var init_opencode_go2 = __esm(() => {
   init_google_generative_ai_lazy();
   init_openai_completions_lazy();
   init_openai_responses_lazy();
-  init_models2();
+  init_models();
   init_opencode_go_models();
 });
 
@@ -119031,7 +119031,7 @@ function qwenTokenPlanProvider() {
 }
 var init_qwen_token_plan2 = __esm(() => {
   init_openai_completions_lazy();
-  init_models2();
+  init_models();
   init_qwen_token_plan_models();
 });
 
@@ -119053,7 +119053,7 @@ function qwenTokenPlanCnProvider() {
 }
 var init_qwen_token_plan_cn2 = __esm(() => {
   init_openai_completions_lazy();
-  init_models2();
+  init_models();
   init_qwen_token_plan_cn_models();
 });
 
@@ -119075,7 +119075,7 @@ function qwenTokenPlanIndividualProvider() {
 }
 var init_qwen_token_plan_individual2 = __esm(() => {
   init_openai_completions_lazy();
-  init_models2();
+  init_models();
   init_qwen_token_plan_individual_models();
 });
 
@@ -119097,7 +119097,7 @@ function qwenTokenPlanIndividualCnProvider() {
 }
 var init_qwen_token_plan_individual_cn2 = __esm(() => {
   init_openai_completions_lazy();
-  init_models2();
+  init_models();
   init_qwen_token_plan_individual_cn_models();
 });
 
@@ -119695,7 +119695,7 @@ function togetherProvider() {
 }
 var init_together2 = __esm(() => {
   init_openai_completions_lazy();
-  init_models2();
+  init_models();
   init_together_models();
 });
 
@@ -119714,7 +119714,7 @@ function typesafeProvider() {
   });
 }
 var init_typesafe2 = __esm(() => {
-  init_models2();
+  init_models();
   init_typesafe_models();
 });
 
@@ -119732,7 +119732,7 @@ function vercelAIGatewayProvider() {
 }
 var init_vercel_ai_gateway2 = __esm(() => {
   init_anthropic_messages_lazy();
-  init_models2();
+  init_models();
   init_vercel_ai_gateway_models();
 });
 
@@ -119757,7 +119757,7 @@ function xaiProvider() {
 }
 var init_xai2 = __esm(() => {
   init_openai_responses_lazy();
-  init_models2();
+  init_models();
   init_xai_models();
 });
 
@@ -119774,7 +119774,7 @@ function xiaomiProvider() {
 }
 var init_xiaomi2 = __esm(() => {
   init_openai_completions_lazy();
-  init_models2();
+  init_models();
   init_xiaomi_models();
 });
 
@@ -119791,7 +119791,7 @@ function xiaomiTokenPlanAmsProvider() {
 }
 var init_xiaomi_token_plan_ams2 = __esm(() => {
   init_openai_completions_lazy();
-  init_models2();
+  init_models();
   init_xiaomi_token_plan_ams_models();
 });
 
@@ -119808,7 +119808,7 @@ function xiaomiTokenPlanCnProvider() {
 }
 var init_xiaomi_token_plan_cn2 = __esm(() => {
   init_openai_completions_lazy();
-  init_models2();
+  init_models();
   init_xiaomi_token_plan_cn_models();
 });
 
@@ -119825,7 +119825,7 @@ function xiaomiTokenPlanSgpProvider() {
 }
 var init_xiaomi_token_plan_sgp2 = __esm(() => {
   init_openai_completions_lazy();
-  init_models2();
+  init_models();
   init_xiaomi_token_plan_sgp_models();
 });
 
@@ -119842,7 +119842,7 @@ function zaiProvider() {
 }
 var init_zai2 = __esm(() => {
   init_openai_completions_lazy();
-  init_models2();
+  init_models();
   init_zai_models();
 });
 
@@ -119859,7 +119859,7 @@ function zaiCodingCnProvider() {
 }
 var init_zai_coding_cn2 = __esm(() => {
   init_openai_completions_lazy();
-  init_models2();
+  init_models();
   init_zai_coding_cn_models();
 });
 
@@ -155811,7 +155811,8 @@ var HostModelAuthSchema = union([
   obj({ kind: lit("none") })
 ]);
 var model = { provider: name2, modelId: name2 };
-var effort = oneOf(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+var EffortSchema = oneOf(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+var effort = EffortSchema;
 var info = {
   ...model,
   targetProvider: opt(str()),
@@ -155986,6 +155987,77 @@ var ArtifactMutationResultSchema = obj({
   currentRevision: opt(natural2),
   error: opt(str())
 });
+var HostGuidanceOverlayFileSchema = obj({
+  content: str(),
+  off: opt(bool()),
+  mode: opt(oneOf(["replace", "append"]))
+});
+var HostGuidanceOverlayResultSchema = union([
+  obj({ unchanged: lit(true), revision: str() }),
+  obj({ unchanged: lit(false), revision: str(), files: chordRecords(map(HostGuidanceOverlayFileSchema)) })
+]);
+var ActorModelRefSchema = obj(model);
+var ActorSamplingSchema = obj({
+  temperature: opt(num()),
+  topP: opt(num()),
+  topK: opt(natural2),
+  minP: opt(num()),
+  maxTokens: opt(positive2),
+  presencePenalty: opt(num()),
+  frequencyPenalty: opt(num()),
+  repetitionPenalty: opt(num()),
+  seed: opt(int()),
+  stop: opt(arr(str()))
+});
+var ActorLimitsSchema = obj({
+  maxTurns: opt(positive2),
+  maxTokens: opt(positive2),
+  maxOutputTokens: opt(positive2),
+  minAnswerTokens: opt(natural2),
+  timeoutMs: opt(positive2)
+});
+var ActorToolsSpecSchema = union([
+  arr(name2),
+  obj({ remove: arr(name2) }),
+  chordRecords(map(oneOf(["on", "off", "deferred"])))
+]);
+var ActorSummarySchema = obj({
+  id: name2,
+  role: opt(name2),
+  name: str(),
+  conversationId: positive2,
+  standing: opt(bool()),
+  model: opt(ActorModelRefSchema),
+  thinkingLevel: opt(EffortSchema),
+  sampling: opt(ActorSamplingSchema),
+  limits: opt(ActorLimitsSchema)
+});
+var ensureActorFields = {
+  role: opt(union([name2, nul()])),
+  name: opt(str()),
+  standing: opt(bool()),
+  systemPrompt: opt(str()),
+  model: opt(union([ActorModelRefSchema, nul()])),
+  thinkingLevel: opt(union([EffortSchema, nul()])),
+  sampling: opt(union([ActorSamplingSchema, nul()])),
+  limits: opt(union([ActorLimitsSchema, nul()])),
+  tools: opt(union([ActorToolsSpecSchema, nul()]))
+};
+var EnsureActorInputSchema = union([
+  obj({ id: name2, actorId: opt(name2), ...ensureActorFields }),
+  obj({ actorId: name2, id: opt(name2), ...ensureActorFields })
+]);
+var EnsureActorOutputSchema = obj({
+  id: name2,
+  role: opt(name2),
+  name: str(),
+  conversationId: positive2,
+  standing: bool(),
+  model: opt(ActorModelRefSchema),
+  thinkingLevel: opt(EffortSchema),
+  sampling: opt(ActorSamplingSchema),
+  limits: opt(ActorLimitsSchema)
+});
 
 // dist/contracts/chord.js
 var ServerKind = hostKind("rph.server", {});
@@ -156048,7 +156120,7 @@ var CatalogContract = remote("rph.catalog", {
       order: opt(oneOf2("ascending", "descending"))
     }), union2([unknown2(), nul2()])),
     readContextInventory: method(obj2({ ...readTarget }), union2([unknown2(), nul2()])),
-    readActors: method(byId, unknown2()),
+    readActors: method(byId, arr2(ActorSummarySchema)),
     readRooms: method(obj2({
       id: str2(),
       actorId: opt(str2()),
@@ -156094,7 +156166,7 @@ var SessionContract = remote("rph.session", {
     pid: num2(),
     view: unknown2(),
     taskGraph: unknown2(),
-    actors: unknown2(),
+    actors: arr2(ActorSummarySchema),
     rooms: arr2(RoomSummarySchema),
     multiplexSummary: MultiplexSummarySchema,
     pendingApprovals: unknown2(),
@@ -156115,7 +156187,8 @@ var SessionContract = remote("rph.session", {
       cursor: opt(map2(unknown2()))
     }), unknown2()),
     configure: method(sessionConfiguration, bool2()),
-    ensureActor: method(obj2({ id: str2(), name: opt(str2()), standing: opt(bool2()), systemPrompt: opt(str2()), model: opt(union2([model2, nul2()])) }), obj2({ id: str2(), name: str2(), conversationId: int2(), standing: bool2() })),
+    ensureActor: method(EnsureActorInputSchema, EnsureActorOutputSchema),
+    invalidateGuidance: method(obj2({ revision: str2() }), bool2()),
     fork: method(SessionForkSchema, ForkResultSchema),
     registerSeat: method(chordRecords(RegisterSeatInputSchema), MuxSeatRecordSchema),
     reportSeatFault: method(SeatFaultRecordSchema, int2()),
@@ -156230,7 +156303,8 @@ var HostGuidanceContract = remote("rph.host.guidance", {
   ...server,
   state: {},
   methods: {
-    roots: method(obj2({ sessionId: str2(), scope: opt(scope) }), hostGuidanceRoots)
+    roots: method(obj2({ sessionId: str2(), scope: opt(scope) }), hostGuidanceRoots),
+    overlay: method(obj2({ sessionId: str2(), scope: opt(scope), actorRole: opt(str2()), knownRevision: opt(str2()) }), union2([HostGuidanceOverlayResultSchema, nul2()]))
   }
 });
 // dist/contracts/models/types.js
@@ -169338,15 +169412,8 @@ function scanStart(requested, cursor, fallback) {
 function nextCursor(id, order) {
   return { after: id, order };
 }
-// src/core/actors/registry.ts
-var current = {
-  version: 1,
-  scope: "conversation",
-  history: "latest",
-  fork: "initial",
-  checkpointWhen: () => true
-};
-var rewind = { ...current, history: "rewindable", fork: "asOf" };
+// src/core/actors/state.ts
+init_models();
 var Actors = defineDoc({
   kind: "rph.actors",
   version: 1,
@@ -169355,10 +169422,69 @@ var Actors = defineDoc({
   checkpointWhen: () => true
 });
 var ActorState = defineDoc({
-  ...current,
+  version: 1,
+  scope: "conversation",
+  history: "latest",
+  fork: "initial",
+  checkpointWhen: () => true,
   kind: "rph.actor.state",
   initial: () => ({ id: "", name: "", standing: false, stretch: 0 })
 });
+function isActorToolMap(tools) {
+  return !!tools && !Array.isArray(tools) && !Array.isArray(tools.remove);
+}
+function actorSummary(state, conversationId) {
+  const { id, role, name, standing, model, thinkingLevel, sampling, limits } = state;
+  return {
+    id,
+    name,
+    conversationId,
+    standing,
+    ...role && { role },
+    ...model && { model },
+    ...thinkingLevel && { thinkingLevel },
+    ...sampling && { sampling },
+    ...limits && { limits }
+  };
+}
+async function configureSeat(models, tx, id, change, listed) {
+  if (change)
+    await configure(tx, id, change);
+  const agent = await tx.doc(AgentDoc, id);
+  const model = agent.model && models?.getModel(agent.model.provider, agent.model.modelId);
+  if (model && agent.thinkingLevel !== undefined) {
+    const level = clampThinkingLevel(model, agent.thinkingLevel);
+    if (level !== agent.thinkingLevel)
+      await configure(tx, id, { thinkingLevel: level });
+  }
+  const state = await tx.doc(ActorState, id);
+  if (!state.id)
+    return model;
+  if (agent.model)
+    state.model = { ...agent.model };
+  else
+    delete state.model;
+  if (agent.thinkingLevel)
+    state.thinkingLevel = agent.thinkingLevel;
+  else
+    delete state.thinkingLevel;
+  if (listed !== false) {
+    const { byId } = await tx.doc(Actors);
+    const key = "actor:" + state.id;
+    if (listed || byId[key]?.conversationId === id)
+      byId[key] = actorSummary(state, id);
+  }
+  return model;
+}
+
+// src/core/actors/registry.ts
+var rewind = {
+  version: 1,
+  scope: "conversation",
+  history: "rewindable",
+  fork: "asOf",
+  checkpointWhen: () => true
+};
 var Todo = defineDoc({
   ...rewind,
   kind: "rph.todo",
@@ -169369,7 +169495,7 @@ var Workflow = defineDoc({
   kind: "rph.workflow",
   initial: () => ({ work: null, chosen: null, loaded: [], skills: [] })
 });
-var CORE_EXT_NAMES = ["rph.context", "rph.retry", "rph.core"];
+var CORE_EXT_NAMES = ["rph.context", "rph.retry", "rph.core", "rph.seat.tools", "rph.actor.runtime"];
 async function ensureConversationDocs(tx, conversationId) {
   const agent = await tx.doc(AgentDoc, conversationId);
   if (Array.isArray(agent.extensions)) {
@@ -169382,24 +169508,19 @@ async function ensureConversationDocs(tx, conversationId) {
   await tx.doc(Todo, conversationId);
   await tx.doc(Workflow, conversationId);
 }
-async function ensureRootActor(tx, conversationId, actor) {
+async function ensureRootActor(tx, conversationId, actor, models) {
   const actors = await tx.doc(Actors);
   const state = await tx.doc(ActorState, conversationId);
   if (state.id) {
     const existingKey = "actor:" + state.id;
     const listed = actors.byId[existingKey];
-    if (!listed) {
-      actors.byId[existingKey] = { id: state.id, name: state.name || state.id, conversationId };
-    }
-    if (actor.agent)
-      await configure(tx, conversationId, actor.agent);
-    await ensureConversationDocs(tx, conversationId);
+    await registerActor(tx, conversationId, { ...actor, id: state.id }, !listed || listed.conversationId === conversationId, false, models);
     return state.id;
   }
   const primaryKey = "actor:" + actor.id;
   const primary = actors.byId[primaryKey];
   if (!primary || primary.conversationId === conversationId) {
-    await registerActor(tx, conversationId, actor, true);
+    await registerActor(tx, conversationId, actor, true, false, models);
     return actor.id;
   }
   const scopedId = `${actor.id}:${conversationId}`;
@@ -169407,10 +169528,10 @@ async function ensureRootActor(tx, conversationId, actor) {
     ...actor,
     id: scopedId,
     name: actor.name ?? actor.id
-  }, true);
+  }, true, false, models);
   return scopedId;
 }
-async function registerActor(tx, conversationId, actor, listed = true, rebind = false) {
+async function registerActor(tx, conversationId, actor, listed = true, rebind = false, models) {
   if (!actor.id || actor.id.includes("/") || actor.id.includes("+"))
     throw new Error("actor_id");
   const actors = listed ? await tx.doc(Actors) : undefined;
@@ -169421,33 +169542,50 @@ async function registerActor(tx, conversationId, actor, listed = true, rebind = 
   const state = await tx.doc(ActorState, conversationId);
   if (state.id && state.id !== actor.id && !rebind)
     throw new Error("actor_mismatch");
-  if (!existing || rebind) {
-    state.id = actor.id;
-    state.name = actor.name ?? (state.name || actor.id);
-    state.standing = actor.standing ?? state.standing ?? false;
-    if (actors)
-      actors.byId[key] = { id: state.id, name: state.name, conversationId };
-    if (actor.agent)
-      await configure(tx, conversationId, actor.agent);
-  } else {
-    if (actor.name !== undefined) {
-      state.name = actor.name;
-      if (actors)
-        actors.byId[key] = { id: state.id, name: state.name, conversationId };
+  state.name = actor.name ?? (state.id ? state.name : actor.id);
+  state.id = actor.id;
+  state.standing = actor.standing ?? state.standing ?? false;
+  if (actor.role === null)
+    delete state.role;
+  else if (actor.role !== undefined)
+    state.role = actor.role;
+  if (actor.sampling === null)
+    delete state.sampling;
+  else if (actor.sampling !== undefined)
+    state.sampling = actor.sampling;
+  const hadTurnLimit = state.limits?.maxTurns !== undefined;
+  if (actor.limits === null)
+    delete state.limits;
+  else if (actor.limits !== undefined)
+    state.limits = actor.limits;
+  const replaceTurns = actor.limits === null || actor.limits?.maxTurns !== undefined || actor.limits !== undefined && hadTurnLimit;
+  await configureSeat(models, tx, conversationId, {
+    ...actor.agent,
+    ...actor.thinkingLevel !== undefined && { thinkingLevel: actor.thinkingLevel },
+    ...replaceTurns && { maxTurns: actor.limits?.maxTurns ?? null }
+  }, listed);
+  if (actor.tools !== undefined) {
+    const agent = await tx.doc(AgentDoc, conversationId);
+    if (actor.tools === null) {
+      delete state.tools;
+      delete agent.tools;
+    } else {
+      state.tools = actor.tools;
+      const tools = actor.tools;
+      if (isActorToolMap(tools))
+        agent.tools = { remove: Object.keys(tools).filter((name) => tools[name] === "off") };
+      else
+        agent.tools = Array.isArray(tools) ? [...tools] : { remove: [...tools.remove] };
     }
-    if (actor.standing !== undefined)
-      state.standing = actor.standing;
-    if (actor.agent)
-      await configure(tx, conversationId, actor.agent);
   }
   await ensureConversationDocs(tx, conversationId);
 }
-function createActorRegistry(harness, root) {
+function createActorRegistry(harness, root, models) {
   async function ensure(actor, ctx) {
     const id = await harness.commit(async (tx) => {
       const existing = (await tx.doc(Actors)).byId["actor:" + actor.id];
       if (existing) {
-        await registerActor(tx, existing.conversationId, actor, true);
+        await registerActor(tx, existing.conversationId, actor, true, false, models);
         return existing.conversationId;
       }
       const id = actor.id === "lead" ? root.id : (await tx.createConversation({ ownership: { kind: "ownerless" } })).id;
@@ -169456,7 +169594,7 @@ function createActorRegistry(harness, root) {
         if (model)
           await configure(tx, id, { model });
       }
-      await registerActor(tx, id, actor);
+      await registerActor(tx, id, actor, true, false, models);
       return id;
     }, ctx);
     return await harness.conversation(id, ctx);
@@ -169466,7 +169604,7 @@ function createActorRegistry(harness, root) {
     return actor && harness.conversation(actor.conversationId, ctx);
   }
   async function ensureRoot(actor, ctx) {
-    return harness.commit((tx) => ensureRootActor(tx, root.id, actor), ctx);
+    return harness.commit((tx) => ensureRootActor(tx, root.id, actor, models), ctx);
   }
   return {
     ensure,
@@ -169486,7 +169624,7 @@ function createActorRegistry(harness, root) {
     async fork(parent, at, ctx, actor, rebind = false) {
       return parent.fork(at, {
         ownership: { kind: "ownerless" },
-        init: (tx, id) => registerActor(tx, id, actor ?? { id: "branch:" + id }, !!actor, rebind)
+        init: (tx, id) => registerActor(tx, id, actor ?? { id: "branch:" + id }, !!actor, rebind, models)
       }, ctx);
     }
   };
@@ -172605,7 +172743,77 @@ function parseFrontmatter(source) {
     throw new Error("frontmatter_open");
   const header = match?.index === 0 ? parseYaml(match[1]) : {};
   const body = match?.index === 0 ? text.slice(match[0].length) : text;
-  return { header, body, disabled: header.disabled === true || header.enabled === false || /^<!--\s*disabled\s*-->$/i.test(body.trim()) };
+  return { header, body, disabled: header.off === true || header.disabled === true || header.enabled === false || /^<!--\s*disabled\s*-->$/i.test(body.trim()) };
+}
+
+// src/guidance/loader/composition.ts
+function spellings(path) {
+  if (!/^\.?(agents|rules|tools|skills|workflows)\//.test(path))
+    return [path];
+  const plain = path.replace(/^\./, "");
+  return [plain, "." + plain];
+}
+var indexes = new WeakMap;
+function indexOverlay(files) {
+  const cached = indexes.get(files);
+  if (cached)
+    return cached;
+  const index = new Map;
+  for (const path of Object.keys(files))
+    index.set(path.replace(/^(?:\.?\/)+/, ""), files[path]);
+  indexes.set(files, index);
+  return index;
+}
+function merge3(base, overlay) {
+  const merged = { ...base };
+  for (const [name, value] of Object.entries(overlay)) {
+    if (value === null)
+      delete merged[name];
+    else
+      Object.defineProperty(merged, name, {
+        enumerable: true,
+        configurable: true,
+        writable: true,
+        value: mapping(value) ? merge3(mapping(base[name]) ? base[name] : {}, value) : value
+      });
+  }
+  return merged;
+}
+var suppressed = Object.freeze({ disabled: true, body: "", header: Object.freeze({}) });
+function parseEntry(path, entry, disk = false) {
+  const yaml = /\.ya?ml$/.test(path);
+  const parsed = entry.off ? suppressed : yaml ? { header: parseYaml(entry.content), body: "", disabled: false } : parseFrontmatter(entry.content);
+  const { header, body } = parsed;
+  const disabled = parsed.disabled || header.off === true || header.disabled === true || header.enabled === false;
+  const enable = entry.off === false || header.off === false || header.disabled === false || header.enabled === true;
+  const mode = entry.mode ?? header.mode;
+  const append = mode === "append" || mode === undefined && disk && /(^|\/)config\.ya?ml$/.test(path);
+  if (header.mode === "append" || header.mode === "replace")
+    delete header.mode;
+  for (const key of ["off", "enabled", "disabled"])
+    if (typeof header[key] === "boolean")
+      delete header[key];
+  return { header, body, disabled, enable, append, yaml };
+}
+function compose(base, next) {
+  if (next.disabled || base?.disabled && !next.enable)
+    return base ? { ...base, disabled: true } : suppressed;
+  const inherited = next.append ? base : undefined;
+  const previous = inherited?.body ?? "";
+  const body = previous && next.body ? previous.replace(/\n+$/, "") + `
+
+` + next.body.replace(/^\n+/, "") : previous || next.body;
+  const header = next.yaml || inherited ? merge3(inherited?.header ?? {}, next.header) : next.header;
+  return { header, body, disabled: false };
+}
+function serialize(file, yaml) {
+  if (!yaml && !Object.keys(file.header).length)
+    return file.body;
+  const mapping = JSON.stringify(file.header, null, 2);
+  return yaml ? mapping : `---
+` + mapping + `
+---
+` + file.body;
 }
 
 // src/guidance/loader/roots.ts
@@ -172645,34 +172853,19 @@ function resolveShippedGuidanceDir() {
     }
     return resolve2(env);
   }
-  const here = import.meta.url?.startsWith("file:") ? dirname(fileURLToPath(import.meta.url)) : process.cwd();
-  for (const path of [
-    resolve2(here, "../guidance-harness"),
-    join(here, "guidance-harness"),
-    resolve2(here, "../guidance"),
-    join(here, "guidance"),
-    resolve2(here, "../../guidance"),
-    resolve2(here, "../../../guidance")
-  ]) {
-    if (existsSync(join(path, ".prompts", "inbox.md")))
-      return path;
+  const here = dirname(fileURLToPath(import.meta.url));
+  for (let dir = here, depth = 0;depth < 10; depth++) {
+    for (const folder of ["guidance-harness", "guidance"]) {
+      const candidate = join(dir, folder);
+      if (existsSync(join(candidate, ".prompts", "inbox.md")))
+        return candidate;
+    }
+    const parent = dirname(dir);
+    if (parent === dir)
+      break;
+    dir = parent;
   }
-  return resolve2("guidance");
-}
-function merge3(base, overlay) {
-  const merged = { ...base };
-  for (const [name, value] of Object.entries(overlay)) {
-    if (value === null)
-      delete merged[name];
-    else
-      Object.defineProperty(merged, name, {
-        enumerable: true,
-        configurable: true,
-        writable: true,
-        value: mapping(value) ? merge3(mapping(base[name]) ? base[name] : {}, value) : value
-      });
-  }
-  return merged;
+  return resolve2(here, "../../../guidance");
 }
 function candidates(file, selector) {
   for (const name of [file, ...Object.values(selector)]) {
@@ -172683,10 +172876,12 @@ function candidates(file, selector) {
   if (Object.values(selector).some((value) => value?.includes("/")))
     throw new Error("guidance_selector");
   if (!agent)
-    return [file];
-  const rows = ["_all", tier && "_tier." + tier, lane && "_lane." + lane, agent].filter(Boolean);
-  const roots = [".agents", ...profile ? [".profiles/" + profile] : []];
-  return roots.flatMap((root) => rows.map((row) => root + "/" + row + "/" + file));
+    return [[file]];
+  const rows = new Set(["_all", tier && "_tier." + tier, lane && "_lane." + lane, agent].filter(Boolean));
+  return [...rows].map((row) => {
+    const suffix = "/" + row + "/" + file;
+    return [".agents" + suffix, ...profile ? [".profiles/" + profile + suffix] : []];
+  });
 }
 function missing(error) {
   return ["ENOENT", "ENOTDIR"].includes(error.code ?? "");
@@ -172703,9 +172898,22 @@ async function read2(root, file) {
       throw error;
   }
 }
-function createGuidanceResolver(layers = {}) {
+var disabled = { content: "", off: true };
+async function readCandidate(readEntry, path) {
+  const versions = await Promise.all(spellings(path).map(async (name) => {
+    const [entry, marker] = await Promise.all([readEntry(name), readEntry(name + ".disabled")]);
+    return marker && !marker.off ? disabled : entry;
+  }));
+  return { path, entry: versions.at(-1) ?? versions[0] };
+}
+function createGuidanceResolver(layers = {}, options = {}) {
   const paths = fileRootsFor({ ...layers, shipped: layers.shipped ?? resolveShippedGuidanceDir() });
   const roots = layerOrder(paths).reverse().map((name) => ({ name, path: resolve2(paths[name]) }));
+  const shipped = roots.filter((root) => root.name === "shipped");
+  const overlays = new Map;
+  const pending = new Map;
+  let generation = 0;
+  let watchDisk = !options.overlay;
   const listeners = new Set;
   const cache = new Map;
   const stamps = new Map;
@@ -172716,16 +172924,21 @@ function createGuidanceResolver(layers = {}) {
   let timer;
   let interval;
   let checking = false;
-  function settle() {
+  function clearFiles() {
     cache.clear();
+    for (const overlay of overlays.values())
+      overlay.resolved.clear();
+  }
+  function settle() {
+    clearFiles();
     stamps.clear();
     clearTimeout(timer);
     if (!listeners.size)
       return;
     timer = setTimeout(() => {
-      cache.clear();
+      clearFiles();
       timer = setTimeout(() => {
-        cache.clear();
+        clearFiles();
         for (const listener of listeners)
           listener();
       }, 80);
@@ -172741,12 +172954,12 @@ function createGuidanceResolver(layers = {}) {
         if (stamps.get(path) === prior && await prior !== latest)
           settle();
       }));
-      await Promise.all(roots.map(async ({ path: root }) => {
+      await Promise.all((watchDisk ? roots : shipped).map(async ({ name, path: root }) => {
         const token = await stat(root).then((s) => s.dev + ":" + s.ino, () => {
           return;
         });
         const prior = watchers.get(root);
-        if (!listeners.size || prior?.token === token)
+        if (!listeners.size || !watchDisk && name !== "shipped" || prior?.token === token)
           return;
         prior?.watcher.close();
         watchers.delete(root);
@@ -172768,19 +172981,42 @@ function createGuidanceResolver(layers = {}) {
       checking = false;
     }
   }
+  function setDiskWatch(enabled) {
+    if (watchDisk === enabled)
+      return;
+    watchDisk = enabled;
+    clearFiles();
+    stamps.clear();
+    if (!enabled)
+      for (const [path, { watcher }] of watchers) {
+        if (path === shipped[0]?.path)
+          continue;
+        watcher.close();
+        watchers.delete(path);
+      }
+    if (enabled && listeners.size)
+      checkRoots();
+  }
+  function reset() {
+    generation++;
+    pending.clear();
+    overlays.clear();
+    clearFiles();
+    stamps.clear();
+    clearTimeout(timer);
+    setDiskWatch(!options.overlay);
+  }
   function close() {
     listeners.clear();
     clearInterval(interval);
     interval = undefined;
-    clearTimeout(timer);
+    reset();
     for (const { watcher } of watchers.values())
       watcher.close();
     watchers.clear();
-    cache.clear();
-    stamps.clear();
   }
   function load(root, file) {
-    if (!listeners.size)
+    if (!listeners.size || !watchDisk && root !== shipped[0]?.path)
       return read2(root, file);
     const key = join(root, file);
     let item = cache.get(key);
@@ -172794,37 +173030,92 @@ function createGuidanceResolver(layers = {}) {
     }
     return item;
   }
-  async function resolveFile(file, selector = {}) {
-    const paths = candidates(file, selector);
-    const yaml = /\.ya?ml$/.test(file);
-    const layers = await Promise.all(roots.map(async ({ name, path: root }) => {
-      const local = name === "shipped" || name === "global" ? paths : paths.map((path) => path.replace(/^\.(agents|rules|tools|skills|workflows)\//, "$1/"));
-      const [config, files] = await Promise.all([
-        file === "config.yml" ? undefined : load(root, "config.yml"),
-        Promise.all(local.map(async (path) => Promise.all([load(root, path), load(root, path + ".disabled")])))
+  function overlayFor(actorRole, ctx) {
+    const key = actorRole ?? "*";
+    const inFlight = pending.get(key);
+    if (inFlight)
+      return inFlight;
+    const prior = overlays.get(key);
+    const version = generation;
+    const request = options.overlay.fetch({ actorRole, knownRevision: prior?.revision }, ctx).then((reply) => {
+      if (version !== generation)
+        return;
+      if (!reply) {
+        overlays.delete(key);
+        setDiskWatch(!overlays.size);
+        return;
+      }
+      setDiskWatch(false);
+      if (reply.unchanged) {
+        if (!prior || reply.revision !== prior.revision)
+          throw new Error("guidance_overlay_revision");
+        return prior;
+      }
+      const current = { revision: reply.revision, files: indexOverlay(reply.files), resolved: new Map };
+      overlays.set(key, current);
+      return current;
+    }).finally(() => {
+      if (pending.get(key) === request)
+        pending.delete(key);
+    });
+    pending.set(key, request);
+    return request;
+  }
+  async function resolveLayers(ranks, overlay) {
+    const readers = (overlay ? shipped : roots).map(({ path: root }) => async (path) => {
+      const content = await load(root, path);
+      return content === undefined ? undefined : { content };
+    });
+    if (overlay)
+      readers.push(async (path) => overlay.files.get(path));
+    const layers = await Promise.all(readers.map(async (readEntry, index) => {
+      const disk = !overlay || index < shipped.length;
+      const [config, entries] = await Promise.all([
+        ranks[0][0] === "config.yml" ? undefined : readCandidate(readEntry, "config.yml"),
+        Promise.all(ranks.map((rank) => Promise.all(rank.map((path) => readCandidate(readEntry, path)))))
       ]);
-      const stack = config && parseYaml(config).stack;
-      const off = mapping(stack) && Array.isArray(stack.off) ? stack.off : [];
-      return { files, off };
+      const settings = config?.entry && parseEntry("config.yml", config.entry);
+      const stack = settings && !settings.disabled && settings.header.stack;
+      const off = new Set(mapping(stack) && Array.isArray(stack.off) ? stack.off.filter((name) => typeof name === "string").map((name) => name.replace(/^\./, "")) : []);
+      return { disk, off, entries };
     }));
     let result;
-    for (const { files, off } of layers) {
-      if (paths.some((path) => off.includes(path.replace(/^\./, "").replace(/\.(md|ya?ml)$/, ""))))
-        return { disabled: true, body: "", header: {} };
-      for (const [source, marker] of files) {
-        if (marker !== undefined)
-          result = { disabled: true, body: "", header: {} };
-        else if (source !== undefined) {
-          if (!yaml)
-            result = parseFrontmatter(source);
-          else {
-            const header = merge3(result?.header ?? {}, parseYaml(source));
-            result = { body: "", header, disabled: header.disabled === true || header.enabled === false };
-          }
+    for (let rank = 0;rank < ranks.length; rank++) {
+      for (const { disk, off, entries } of layers) {
+        for (const { path, entry } of entries[rank]) {
+          const key = path.replace(/^\./, "");
+          const source = off.has(key) || off.has(key.replace(/\.(md|ya?ml)$/, "")) ? disabled : entry;
+          if (source)
+            result = compose(result, parseEntry(path, source, disk));
         }
       }
     }
-    return result;
+    return result?.disabled ? suppressed : result;
+  }
+  async function resolveFile(file, selector = {}) {
+    const ranks = candidates(file, selector);
+    if (!options.overlay)
+      return resolveLayers(ranks);
+    const version = generation;
+    const overlay = await overlayFor(selector.agent);
+    if (version !== generation)
+      return resolveFile(file, selector);
+    if (!overlay) {
+      const value = await resolveLayers(ranks);
+      return version === generation ? value : resolveFile(file, selector);
+    }
+    const key = JSON.stringify([file, selector.tier, selector.lane, selector.profile]);
+    let result = overlay.resolved.get(key);
+    if (!result) {
+      result = resolveLayers(ranks, overlay).catch((error) => {
+        if (overlay.resolved.get(key) === result)
+          overlay.resolved.delete(key);
+        throw error;
+      });
+      overlay.resolved.set(key, result);
+    }
+    const value = await result;
+    return version === generation ? value : resolveFile(file, selector);
   }
   async function prompt(name, vars = {}, line) {
     const file = await resolveFile(".prompts/" + name + ".md");
@@ -172838,6 +173129,17 @@ function createGuidanceResolver(layers = {}) {
     resolve: resolveFile,
     prompt,
     close,
+    hasActiveOverlay: () => overlays.size > 0,
+    async refreshOverlay(actorRole, ctx) {
+      return !!options.overlay && !!await overlayFor(actorRole, ctx);
+    },
+    invalidateOverlay(revision) {
+      reset();
+      options.overlay?.invalidate?.(revision);
+      for (const listener of listeners)
+        listener();
+      return true;
+    },
     watch(listener) {
       listeners.add(listener);
       if (!interval) {
@@ -177394,7 +177696,7 @@ function omit2(obj, ...keys) {
 }
 
 // node_modules/@earendil-works/pi-ai/dist/api/bedrock-converse-stream.js
-init_models2();
+init_models();
 init_error_body();
 init_event_stream();
 init_identity();
@@ -180933,7 +181235,7 @@ function registerBunOAuthFlows() {
 }
 
 // src/models/index.ts
-init_models2();
+init_models();
 init_transcript();
 
 // src/telemetry/spans/index.ts
@@ -181023,10 +181325,10 @@ function recordCodemodeRunSpan(context, a) {
 // node_modules/@earendil-works/pi-ai/dist/index.js
 init_lazy();
 init_credential_store();
-init_models2();
+init_models();
 
 // node_modules/@earendil-works/pi-ai/dist/providers/faux.js
-init_models2();
+init_models();
 init_event_stream();
 init_streaming_json();
 var DEFAULT_API = "faux";
@@ -181818,7 +182120,7 @@ function createRetryExtension(getHarness, policy = {}) {
 }
 
 // src/models/index.ts
-init_models2();
+init_models();
 var OPENAI_COMPATIBLE_PROVIDER = "openai-compatible";
 function openaiCompatibleProvider() {
   return createProvider({
@@ -181967,7 +182269,7 @@ function createCoreSessionExtensions(deps = {}) {
       const actor = await read.snapshot(ActorState, conversationId, ctx);
       if (!actor?.id)
         return;
-      const selector = { agent: actor.name };
+      const selector = { agent: actor.role ?? actor.id };
       const meta = await guidance.resolve("agent.yml", selector);
       if (meta?.disabled)
         return;
@@ -182004,7 +182306,7 @@ function createCoreSessionExtensions(deps = {}) {
   }) };
   async function bind(harness, root, ctx, storage) {
     current = harness;
-    const actors = createActorRegistry(harness, root);
+    const actors = createActorRegistry(harness, root, models);
     const rootActorId = await actors.ensureRoot(deps.actors?.find((actor) => actor.id === "lead") ?? { id: "lead" }, ctx);
     for (const actor of deps.actors ?? [])
       if (actor.id !== "lead")
@@ -186974,11 +187276,16 @@ function compileZonedPrompt(blocks, options = {}) {
   const ephemeral = options.supportsEphemeralBreakpoints ?? (options.provider === "anthropic" || options.api === "anthropic-messages" || options.cacheControlFormat === "anthropic");
   const prefix = createHash2("sha256");
   const systemBlocks = [];
+  const workingSetBlocks = [];
+  const volatileBlocks = [];
+  const stateless = options.statelessWindow === true;
   let index = 0;
   let totalEstimatedTokens = 0;
   const breakdown = zones.map((zone) => {
+    const segments = stateless || zone < 2 ? systemBlocks : zone === 2 ? workingSetBlocks : volatileBlocks;
     const blockIds = [];
     const hashes = [];
+    let checkpoint = -1;
     let estimatedTokens = 0;
     while (sorted[index]?.zone === zone) {
       const block = sorted[index++];
@@ -186987,112 +187294,255 @@ function compileZonedPrompt(blocks, options = {}) {
       prefix.update(frame(block));
       hashes.push(prefix.copy().digest("hex"));
       estimatedTokens += tokens(content.length, options.estimate);
-      const checkpoint = ephemeral && zone < 3 && sorted[index]?.zone !== zone;
-      systemBlocks.push({
-        id,
-        zone,
-        slot,
-        role,
-        type: "text",
-        text: content,
-        ...checkpoint ? { cacheControl: { type: "ephemeral" } } : {}
-      });
+      if (ephemeral && zone < 3 && segments === systemBlocks && content.length)
+        checkpoint = segments.length;
+      segments.push({ id, zone, slot, role, type: "text", text: content });
     }
+    if (checkpoint >= 0)
+      segments[checkpoint] = { ...segments[checkpoint], cacheControl: { type: "ephemeral" } };
     totalEstimatedTokens += estimatedTokens;
     const row = {
       zone,
       blockIds,
       estimatedTokens,
       prefixHash: hashes.at(-1) ?? prefix.copy().digest("hex"),
-      cacheBreakpointApplied: ephemeral && zone < 3 && blockIds.length > 0
+      cacheBreakpointApplied: checkpoint >= 0
     };
     fingerprints.set(row, hashes);
     return row;
   });
-  return { blocks: sorted, systemBlocks, breakdown, totalEstimatedTokens };
+  return { blocks: sorted, systemBlocks, workingSetBlocks, volatileBlocks, breakdown, totalEstimatedTokens };
 }
 
 // src/prompts/zones/requests.ts
 function sectionBlock(id, content) {
   const base = { id, slot: id, role: "system", content };
-  switch (id) {
-    case "instructions":
-      return { ...base, zone: 0, volatility: "static" };
-    case "rph.actor":
-      return { ...base, zone: 1, volatility: "session_stable" };
-    case "rph.map":
-      return { ...base, zone: 2, volatility: "working_set" };
-    default:
-      return { ...base, zone: 3, volatility: "volatile" };
-  }
+  if (id === "instructions" || id.startsWith("z0."))
+    return { ...base, zone: 0, volatility: "static" };
+  if (id === "rph.actor" || id === "rph.faux.actor" || id.startsWith("z1."))
+    return { ...base, zone: 1, volatility: "session_stable" };
+  if (id === "rph.map" || id.startsWith("z2.") || /(^|[.:-])(working[-_]set|at_hand)($|[.:-])/.test(id))
+    return { ...base, zone: 2, volatility: "working_set" };
+  return { ...base, zone: 3, volatility: "volatile" };
 }
 function hasMessages(payload) {
   return !!payload && typeof payload === "object" && "messages" in payload && Array.isArray(payload.messages);
 }
-function applyPromptBreakpoints(payload, segments) {
-  const first = payload.messages[0];
-  const instruction = first?.role === "system" || first?.role === "developer" ? first.content : undefined;
-  const system = payload.system ?? instruction;
-  if (Array.isArray(system) && segments.length && system.some((part) => part.cache_control?.type === "ephemeral")) {
-    const parts = segments.filter((segment) => segment.text.length > 0);
-    const text = parts.map((part) => part.text).join(`
+function markSystem(system, segments, hint, stateless) {
+  if (!system)
+    return system;
+  const parts = typeof system === "string" ? [{ type: "text", text: system }] : system;
+  const blocks = segments.filter((block) => block.text.length > 0);
+  if (!blocks.length)
+    return system;
+  const text = parts.map((part) => part.text ?? "").join("");
+  const separator = [`
 
-`);
-    const index = system.findIndex((part) => part.type === "text" && part.text === text && part.cache_control?.type === "ephemeral");
-    if (index >= 0) {
-      for (let i = 0;i < index; i++) {
-        if (system[i].cache_control?.type === "ephemeral")
-          delete system[i].cache_control;
+`, `
+`, ""].find((joiner) => text.endsWith(blocks.map((b) => b.text).join(joiner)));
+  if (separator === undefined)
+    return system;
+  const ends = new Map;
+  let cursor = text.length;
+  for (let i = blocks.length - 1;i >= 0; i--) {
+    const { zone, text } = blocks[i];
+    if ((zone < 2 || stateless && zone === 2) && !ends.has(zone))
+      ends.set(zone, cursor);
+    cursor -= text.length + separator.length;
+  }
+  if (!ends.size)
+    return system;
+  const result = [];
+  let offset = 0;
+  const boundaries = [...ends.values()].reverse();
+  for (const part of parts) {
+    if (!part.text) {
+      result.push(part);
+      continue;
+    }
+    let start = 0;
+    for (const end of boundaries) {
+      if (end <= offset || end > offset + part.text.length)
+        continue;
+      result.push({ ...part, text: part.text.slice(start, end - offset), cache_control: hint });
+      start = end - offset;
+    }
+    if (start < part.text.length)
+      result.push(start ? { ...part, text: part.text.slice(start) } : part);
+    offset += part.text.length;
+  }
+  return result;
+}
+function applyPromptBreakpoints(payload, segments, options = {}) {
+  if (!hasMessages(payload))
+    return payload;
+  const { messages } = payload;
+  const first = messages[0];
+  const instruction = first?.role === "system" || first?.role === "developer";
+  let hint;
+  function clear(item) {
+    if (item.cache_control?.type === "ephemeral")
+      hint ??= item.cache_control;
+    delete item.cache_control;
+  }
+  clear(payload);
+  if (Array.isArray(payload.system))
+    payload.system.forEach(clear);
+  for (const message of messages) {
+    clear(message);
+    if (Array.isArray(message.content))
+      message.content.forEach(clear);
+  }
+  const tools = payload.tools?.filter((tool) => tool.cache_control) ?? [];
+  const tool = tools.at(-1);
+  for (const item of tools)
+    clear(item);
+  const enabled = options.supportsEphemeralBreakpoints ?? (!!hint || options.provider === "anthropic" || options.api === "anthropic-messages" || options.cacheControlFormat === "anthropic" || segments.some((segment) => segment.cacheControl));
+  if (!enabled)
+    return payload;
+  hint ??= { type: "ephemeral" };
+  const stateless = options.statelessWindow ?? segments.some((part) => part.zone >= 2);
+  if (payload.system)
+    payload.system = markSystem(payload.system, segments, hint, stateless);
+  else if (instruction && first.content)
+    first.content = markSystem(first.content, segments, hint, stateless);
+  const volatileSystem = stateless && segments.some((part) => part.zone === 3 && part.text);
+  if (!volatileSystem) {
+    for (let i = messages.length - 2;i >= 0; i--) {
+      const settled = messages[i];
+      if (settled.role === "system" || settled.role === "developer")
+        continue;
+      if (typeof settled.content === "string" && settled.content.length) {
+        settled.content = [{ type: "text", text: settled.content, cache_control: hint }];
+        break;
       }
-      const { cache_control: hint, ...template } = system[index];
-      system.splice(index, 1, ...parts.map((part, i) => ({
-        ...template,
-        text: (i ? `
-
-` : "") + part.text,
-        ...part.cacheControl ? { cache_control: hint } : {}
-      })));
+      if (Array.isArray(settled.content)) {
+        const part = settled.content.findLast((item) => item.type !== "thinking" && item.type !== "redacted_thinking" && (item.type !== "text" || !!item.text));
+        if (part) {
+          part.cache_control = hint;
+          break;
+        }
+      }
     }
   }
-  const last = payload.messages.at(-1);
-  if (last && (last !== first || !instruction) && Array.isArray(last.content)) {
-    const part = last.content.findLast((item) => item.cache_control?.type === "ephemeral");
-    if (part)
-      delete part.cache_control;
-  }
+  const thirdBoundary = stateless && segments.some((part) => part.zone === 2 && part.text);
+  if (tool && (volatileSystem || !thirdBoundary))
+    tool.cache_control = hint;
+  return payload;
 }
-function zonedPromptHook() {
+function frame2(blocks, timestamp) {
+  return { role: "user", content: blocks.map((block) => block.text).join(`
+
+`), timestamp };
+}
+function workingDelta(message) {
+  const blocks = [];
+  for (const [id, text] of Object.entries(message.sections ?? {})) {
+    const block = sectionBlock(id, text ?? "");
+    if (block.zone !== 2)
+      continue;
+    if (text === null)
+      blocks.push({ ...block, content: renderSystemMessageUpdate({
+        role: "system",
+        content: "",
+        sections: { [id]: null },
+        timestamp: message.timestamp
+      }) });
+    else if (text)
+      blocks.push(block);
+  }
+  if (blocks.length)
+    return frame2(compileZonedPrompt(blocks).workingSetBlocks, message.timestamp);
+}
+function projectTranscript(messages, initial, statelessWindow) {
+  const current = getCurrentSystemMessage(messages);
+  const head = statelessWindow ? current : initial;
+  const base = contentText2(head.content);
+  const blocks = Object.entries(current.sections ?? {}).flatMap(([id, text]) => {
+    if (!text)
+      return [];
+    const block = sectionBlock(id, text);
+    return !statelessWindow && block.zone === 2 ? [] : [block];
+  });
+  if (!statelessWindow) {
+    for (const [id, text] of Object.entries(initial.sections ?? {})) {
+      if (!text)
+        continue;
+      const block = sectionBlock(id, text);
+      if (block.zone === 2)
+        blocks.push(block);
+    }
+  }
+  if (base)
+    blocks.unshift({
+      id: "content",
+      slot: "content",
+      role: "system",
+      content: base,
+      zone: 0,
+      volatility: "static"
+    });
+  const compiled = compileZonedPrompt(blocks, { supportsEphemeralBreakpoints: true, statelessWindow });
+  const segments = compiled.systemBlocks;
+  const sections = Object.fromEntries(segments.slice(base ? 1 : 0).map((part) => [part.id, part.text]));
+  const output = [{ ...head, sections }];
+  if (statelessWindow)
+    return { segments, messages: [...output, ...messages.filter((m) => m.role !== "system")] };
+  const working = compiled.workingSetBlocks;
+  const anchor = working.length && initial.timestamp > 0 ? messages.findLastIndex((m) => m.role === "user" && m.timestamp <= initial.timestamp) : -1;
+  const position = anchor >= 1 ? anchor : messages.at(-1)?.role === "user" ? messages.length - 1 : messages.length;
+  for (let i = 1;i < messages.length; i++) {
+    if (working.length && i === position)
+      output.push(frame2(working, initial.timestamp));
+    const message = messages[i];
+    if (message.role !== "system") {
+      output.push(message);
+      continue;
+    }
+    const delta = workingDelta(message);
+    if (delta) {
+      const index = output.length - (output.at(-1)?.role === "user" ? 1 : 0);
+      output.splice(index, 0, delta);
+    }
+    const { sections: _, ...rest } = message;
+    if (rest.toolsAdded?.length || rest.toolsRemoved?.length || contentText2(rest.content))
+      output.push(rest);
+  }
+  if (working.length && position === messages.length)
+    output.push(frame2(working, initial.timestamp));
+  if (compiled.volatileBlocks.length) {
+    const last = output.at(-1);
+    const tail = frame2(compiled.volatileBlocks, last.timestamp);
+    if (last.role === "user" && last === messages.findLast((m) => m.role !== "system")) {
+      const text = `
+
+` + tail.content;
+      output[output.length - 1] = { ...last, content: typeof last.content === "string" ? last.content + text : [...last.content, { type: "text", text }] };
+    } else
+      output.push(tail);
+  }
+  return { segments, messages: output };
+}
+function zonedPromptHook({ statelessWindow = false } = {}) {
   const prompts = new WeakMap;
   return hook(GenerationTask, {
     beforeRequest({ messages }, api) {
       const initial = getInitialSystemMessage(messages);
       if (!initial)
         return;
-      const base = contentText2(initial.content);
-      const blocks = Object.entries(initial.sections ?? {}).flatMap(([id, text]) => text ? [sectionBlock(id, text)] : []);
-      if (base)
-        blocks.unshift({
-          id: "content",
-          slot: "content",
-          role: "system",
-          content: base,
-          zone: 0,
-          volatility: "static"
-        });
-      const compiled = compileZonedPrompt(blocks, { supportsEphemeralBreakpoints: true });
-      prompts.set(api, compiled.systemBlocks);
-      if (!initial.sections)
-        return;
-      const ordered = compiled.blocks.slice(base ? 1 : 0);
-      const sections = Object.fromEntries(ordered.map((block) => [block.id, block.content]));
-      return { messages: [{ ...initial, sections }, ...messages.slice(1)] };
+      const next = projectTranscript(messages, initial, statelessWindow);
+      prompts.set(api, next.segments);
+      return { messages: next.messages };
     },
     beforeProviderRequest({ model, payload }, api) {
       if (model.api !== "anthropic-messages" && model.api !== "openai-completions")
         return;
       if (!hasMessages(payload))
         return;
-      applyPromptBreakpoints(payload, prompts.get(api) ?? []);
+      const hinted = (parts) => Array.isArray(parts) && parts.some((part) => part.cache_control);
+      if (!hinted(payload.system) && !payload.messages.some((m) => hinted(m.content)) && !payload.tools?.some((tool) => tool.cache_control))
+        return;
+      applyPromptBreakpoints(payload, prompts.get(api) ?? [], { statelessWindow });
       return { payload };
     }
   });
@@ -187980,14 +188430,23 @@ function parseRule(rule, names) {
 function insidePeer(target, peers) {
   return peers.some((peer) => target === peer || target.startsWith(peer + sep2));
 }
-function createLayeredFileTools({ roots, unreached = [], allowedTopDirs, text = guidanceText(), findLimit }) {
+function createLayeredFileTools({ roots, overlay, unreached = [], allowedTopDirs, text = guidanceText(), findLimit }) {
   const order = layerOrder(roots);
-  const names = new Set(order);
-  const layerParam = opt(oneOf(order));
-  const parsedRules = unreached.map((rule) => typeof rule === "string" ? parseRule(rule, names) : rule);
+  const overlayRoots = order.filter((name) => !["global", "workspace", "session", "overlay"].includes(name));
+  const diskNames = new Set(order);
+  const names = overlay ? new Set([...order, "overlay"]) : diskNames;
+  const layerParam = opt(oneOf([...names]));
+  const rules = (layers) => unreached.map((rule) => typeof rule === "string" ? parseRule(rule, layers) : rule);
+  const diskRules = rules(diskNames);
+  const overlayRules = overlay ? rules(names) : diskRules;
+  async function currentOverlay(ctx) {
+    const files = await overlay?.getFiles(undefined, ctx);
+    return files && indexOverlay(files);
+  }
   function visible(path, layer) {
     if (!names.has(layer) || !path || /[\\:\0]/.test(path) || path.normalize("NFC") !== path)
       return false;
+    const parsedRules = layer === "overlay" ? overlayRules : diskRules;
     const parts = path.split("/");
     if (allowedTopDirs && Object.hasOwn(allowedTopDirs, layer)) {
       const top = parts[0].toLowerCase();
@@ -188012,7 +188471,9 @@ function createLayeredFileTools({ roots, unreached = [], allowedTopDirs, text = 
     }
     return true;
   }
-  async function resolveLayerRoot(layer) {
+  async function resolveLayerRoot(layer, active) {
+    if (active && !overlayRoots.includes(layer))
+      return;
     const root = await realpath3(resolve4(roots[layer])).catch((error) => {
       if (!missing2(error))
         throw error;
@@ -188023,9 +188484,10 @@ function createLayeredFileTools({ roots, unreached = [], allowedTopDirs, text = 
     for (const other of order) {
       if (other === layer)
         continue;
-      const peer = await realpath3(resolve4(roots[other])).catch((error) => {
+      const path = resolve4(roots[other]);
+      const peer = active && !overlayRoots.includes(other) ? path : await realpath3(path).catch((error) => {
         if (missing2(error))
-          return resolve4(roots[other]);
+          return path;
         throw error;
       });
       if (root === peer)
@@ -188035,10 +188497,10 @@ function createLayeredFileTools({ roots, unreached = [], allowedTopDirs, text = 
     }
     return { root, childPeers };
   }
-  async function locate(layer, path, create = false) {
+  async function locate(layer, path, active, create = false) {
     if (!visible(path, layer))
       return;
-    const resolved = await resolveLayerRoot(layer);
+    const resolved = await resolveLayerRoot(layer, active);
     if (!resolved)
       return;
     const { root, childPeers } = resolved;
@@ -188071,11 +188533,11 @@ function createLayeredFileTools({ roots, unreached = [], allowedTopDirs, text = 
       throw new Error("missing");
     return target;
   }
-  async function read(path, only) {
-    for (const layer of only ? [only] : order) {
+  async function readDisk(path, layers, active) {
+    for (const layer of layers) {
       if (!roots[layer] || !visible(path, layer))
         continue;
-      const target = await locate(layer, path);
+      const target = await locate(layer, path, active);
       if (!target)
         continue;
       const handle = await open2(target, constants2.O_RDONLY | constants2.O_NOFOLLOW);
@@ -188087,16 +188549,57 @@ function createLayeredFileTools({ roots, unreached = [], allowedTopDirs, text = 
       }
     }
   }
+  function overlayEntry(files, path) {
+    for (const name of spellings(path).reverse()) {
+      const marker = files.get(name + ".disabled");
+      if (marker && !marker.off)
+        return { name, disabled: true };
+      const entry = files.get(name);
+      if (entry)
+        return { name, disabled: entry.off === true, entry };
+    }
+  }
+  async function read(path, only, files) {
+    if (!files)
+      return readDisk(path, only ? [only] : order, false);
+    const match = overlayEntry(files, path);
+    if (match?.disabled || path.endsWith(".disabled"))
+      return;
+    if (match && (!only || only === "overlay") && visible(path, "overlay") && visible(match.name, "overlay")) {
+      const next = parseEntry(match.name, match.entry);
+      if (next.disabled)
+        return;
+      let body = match.entry.content;
+      if (next.append) {
+        let base;
+        for (const name of spellings(path).reverse()) {
+          base = await readDisk(name, ["shipped"], true);
+          if (base)
+            break;
+        }
+        const inherited = base && compose(undefined, parseEntry(path, { content: base.text }, true));
+        const merged = compose(inherited, next);
+        if (merged.disabled)
+          return;
+        body = serialize(merged, next.yaml);
+      }
+      return { layer: "overlay", digest: digest(body), text: body };
+    }
+    if (only === "overlay")
+      return;
+    return readDisk(path, only ? [only] : overlayRoots, true);
+  }
   const file_read = defineTool({
     name: "file_read",
     description: text.tool("file_read"),
     replay: "safe",
     parameters: obj({ path: str(), layer: layerParam }),
     structuredOutputSchema: {},
-    async execute({ path, layer }) {
-      if (layer ? !visible(path, layer) : !order.some((l) => visible(path, l)))
+    async execute({ path, layer }, _api, ctx) {
+      if (layer ? !visible(path, layer) : ![...names].some((l) => visible(path, l)))
         return failure("missing");
-      const found = await read(path, layer).catch(() => {
+      const files = await currentOverlay(ctx);
+      const found = await read(path, layer, files).catch(() => {
         return;
       });
       return found ? result(found) : failure("missing");
@@ -188107,13 +188610,19 @@ function createLayeredFileTools({ roots, unreached = [], allowedTopDirs, text = 
     description: text.tool("file_write"),
     structuredOutputSchema: {},
     parameters: obj({ path: str(), text: str(), expectedDigest: opt(str()), layer: layerParam }),
-    async execute({ path, text: body, expectedDigest, layer = order[0] }) {
-      if (!layer || !roots[layer] || !visible(path, layer))
+    async execute({ path, text: body, expectedDigest, layer }, _api, ctx) {
+      const files = await currentOverlay(ctx);
+      layer ??= files ? "overlay" : order[0];
+      if (!layer || !visible(path, layer))
+        return failure("missing");
+      if (files && layer === "overlay")
+        return failure("read_only");
+      if (!roots[layer])
         return failure("missing");
       if (layer === "shipped")
         return failure("read_only");
       try {
-        const target = await locate(layer, path, true);
+        const target = await locate(layer, path, !!files, true);
         if (!target)
           return failure("missing");
         const staging = join4(target, "..", lockPrefix + digest(target.toLowerCase()));
@@ -188121,7 +188630,7 @@ function createLayeredFileTools({ roots, unreached = [], allowedTopDirs, text = 
         let moved = false;
         try {
           if (expectedDigest !== undefined) {
-            const current = await read(path, layer) ?? await read(path);
+            const current = await read(path, layer, files) ?? await read(path, undefined, files);
             if (expectedDigest !== current?.digest)
               return failure("digest_mismatch");
           }
@@ -188168,16 +188677,38 @@ function createLayeredFileTools({ roots, unreached = [], allowedTopDirs, text = 
     parameters: obj({ glob: opt(str()), limit: opt(int({ minimum: 1 })) }),
     async execute({ glob = "**/*", limit = findLimit }, _api, ctx) {
       const found = new Map;
+      const files = await currentOverlay(ctx);
+      if (files)
+        for (const path of files.keys()) {
+          ctx.abortSignal?.throwIfAborted();
+          if (path.endsWith(".disabled") || !visible(path, "overlay") || !matches2(path, glob))
+            continue;
+          const match = overlayEntry(files, path);
+          if (!match || match.name !== path || match.disabled || parseEntry(path, match.entry).disabled)
+            continue;
+          found.set(path, "overlay");
+          if (found.size === limit)
+            break;
+        }
       search:
-        for (const layer of order) {
-          const resolved = await resolveLayerRoot(layer);
+        for (const layer of files ? overlayRoots : order) {
+          if (found.size === limit)
+            break;
+          const resolved = await resolveLayerRoot(layer, !!files);
           if (!resolved)
             continue;
           for await (const path of walk(layer, resolved.root, resolved.childPeers)) {
             ctx.abortSignal?.throwIfAborted();
             if (found.has(path) || !matches2(path, glob))
               continue;
-            if (!await locate(layer, path).catch(() => {
+            if (files) {
+              if (path.endsWith(".disabled"))
+                continue;
+              const match = overlayEntry(files, path);
+              if (match && (match.disabled || visible(match.name, "overlay")))
+                continue;
+            }
+            if (!await locate(layer, path, !!files).catch(() => {
               return;
             }))
               continue;
@@ -194839,6 +195370,83 @@ var ModelInputLimitsSchema = openObject2({
 });
 
 // src/daemon/workers/host-bridge.ts
+async function fetchOverlay(host, ask, ctx) {
+  const ref = host.hold(HostGuidanceContract, {}, ctx);
+  try {
+    return await ref.overlay(ask, ctx);
+  } catch (error) {
+    if (isChordError(error, "unavailable") && error.message === HostGuidanceContract.name + " is not served here")
+      return null;
+    throw error;
+  } finally {
+    ref.release();
+  }
+}
+function createHostGuidanceOverlay(bridge) {
+  const snapshots = new Map;
+  const pending = new Map;
+  let generation = 0;
+  async function refresh(actorRole, ctx = BACKGROUND_CONTEXT) {
+    const sessionId = await bridge.resolveSessionId(undefined, ctx);
+    const scope = bridge.scopeFor(sessionId);
+    const scopeKey = scope && Object.keys(scope).sort().map((name) => [name, scope[name]]);
+    const key = JSON.stringify([sessionId, scopeKey, actorRole ?? "*"]);
+    const host = bridge.getHost(sessionId);
+    if (!host) {
+      pending.delete(key);
+      snapshots.delete(key);
+      return null;
+    }
+    const version = generation;
+    const prior = snapshots.get(key);
+    const knownRevision = prior?.revision;
+    const current = pending.get(key);
+    const request = current?.ctx === ctx ? current.request : fetchOverlay(host, {
+      sessionId,
+      ...scope && { scope },
+      ...actorRole && { actorRole },
+      ...knownRevision && { knownRevision }
+    }, ctx);
+    pending.set(key, { ctx, request });
+    try {
+      const reply = await request;
+      if (version !== generation)
+        return refresh(actorRole, ctx);
+      if (!reply) {
+        if (pending.get(key)?.request === request)
+          snapshots.delete(key);
+        return null;
+      }
+      const snapshot = reply.unchanged ? prior : reply;
+      if (!snapshot || snapshot.revision !== reply.revision)
+        throw new Error("guidance_overlay_revision");
+      if (pending.get(key)?.request === request)
+        snapshots.set(key, snapshot);
+      return { snapshot, reply };
+    } finally {
+      if (pending.get(key)?.request === request)
+        pending.delete(key);
+    }
+  }
+  return {
+    async fetch({ actorRole, knownRevision }, ctx) {
+      const current = await refresh(actorRole, ctx);
+      if (!current)
+        return null;
+      return knownRevision === current.snapshot.revision ? current.reply : current.snapshot;
+    },
+    async getFiles(actorRole, ctx) {
+      return (await refresh(actorRole, ctx))?.snapshot.files ?? null;
+    },
+    invalidate() {
+      generation++;
+      snapshots.clear();
+      pending.clear();
+      return true;
+    },
+    isActive: () => snapshots.size > 0
+  };
+}
 function defaultBridgeContext(start, getHost) {
   return {
     dataDir: start.dataDir,
@@ -195161,17 +195769,15 @@ init_dist();
 function resolveModel(models, ref) {
   return ref ? models.getModel(ref.provider, ref.modelId) : undefined;
 }
-async function configureSeat(models, tx, id, change) {
-  if (change)
-    await configure(tx, id, change);
-  const agent = await tx.doc(AgentDoc, id);
-  const model = resolveModel(models, agent.model);
-  if (model) {
-    const level = clampThinkingLevel(model, agent.thinkingLevel ?? "off");
-    if (level !== (agent.thinkingLevel ?? "off"))
-      await configure(tx, id, { thinkingLevel: level });
-  }
-  return model;
+function normalizeEnsureActor(input) {
+  const { id, actorId, model, systemPrompt, ...fields } = input;
+  const resolvedId = id ?? actorId;
+  if (!resolvedId)
+    throw new Error("actor_id");
+  return { id: resolvedId, ...fields, agent: {
+    ...systemPrompt !== undefined && { instructions: systemPrompt },
+    ...model !== undefined && { model: model && canonicalModel(model) }
+  } };
 }
 async function readyModel(session, id, ctx, host) {
   const { harness, models } = session;
@@ -195182,8 +195788,8 @@ async function readyModel(session, id, ctx, host) {
   let model = resolveModel(models, ref);
   if (!model && await host?.hydrate(ref, ctx, session.mux.id))
     model = resolveModel(models, ref);
-  const level = agent.thinkingLevel ?? "off";
-  if (model && clampThinkingLevel(model, level) !== level)
+  const level = agent.thinkingLevel;
+  if (model && level !== undefined && clampThinkingLevel(model, level) !== level)
     return harness.commit((tx) => configureSeat(models, tx, id), ctx);
   return model;
 }
@@ -195203,7 +195809,8 @@ function hostRetry(getHarness, host, policy, models) {
   const requests = new WeakMap;
   return defineExtension({ name: "rph.retry", hooks: [hook(GenerationTask, {
     beforeRequest(request, api) {
-      requests.set(api, { request });
+      if (host || policy.fallback)
+        requests.set(api, { request });
     },
     beforeProviderRequest(provider, api) {
       const saved = requests.get(api);
@@ -195211,12 +195818,12 @@ function hostRetry(getHarness, host, policy, models) {
         saved.provider = provider;
     },
     async onFailedAttempt(failure, api, ctx) {
-      const attempt = host.attempt(ctx.abortSignal);
+      const attempt = host?.attempt(ctx.abortSignal);
       const fallback = attempt?.fallback ?? policy.fallback;
       const kind = failure.message && !failure.overflow && classifyFailure(failure.message);
       const canSwitch = kind === "refusal" || kind === "rate_limit";
       if (canSwitch && fallback && !resolveModel(models, fallback))
-        await host.hydrate(fallback, ctx);
+        await host?.hydrate(fallback, ctx);
       const retry = createRetryExtension(getHarness, { ...policy, fallback });
       const handlers = retry.hooks[0].handlers;
       const saved = requests.get(api);
@@ -195232,32 +195839,67 @@ function hostRetry(getHarness, host, policy, models) {
     }
   })] });
 }
-function sessionTelemetry(sessionId, models) {
+function actorStreamOptions(sampling = {}, limits = {}) {
+  const { temperature, topP, topK, minP, presencePenalty, frequencyPenalty, repetitionPenalty, seed, stop } = sampling;
+  const params = Object.fromEntries(Object.entries({
+    top_p: topP,
+    top_k: topK,
+    min_p: minP,
+    presence_penalty: presencePenalty,
+    frequency_penalty: frequencyPenalty,
+    repetition_penalty: repetitionPenalty,
+    seed,
+    stop
+  }).filter(([, value]) => value !== undefined));
+  const caps = [sampling.maxTokens, limits.maxTokens, limits.maxOutputTokens].filter((n) => n !== undefined);
+  return {
+    ...temperature !== undefined && { temperature },
+    ...Object.keys(params).length && { samplingParams: params },
+    ...caps.length && { maxTokens: Math.min(...caps) },
+    ...limits.minAnswerTokens !== undefined && { minAnswerTokens: limits.minAnswerTokens },
+    ...limits.timeoutMs !== undefined && { timeoutMs: limits.timeoutMs }
+  };
+}
+function createActorRuntimeExtension(sessionId, models) {
   const seats = new WeakMap;
   const starts = new WeakMap;
   const actor = async (api, ctx) => seatId((await api.snapshot(ActorState, api.conversationId, ctx))?.id || String(api.conversationId));
   const identifier = (id) => /^[\w.:/@+~-]+$/.test(id) && !/^(?:sk-|Bearer\b|https?:\/\/|eyJ[\w-]+\.)/i.test(id) ? id : "redacted";
-  const stream = models.streamSimple.bind(models);
-  models.streamSimple = (model, context, options) => {
+  function requestOptions(options) {
+    const seat = options?.signal && seats.get(options.signal);
+    if (!seat || !options)
+      return options;
+    const request = { ...options, ...seat.options };
+    if (seat.options.samplingParams)
+      request.samplingParams = { ...options.samplingParams, ...seat.options.samplingParams };
     const parent = options?.telemetry;
-    const seatId = options?.signal && seats.get(options.signal);
-    if (!parent || !seatId)
-      return stream(model, context, options);
-    return stream(model, context, { ...options, telemetry: {
+    if (!parent || parent === NOOP_TELEMETRY_CONTEXT)
+      return request;
+    request.telemetry = {
       propagation: parent.propagation,
       metrics: parent.metrics,
       addLink: parent.addLink.bind(parent),
       addEvent: parent.addEvent.bind(parent),
       setAttributes: parent.setAttributes.bind(parent),
       setStatus: parent.setStatus.bind(parent),
-      startSpan: (span, run) => parent.startSpan(span.name !== RPH_SPAN_NAMES.MODEL_CALL ? span : { ...span, attributes: { ...span.attributes, sessionId: identifier(sessionId), seatId: identifier(seatId) } }, run)
-    } });
-  };
-  return defineExtension({ name: "rph.telemetry", hooks: [
+      startSpan: (span, run) => parent.startSpan(span.name !== RPH_SPAN_NAMES.MODEL_CALL ? span : { ...span, attributes: { ...span.attributes, sessionId: identifier(sessionId), seatId: identifier(seat.id) } }, run)
+    };
+    return request;
+  }
+  const simple = models.streamSimple.bind(models);
+  const stream = models.stream.bind(models);
+  models.streamSimple = (model, context, options) => simple(model, context, requestOptions(options));
+  models.stream = (model, context, options) => stream(model, context, requestOptions(options));
+  return defineExtension({ name: "rph.actor.runtime", hooks: [
     hook(GenerationTask, {
       async beforeRequest(_, api, ctx) {
-        if (ctx.telemetry !== NOOP_TELEMETRY_CONTEXT && ctx.abortSignal)
-          seats.set(ctx.abortSignal, await actor(api, ctx));
+        if (!ctx.abortSignal)
+          return;
+        const state = await api.snapshot(ActorState, api.conversationId, ctx);
+        seats.set(ctx.abortSignal, {
+          id: seatId(state?.id || String(api.conversationId)),
+          options: actorStreamOptions(state?.sampling, state?.limits)
+        });
       }
     }),
     hook(ToolTask, {
@@ -195755,27 +196397,23 @@ function createSessionWorkerFacet(runtime, extensions = {}, onTrackConversation)
           await conversation.commit((tx) => configureSeat(models, tx, conversation.id, change), ctx);
           return true;
         },
-        async ensureActor({ id: actorId, name, standing, systemPrompt, model }, ctx) {
-          if (model)
-            model = canonicalModel(model);
-          if (model)
-            await hostModels?.hydrate(model, ctx, start.id);
-          const agent = systemPrompt !== undefined || model !== undefined ? { ...systemPrompt !== undefined ? { systemPrompt } : {}, ...model !== undefined ? { model } : {} } : undefined;
-          const conv = await actors.ensure({
-            id: actorId,
-            ...name !== undefined ? { name } : {},
-            ...standing !== undefined ? { standing } : {},
-            ...agent !== undefined ? { agent } : {}
-          }, ctx);
+        async ensureActor(input, ctx) {
+          const actor = normalizeEnsureActor(input);
+          if (actor.agent?.model)
+            await hostModels?.hydrate(actor.agent.model, ctx, start.id);
+          const conv = await actors.ensure(actor, ctx);
           await readyModel(runtime, conv.id, ctx, hostModels);
           await onTrackConversation?.(conv.id, ctx, true);
           const state = await harness.snapshot(ActorState, conv.id, ctx);
-          return {
-            id: state?.id || actorId,
-            name: state?.name || name || actorId,
-            conversationId: conv.id,
-            standing: state?.standing ?? standing ?? false
-          };
+          if (!state?.id)
+            throw new Error("actor_missing");
+          return actorSummary(state, conv.id);
+        },
+        async invalidateGuidance({ revision }) {
+          const guidance = runtime.guidance;
+          guidance.invalidateOverlay?.(revision);
+          await runtime.refreshSettings();
+          return true;
         },
         async fork(input, ctx) {
           if (input.mode === "cow" || input.mode === "clone") {
@@ -195908,9 +196546,16 @@ async function openSessionWorker(start, ctx, extensions = {}) {
     global: hostRoots.global ?? join9(start.dataDir, "guidance"),
     session: hostRoots.session ?? (start.dbPath ? join9(dirname5(start.dbPath), "guidance") : undefined)
   };
+  const bridgeCtx = {
+    dataDir: start.dataDir,
+    resolveSessionId: async () => start.id,
+    scopeFor: () => start.scope,
+    getHost: () => extensions.getHost?.()
+  };
+  const hostOverlay = start.hasHostGuidanceOverlay && extensions.getHost ? createHostGuidanceOverlay(bridgeCtx) : undefined;
   const fileRoots = fileRootsFor(layers);
-  const guidance = deps?.guidance ?? createGuidanceResolver(layers);
-  const initial = await workerSettings(guidance);
+  const guidance = deps?.guidance ?? createGuidanceResolver(layers, hostOverlay ? { overlay: hostOverlay } : undefined);
+  const initial = hostOverlay ? { compaction: {}, retry: {}, attachments: {} } : await workerSettings(guidance);
   const loaded = {
     compaction: { ...initial.compaction, ...deps?.settings?.compaction },
     retry: { ...initial.retry, ...deps?.retry },
@@ -195928,13 +196573,7 @@ async function openSessionWorker(start, ctx, extensions = {}) {
   const specMap = new Map;
   for (const spec of start.hostTools ?? [])
     specMap.set(spec.name, spec);
-  const bridgeCtx = {
-    dataDir: start.dataDir,
-    resolveSessionId: async () => start.id,
-    scopeFor: () => start.scope,
-    getHost: () => extensions.getHost?.()
-  };
-  const toolText = guidanceText(...layerOrder(fileRoots).map((name) => fileRoots[name]), shipped);
+  const toolText = hostOverlay ? guidanceText(layers.shipped, shipped) : guidanceText(...layerOrder(fileRoots).map((name) => fileRoots[name]), shipped);
   const customRequiresApproval = extensions.tools?.requiresApproval;
   const customApprovalPreview = extensions.tools?.approvalPreview;
   const getHarness = () => {
@@ -195948,13 +196587,11 @@ async function openSessionWorker(start, ctx, extensions = {}) {
     harness: getHarness,
     windowOp: (conversation, op, callCtx) => windowOp(conversation, op, callCtx),
     listWindow: createListWindow(() => modelsRef, () => harnessRef),
-    registerActor: async (tx, id, actor) => {
-      await registerActor(tx, id, actor, false);
-      await configureSeat(models, tx, id);
-    },
+    registerActor: (tx, id, actor) => registerActor(tx, id, actor, false, false, models),
     room: createSessionRoomRouter(() => boundSession),
     files: {
       roots: fileRoots,
+      ...hostOverlay ? { overlay: hostOverlay } : {},
       unreached: hostRoots.unreached,
       allowedTopDirs: hostRoots.allowedTopDirs
     },
@@ -195980,17 +196617,28 @@ async function openSessionWorker(start, ctx, extensions = {}) {
     }
   });
   const fauxTagExt = createFauxActorTagExtension(start.faux);
+  const models = deps?.models ?? createRphModels();
+  const seatExtensions = [
+    createToolAllowlistGuardExtension(async (id, ctx) => {
+      const tools = (await getHarness().snapshot(ActorState, id, ctx))?.tools;
+      return isActorToolMap(tools) ? tools : undefined;
+    }),
+    createActorRuntimeExtension(start.id, models)
+  ];
   const core = createCoreSessionExtensions({
     ...deps,
+    models,
     guidance,
     retry: loaded.retry,
     attachments: loaded.attachments,
-    extensions: [createToolAllowlistGuardExtension(), ...toolExtensions, ...fauxTagExt, ...deps?.extensions ?? [], images],
-    settings: { ...deps?.settings, compaction: loaded.compaction }
+    extensions: [...seatExtensions, ...toolExtensions, ...fauxTagExt, ...deps?.extensions ?? [], images],
+    settings: {
+      ...deps?.settings,
+      compaction: loaded.compaction,
+      ...deps?.settings?.extensions && { extensions: [...seatExtensions, ...deps.settings.extensions] }
+    }
   });
-  const { models } = core;
   modelsRef = models;
-  core.registry.install(sessionTelemetry(start.id, models));
   if (start.hostTools?.length) {
     core.registry.install(createHostToolsExtension(bridgeCtx, start.hostTools, undefined, "rph.host.tools"));
   }
@@ -196001,10 +196649,8 @@ async function openSessionWorker(start, ctx, extensions = {}) {
       models.setProvider(provider);
   }
   const hostModelBridge = (start.hasHostModels || start.hostModels?.length) && !start.faux ? bindHostModels(models, bridgeCtx) : undefined;
-  if (hostModelBridge) {
-    hostModelBridge.registerAll(start.hostModels ?? []);
-    core.registry.install(hostRetry(getHarness, hostModelBridge, loaded.retry, models));
-  }
+  hostModelBridge?.registerAll(start.hostModels ?? []);
+  core.registry.install(hostRetry(getHarness, hostModelBridge, loaded.retry, models));
   let ownedPgHandle;
   let pgSql;
   let storage;
@@ -196028,22 +196674,26 @@ async function openSessionWorker(start, ctx, extensions = {}) {
   let provenanceTracker;
   let resumed = false;
   try {
-    harness = await Harness.open(storage, extensions.options?.(start, defaults) ?? defaults, ctx);
-    harnessRef = harness;
-    let generation = 0;
-    stopWatching = guidance.watch(() => {
-      const version = ++generation;
-      workerSettings(guidance).then((next) => {
-        if (generation !== version)
-          return;
-        for (const targetObj of Object.values(loaded)) {
-          for (const key of Object.keys(targetObj))
-            Reflect.deleteProperty(targetObj, key);
+    let refreshSettings = function() {
+      const refresh = workerSettings(guidance).then((next) => {
+        if (refresh !== latest)
+          return latest;
+        for (const target of Object.values(loaded)) {
+          for (const key of Object.keys(target))
+            Reflect.deleteProperty(target, key);
         }
         Object.assign(loaded.compaction, next.compaction, deps?.settings?.compaction);
         Object.assign(loaded.retry, next.retry, deps?.retry);
         Object.assign(loaded.attachments, next.attachments, deps?.attachments);
-      }).catch(() => {});
+      });
+      latest = refresh;
+      return refresh;
+    };
+    harness = await Harness.open(storage, extensions.options?.(start, defaults) ?? defaults, ctx);
+    harnessRef = harness;
+    let latest;
+    stopWatching = guidance.watch(() => {
+      refreshSettings().catch(() => console.error("guidance_refresh_failed"));
     });
     const busy = new Cell({ tasks: 0 });
     provenanceTracker = createProvenanceTracker(harness, start);
@@ -196132,7 +196782,13 @@ async function openSessionWorker(start, ctx, extensions = {}) {
       }, ctx);
       detachRootPreview = () => obs.detach();
     }
-    const facet = createSessionWorkerFacet({ start, hostModels: hostModelBridge, pgSql, publicGraph, submitInput, ...session }, extensions, (convId, _ctx, isFresh) => provenanceTracker.track(convId, isFresh));
+    const facet = createSessionWorkerFacet({ start, hostModels: hostModelBridge, pgSql, publicGraph, submitInput, refreshSettings, ...session }, extensions, (convId, _ctx, isFresh) => provenanceTracker.track(convId, isFresh));
+    const readyGuidance = async (callCtx = ctx) => {
+      if (!hostOverlay)
+        return;
+      await guidance.refreshOverlay(undefined, callCtx);
+      await refreshSettings();
+    };
     const resume = () => {
       if (resumed)
         return;
@@ -196145,6 +196801,7 @@ async function openSessionWorker(start, ctx, extensions = {}) {
       facet,
       submitInput,
       busy,
+      readyGuidance,
       resume,
       async close(context) {
         detachRootPreview?.();
@@ -196273,6 +196930,7 @@ async function runPrebuiltWorker() {
         const sent = await host.load([{ name: "rph.worker", facet: runtime.facet }], sessionCtx);
         if (sent.failed.length)
           throw sent.failed[0].error;
+        await runtime.readyGuidance(sessionCtx);
         runtime.resume();
         const busyWatch = await runtime.busy.watch(sessionCtx);
         entry.busyTasks = runtime.busy.value.tasks;

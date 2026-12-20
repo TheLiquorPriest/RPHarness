@@ -1,5 +1,5 @@
 import type { ExecutionEnv, FileChange, FileInfo as PiFileInfo, FileWatcher, WatchTarget } from "@earendil-works/pi-durable/env";
-import { type NodeWatchOptions } from "@earendil-works/pi-durable/env/node";
+import type { NodeWatchOptions } from "@earendil-works/pi-durable/env/node";
 export type { ExecutionEnv, FileChange, FileSystem, FileWatcher, WatchTarget } from "@earendil-works/pi-durable/env";
 export type { NodeWatchOptions } from "@earendil-works/pi-durable/env/node";
 export { FileError } from "@earendil-works/pi-durable/env";

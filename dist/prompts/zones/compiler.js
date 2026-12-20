@@ -38,11 +38,16 @@ export function compileZonedPrompt(blocks, options = {}) {
         (options.provider === "anthropic" || options.api === "anthropic-messages" || options.cacheControlFormat === "anthropic");
     const prefix = createHash("sha256");
     const systemBlocks = [];
+    const workingSetBlocks = [];
+    const volatileBlocks = [];
+    const stateless = options.statelessWindow === true;
     let index = 0;
     let totalEstimatedTokens = 0;
     const breakdown = zones.map(zone => {
+        const segments = stateless || zone < 2 ? systemBlocks : zone === 2 ? workingSetBlocks : volatileBlocks;
         const blockIds = [];
         const hashes = [];
+        let checkpoint = -1;
         let estimatedTokens = 0;
         while (sorted[index]?.zone === zone) {
             const block = sorted[index++];
@@ -51,17 +56,19 @@ export function compileZonedPrompt(blocks, options = {}) {
             prefix.update(frame(block));
             hashes.push(prefix.copy().digest("hex"));
             estimatedTokens += tokens(content.length, options.estimate);
-            const checkpoint = ephemeral && zone < 3 && sorted[index]?.zone !== zone;
-            systemBlocks.push({ id, zone, slot, role, type: "text", text: content,
-                ...(checkpoint ? { cacheControl: { type: "ephemeral" } } : {}) });
+            if (ephemeral && zone < 3 && segments === systemBlocks && content.length)
+                checkpoint = segments.length;
+            segments.push({ id, zone, slot, role, type: "text", text: content });
         }
+        if (checkpoint >= 0)
+            segments[checkpoint] = { ...segments[checkpoint], cacheControl: { type: "ephemeral" } };
         totalEstimatedTokens += estimatedTokens;
         const row = { zone, blockIds, estimatedTokens, prefixHash: hashes.at(-1) ?? prefix.copy().digest("hex"),
-            cacheBreakpointApplied: ephemeral && zone < 3 && blockIds.length > 0 };
+            cacheBreakpointApplied: checkpoint >= 0 };
         fingerprints.set(row, hashes);
         return row;
     });
-    return { blocks: sorted, systemBlocks, breakdown, totalEstimatedTokens };
+    return { blocks: sorted, systemBlocks, workingSetBlocks, volatileBlocks, breakdown, totalEstimatedTokens };
 }
 /** Compare the first differing position only. For a serialized comparison
  * pass both compiled prompts to distinguish edits with unchanged block IDs. */

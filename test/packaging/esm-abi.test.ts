@@ -33,7 +33,7 @@ test("every source has ESM, portable declarations and both maps, with browser-sa
   assert.match(readFileSync(cli, "utf8"), /^#!\/usr\/bin\/env node\r?\n/);
   assert.doesNotMatch(readFileSync(join(dist, "core/session/engine.d.ts"), "utf8"), /node_modules|pi-durable\/dist\//);
   const bundles = ["rph-server.js", ...workers.map(name => "workers/" + name + ".js")];
-  for (const file of [...bundles, "rph-app.js", "workers/quickjs.wasm", "workers/photon_rs_bg.wasm"])
+  for (const file of [...bundles, "rph-app.js", "workers/quickjs.wasm", "workers/photon_rs_bg.wasm", "workers/re2.wasm", "ui/re2.wasm"])
     assert.ok(statSync(join(dist, file)).size, file);
   for (const name of readdirSync(join(dist, "workers")))
     assert.ok(!existsSync(join(dist, name)), "duplicate worker asset: " + name);
@@ -43,8 +43,10 @@ test("every source has ESM, portable declarations and both maps, with browser-sa
     const js = readFileSync(join(dist, file), "utf8");
     assert.doesNotMatch(js, /\b(?:from|import|require|new URL)\s*\(?\s*["']\.\.?\/[^"'\n]+\.tsx?["']/g, file);
     if (bundles.includes(file)) assert.ok(!js.includes("esbuild"), file);
-    if (/^(contracts|client|ui)\//.test(file) || file === "rph-app.js")
+    if (/^(contracts|client|ui|helpers\/re2)\//.test(file) || file === "rph-app.js")
       assert.doesNotMatch(js, /\b(?:from|import|require)\s*\(?\s*["'](?:node|bun):/, file);
+    if (/^helpers\//.test(file))
+      assert.doesNotMatch(js, /^\s*import\b[^\n]*["'](?:node|bun):/m, file);
   }
 });
 

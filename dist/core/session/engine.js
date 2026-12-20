@@ -25,7 +25,7 @@ export function createCoreSessionExtensions(deps = {}) {
                 const actor = await read.snapshot(ActorState, conversationId, ctx);
                 if (!actor?.id)
                     return;
-                const selector = { agent: actor.name };
+                const selector = { agent: actor.role ?? actor.id };
                 const meta = await guidance.resolve("agent.yml", selector);
                 if (meta?.disabled)
                     return;
@@ -59,7 +59,7 @@ export function createCoreSessionExtensions(deps = {}) {
         }) };
     async function bind(harness, root, ctx, storage) {
         current = harness;
-        const actors = createActorRegistry(harness, root);
+        const actors = createActorRegistry(harness, root, models);
         const rootActorId = await actors.ensureRoot(deps.actors?.find(actor => actor.id === "lead") ?? { id: "lead" }, ctx);
         for (const actor of deps.actors ?? [])
             if (actor.id !== "lead")

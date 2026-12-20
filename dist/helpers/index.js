@@ -2,4 +2,5 @@
 export * from "./settings/index.js";
 export * from "./templates/index.js";
 export * from "./disk/index.js";
+export * from "./re2/index.js";
 //# sourceMappingURL=index.js.map

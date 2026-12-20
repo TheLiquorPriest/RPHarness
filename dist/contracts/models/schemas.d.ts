@@ -3,7 +3,7 @@ import type { ActorLimits, ActorSampling, ActorToolsSpec, Effort, HostGuidanceOv
 import type { ActorSummary } from "./types.ts";
 export declare function chordRecords<T>(schema: Schema<T>): Schema<T>;
 export declare const ConfigStateSchema: {
-    settings: Schema<Record<string, import("pi-multiplex/schemas").JsonValue>>;
+    settings: Schema<Record<string, import("pi-multiplex").JsonValue>>;
     guidanceLayers: Schema<string[]>;
     providers: Schema<string[]>;
 };
@@ -171,7 +171,7 @@ export declare const ArtifactMutationSchema: Schema<{
     expectedRevision?: number | undefined;
     revision?: number | undefined;
     partId: string;
-    metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
+    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
     content: string;
     action: "upsertPart";
     authorSeatId: string;
@@ -184,7 +184,7 @@ export declare const ArtifactMutationSchema: Schema<{
     expectedRevision?: number | undefined;
     revision?: number | undefined;
     partId: string;
-    metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
+    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
     content: string;
     action: "upsertPart";
     authorSeatId: string;
@@ -197,7 +197,7 @@ export declare const ArtifactMutationSchema: Schema<{
     expectedRevision?: number | undefined;
     revision?: number | undefined;
     partId: string;
-    metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
+    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
     text: string;
     action: "upsertPart";
     authorSeatId: string;
@@ -210,7 +210,7 @@ export declare const ArtifactMutationSchema: Schema<{
     expectedRevision?: number | undefined;
     revision?: number | undefined;
     partId: string;
-    metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
+    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
     text: string;
     action: "upsertPart";
     authorSeatId: string;
@@ -223,7 +223,7 @@ export declare const ArtifactMutationSchema: Schema<{
     expectedRevision?: number | undefined;
     revision?: number | undefined;
     partId: string;
-    metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
+    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
     content: string;
     action: "editPart";
     authorSeatId?: string | undefined;
@@ -235,7 +235,7 @@ export declare const ArtifactMutationSchema: Schema<{
     expectedRevision?: number | undefined;
     revision?: number | undefined;
     partId: string;
-    metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
+    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
     content: string;
     action: "editPart";
     authorSeatId?: string | undefined;
@@ -247,7 +247,7 @@ export declare const ArtifactMutationSchema: Schema<{
     expectedRevision?: number | undefined;
     revision?: number | undefined;
     partId: string;
-    metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
+    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
     text: string;
     action: "editPart";
     authorSeatId?: string | undefined;
@@ -259,7 +259,7 @@ export declare const ArtifactMutationSchema: Schema<{
     expectedRevision?: number | undefined;
     revision?: number | undefined;
     partId: string;
-    metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
+    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
     text: string;
     action: "editPart";
     authorSeatId?: string | undefined;
@@ -282,7 +282,7 @@ export declare const ArtifactMutationSchema: Schema<{
     now?: number | undefined;
     partId: string;
     content: string;
-    metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
+    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
     action: "upsertPart";
     authorSeatId: string;
     afterPartId?: string | undefined;
@@ -293,7 +293,7 @@ export declare const ArtifactMutationSchema: Schema<{
     now?: number | undefined;
     partId: string;
     content: string;
-    metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
+    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
     action: "editPart";
     authorSeatId?: string | undefined;
     expectedPartRevision: number;
@@ -391,7 +391,7 @@ export declare const ArtifactMutationResultSchema: Schema<{
         partId: string;
         revision: number;
         content: string;
-        metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
+        metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
         authorSeatId: string;
         updatedAt: number;
     } | undefined;

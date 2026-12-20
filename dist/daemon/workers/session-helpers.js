@@ -1,8 +1,9 @@
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { NOOP_TELEMETRY_CONTEXT } from "@earendil-works/pi-telemetry";
-import { AgentDoc, configure, defineExtension, GenerationTask, hook, section, ToolTask } from "@earendil-works/pi-durable";
+import { AgentDoc, defineExtension, GenerationTask, hook, section, ToolTask } from "@earendil-works/pi-durable";
 import { contextInventory } from "../../context/index.js";
 import { ActorState, Rooms, visibleRoom } from "../../core/index.js";
+import { configureSeat } from "../../core/actors/state.js";
 import { mapping } from "../../guidance/index.js";
 import { clampThinkingLevel, classifyFailure, createRetryExtension } from "../../models/index.js";
 import { canonicalModel } from "../../models/provider.js";
@@ -11,19 +12,15 @@ import { recordCodemodeRunSpan, recordToolCallSpan, RPH_SPAN_NAMES } from "../..
 function resolveModel(models, ref) {
     return ref ? models.getModel(ref.provider, ref.modelId) : undefined;
 }
-// Apply the model and effort together against the current document, including
-// a level inherited from the previous model. Pi decides the nearest effort.
-export async function configureSeat(models, tx, id, change) {
-    if (change)
-        await configure(tx, id, change);
-    const agent = await tx.doc(AgentDoc, id);
-    const model = resolveModel(models, agent.model);
-    if (model) {
-        const level = clampThinkingLevel(model, agent.thinkingLevel ?? "off");
-        if (level !== (agent.thinkingLevel ?? "off"))
-            await configure(tx, id, { thinkingLevel: level });
-    }
-    return model;
+export function normalizeEnsureActor(input) {
+    const { id, actorId, model, systemPrompt, ...fields } = input;
+    const resolvedId = id ?? actorId;
+    if (!resolvedId)
+        throw new Error("actor_id");
+    return { id: resolvedId, ...fields, agent: {
+            ...(systemPrompt !== undefined && { instructions: systemPrompt }),
+            ...(model !== undefined && { model: model && canonicalModel(model) }),
+        } };
 }
 export async function readyModel(session, id, ctx, host) {
     const { harness, models } = session;
@@ -34,8 +31,8 @@ export async function readyModel(session, id, ctx, host) {
     let model = resolveModel(models, ref);
     if (!model && await host?.hydrate(ref, ctx, session.mux.id))
         model = resolveModel(models, ref);
-    const level = agent.thinkingLevel ?? "off";
-    if (model && clampThinkingLevel(model, level) !== level)
+    const level = agent.thinkingLevel;
+    if (model && level !== undefined && clampThinkingLevel(model, level) !== level)
         return harness.commit(tx => configureSeat(models, tx, id), ctx);
     return model;
 }
@@ -59,19 +56,20 @@ export function workerInput(session, images, host) {
 export function hostRetry(getHarness, host, policy, models) {
     const requests = new WeakMap();
     return defineExtension({ name: "rph.retry", hooks: [hook(GenerationTask, {
-                beforeRequest(request, api) { requests.set(api, { request }); },
+                beforeRequest(request, api) { if (host || policy.fallback)
+                    requests.set(api, { request }); },
                 beforeProviderRequest(provider, api) {
                     const saved = requests.get(api);
                     if (saved)
                         saved.provider = provider;
                 },
                 async onFailedAttempt(failure, api, ctx) {
-                    const attempt = host.attempt(ctx.abortSignal);
+                    const attempt = host?.attempt(ctx.abortSignal);
                     const fallback = attempt?.fallback ?? policy.fallback;
                     const kind = failure.message && !failure.overflow && classifyFailure(failure.message);
                     const canSwitch = kind === "refusal" || kind === "rate_limit";
                     if (canSwitch && fallback && !resolveModel(models, fallback))
-                        await host.hydrate(fallback, ctx);
+                        await host?.hydrate(fallback, ctx);
                     const retry = createRetryExtension(getHarness, { ...policy, fallback });
                     const handlers = retry.hooks[0].handlers;
                     const saved = requests.get(api);
@@ -90,34 +88,62 @@ export function hostRetry(getHarness, host, policy, models) {
                 },
             })] });
 }
-export function sessionTelemetry(sessionId, models) {
+function actorStreamOptions(sampling = {}, limits = {}) {
+    const { temperature, topP, topK, minP, presencePenalty, frequencyPenalty, repetitionPenalty, seed, stop } = sampling;
+    const params = Object.fromEntries(Object.entries({
+        top_p: topP, top_k: topK, min_p: minP, presence_penalty: presencePenalty,
+        frequency_penalty: frequencyPenalty, repetition_penalty: repetitionPenalty, seed, stop,
+    }).filter(([, value]) => value !== undefined));
+    // A requested sample length cannot raise either of the seat's ceilings.
+    const caps = [sampling.maxTokens, limits.maxTokens, limits.maxOutputTokens].filter(n => n !== undefined);
+    return {
+        ...(temperature !== undefined && { temperature }),
+        ...(Object.keys(params).length && { samplingParams: params }),
+        ...(caps.length && { maxTokens: Math.min(...caps) }),
+        ...(limits.minAnswerTokens !== undefined && { minAnswerTokens: limits.minAnswerTokens }),
+        ...(limits.timeoutMs !== undefined && { timeoutMs: limits.timeoutMs }),
+    };
+}
+export function createActorRuntimeExtension(sessionId, models) {
     const seats = new WeakMap();
     const starts = new WeakMap();
     const actor = async (api, ctx) => seatId((await api.snapshot(ActorState, api.conversationId, ctx))?.id || String(api.conversationId));
     // Apply the telemetry identifier policy to attributes added after projection.
     const identifier = (id) => /^[\w.:/@+~-]+$/.test(id) && !/^(?:sk-|Bearer\b|https?:\/\/|eyJ[\w-]+\.)/i.test(id)
         ? id : "redacted";
-    const stream = models.streamSimple.bind(models);
-    models.streamSimple = (model, context, options) => {
+    function requestOptions(options) {
+        const seat = options?.signal && seats.get(options.signal);
+        if (!seat || !options)
+            return options;
+        const request = { ...options, ...seat.options };
+        if (seat.options.samplingParams)
+            request.samplingParams = { ...options.samplingParams, ...seat.options.samplingParams };
         const parent = options?.telemetry;
-        const seatId = options?.signal && seats.get(options.signal);
-        if (!parent || !seatId)
-            return stream(model, context, options);
+        if (!parent || parent === NOOP_TELEMETRY_CONTEXT)
+            return request;
         // Enrich the one span recorded by createRphModels. Pi's provider session
         // ID is a cache key and must never be replaced by a telemetry identifier.
-        return stream(model, context, { ...options, telemetry: {
-                propagation: parent.propagation, metrics: parent.metrics,
-                addLink: parent.addLink.bind(parent), addEvent: parent.addEvent.bind(parent),
-                setAttributes: parent.setAttributes.bind(parent), setStatus: parent.setStatus.bind(parent),
-                startSpan: (span, run) => parent.startSpan(span.name !== RPH_SPAN_NAMES.MODEL_CALL ? span :
-                    { ...span, attributes: { ...span.attributes, sessionId: identifier(sessionId), seatId: identifier(seatId) } }, run),
-            } });
-    };
-    return defineExtension({ name: "rph.telemetry", hooks: [
+        request.telemetry = {
+            propagation: parent.propagation, metrics: parent.metrics,
+            addLink: parent.addLink.bind(parent), addEvent: parent.addEvent.bind(parent),
+            setAttributes: parent.setAttributes.bind(parent), setStatus: parent.setStatus.bind(parent),
+            startSpan: (span, run) => parent.startSpan(span.name !== RPH_SPAN_NAMES.MODEL_CALL ? span :
+                { ...span, attributes: { ...span.attributes, sessionId: identifier(sessionId), seatId: identifier(seat.id) } }, run),
+        };
+        return request;
+    }
+    const simple = models.streamSimple.bind(models);
+    const stream = models.stream.bind(models);
+    models.streamSimple = (model, context, options) => simple(model, context, requestOptions(options));
+    models.stream = (model, context, options) => stream(model, context, requestOptions(options));
+    return defineExtension({ name: "rph.actor.runtime", hooks: [
             hook(GenerationTask, {
                 async beforeRequest(_, api, ctx) {
-                    if (ctx.telemetry !== NOOP_TELEMETRY_CONTEXT && ctx.abortSignal)
-                        seats.set(ctx.abortSignal, await actor(api, ctx));
+                    if (!ctx.abortSignal)
+                        return;
+                    const state = await api.snapshot(ActorState, api.conversationId, ctx);
+                    seats.set(ctx.abortSignal, { id: seatId(state?.id || String(api.conversationId)),
+                        options: actorStreamOptions(state?.sampling, state?.limits) });
                 },
             }),
             hook(ToolTask, {

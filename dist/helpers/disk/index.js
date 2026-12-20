@@ -1,15 +1,12 @@
 // PLAN §1, 2.1.1.2. Host disk utilities built on unpatched Pi Durable's NodeExecutionEnv
 // plus Node fs inode/mode helpers and a dual-runtime (Bun + Node) time-bounded regex worker.
-import { randomUUID } from "node:crypto";
-import { constants } from "node:fs";
-import { chmod, lstat, open } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
-import { Worker } from "node:worker_threads";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { getOrThrow } from "@earendil-works/pi-durable/env";
-import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 export { FileError } from "@earendil-works/pi-durable/env";
 export function machineEnv(options = {}) {
+    // Keep the public helpers entry browser-loadable without bundling Pi's Node host.
+    const require = process.getBuiltinModule("node:module").createRequire(import.meta.url);
+    const { NodeExecutionEnv } = require("@earendil-works/pi-durable/env/node");
     const watch = process.platform === "darwin" && options.watch?.mode === undefined
         ? { ...options.watch, mode: "polling" }
         : options.watch;
@@ -27,7 +24,7 @@ function present(result) {
 }
 async function withInode(path, info) {
     try {
-        const st = await lstat(path);
+        const st = await process.getBuiltinModule("node:fs/promises").lstat(path);
         return { ...info, dev: st.dev, ino: st.ino };
     }
     catch {
@@ -44,6 +41,7 @@ async function keyOf(env, path) {
         return path;
     if (found.error.code !== "not_found")
         throw found.error;
+    const { basename, dirname, join } = process.getBuiltinModule("node:path");
     const folder = dirname(path);
     return folder === path ? path : join(await keyOf(env, folder), basename(path));
 }
@@ -114,6 +112,10 @@ function takePlace(env) {
     return place;
 }
 export function hostDisk(env, options = { flushFolders: false }) {
+    const { basename, dirname, join } = process.getBuiltinModule("node:path");
+    const { randomUUID } = process.getBuiltinModule("node:crypto");
+    const { constants } = process.getBuiltinModule("node:fs");
+    const { open, chmod } = process.getBuiltinModule("node:fs/promises");
     const info = async (path) => {
         const found = present(await env.fileInfo(path, context));
         return found ? withInode(path, found) : undefined;
@@ -286,6 +288,7 @@ function armIdle() {
     idleTimer.unref?.();
 }
 function startWorker() {
+    const { Worker } = process.getBuiltinModule("node:worker_threads");
     const worker = new Worker(WORKER_CODE, { eval: true });
     worker.unref();
     const buffer = new SharedArrayBuffer(4 * Int32Array.BYTES_PER_ELEMENT);

@@ -178,6 +178,7 @@ function fromRead(catalog, initial, openTarget) {
         },
         configure: async (args) => (await ensureLive()).configure(args),
         ensureActor: async (args) => (await ensureLive()).ensureActor(args),
+        invalidateGuidance: async (args) => (await ensureLive()).invalidateGuidance(args),
         registerSeat: async (args) => (await ensureLive()).registerSeat(args),
         reportSeatFault: async (args) => (await ensureLive()).reportSeatFault(args),
         retrySeat: async (args) => (await ensureLive()).retrySeat(args),

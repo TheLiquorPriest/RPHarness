@@ -6,7 +6,7 @@ var __rewriteRelativeImportExtension = (this && this.__rewriteRelativeImportExte
     }
     return path;
 };
-// PLAN §§2.1,4, 2.1.1.10. Chord handles loopback admission, Origin checks, RPC links and
+// CONTRACT §§8.2, 9.1. Chord handles loopback admission, Origin checks, Pi-schema RPC links and
 // the HTTP listener. CatalogContract and /api/v2/sessions/:id/* serve the worker-free Read Plane.
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -157,6 +157,7 @@ export async function serve(services, listen) {
             const hostGuidance = services.hostGuidance;
             server.serve(HostGuidanceContract, () => ({
                 roots: (ask, callCtx) => hostGuidance.roots(ask, callCtx),
+                overlay: (ask, callCtx) => hostGuidance.overlay ? hostGuidance.overlay(ask, callCtx) : Promise.resolve(null),
             }));
         }
         if (listen === false)

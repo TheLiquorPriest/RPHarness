@@ -24,7 +24,7 @@ node dist/cli/index.js exec --json "Summarize the active brief." --faux "Summary
 
 - **Multiplexed Multi-Seat Rooms & `O(1)` CoW Branching (`pi-multiplex`, `src/multiplex/`):** Symmetric seats (`pi_agent`, `human`, `external`), declarative capability membranes with zero existence-oracle leakage, concurrent typed channel archetypes (`public`, `private`, `backstage`, `ruling`), durable check-before-park barriers (`any` / `all` / `quorum`), named stage queues, collaborative multi-part CAS artifacts (`upsertPart`, `editPart`, `releaseThrough`, `signOff`, `lock`, `amend`), `< 5 ms` zero-copy CoW rehearsal forks (`promoteArtifacts`, `discardBranch`), and `< 5 ms` zero-worker seat-scoped projections (`readMultiplexView` & `GET /api/v2/sessions/:id/multiplex`).
 - **PostgreSQL MVCC Storage & Zero-DBA Portable PG 17 + `pgvector >= 0.8` (`src/storage/postgres/`, `src/daemon/postgres/`):** Full `PostgresStorage` implementation verified by the 32-case Pi Durable storage conformance suite, zero file locks across per-session worker processes, automatic portable PostgreSQL 17 bootstrap with SHA-256-verified `pgvector >= 0.8` companion archive installation, savepoint-safe non-fatal `probePgVector`, and read-only legacy SQLite-to-PostgreSQL import (`rph migrate`).
-- **Per-Session Worker Isolation & Compiled Pure-ESM ABI (`src/daemon/`, `dist/`):** One Chord-supervised worker process per active session over detached V8 IPC (`dist/workers/rph-worker.js`, zero runtime `esbuild`). All 7 package entrypoints compile to pure-ESM `.js` + `.d.ts` under `dist/` alongside bundled worker and WASM assets (`codemode-worker.js` + `quickjs.wasm`, `pi-images-worker.js` + `photon_rs_bg.wasm`, `rph-app.js`) so Node `v22.23+` consumers import directly from `node_modules` with shared Pi peer singletons.
+- **Per-Session Worker Isolation & Compiled Pure-ESM ABI (`src/daemon/`, `dist/`):** One Chord-supervised worker process per active session over detached V8 IPC (`dist/workers/rph-worker.js`, zero runtime `esbuild`). All 7 package entrypoints compile to pure-ESM `.js` + `.d.ts` under `dist/` alongside bundled worker and WASM assets (`codemode-worker.js` + `quickjs.wasm`, `pi-images-worker.js` + `photon_rs_bg.wasm`, `workers/re2.wasm`, `ui/re2.wasm`, `rph-app.js`) so Node `v22.23+` consumers import directly from `node_modules` with shared Pi peer singletons.
 - **4-Zone KV-Cache Prompt Compiler & Full-Ancestry Zoomable Context (`src/prompts/zones/`, `src/context/`):** Deterministic volatility-ordered `Zone 0..3` prompt compilation with provider cache breakpoints and prefix-hash diagnostics, full-ancestry `> 50`-entry `window` (`let_go`, `bring_back`, `handoff`) over Pi `ContextEdit`, pre-wake `excise()`, 4-state attachment fidelity, and guidance-driven `CompactionTask`.
 - **Multimodal Pi AI, Refusal Fallback & Telemetry Spine (`src/models/`, `src/tools/images/`, `src/telemetry/`):** `embed`, `classify`, and `generateImages` alongside calibrated streaming, compile-time `Model<Api>` field exhaustiveness, step OAuth credential isolation, explicit separation of provider refusals from rate limits with durable redacted `RefusalReceiptDoc` fallback, pre-admission image fitting via `createRphFitImagesExtension`, per-seat `AgentDoc.thinkingLevel` clamping and `AgentDoc.tools` allowlists, and 7 standardized redacted `@earendil-works/pi-telemetry` spans.
 - **Replay-Safe QuickJS Codemode & Signal Gates (`src/tools/`):** Deterministic step-journaled crash-replay (`CodemodeRunDoc`, `CodemodeJournalDoc`, `CodemodeStoreDoc`) over `codemode-worker.js` + `quickjs.wasm`, layered file tools with CAS and visibility walls, `tool_search`, foreground & background `delegate`, canonical-digest `ApprovalSignal` gates, `ask_user` `QuestionSignal`, and workflow artifact obligations synchronized with `pi-multiplex`.
@@ -59,7 +59,7 @@ node dist/cli/index.js exec --json "Summarize the active brief." --faux "Summary
 ```ts
 import { createRphDaemon } from "rp-harness";
 import { CatalogContract, SessionContract, ConversationContract } from "rp-harness/contracts";
-import { SHIPPED_GUIDANCE, mergedConfig } from "rp-harness/helpers";
+import { SHIPPED_GUIDANCE, mergedConfig, compileLinearRegex, replaceLinearRegex } from "rp-harness/helpers";
 import { createMcpHttpHandler } from "rp-harness/mcp";
 import { connectRphDaemon, createReadPlaneSessionClient } from "rp-harness/client"; // alias: "rp-harness/sdk"
 import { mountRphChat, RphChat } from "rp-harness/ui";
@@ -80,8 +80,8 @@ bun install --frozen-lockfile
 bun run build
 bun run typecheck
 bun run check:limits
-bun run test          # Full isolated-process Bun suite (42 files)
-bun run test:node     # Full Node v22.23+ suite (42 files)
+bun run test          # Full isolated-process Bun suite (45 files)
+bun run test:node     # Full Node v22.23+ suite (45 files)
 ```
 
 Requires **Bun `>= 1.4.5`** and/or **Node `>= 22.23.0`**.

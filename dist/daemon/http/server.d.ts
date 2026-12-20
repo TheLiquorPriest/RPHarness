@@ -1,7 +1,7 @@
 import { type Host } from "@earendil-works/chord";
 import { type Context } from "@earendil-works/chord/context";
 import { type Authenticator } from "@earendil-works/chord/http";
-import { type HostGuidanceRoots, type HostModelDefault, type HostModelDefaultAsk, type HostModelInfo, type HostModelResolveAsk, type HostModelResolved, type HostToolCall, type HostToolResult, type HostToolSpec, type MigrationReport } from "rp-harness/contracts";
+import { type HostGuidanceOverlayAsk, type HostGuidanceOverlayResult, type HostGuidanceRoots, type HostModelDefault, type HostModelDefaultAsk, type HostModelInfo, type HostModelResolveAsk, type HostModelResolved, type HostToolCall, type HostToolResult, type HostToolSpec, type MigrationReport } from "rp-harness/contracts";
 import { type McpDomainAction, type McpServerBackend } from "../../protocols/index.ts";
 import { type SessionCatalog } from "../catalog/index.ts";
 import type { ReadPlane } from "../read-plane/index.ts";
@@ -29,6 +29,7 @@ export type HostGuidanceProvider = {
         sessionId: string;
         scope?: Record<string, string>;
     }, ctx: Context): Promise<HostGuidanceRoots>;
+    overlay?(ask: HostGuidanceOverlayAsk, ctx: Context): Promise<HostGuidanceOverlayResult | null>;
 };
 type Services = {
     host: Host;

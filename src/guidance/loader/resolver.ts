@@ -26,15 +26,14 @@ export function resolveShippedGuidanceDir(): string {
   // Workers run from dist/ or dist/workers/, the unbundled loader from
   // {src,dist}/guidance/loader/. Both compiled code and host overlays can
   // be named guidance, so check for the shipped room template.
-  for (const path of [
-    resolve(here, "../guidance-harness"),
-    join(here, "guidance-harness"),
-    resolve(here, "../guidance"),
-    join(here, "guidance"),
-    resolve(here, "../../guidance"),
-    resolve(here, "../../../guidance"),
-  ]) {
-    if (existsSync(join(path, ".prompts", "inbox.md"))) return path;
+  for (let dir = here, depth = 0; depth < 10; depth++) {
+    for (const folder of ["guidance-harness", "guidance"]) {
+      const candidate = join(dir, folder);
+      if (existsSync(join(candidate, ".prompts", "inbox.md"))) return candidate;
+    }
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
   }
   return resolve(here, "../../../guidance");
 }

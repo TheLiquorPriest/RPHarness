@@ -27,10 +27,13 @@ export interface CompiledPromptSegment extends Pick<PromptZoneBlock, "id" | "zon
 export interface CompiledZonedPrompt {
     readonly blocks: readonly PromptZoneBlock[];
     readonly systemBlocks: readonly CompiledPromptSegment[];
+    readonly workingSetBlocks: readonly CompiledPromptSegment[];
+    readonly volatileBlocks: readonly CompiledPromptSegment[];
     readonly breakdown: readonly PromptZoneBreakdown[];
     readonly totalEstimatedTokens: number;
 }
 export interface CompileZonedPromptOptions {
+    readonly statelessWindow?: boolean;
     readonly provider?: string;
     readonly api?: string;
     readonly cacheControlFormat?: "anthropic";

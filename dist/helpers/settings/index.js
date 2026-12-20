@@ -1,7 +1,3 @@
-// PLAN §1, 2.1.1.2. Pure RPH 2.1.1 settings registry, config level merge, value validation,
-// shipped guidance path, connection place key, and closing-harness error.
-import { dirname, isAbsolute, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
 const NAMED_PARTS = new Set(["<connection>", "<definition>", "<profile>", "<selector>", "<key>", "<tool>"]);
 function keyParts(key, names) {
     let at = 0;
@@ -336,6 +332,11 @@ export const SETTINGS = freezeDeep([
     },
 ]);
 function resolveShippedRoot() {
+    const get = globalThis.process?.getBuiltinModule;
+    if (typeof get !== "function")
+        return new URL("../../../guidance/", import.meta.url).href;
+    const { dirname, isAbsolute, resolve, sep } = get("node:path");
+    const { fileURLToPath } = get("node:url");
     const env = process.env.RPH_GUIDANCE_DIR;
     if (env) {
         const abs = env.startsWith("file:")

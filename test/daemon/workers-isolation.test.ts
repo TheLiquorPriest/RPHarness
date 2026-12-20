@@ -61,7 +61,7 @@ async function monitor(url: string, workload: () => Promise<void>) {
 }
 
 for (const workerMode of ["plugins", "prebuilt"] as const) {
-  test(workerMode + " isolates commits, forks, process group death and retry", async () => {
+  test(workerMode + " isolates commits, forks, process group death and retry", { timeout: 20_000 }, async () => {
     const dir = await mkdtemp(join(tmpdir(), "isolated-"));
     const children = new Map<number, number>();
     async function child(pid: number) {

@@ -19,6 +19,7 @@ export declare const ProvenanceDoc: import("@earendil-works/pi-durable").Rewinda
 type Runtime = CoreSession & {
     publicGraph: Cell<import("@earendil-works/pi-durable").TaskGraph>;
     start: Start;
+    refreshSettings(): Promise<void>;
     hostModels?: HostModelBridge;
     pgSql?: Sql;
     submitInput: ReturnType<typeof workerInput>;
@@ -51,6 +52,7 @@ export declare function openSessionWorker(start: Start, ctx: Context, extensions
     busy: Cell<{
         tasks: number;
     }>;
+    readyGuidance: (callCtx?: Context) => Promise<void>;
     resume: () => void;
     close(context: Context): Promise<void>;
 }>;

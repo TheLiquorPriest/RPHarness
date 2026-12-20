@@ -9,10 +9,12 @@ import { compile } from "@earendil-works/pi-schema";
 import { constant, defineFacet } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { Actors, ActorState, Rooms, createCoreSessionExtensions, registerActor, visibleRoom } from "../../core/index.js";
+import { actorSummary, configureSeat, isActorToolMap } from "../../core/actors/state.js";
 import { autoTitleFromText, buildContextInventory, contextInventory, exciseActorEntries, isRawMachineTitle, previewFromEntry, windowOp } from "../../context/index.js";
 import { createGuidanceResolver, resolveShippedGuidanceDir } from "../../guidance/index.js";
 import { fileRootsFor, layerOrder } from "../../guidance/loader/roots.js";
 import { canonicalModel, canonicalProvider, matchModel } from "../../models/provider.js";
+import { createRphModels } from "../../models/index.js";
 import { ROOT_CONVERSATION_ID, AgentDoc, configure, defineDoc, Harness } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { CatalogContract, ConversationContract, hostGuidanceRoots, RoomContract, SessionContract, sessionKindLabel } from "rp-harness/contracts";
@@ -29,9 +31,9 @@ import { guidanceText } from "../../tools/files/guidance-text.js";
 import { createRphToolsExtensions } from "../../tools/window/tools.js";
 import { createPostgresPool, ensurePostgresConnection } from "../postgres/index.js";
 import { loadConversationChain, queryFullWindowEntries } from "../read-plane/index.js";
-import { bindHostModels, createHostToolsExtension } from "./host-bridge.js";
+import { bindHostModels, createHostGuidanceOverlay, createHostToolsExtension } from "./host-bridge.js";
 import { createRoom } from "./rooms.js";
-import { configureSeat, createFauxActorTagExtension, createListWindow, createSessionRoomRouter, hostRetry, installFauxProvider, readyModel, sessionTelemetry, workerInput, workerSettings } from "./session-helpers.js";
+import { createActorRuntimeExtension, createFauxActorTagExtension, createListWindow, createSessionRoomRouter, hostRetry, installFauxProvider, normalizeEnsureActor, readyModel, workerInput, workerSettings } from "./session-helpers.js";
 import { ApprovalSignal, Cell, QuestionSignal } from "./supervisor.js";
 export { ApprovalSignal, QuestionSignal };
 export const SessionBindings = defineDoc({
@@ -295,29 +297,23 @@ export function createSessionWorkerFacet(runtime, extensions = {}, onTrackConver
                     await conversation.commit(tx => configureSeat(models, tx, conversation.id, change), ctx);
                     return true;
                 },
-                async ensureActor({ id: actorId, name, standing, systemPrompt, model }, ctx) {
-                    if (model)
-                        model = canonicalModel(model);
-                    if (model)
-                        await hostModels?.hydrate(model, ctx, start.id);
-                    const agent = (systemPrompt !== undefined || model !== undefined)
-                        ? { ...(systemPrompt !== undefined ? { systemPrompt } : {}), ...(model !== undefined ? { model } : {}) }
-                        : undefined;
-                    const conv = await actors.ensure({
-                        id: actorId,
-                        ...(name !== undefined ? { name } : {}),
-                        ...(standing !== undefined ? { standing } : {}),
-                        ...(agent !== undefined ? { agent } : {}),
-                    }, ctx);
+                async ensureActor(input, ctx) {
+                    const actor = normalizeEnsureActor(input);
+                    if (actor.agent?.model)
+                        await hostModels?.hydrate(actor.agent.model, ctx, start.id);
+                    const conv = await actors.ensure(actor, ctx);
                     await readyModel(runtime, conv.id, ctx, hostModels);
                     await onTrackConversation?.(conv.id, ctx, true);
                     const state = await harness.snapshot(ActorState, conv.id, ctx);
-                    return {
-                        id: state?.id || actorId,
-                        name: state?.name || name || actorId,
-                        conversationId: conv.id,
-                        standing: state?.standing ?? standing ?? false,
-                    };
+                    if (!state?.id)
+                        throw new Error("actor_missing");
+                    return actorSummary(state, conv.id);
+                },
+                async invalidateGuidance({ revision }) {
+                    const guidance = runtime.guidance;
+                    guidance.invalidateOverlay?.(revision);
+                    await runtime.refreshSettings();
+                    return true;
                 },
                 async fork(input, ctx) {
                     if (input.mode === "cow" || input.mode === "clone") {
@@ -450,9 +446,18 @@ export async function openSessionWorker(start, ctx, extensions = {}) {
         // PostgreSQL has no per-session directory. Do not mount the global root twice.
         session: hostRoots.session ?? (start.dbPath ? join(dirname(start.dbPath), "guidance") : undefined),
     };
+    const bridgeCtx = {
+        dataDir: start.dataDir,
+        resolveSessionId: async () => start.id,
+        scopeFor: () => start.scope,
+        getHost: () => extensions.getHost?.(),
+    };
+    const hostOverlay = start.hasHostGuidanceOverlay && extensions.getHost
+        ? createHostGuidanceOverlay(bridgeCtx)
+        : undefined;
     const fileRoots = fileRootsFor(layers);
-    const guidance = deps?.guidance ?? createGuidanceResolver(layers);
-    const initial = await workerSettings(guidance);
+    const guidance = deps?.guidance ?? createGuidanceResolver(layers, hostOverlay ? { overlay: hostOverlay } : undefined);
+    const initial = hostOverlay ? { compaction: {}, retry: {}, attachments: {} } : await workerSettings(guidance);
     const loaded = {
         compaction: { ...initial.compaction, ...deps?.settings?.compaction },
         retry: { ...initial.retry, ...deps?.retry },
@@ -472,13 +477,9 @@ export async function openSessionWorker(start, ctx, extensions = {}) {
     const specMap = new Map();
     for (const spec of start.hostTools ?? [])
         specMap.set(spec.name, spec);
-    const bridgeCtx = {
-        dataDir: start.dataDir,
-        resolveSessionId: async () => start.id,
-        scopeFor: () => start.scope,
-        getHost: () => extensions.getHost?.(),
-    };
-    const toolText = guidanceText(...layerOrder(fileRoots).map(name => fileRoots[name]), shipped);
+    const toolText = hostOverlay
+        ? guidanceText(layers.shipped, shipped)
+        : guidanceText(...layerOrder(fileRoots).map(name => fileRoots[name]), shipped);
     const customRequiresApproval = extensions.tools?.requiresApproval;
     const customApprovalPreview = extensions.tools?.approvalPreview;
     const getHarness = () => {
@@ -492,13 +493,11 @@ export async function openSessionWorker(start, ctx, extensions = {}) {
         harness: getHarness,
         windowOp: (conversation, op, callCtx) => windowOp(conversation, op, callCtx),
         listWindow: createListWindow(() => modelsRef, () => harnessRef),
-        registerActor: async (tx, id, actor) => {
-            await registerActor(tx, id, actor, false);
-            await configureSeat(models, tx, id);
-        },
+        registerActor: (tx, id, actor) => registerActor(tx, id, actor, false, false, models),
         room: createSessionRoomRouter(() => boundSession),
         files: {
             roots: fileRoots,
+            ...(hostOverlay ? { overlay: hostOverlay } : {}),
             unreached: hostRoots.unreached,
             allowedTopDirs: hostRoots.allowedTopDirs,
         },
@@ -524,17 +523,25 @@ export async function openSessionWorker(start, ctx, extensions = {}) {
         },
     });
     const fauxTagExt = createFauxActorTagExtension(start.faux);
+    const models = deps?.models ?? createRphModels();
+    const seatExtensions = [
+        createToolAllowlistGuardExtension(async (id, ctx) => {
+            const tools = (await getHarness().snapshot(ActorState, id, ctx))?.tools;
+            return isActorToolMap(tools) ? tools : undefined;
+        }),
+        createActorRuntimeExtension(start.id, models),
+    ];
     const core = createCoreSessionExtensions({
         ...deps,
+        models,
         guidance,
         retry: loaded.retry,
         attachments: loaded.attachments,
-        extensions: [createToolAllowlistGuardExtension(), ...toolExtensions, ...fauxTagExt, ...(deps?.extensions ?? []), images],
-        settings: { ...deps?.settings, compaction: loaded.compaction },
+        extensions: [...seatExtensions, ...toolExtensions, ...fauxTagExt, ...(deps?.extensions ?? []), images],
+        settings: { ...deps?.settings, compaction: loaded.compaction,
+            ...(deps?.settings?.extensions && { extensions: [...seatExtensions, ...deps.settings.extensions] }) },
     });
-    const { models } = core;
     modelsRef = models;
-    core.registry.install(sessionTelemetry(start.id, models));
     if (start.hostTools?.length) {
         core.registry.install(createHostToolsExtension(bridgeCtx, start.hostTools, undefined, "rph.host.tools"));
     }
@@ -547,10 +554,9 @@ export async function openSessionWorker(start, ctx, extensions = {}) {
     const hostModelBridge = (start.hasHostModels || start.hostModels?.length) && !start.faux
         ? bindHostModels(models, bridgeCtx)
         : undefined;
-    if (hostModelBridge) {
-        hostModelBridge.registerAll(start.hostModels ?? []);
-        core.registry.install(hostRetry(getHarness, hostModelBridge, loaded.retry, models));
-    }
+    hostModelBridge?.registerAll(start.hostModels ?? []);
+    // Both local and host-selected fallbacks change the seat's Pi model.
+    core.registry.install(hostRetry(getHarness, hostModelBridge, loaded.retry, models));
     let ownedPgHandle;
     let pgSql;
     let storage;
@@ -580,21 +586,25 @@ export async function openSessionWorker(start, ctx, extensions = {}) {
     try {
         harness = await Harness.open(storage, extensions.options?.(start, defaults) ?? defaults, ctx);
         harnessRef = harness;
-        let generation = 0;
-        stopWatching = guidance.watch(() => {
-            const version = ++generation;
-            void workerSettings(guidance).then(next => {
-                if (generation !== version)
-                    return;
-                for (const targetObj of Object.values(loaded)) {
-                    for (const key of Object.keys(targetObj))
-                        Reflect.deleteProperty(targetObj, key);
+        let latest;
+        function refreshSettings() {
+            // An invalidation racing a newer revision waits for the newer settings
+            // to land. The room, retry and compaction handlers retain these objects.
+            const refresh = workerSettings(guidance).then(next => {
+                if (refresh !== latest)
+                    return latest;
+                for (const target of Object.values(loaded)) {
+                    for (const key of Object.keys(target))
+                        Reflect.deleteProperty(target, key);
                 }
                 Object.assign(loaded.compaction, next.compaction, deps?.settings?.compaction);
                 Object.assign(loaded.retry, next.retry, deps?.retry);
                 Object.assign(loaded.attachments, next.attachments, deps?.attachments);
-            }).catch(() => { });
-        });
+            });
+            latest = refresh;
+            return refresh;
+        }
+        stopWatching = guidance.watch(() => { void refreshSettings().catch(() => console.error("guidance_refresh_failed")); });
         const busy = new Cell({ tasks: 0 });
         provenanceTracker = createProvenanceTracker(harness, start);
         const publicGraph = new Cell({ tasks: {} });
@@ -685,7 +695,13 @@ export async function openSessionWorker(start, ctx, extensions = {}) {
             }, ctx);
             detachRootPreview = () => obs.detach();
         }
-        const facet = createSessionWorkerFacet({ start, hostModels: hostModelBridge, pgSql, publicGraph, submitInput, ...session }, extensions, (convId, _ctx, isFresh) => provenanceTracker.track(convId, isFresh));
+        const facet = createSessionWorkerFacet({ start, hostModels: hostModelBridge, pgSql, publicGraph, submitInput, refreshSettings, ...session }, extensions, (convId, _ctx, isFresh) => provenanceTracker.track(convId, isFresh));
+        const readyGuidance = async (callCtx = ctx) => {
+            if (!hostOverlay)
+                return;
+            await guidance.refreshOverlay(undefined, callCtx);
+            await refreshSettings();
+        };
         const resume = () => {
             if (resumed)
                 return;
@@ -698,6 +714,7 @@ export async function openSessionWorker(start, ctx, extensions = {}) {
             facet,
             submitInput,
             busy,
+            readyGuidance,
             resume,
             async close(context) {
                 detachRootPreview?.();

@@ -2,7 +2,7 @@
 // CatalogContract hosts the worker-free PostgreSQL Read Plane; SessionContract hosts Execution-Plane mutations.
 import { arr, bool, hostKind, int, map, method, nul, num, obj, oneOf, opt, remote, str, union, unknown } from "@earendil-works/chord";
 import { CreateChannelOptionsSchema, DrainStageOptionsSchema, MuxChannelDocSchema, MuxMessageDocSchema, MuxSeatRecordSchema, ReadMultiplexViewResultSchema, RegisterSeatInputSchema, SeatFaultRecordSchema, MuxDeliveryModeSchema, MuxDispositionSchema, MuxArtifactViewSchema } from "pi-multiplex/schemas";
-import { ArtifactListSchema, ArtifactReadSchema, RoomReadResultSchema, chordRecords, ArtifactMutationResultSchema, ArtifactMutationSchema, ConfigStateSchema, ForkResultSchema, HostModelDefaultSchema, HostModelInfoSchema, HostModelResolvedSchema, HostToolCallSchema, HostToolResultSchema, HostToolSpecSchema, MultiplexQuerySchema, MultiplexSummarySchema, RoomMessageSchema, RoomSummarySchema, SessionBranchSchema, SessionForkSchema } from "./models/schemas.js";
+import { ActorSummarySchema, ArtifactListSchema, ArtifactReadSchema, RoomReadResultSchema, chordRecords, ArtifactMutationResultSchema, ArtifactMutationSchema, ConfigStateSchema, EnsureActorInputSchema, EnsureActorOutputSchema, ForkResultSchema, HostGuidanceOverlayResultSchema, HostModelDefaultSchema, HostModelInfoSchema, HostModelResolvedSchema, HostToolCallSchema, HostToolResultSchema, HostToolSpecSchema, MultiplexQuerySchema, MultiplexSummarySchema, RoomMessageSchema, RoomSummarySchema, SessionBranchSchema, SessionForkSchema } from "./models/schemas.js";
 export const ServerKind = hostKind("rph.server", {});
 export const SessionKind = hostKind("rph.session", { id: str() });
 const server = { version: 1, params: {}, hostAddress: () => ServerKind({}) };
@@ -55,7 +55,7 @@ export const CatalogContract = remote("rph.catalog", {
             order: opt(oneOf("ascending", "descending")),
         }), union([unknown(), nul()])),
         readContextInventory: method(obj({ ...readTarget }), union([unknown(), nul()])),
-        readActors: method(byId, unknown()),
+        readActors: method(byId, arr(ActorSummarySchema)),
         readRooms: method(obj({
             id: str(),
             actorId: opt(str()),
@@ -87,7 +87,7 @@ export const SessionContract = remote("rph.session", {
         pid: num(),
         view: unknown(),
         taskGraph: unknown(),
-        actors: unknown(),
+        actors: arr(ActorSummarySchema),
         rooms: arr(RoomSummarySchema),
         multiplexSummary: MultiplexSummarySchema,
         pendingApprovals: unknown(),
@@ -102,7 +102,8 @@ export const SessionContract = remote("rph.session", {
         entries: method(obj({ ...target, minEntryId: opt(int()), maxEntryId: opt(int()), limit,
             order: opt(oneOf("ascending", "descending")), cursor: opt(map(unknown())) }), unknown()),
         configure: method(sessionConfiguration, bool()),
-        ensureActor: method(obj({ id: str(), name: opt(str()), standing: opt(bool()), systemPrompt: opt(str()), model: opt(union([model, nul()])) }), obj({ id: str(), name: str(), conversationId: int(), standing: bool() })),
+        ensureActor: method(EnsureActorInputSchema, EnsureActorOutputSchema),
+        invalidateGuidance: method(obj({ revision: str() }), bool()),
         fork: method(SessionForkSchema, ForkResultSchema),
         registerSeat: method(chordRecords(RegisterSeatInputSchema), MuxSeatRecordSchema),
         reportSeatFault: method(SeatFaultRecordSchema, int()),
@@ -208,6 +209,7 @@ export const HostGuidanceContract = remote("rph.host.guidance", {
     state: {},
     methods: {
         roots: method(obj({ sessionId: str(), scope: opt(scope) }), hostGuidanceRoots),
+        overlay: method(obj({ sessionId: str(), scope: opt(scope), actorRole: opt(str()), knownRevision: opt(str()) }), union([HostGuidanceOverlayResultSchema, nul()])),
     },
 });
 //# sourceMappingURL=chord.js.map

@@ -35,7 +35,8 @@ export const HostModelAuthSchema = union([
     obj({ kind: lit("none") }),
 ]);
 const model = { provider: name, modelId: name };
-const effort = oneOf(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+export const EffortSchema = oneOf(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const effort = EffortSchema;
 const info = {
     ...model, targetProvider: opt(str()), name: opt(str()), connectionName: opt(str()), api: opt(str()),
     contextWindow: opt(num()), maxTokens: opt(num()), supportsImages: opt(bool()), supportsAudio: opt(bool()),
@@ -109,4 +110,75 @@ export const ArtifactListSchema = obj({ items: arr(obj(meta)), total: natural, w
 export const ArtifactReadSchema = obj({ ...meta, text: str(), history: opt(arr(obj({ revision: positive, text: str() }))) });
 export const ArtifactMutationResultSchema = obj({ ok: bool(), item: opt(obj(meta)), artifact: opt(MuxArtifactDocSchema),
     part: opt(MuxArtifactPartDocSchema), currentRevision: opt(natural), error: opt(str()) });
+export const HostGuidanceOverlayFileSchema = obj({
+    content: str(),
+    off: opt(bool()),
+    mode: opt(oneOf(["replace", "append"])),
+});
+export const HostGuidanceOverlayResultSchema = union([
+    obj({ unchanged: lit(true), revision: str() }),
+    obj({ unchanged: lit(false), revision: str(), files: chordRecords(map(HostGuidanceOverlayFileSchema)) }),
+]);
+export const ActorModelRefSchema = obj(model);
+export const ActorSamplingSchema = obj({
+    temperature: opt(num()),
+    topP: opt(num()),
+    topK: opt(natural),
+    minP: opt(num()),
+    maxTokens: opt(positive),
+    presencePenalty: opt(num()),
+    frequencyPenalty: opt(num()),
+    repetitionPenalty: opt(num()),
+    seed: opt(int()),
+    stop: opt(arr(str())),
+});
+export const ActorLimitsSchema = obj({
+    maxTurns: opt(positive),
+    maxTokens: opt(positive),
+    maxOutputTokens: opt(positive),
+    minAnswerTokens: opt(natural),
+    timeoutMs: opt(positive),
+});
+export const ActorToolsSpecSchema = union([
+    arr(name),
+    obj({ remove: arr(name) }),
+    chordRecords(map(oneOf(["on", "off", "deferred"]))),
+]);
+export const ActorSummarySchema = obj({
+    id: name,
+    role: opt(name),
+    name: str(),
+    conversationId: positive,
+    standing: opt(bool()),
+    model: opt(ActorModelRefSchema),
+    thinkingLevel: opt(EffortSchema),
+    sampling: opt(ActorSamplingSchema),
+    limits: opt(ActorLimitsSchema),
+});
+const ensureActorFields = {
+    role: opt(union([name, nul()])),
+    name: opt(str()),
+    standing: opt(bool()),
+    systemPrompt: opt(str()),
+    model: opt(union([ActorModelRefSchema, nul()])),
+    thinkingLevel: opt(union([EffortSchema, nul()])),
+    sampling: opt(union([ActorSamplingSchema, nul()])),
+    limits: opt(union([ActorLimitsSchema, nul()])),
+    tools: opt(union([ActorToolsSpecSchema, nul()])),
+};
+export const EnsureActorInputSchema = union([
+    obj({ id: name, actorId: opt(name), ...ensureActorFields }),
+    obj({ actorId: name, id: opt(name), ...ensureActorFields }),
+]);
+export const EnsureActorOutputSchema = obj({
+    id: name,
+    role: opt(name),
+    name: str(),
+    conversationId: positive,
+    standing: bool(),
+    model: opt(ActorModelRefSchema),
+    thinkingLevel: opt(EffortSchema),
+    sampling: opt(ActorSamplingSchema),
+    limits: opt(ActorLimitsSchema),
+});
 //# sourceMappingURL=schemas.js.map

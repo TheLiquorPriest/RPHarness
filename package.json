@@ -82,6 +82,7 @@
     "pi-multiplex": "github:TheLiquorPriest/pi-multiplex#963c1d3b04feb65250d7e1c726340fdd2b8352bc",
     "postgres": "4.3.0",
     "preact": "11.0.1",
+    "re2-wasm": "1.0.2",
     "ws": "8.23.0"
   },
   "devDependencies": {

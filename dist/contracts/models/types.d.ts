@@ -1,7 +1,7 @@
 import type { Implementation, Static } from "@earendil-works/chord";
 import type { ConversationView, EntryRecord, TaskGraph, TranscriptItem, TranscriptView, UsageState } from "@earendil-works/pi-durable";
 import type { CatalogContract, SessionContract, sendInput, windowOperation } from "../chord.ts";
-import type { HostModelInfo, JsonObject } from "../host-types.ts";
+import type { ActorLimits, ActorSampling, Effort, HostModelInfo, JsonObject } from "../host-types.ts";
 import type { MultiplexSummarySchema } from "./schemas.ts";
 import type { MuxChannelArchetype, MuxDeliveryMode, MuxArtifactDoc, MuxArtifactPartDoc } from "pi-multiplex/schemas";
 type Catalog = Implementation<typeof CatalogContract>;
@@ -12,9 +12,17 @@ export type WorkerStatusRecord = Catalog["workers"]["value"][string];
 export type WorkerStateStatus = WorkerStatusRecord["status"];
 export type ActorSummary = {
     id: string;
+    role?: string;
     name: string;
     conversationId: number;
     standing?: boolean;
+    model?: {
+        provider: string;
+        modelId: string;
+    };
+    thinkingLevel?: Effort;
+    sampling?: ActorSampling;
+    limits?: ActorLimits;
 };
 export type MultiplexSummary = Static<typeof MultiplexSummarySchema>;
 export type RoomSummary = {

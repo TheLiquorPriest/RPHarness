@@ -237,7 +237,7 @@ export declare const CatalogContract: import("@earendil-works/chord").Contract<{
                         id: string;
                         archetype: "backstage" | "private" | "public" | "ruling";
                         members: string[];
-                        metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+                        metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
                         capabilitiesRequired: string[];
                         headMsgSeq: number;
                         createdAt: number;
@@ -248,8 +248,8 @@ export declare const CatalogContract: import("@earendil-works/chord").Contract<{
                         toSeatIds?: string[] | undefined;
                         delivery: "passive" | "staged" | "steer" | "wake";
                         stage?: string | undefined;
-                        payload: string | number | boolean | import("pi-multiplex").JsonValue[] | {
-                            [key: string]: import("pi-multiplex").JsonValue;
+                        payload: string | number | boolean | import("pi-multiplex/schemas").JsonValue[] | {
+                            [key: string]: import("pi-multiplex/schemas").JsonValue;
                         } | null;
                         tags?: string[] | undefined;
                         seq: number;
@@ -276,7 +276,7 @@ export declare const CatalogContract: import("@earendil-works/chord").Contract<{
                             partId: string;
                             revision: number;
                             content: string;
-                            metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+                            metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
                             authorSeatId: string;
                             updatedAt: number;
                         }[];
@@ -430,7 +430,7 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                     limit?: number | undefined;
                     order?: "ascending" | "descending" | undefined;
                     cursor?: Record<string, unknown> | undefined;
-                }>, Schema<Page<EntryRecord, Readonly<Record<string, import("pi-multiplex").JsonValue>>>>>;
+                }>, Schema<Page<EntryRecord, Readonly<Record<string, import("pi-multiplex/schemas").JsonValue>>>>>;
                 readonly configure: import("@earendil-works/chord").Method<Schema<{
                     conversationId?: number | undefined;
                     model?: {
@@ -440,7 +440,7 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                     thinkingLevel?: "high" | "low" | "max" | "medium" | "minimal" | "off" | "xhigh" | undefined;
                 }>, import("@earendil-works/chord").BooleanSchema>;
                 readonly ensureActor: import("@earendil-works/chord").Method<Schema<{
-                    id: string;
+                    role?: string | null | undefined;
                     name?: string | undefined;
                     standing?: boolean | undefined;
                     systemPrompt?: string | undefined;
@@ -448,12 +448,48 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                         provider: string;
                         modelId: string;
                     } | null | undefined;
+                    thinkingLevel?: "high" | "low" | "max" | "medium" | "minimal" | "off" | "xhigh" | null | undefined;
+                    sampling?: import("./host-types.ts").ActorSampling | null | undefined;
+                    limits?: import("./host-types.ts").ActorLimits | null | undefined;
+                    tools?: string[] | Record<string, "deferred" | "off" | "on"> | {
+                        remove: string[];
+                    } | null | undefined;
+                    id: string;
+                    actorId?: string | undefined;
+                } | {
+                    role?: string | null | undefined;
+                    name?: string | undefined;
+                    standing?: boolean | undefined;
+                    systemPrompt?: string | undefined;
+                    model?: {
+                        provider: string;
+                        modelId: string;
+                    } | null | undefined;
+                    thinkingLevel?: "high" | "low" | "max" | "medium" | "minimal" | "off" | "xhigh" | null | undefined;
+                    sampling?: import("./host-types.ts").ActorSampling | null | undefined;
+                    limits?: import("./host-types.ts").ActorLimits | null | undefined;
+                    tools?: string[] | Record<string, "deferred" | "off" | "on"> | {
+                        remove: string[];
+                    } | null | undefined;
+                    actorId: string;
+                    id?: string | undefined;
                 }>, Schema<{
                     id: string;
+                    role?: string | undefined;
                     name: string;
                     conversationId: number;
                     standing: boolean;
+                    model?: {
+                        provider: string;
+                        modelId: string;
+                    } | undefined;
+                    thinkingLevel?: "high" | "low" | "max" | "medium" | "minimal" | "off" | "xhigh" | undefined;
+                    sampling?: import("./host-types.ts").ActorSampling | undefined;
+                    limits?: import("./host-types.ts").ActorLimits | undefined;
                 }>>;
+                readonly invalidateGuidance: import("@earendil-works/chord").Method<Schema<{
+                    revision: string;
+                }>, import("@earendil-works/chord").BooleanSchema>;
                 readonly fork: import("@earendil-works/chord").Method<Schema<{
                     disposition?: "live" | "rehearsal" | undefined;
                     label?: string | undefined;
@@ -536,14 +572,14 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                     id: string;
                     archetype: "backstage" | "private" | "public" | "ruling";
                     members: string[];
-                    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+                    metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
                     capabilitiesRequired?: string[] | undefined;
                     now?: number | undefined;
                 }>, Schema<{
                     id: string;
                     archetype: "backstage" | "private" | "public" | "ruling";
                     members: string[];
-                    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+                    metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
                     capabilitiesRequired: string[];
                     headMsgSeq: number;
                     createdAt: number;
@@ -558,8 +594,8 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                     toSeatIds?: string[] | undefined;
                     delivery: "passive" | "staged" | "steer" | "wake";
                     stage?: string | undefined;
-                    payload: string | number | boolean | import("pi-multiplex").JsonValue[] | {
-                        [key: string]: import("pi-multiplex").JsonValue;
+                    payload: string | number | boolean | import("pi-multiplex/schemas").JsonValue[] | {
+                        [key: string]: import("pi-multiplex/schemas").JsonValue;
                     } | null;
                     tags?: string[] | undefined;
                     seq: number;
@@ -589,7 +625,7 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                         partId: string;
                         revision: number;
                         content: string;
-                        metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+                        metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
                         authorSeatId: string;
                         updatedAt: number;
                     }[];
@@ -754,7 +790,7 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                     expectedRevision?: number | undefined;
                     revision?: number | undefined;
                     partId: string;
-                    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+                    metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
                     content: string;
                     action: "upsertPart";
                     authorSeatId: string;
@@ -767,7 +803,7 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                     expectedRevision?: number | undefined;
                     revision?: number | undefined;
                     partId: string;
-                    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+                    metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
                     content: string;
                     action: "upsertPart";
                     authorSeatId: string;
@@ -780,7 +816,7 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                     expectedRevision?: number | undefined;
                     revision?: number | undefined;
                     partId: string;
-                    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+                    metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
                     text: string;
                     action: "upsertPart";
                     authorSeatId: string;
@@ -793,7 +829,7 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                     expectedRevision?: number | undefined;
                     revision?: number | undefined;
                     partId: string;
-                    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+                    metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
                     text: string;
                     action: "upsertPart";
                     authorSeatId: string;
@@ -806,7 +842,7 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                     expectedRevision?: number | undefined;
                     revision?: number | undefined;
                     partId: string;
-                    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+                    metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
                     content: string;
                     action: "editPart";
                     authorSeatId?: string | undefined;
@@ -818,7 +854,7 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                     expectedRevision?: number | undefined;
                     revision?: number | undefined;
                     partId: string;
-                    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+                    metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
                     content: string;
                     action: "editPart";
                     authorSeatId?: string | undefined;
@@ -830,7 +866,7 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                     expectedRevision?: number | undefined;
                     revision?: number | undefined;
                     partId: string;
-                    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+                    metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
                     text: string;
                     action: "editPart";
                     authorSeatId?: string | undefined;
@@ -842,7 +878,7 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                     expectedRevision?: number | undefined;
                     revision?: number | undefined;
                     partId: string;
-                    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+                    metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
                     text: string;
                     action: "editPart";
                     authorSeatId?: string | undefined;
@@ -865,7 +901,7 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                     now?: number | undefined;
                     partId: string;
                     content: string;
-                    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+                    metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
                     action: "upsertPart";
                     authorSeatId: string;
                     afterPartId?: string | undefined;
@@ -876,7 +912,7 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                     now?: number | undefined;
                     partId: string;
                     content: string;
-                    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+                    metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
                     action: "editPart";
                     authorSeatId?: string | undefined;
                     expectedPartRevision: number;
@@ -935,7 +971,7 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                         partId: string;
                         revision: number;
                         content: string;
-                        metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+                        metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
                         authorSeatId: string;
                         updatedAt: number;
                     } | undefined;
@@ -1059,15 +1095,15 @@ export declare const ConfigContract: import("@earendil-works/chord").Contract<{
         version: "1";
         members: {
             state: {
-                settings: Schema<Record<string, import("pi-multiplex").JsonValue>>;
+                settings: Schema<Record<string, import("pi-multiplex/schemas").JsonValue>>;
                 guidanceLayers: Schema<string[]>;
                 providers: Schema<string[]>;
             };
             methods: {
-                readonly getSettings: import("@earendil-works/chord").Method<Schema<{}>, Schema<Record<string, import("pi-multiplex").JsonValue>>>;
+                readonly getSettings: import("@earendil-works/chord").Method<Schema<{}>, Schema<Record<string, import("pi-multiplex/schemas").JsonValue>>>;
                 readonly updateSettings: import("@earendil-works/chord").Method<Schema<{
-                    settings: Record<string, import("pi-multiplex").JsonValue>;
-                }>, Schema<Record<string, import("pi-multiplex").JsonValue>>>;
+                    settings: Record<string, import("pi-multiplex/schemas").JsonValue>;
+                }>, Schema<Record<string, import("pi-multiplex/schemas").JsonValue>>>;
                 readonly listProviders: import("@earendil-works/chord").Method<Schema<{}>, Schema<string[]>>;
                 readonly listModels: import("@earendil-works/chord").Method<Schema<{
                     sessionId?: string | undefined;
@@ -1150,6 +1186,19 @@ export declare const HostGuidanceContract: import("@earendil-works/chord").Contr
                     sessionId: string;
                     scope?: Record<string, string> | undefined;
                 }>, Schema<HostGuidanceRoots>>;
+                readonly overlay: import("@earendil-works/chord").Method<Schema<{
+                    sessionId: string;
+                    scope?: Record<string, string> | undefined;
+                    actorRole?: string | undefined;
+                    knownRevision?: string | undefined;
+                }>, Schema<{
+                    readonly unchanged: true;
+                    readonly revision: string;
+                } | {
+                    readonly unchanged: false;
+                    readonly revision: string;
+                    readonly files: Readonly<Record<string, import("./host-types.ts").HostGuidanceOverlayFile>>;
+                } | null>>;
             };
             events: Record<never, never>;
         };

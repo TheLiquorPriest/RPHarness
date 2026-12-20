@@ -193,6 +193,48 @@ export interface HostGuidanceRoots {
     readonly unreached?: readonly string[];
     readonly allowedTopDirs?: Readonly<Record<string, readonly string[]>>;
 }
+export type HostGuidanceOverlayMode = "replace" | "append";
+export interface HostGuidanceOverlayFile {
+    readonly content: string;
+    readonly off?: boolean;
+    readonly mode?: HostGuidanceOverlayMode;
+}
+export type HostGuidanceOverlayResult = {
+    readonly unchanged: true;
+    readonly revision: string;
+} | {
+    readonly unchanged: false;
+    readonly revision: string;
+    readonly files: Readonly<Record<string, HostGuidanceOverlayFile>>;
+};
+export interface HostGuidanceOverlayAsk {
+    readonly sessionId: string;
+    readonly scope?: Record<string, string>;
+    readonly actorRole?: string;
+    readonly knownRevision?: string;
+}
+export type ActorSampling = {
+    temperature?: number;
+    topP?: number;
+    topK?: number;
+    minP?: number;
+    maxTokens?: number;
+    presencePenalty?: number;
+    frequencyPenalty?: number;
+    repetitionPenalty?: number;
+    seed?: number;
+    stop?: string[];
+};
+export type ActorLimits = {
+    maxTurns?: number;
+    maxTokens?: number;
+    maxOutputTokens?: number;
+    minAnswerTokens?: number;
+    timeoutMs?: number;
+};
+export type ActorToolsSpec = string[] | {
+    remove: string[];
+} | Record<string, "on" | "off" | "deferred">;
 export interface UserScope {
     readonly user: string;
 }

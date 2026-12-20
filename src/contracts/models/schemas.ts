@@ -3,8 +3,10 @@
 import { arr, bool, int, lit, map, nul, num, obj, oneOf, opt, str, union, type Schema } from "@earendil-works/pi-schema";
 import { JsonValueSchema, MuxArtifactActionSchema, MuxArtifactDocSchema, MuxArtifactPartDocSchema,
   MuxDeliveryModeSchema, MuxDispositionSchema, MuxMembraneSpecSchema, MuxChannelArchetypeSchema } from "pi-multiplex/schemas";
-import type { HostModelAuth, HostModelCost, HostModelDefault, HostModelInfo, HostModelResolved,
+import type { ActorLimits, ActorSampling, ActorToolsSpec, Effort, HostGuidanceOverlayFile, HostGuidanceOverlayResult,
+  HostModelAuth, HostModelCost, HostModelDefault, HostModelInfo, HostModelResolved,
   HostToolCall, HostToolContentBlock, HostToolResult, HostToolSpec } from "../host-types.ts";
+import type { ActorSummary } from "./types.ts";
 
 // Chord's closed argument vocabulary spells records with patternProperties.
 // Preserve the Pi schema's item constraints, including recursive JSON references.
@@ -38,7 +40,8 @@ export const HostModelAuthSchema: Schema<HostModelAuth> = union([
   obj({ kind: lit("none") }),
 ]);
 const model = { provider: name, modelId: name };
-const effort = oneOf(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+export const EffortSchema: Schema<Effort> = oneOf(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const effort = EffortSchema;
 const info = {
   ...model, targetProvider: opt(str()), name: opt(str()), connectionName: opt(str()), api: opt(str()),
   contextWindow: opt(num()), maxTokens: opt(num()), supportsImages: opt(bool()), supportsAudio: opt(bool()),
@@ -113,3 +116,77 @@ export const ArtifactListSchema = obj({ items: arr(obj(meta)), total: natural, w
 export const ArtifactReadSchema = obj({ ...meta, text: str(), history: opt(arr(obj({ revision: positive, text: str() }))) });
 export const ArtifactMutationResultSchema = obj({ ok: bool(), item: opt(obj(meta)), artifact: opt(MuxArtifactDocSchema),
   part: opt(MuxArtifactPartDocSchema), currentRevision: opt(natural), error: opt(str()) });
+
+export const HostGuidanceOverlayFileSchema: Schema<HostGuidanceOverlayFile> = obj({
+  content: str(),
+  off: opt(bool()),
+  mode: opt(oneOf(["replace", "append"])),
+});
+export const HostGuidanceOverlayResultSchema: Schema<HostGuidanceOverlayResult> = union([
+  obj({ unchanged: lit(true), revision: str() }),
+  obj({ unchanged: lit(false), revision: str(), files: chordRecords(map(HostGuidanceOverlayFileSchema)) }),
+]);
+
+export const ActorModelRefSchema = obj(model);
+export const ActorSamplingSchema: Schema<ActorSampling> = obj({
+  temperature: opt(num()),
+  topP: opt(num()),
+  topK: opt(natural),
+  minP: opt(num()),
+  maxTokens: opt(positive),
+  presencePenalty: opt(num()),
+  frequencyPenalty: opt(num()),
+  repetitionPenalty: opt(num()),
+  seed: opt(int()),
+  stop: opt(arr(str())),
+});
+export const ActorLimitsSchema: Schema<ActorLimits> = obj({
+  maxTurns: opt(positive),
+  maxTokens: opt(positive),
+  maxOutputTokens: opt(positive),
+  minAnswerTokens: opt(natural),
+  timeoutMs: opt(positive),
+});
+export const ActorToolsSpecSchema: Schema<ActorToolsSpec> = union([
+  arr(name),
+  obj({ remove: arr(name) }),
+  chordRecords(map(oneOf(["on", "off", "deferred"]))),
+]);
+export const ActorSummarySchema: Schema<ActorSummary> = obj({
+  id: name,
+  role: opt(name),
+  name: str(),
+  conversationId: positive,
+  standing: opt(bool()),
+  model: opt(ActorModelRefSchema),
+  thinkingLevel: opt(EffortSchema),
+  sampling: opt(ActorSamplingSchema),
+  limits: opt(ActorLimitsSchema),
+});
+
+const ensureActorFields = {
+  role: opt(union([name, nul()])),
+  name: opt(str()),
+  standing: opt(bool()),
+  systemPrompt: opt(str()),
+  model: opt(union([ActorModelRefSchema, nul()])),
+  thinkingLevel: opt(union([EffortSchema, nul()])),
+  sampling: opt(union([ActorSamplingSchema, nul()])),
+  limits: opt(union([ActorLimitsSchema, nul()])),
+  tools: opt(union([ActorToolsSpecSchema, nul()])),
+};
+export const EnsureActorInputSchema = union([
+  obj({ id: name, actorId: opt(name), ...ensureActorFields }),
+  obj({ actorId: name, id: opt(name), ...ensureActorFields }),
+]);
+export const EnsureActorOutputSchema = obj({
+  id: name,
+  role: opt(name),
+  name: str(),
+  conversationId: positive,
+  standing: bool(),
+  model: opt(ActorModelRefSchema),
+  thinkingLevel: opt(EffortSchema),
+  sampling: opt(ActorSamplingSchema),
+  limits: opt(ActorLimitsSchema),
+});

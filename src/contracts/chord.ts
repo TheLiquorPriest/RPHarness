@@ -18,8 +18,9 @@ import type { HostGuidanceRoots, SessionKindTag } from "./host-types.ts";
 import { CreateChannelOptionsSchema, DrainStageOptionsSchema, MuxChannelDocSchema, MuxMessageDocSchema,
   MuxSeatRecordSchema, ReadMultiplexViewResultSchema, RegisterSeatInputSchema, SeatFaultRecordSchema,
   MuxDeliveryModeSchema, MuxDispositionSchema, MuxArtifactViewSchema } from "pi-multiplex/schemas";
-import { ArtifactListSchema, ArtifactReadSchema, RoomReadResultSchema,
-  chordRecords, ArtifactMutationResultSchema, ArtifactMutationSchema, ConfigStateSchema, ForkResultSchema,
+import { ActorSummarySchema, ArtifactListSchema, ArtifactReadSchema, RoomReadResultSchema,
+  chordRecords, ArtifactMutationResultSchema, ArtifactMutationSchema, ConfigStateSchema, EnsureActorInputSchema,
+  EnsureActorOutputSchema, ForkResultSchema, HostGuidanceOverlayResultSchema,
   HostModelDefaultSchema, HostModelInfoSchema, HostModelResolvedSchema, HostToolCallSchema, HostToolResultSchema,
   HostToolSpecSchema, MultiplexQuerySchema, MultiplexSummarySchema, RoomMessageSchema, RoomSummarySchema,
   SessionBranchSchema, SessionForkSchema } from "./models/schemas.ts";
@@ -78,7 +79,7 @@ export const CatalogContract = remote("rph.catalog", {
       order: opt(oneOf("ascending", "descending")),
     }), union([unknown() as Schema<ReadConversationResult>, nul()])),
     readContextInventory: method(obj({ ...readTarget }), union([unknown() as Schema<ContextInventory>, nul()])),
-    readActors: method(byId, unknown() as Schema<ActorSummary[]>),
+    readActors: method(byId, arr(ActorSummarySchema)),
     readRooms: method(obj({
       id: str(),
       actorId: opt(str()),
@@ -111,7 +112,7 @@ export const SessionContract = remote("rph.session", {
     pid: num(),
     view: unknown() as Schema<ConversationView>,
     taskGraph: unknown() as Schema<TaskGraph>,
-    actors: unknown() as Schema<ActorSummary[]>,
+    actors: arr(ActorSummarySchema),
     rooms: arr(RoomSummarySchema),
     multiplexSummary: MultiplexSummarySchema,
     pendingApprovals: unknown() as Schema<PendingApproval[]>,
@@ -127,8 +128,8 @@ export const SessionContract = remote("rph.session", {
       order: opt(oneOf("ascending", "descending")), cursor: opt(map(unknown())) }),
       unknown() as Schema<Page<EntryRecord, Cursor>>),
     configure: method(sessionConfiguration, bool()),
-    ensureActor: method(obj({ id: str(), name: opt(str()), standing: opt(bool()), systemPrompt: opt(str()), model: opt(union([model, nul()])) }),
-      obj({ id: str(), name: str(), conversationId: int(), standing: bool() })),
+    ensureActor: method(EnsureActorInputSchema, EnsureActorOutputSchema),
+    invalidateGuidance: method(obj({ revision: str() }), bool()),
     fork: method(SessionForkSchema, ForkResultSchema),
     registerSeat: method(chordRecords(RegisterSeatInputSchema), MuxSeatRecordSchema),
     reportSeatFault: method(SeatFaultRecordSchema, int()),
@@ -241,5 +242,9 @@ export const HostGuidanceContract = remote("rph.host.guidance", {
   state: {},
   methods: {
     roots: method(obj({ sessionId: str(), scope: opt(scope) }), hostGuidanceRoots),
+    overlay: method(
+      obj({ sessionId: str(), scope: opt(scope), actorRole: opt(str()), knownRevision: opt(str()) }),
+      union([HostGuidanceOverlayResultSchema, nul()]),
+    ),
   },
 });

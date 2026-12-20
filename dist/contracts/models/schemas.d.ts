@@ -1,13 +1,15 @@
 import { type Schema } from "@earendil-works/pi-schema";
-import type { HostModelAuth, HostModelCost, HostModelDefault, HostModelInfo, HostModelResolved, HostToolCall, HostToolContentBlock, HostToolResult, HostToolSpec } from "../host-types.ts";
+import type { ActorLimits, ActorSampling, ActorToolsSpec, Effort, HostGuidanceOverlayFile, HostGuidanceOverlayResult, HostModelAuth, HostModelCost, HostModelDefault, HostModelInfo, HostModelResolved, HostToolCall, HostToolContentBlock, HostToolResult, HostToolSpec } from "../host-types.ts";
+import type { ActorSummary } from "./types.ts";
 export declare function chordRecords<T>(schema: Schema<T>): Schema<T>;
 export declare const ConfigStateSchema: {
-    settings: Schema<Record<string, import("pi-multiplex").JsonValue>>;
+    settings: Schema<Record<string, import("pi-multiplex/schemas").JsonValue>>;
     guidanceLayers: Schema<string[]>;
     providers: Schema<string[]>;
 };
 export declare const HostModelCostSchema: Schema<HostModelCost>;
 export declare const HostModelAuthSchema: Schema<HostModelAuth>;
+export declare const EffortSchema: Schema<Effort>;
 export declare const HostModelInfoSchema: Schema<HostModelInfo>;
 export declare const HostModelResolvedSchema: Schema<HostModelResolved>;
 export declare const HostModelDefaultSchema: Schema<HostModelDefault>;
@@ -169,7 +171,7 @@ export declare const ArtifactMutationSchema: Schema<{
     expectedRevision?: number | undefined;
     revision?: number | undefined;
     partId: string;
-    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+    metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
     content: string;
     action: "upsertPart";
     authorSeatId: string;
@@ -182,7 +184,7 @@ export declare const ArtifactMutationSchema: Schema<{
     expectedRevision?: number | undefined;
     revision?: number | undefined;
     partId: string;
-    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+    metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
     content: string;
     action: "upsertPart";
     authorSeatId: string;
@@ -195,7 +197,7 @@ export declare const ArtifactMutationSchema: Schema<{
     expectedRevision?: number | undefined;
     revision?: number | undefined;
     partId: string;
-    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+    metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
     text: string;
     action: "upsertPart";
     authorSeatId: string;
@@ -208,7 +210,7 @@ export declare const ArtifactMutationSchema: Schema<{
     expectedRevision?: number | undefined;
     revision?: number | undefined;
     partId: string;
-    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+    metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
     text: string;
     action: "upsertPart";
     authorSeatId: string;
@@ -221,7 +223,7 @@ export declare const ArtifactMutationSchema: Schema<{
     expectedRevision?: number | undefined;
     revision?: number | undefined;
     partId: string;
-    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+    metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
     content: string;
     action: "editPart";
     authorSeatId?: string | undefined;
@@ -233,7 +235,7 @@ export declare const ArtifactMutationSchema: Schema<{
     expectedRevision?: number | undefined;
     revision?: number | undefined;
     partId: string;
-    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+    metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
     content: string;
     action: "editPart";
     authorSeatId?: string | undefined;
@@ -245,7 +247,7 @@ export declare const ArtifactMutationSchema: Schema<{
     expectedRevision?: number | undefined;
     revision?: number | undefined;
     partId: string;
-    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+    metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
     text: string;
     action: "editPart";
     authorSeatId?: string | undefined;
@@ -257,7 +259,7 @@ export declare const ArtifactMutationSchema: Schema<{
     expectedRevision?: number | undefined;
     revision?: number | undefined;
     partId: string;
-    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+    metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
     text: string;
     action: "editPart";
     authorSeatId?: string | undefined;
@@ -280,7 +282,7 @@ export declare const ArtifactMutationSchema: Schema<{
     now?: number | undefined;
     partId: string;
     content: string;
-    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+    metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
     action: "upsertPart";
     authorSeatId: string;
     afterPartId?: string | undefined;
@@ -291,7 +293,7 @@ export declare const ArtifactMutationSchema: Schema<{
     now?: number | undefined;
     partId: string;
     content: string;
-    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+    metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
     action: "editPart";
     authorSeatId?: string | undefined;
     expectedPartRevision: number;
@@ -389,11 +391,70 @@ export declare const ArtifactMutationResultSchema: Schema<{
         partId: string;
         revision: number;
         content: string;
-        metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+        metadata?: Record<string, import("pi-multiplex/schemas").JsonValue> | undefined;
         authorSeatId: string;
         updatedAt: number;
     } | undefined;
     currentRevision?: number | undefined;
     error?: string | undefined;
+}>;
+export declare const HostGuidanceOverlayFileSchema: Schema<HostGuidanceOverlayFile>;
+export declare const HostGuidanceOverlayResultSchema: Schema<HostGuidanceOverlayResult>;
+export declare const ActorModelRefSchema: Schema<{
+    provider: string;
+    modelId: string;
+}>;
+export declare const ActorSamplingSchema: Schema<ActorSampling>;
+export declare const ActorLimitsSchema: Schema<ActorLimits>;
+export declare const ActorToolsSpecSchema: Schema<ActorToolsSpec>;
+export declare const ActorSummarySchema: Schema<ActorSummary>;
+export declare const EnsureActorInputSchema: Schema<{
+    role?: string | null | undefined;
+    name?: string | undefined;
+    standing?: boolean | undefined;
+    systemPrompt?: string | undefined;
+    model?: {
+        provider: string;
+        modelId: string;
+    } | null | undefined;
+    thinkingLevel?: "high" | "low" | "max" | "medium" | "minimal" | "off" | "xhigh" | null | undefined;
+    sampling?: ActorSampling | null | undefined;
+    limits?: ActorLimits | null | undefined;
+    tools?: string[] | Record<string, "deferred" | "off" | "on"> | {
+        remove: string[];
+    } | null | undefined;
+    id: string;
+    actorId?: string | undefined;
+} | {
+    role?: string | null | undefined;
+    name?: string | undefined;
+    standing?: boolean | undefined;
+    systemPrompt?: string | undefined;
+    model?: {
+        provider: string;
+        modelId: string;
+    } | null | undefined;
+    thinkingLevel?: "high" | "low" | "max" | "medium" | "minimal" | "off" | "xhigh" | null | undefined;
+    sampling?: ActorSampling | null | undefined;
+    limits?: ActorLimits | null | undefined;
+    tools?: string[] | Record<string, "deferred" | "off" | "on"> | {
+        remove: string[];
+    } | null | undefined;
+    actorId: string;
+    id?: string | undefined;
+}>;
+export declare const EnsureActorOutputSchema: Schema<{
+    id: string;
+    role?: string | undefined;
+    name: string;
+    conversationId: number;
+    standing: boolean;
+    model?: {
+        provider: string;
+        modelId: string;
+    } | undefined;
+    thinkingLevel?: "high" | "low" | "max" | "medium" | "minimal" | "off" | "xhigh" | undefined;
+    sampling?: ActorSampling | undefined;
+    limits?: ActorLimits | undefined;
 }>;
 //# sourceMappingURL=schemas.d.ts.map

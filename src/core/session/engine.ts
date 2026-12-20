@@ -58,7 +58,7 @@ export function createCoreSessionExtensions(deps: CoreDependencies = {}): {
     section("rph.actor", async ({ read, conversationId }, ctx) => {
       const actor = await read.snapshot(ActorState, conversationId, ctx);
       if (!actor?.id) return;
-      const selector: Selector = { agent: actor.name };
+      const selector: Selector = { agent: actor.role ?? actor.id };
       const meta = await guidance.resolve("agent.yml", selector);
       if (meta?.disabled) return;
       for (const key of ["tier", "lane", "profile"] as const) {
@@ -87,7 +87,7 @@ export function createCoreSessionExtensions(deps: CoreDependencies = {}): {
   }) };
   async function bind(harness: Harness, root: Conversation, ctx: Context, storage?: MuxOptions) {
     current = harness;
-    const actors = createActorRegistry(harness, root);
+    const actors = createActorRegistry(harness, root, models);
     const rootActorId = await actors.ensureRoot(deps.actors?.find(actor => actor.id === "lead") ?? { id: "lead" }, ctx);
     for (const actor of deps.actors ?? []) if (actor.id !== "lead") await actors.ensure(actor, ctx);
     await harness.commit(async tx => { await tx.doc(Rooms); }, ctx);

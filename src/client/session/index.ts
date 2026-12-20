@@ -167,6 +167,7 @@ async function bindSession(host: Host, id: string, scope: ReturnType<typeof life
     entries: args => ref.entries({ ...target, ...args }, context),
     configure: args => ref.configure({ ...target, ...args }, context),
     ensureActor: args => ref.ensureActor(args, context),
+    invalidateGuidance: args => ref.invalidateGuidance(args, context),
     registerSeat: args => ref.registerSeat(args, context),
     reportSeatFault: args => ref.reportSeatFault(args, context),
     retrySeat: args => ref.retrySeat(args, context),

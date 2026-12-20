@@ -1,4 +1,4 @@
-// PLAN 2.1.1.10 (W1). Worker-Free PostgreSQL Read Plane (< 5 ms, 0 SessionWorker spawns).
+// CONTRACT §8.2. Read Pi Durable checkpoints directly, without spawning a worker.
 // Reads conversations, full-window context inventories, actors, rooms, standing summaries,
 // compactions, usage windows, and AI provenance directly from the daemon's PostgreSQL pool.
 import { apply } from "@earendil-works/chord/delta";
@@ -36,7 +36,7 @@ import { seatId } from "../../multiplex/adapter/index.ts";
 import { seatTurnKind } from "../../multiplex/adapter/turns.ts";
 import { asMessage, asRoom, type ViewQuery } from "../../multiplex/adapter/views.ts";
 import { visibleRoom } from "../../core/rooms/engine.ts";
-import { canonicalProvider, matchModel, normalizeModelProviders } from "../../models/provider.ts";
+import { canonicalModel, canonicalProvider, matchModel, normalizeModelProviders } from "../../models/provider.ts";
 import type { SessionCatalog } from "../catalog/index.ts";
 
 export type ReadPlaneOptions = {
@@ -346,10 +346,43 @@ export function createReadPlane(options: ReadPlaneOptions) {
   }
 
   async function readActors(id: string): Promise<ActorSummary[]> {
-    const doc = await materializeDoc(sql, id, "rph.actors", "session", 0);
-    const byId = doc?.byId as Record<string, ActorSummary> | undefined;
-    if (!byId) return [];
-    return Object.values(byId);
+    // Actors, ActorState and Pi's AgentDoc checkpoint every change. Read the
+    // three latest bases in one snapshot, scoped to listed conversations only.
+    // Keep the roster's insertion order and leave agent instructions in SQL.
+    const latest = (kind: "rph.actors" | "rph.actor.state" | "pi.agent") => sql`
+      SELECT (SELECT r.content::json FROM rph_document_revisions r
+        WHERE r.session_id = d.session_id AND r.document_id = d.id AND r.kind = 'base'
+        ORDER BY r.seq DESC LIMIT 1) AS doc
+      FROM rph_documents d
+      WHERE d.session_id = ${id} AND d.kind = ${kind} AND d.family = 0 AND d.key_value = ''
+        AND d.retired_at IS NULL AND ${kind === "rph.actors"
+          ? sql`d.scope_kind = 'session' AND d.owner_id = 0`
+          : sql`d.scope_kind = 'conversation' AND d.owner_id = (a.summary ->> 'conversationId')::bigint`}
+      ORDER BY d.created_at DESC LIMIT 1
+    `;
+    const rows = await sql<{
+      summary: ActorSummary; state: Partial<ActorSummary> | null;
+      model: ActorSummary["model"] | null; effort: ActorSummary["thinkingLevel"] | null; turns: number | null;
+    }[]>`
+      SELECT a.summary, s.doc AS state, p.doc -> 'model' AS model, p.doc ->> 'thinkingLevel' AS effort,
+        p.doc -> 'maxTurns' AS turns
+      FROM (${latest("rph.actors")}) roster
+      CROSS JOIN LATERAL json_each(roster.doc -> 'byId') WITH ORDINALITY a(key, summary, ordinal)
+      LEFT JOIN LATERAL (${latest("rph.actor.state")}) s ON true
+      LEFT JOIN LATERAL (${latest("pi.agent")}) p ON true
+      ORDER BY a.ordinal
+    `;
+    return rows.map(({ summary, state, model, effort, turns }) => {
+      const role = summary.role ?? state?.role;
+      const effectiveModel = summary.model ?? state?.model ?? model;
+      const thinkingLevel = summary.thinkingLevel ?? state?.thinkingLevel ?? effort;
+      const sampling = summary.sampling ?? state?.sampling;
+      const limits = summary.limits ?? state?.limits ?? (turns ? { maxTurns: turns } : undefined);
+      return { id: summary.id, name: summary.name, conversationId: summary.conversationId,
+        standing: summary.standing ?? state?.standing ?? false,
+        ...(role && { role }), ...(effectiveModel && { model: canonicalModel(effectiveModel) }),
+        ...(thinkingLevel && { thinkingLevel }), ...(sampling && { sampling }), ...(limits && { limits }) };
+    });
   }
 
   async function readRooms(args: {

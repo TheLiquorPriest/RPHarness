@@ -33,11 +33,14 @@ export interface CompiledPromptSegment extends Pick<PromptZoneBlock, "id" | "zon
 export interface CompiledZonedPrompt {
   readonly blocks: readonly PromptZoneBlock[];
   readonly systemBlocks: readonly CompiledPromptSegment[];
+  readonly workingSetBlocks: readonly CompiledPromptSegment[];
+  readonly volatileBlocks: readonly CompiledPromptSegment[];
   readonly breakdown: readonly PromptZoneBreakdown[];
   readonly totalEstimatedTokens: number;
 }
 
 export interface CompileZonedPromptOptions {
+  readonly statelessWindow?: boolean;
   readonly provider?: string;
   readonly api?: string;
   readonly cacheControlFormat?: "anthropic";
@@ -76,10 +79,10 @@ const fingerprints = new WeakMap<PromptZoneBreakdown, readonly string[]>();
 export function compileZonedPrompt(
   blocks: readonly PromptZoneBlock[], options: CompileZonedPromptOptions = {},
 ): CompiledZonedPrompt {
-  const sorted = blocks.map((block, index) => {
+  const sorted = blocks.map(block => {
     const rank = volatility.indexOf(block.volatility);
-    const order = block.orderIndex ?? index;
-    if (!zones.includes(block.zone) || rank < 0 || rank > block.zone || !Number.isFinite(order))
+    const order = block.orderIndex === undefined ? 0 : block.orderIndex;
+    if (!zones.includes(block.zone) || rank < 0 || rank > block.zone || !Number.isSafeInteger(order) || order < 0)
       throw new PromptZoneViolationError(block);
     return { block, order };
   }).sort((a, b) => a.block.zone - b.block.zone || a.order - b.order ||
@@ -89,11 +92,16 @@ export function compileZonedPrompt(
     (options.provider === "anthropic" || options.api === "anthropic-messages" || options.cacheControlFormat === "anthropic");
   const prefix = createHash("sha256");
   const systemBlocks: CompiledPromptSegment[] = [];
+  const workingSetBlocks: CompiledPromptSegment[] = [];
+  const volatileBlocks: CompiledPromptSegment[] = [];
+  const stateless = options.statelessWindow === true;
   let index = 0;
   let totalEstimatedTokens = 0;
   const breakdown = zones.map(zone => {
+    const segments = stateless || zone < 2 ? systemBlocks : zone === 2 ? workingSetBlocks : volatileBlocks;
     const blockIds: string[] = [];
     const hashes: string[] = [];
+    let checkpoint = -1;
     let estimatedTokens = 0;
     while (sorted[index]?.zone === zone) {
       const block = sorted[index++];
@@ -102,17 +110,17 @@ export function compileZonedPrompt(
       prefix.update(frame(block));
       hashes.push(prefix.copy().digest("hex"));
       estimatedTokens += tokens(content.length, options.estimate);
-      const checkpoint = ephemeral && zone < 3 && sorted[index]?.zone !== zone;
-      systemBlocks.push({ id, zone, slot, role, type: "text", text: content,
-        ...(checkpoint ? { cacheControl: { type: "ephemeral" as const } } : {}) });
+      if (ephemeral && zone < 3 && segments === systemBlocks && content.length) checkpoint = segments.length;
+      segments.push({ id, zone, slot, role, type: "text", text: content });
     }
+    if (checkpoint >= 0) segments[checkpoint] = { ...segments[checkpoint], cacheControl: { type: "ephemeral" } };
     totalEstimatedTokens += estimatedTokens;
     const row = { zone, blockIds, estimatedTokens, prefixHash: hashes.at(-1) ?? prefix.copy().digest("hex"),
-      cacheBreakpointApplied: ephemeral && zone < 3 && blockIds.length > 0 };
+      cacheBreakpointApplied: checkpoint >= 0 };
     fingerprints.set(row, hashes);
     return row;
   });
-  return { blocks: sorted, systemBlocks, breakdown, totalEstimatedTokens };
+  return { blocks: sorted, systemBlocks, workingSetBlocks, volatileBlocks, breakdown, totalEstimatedTokens };
 }
 
 type Comparison = CompiledZonedPrompt | readonly PromptZoneBreakdown[];

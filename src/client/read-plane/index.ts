@@ -1,6 +1,5 @@
-// PLAN 2.1.1.10 (W1/W4). Read-Plane client adapter wrapping CatalogContract.readConversation
-// into a lazy RphSessionClient facade that spawns 0 SessionWorkers on passive reads and
-// upgrades transparently to an Execution-Plane SessionClient on the first write/mutation.
+// CONTRACT §8.2. Keep Pi Durable's transcript across the first Chord mutation.
+// Passive catalog reads do not start a worker.
 import type { EntryRecord } from "@earendil-works/pi-durable";
 import type {
   EntryProvenance,
@@ -196,6 +195,7 @@ function fromRead(catalog: RphCatalogClient, initial: ReadConversationResult, op
     },
     configure: async args => (await ensureLive()).configure(args),
     ensureActor: async args => (await ensureLive()).ensureActor(args),
+    invalidateGuidance: async args => (await ensureLive()).invalidateGuidance(args),
     registerSeat: async args => (await ensureLive()).registerSeat(args),
     reportSeatFault: async args => (await ensureLive()).reportSeatFault(args),
     retrySeat: async args => (await ensureLive()).retrySeat(args),

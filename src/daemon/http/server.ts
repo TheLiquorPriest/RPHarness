@@ -1,4 +1,4 @@
-// PLAN §§2.1,4, 2.1.1.10. Chord handles loopback admission, Origin checks, RPC links and
+// CONTRACT §§8.2, 9.1. Chord handles loopback admission, Origin checks, Pi-schema RPC links and
 // the HTTP listener. CatalogContract and /api/v2/sessions/:id/* serve the worker-free Read Plane.
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -18,6 +18,8 @@ import {
   HostToolsContract,
   sessionCreate,
   sessionList,
+  type HostGuidanceOverlayAsk,
+  type HostGuidanceOverlayResult,
   type HostGuidanceRoots,
   type HostModelDefault,
   type HostModelDefaultAsk,
@@ -60,6 +62,7 @@ export type HostModelsProvider = {
 
 export type HostGuidanceProvider = {
   roots(ask: { sessionId: string; scope?: Record<string, string> }, ctx: Context): Promise<HostGuidanceRoots>;
+  overlay?(ask: HostGuidanceOverlayAsk, ctx: Context): Promise<HostGuidanceOverlayResult | null>;
 };
 
 type Services = {
@@ -207,6 +210,7 @@ export async function serve(services: Services, listen: { host: string; port: nu
       const hostGuidance = services.hostGuidance;
       server.serve(HostGuidanceContract, () => ({
         roots: (ask, callCtx) => hostGuidance.roots(ask, callCtx),
+        overlay: (ask, callCtx) => hostGuidance.overlay ? hostGuidance.overlay(ask, callCtx) : Promise.resolve(null),
       }));
     }
     if (listen === false) return;

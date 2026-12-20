@@ -1,12 +1,15 @@
-// PLAN §§2–3. Pi renders sections on demand. RPH supplies the ordered file
-// layers and watches directory identity as well as FSEvents content changes.
+// CONTRACT §§3.3, 8.2. Pi Durable renders sections on demand. RPH orders
+// guidance by specificity and watches disk identity or host revisions.
 import { existsSync, watch, type FSWatcher } from "node:fs";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { HostGuidanceRoots, LayerLevel } from "../../contracts/host-types.ts";
-import { mapping, parseFrontmatter, parseYaml, renderTemplate, type Fields } from "../templates/render.ts";
+import type { Context } from "@earendil-works/chord/context";
+import type { HostGuidanceOverlayFile, HostGuidanceOverlayResult, HostGuidanceRoots, LayerLevel } from "../../contracts/host-types.ts";
+import { mapping, renderTemplate, type Fields } from "../templates/render.ts";
+import { compose, indexOverlay, parseEntry, spellings, suppressed, type GuidanceFile, type OverlayIndex } from "./composition.ts";
 import { fileRootsFor, layerOrder } from "./roots.ts";
+export type { GuidanceFile } from "./composition.ts";
 
 export function resolveShippedGuidanceDir(): string {
   const env = process.env.RPH_GUIDANCE_DIR;
@@ -19,7 +22,7 @@ export function resolveShippedGuidanceDir(): string {
     }
     return resolve(env);
   }
-  const here = import.meta.url?.startsWith("file:") ? dirname(fileURLToPath(import.meta.url)) : process.cwd();
+  const here = dirname(fileURLToPath(import.meta.url));
   // Workers run from dist/ or dist/workers/, the unbundled loader from
   // {src,dist}/guidance/loader/. Both compiled code and host overlays can
   // be named guidance, so check for the shipped room template.
@@ -33,33 +36,38 @@ export function resolveShippedGuidanceDir(): string {
   ]) {
     if (existsSync(join(path, ".prompts", "inbox.md"))) return path;
   }
-  return resolve("guidance");
+  return resolve(here, "../../../guidance");
 }
 export type GuidanceLayers = Pick<HostGuidanceRoots, LayerLevel | "roots">;
 export type Selector = { agent?: string; tier?: string; lane?: string; profile?: string };
-export type GuidanceFile = { body: string; header: Fields; disabled: boolean };
 export type GuidanceResolver = ReturnType<typeof createGuidanceResolver>;
 
-function merge(base: Fields, overlay: Fields): Fields {
-  const merged = { ...base };
-  for (const [name, value] of Object.entries(overlay)) {
-    if (value === null) delete merged[name];
-    else Object.defineProperty(merged, name, { enumerable: true, configurable: true, writable: true,
-      value: mapping(value) ? merge(mapping(base[name]) ? base[name] : {}, value) : value });
-  }
-  return merged;
+export interface GuidanceOverlaySource {
+  fetch(ask: { actorRole?: string; knownRevision?: string }, ctx?: Context): Promise<HostGuidanceOverlayResult | null>;
+  invalidate?(revision?: string): boolean;
 }
-function candidates(file: string, selector: Selector): string[] {
+export interface GuidanceResolverOptions {
+  overlay?: GuidanceOverlaySource;
+}
+type ActiveOverlay = {
+  revision: string;
+  files: OverlayIndex;
+  resolved: Map<string, Promise<GuidanceFile | undefined>>;
+};
+
+function candidates(file: string, selector: Selector): string[][] {
   for (const name of [file, ...Object.values(selector)]) {
     if (name && (name.includes("\\") || name.split("/").some(part => !part || part === ".." || part === ".")))
       throw new Error("guidance_path");
   }
   const { agent, tier, lane, profile } = selector;
   if (Object.values(selector).some(value => value?.includes("/"))) throw new Error("guidance_selector");
-  if (!agent) return [file];
-  const rows = ["_all", tier && "_tier." + tier, lane && "_lane." + lane, agent].filter(Boolean);
-  const roots = [".agents", ...(profile ? [".profiles/" + profile] : [])];
-  return roots.flatMap(root => rows.map(row => root + "/" + row + "/" + file));
+  if (!agent) return [[file]];
+  const rows = new Set(["_all", tier && "_tier." + tier, lane && "_lane." + lane, agent].filter(Boolean));
+  return [...rows].map(row => {
+    const suffix = "/" + row + "/" + file;
+    return [".agents" + suffix, ...(profile ? [".profiles/" + profile + suffix] : [])];
+  });
 }
 function missing(error: unknown) {
   return ["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "");
@@ -76,9 +84,28 @@ async function read(root: string, file: string): Promise<string | undefined> {
   }
 }
 
-export function createGuidanceResolver(layers: GuidanceLayers = {}) {
+type Reader = (path: string) => Promise<HostGuidanceOverlayFile | undefined>;
+const disabled = { content: "", off: true };
+
+async function readCandidate(readEntry: Reader, path: string) {
+  // A dotted entry (including its marker) wins only over its own fallback.
+  // Never replay legacy paths as a separate, later layer.
+  const versions = await Promise.all(spellings(path).map(async name => {
+    const [entry, marker] = await Promise.all([readEntry(name), readEntry(name + ".disabled")]);
+    return marker && !marker.off ? disabled : entry;
+  }));
+  return { path, entry: versions.at(-1) ?? versions[0] };
+}
+
+export function createGuidanceResolver(layers: GuidanceLayers = {}, options: GuidanceResolverOptions = {}) {
   const paths = fileRootsFor({ ...layers, shipped: layers.shipped ?? resolveShippedGuidanceDir() });
   const roots = layerOrder(paths).reverse().map(name => ({ name, path: resolve(paths[name]) }));
+  const shipped = roots.filter(root => root.name === "shipped");
+  const overlays = new Map<string, ActiveOverlay>();
+  const pending = new Map<string, Promise<ActiveOverlay | undefined>>();
+  let generation = 0;
+  // Until an optional provider declines, even watch probes are shipped-only.
+  let watchDisk = !options.overlay;
   const listeners = new Set<() => void>();
   const cache = new Map<string, Promise<string | undefined>>();
   const stamps = new Map<string, Promise<string | undefined>>();
@@ -87,17 +114,21 @@ export function createGuidanceResolver(layers: GuidanceLayers = {}) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let interval: ReturnType<typeof setInterval> | undefined;
   let checking = false;
-  function settle() {
+  function clearFiles() {
     cache.clear();
+    for (const overlay of overlays.values()) overlay.resolved.clear();
+  }
+  function settle() {
+    clearFiles();
     stamps.clear();
     clearTimeout(timer);
     if (!listeners.size) return;
     // Wait through the rename/write pair and a second quiet interval. macOS
     // can coalesce notifications for a replaced directory into one early event.
     timer = setTimeout(() => {
-      cache.clear();
+      clearFiles();
       timer = setTimeout(() => {
-        cache.clear();
+        clearFiles();
         for (const listener of listeners) listener();
       }, 80);
     }, 40);
@@ -112,10 +143,10 @@ export function createGuidanceResolver(layers: GuidanceLayers = {}) {
         const latest = await stamp(path);
         if (stamps.get(path) === prior && await prior !== latest) settle();
       }));
-      await Promise.all(roots.map(async ({ path: root }) => {
+      await Promise.all((watchDisk ? roots : shipped).map(async ({ name, path: root }) => {
         const token = await stat(root).then(s => s.dev + ":" + s.ino, () => undefined);
         const prior = watchers.get(root);
-        if (!listeners.size || prior?.token === token) return;
+        if (!listeners.size || (!watchDisk && name !== "shipped") || prior?.token === token) return;
         prior?.watcher.close();
         watchers.delete(root);
         if (token) {
@@ -133,18 +164,37 @@ export function createGuidanceResolver(layers: GuidanceLayers = {}) {
       }));
     } finally { checking = false; }
   }
+  function setDiskWatch(enabled: boolean) {
+    if (watchDisk === enabled) return;
+    watchDisk = enabled;
+    clearFiles();
+    stamps.clear();
+    if (!enabled) for (const [path, { watcher }] of watchers) {
+      if (path === shipped[0]?.path) continue;
+      watcher.close();
+      watchers.delete(path);
+    }
+    if (enabled && listeners.size) void checkRoots();
+  }
+  function reset() {
+    generation++;
+    pending.clear();
+    overlays.clear();
+    clearFiles();
+    stamps.clear();
+    clearTimeout(timer);
+    setDiskWatch(!options.overlay);
+  }
   function close() {
     listeners.clear();
     clearInterval(interval);
     interval = undefined;
-    clearTimeout(timer);
+    reset();
     for (const { watcher } of watchers.values()) watcher.close();
     watchers.clear();
-    cache.clear();
-    stamps.clear();
   }
   function load(root: string, file: string) {
-    if (!listeners.size) return read(root, file);
+    if (!listeners.size || (!watchDisk && root !== shipped[0]?.path)) return read(root, file);
     const key = join(root, file);
     let item = cache.get(key);
     if (!item) {
@@ -154,36 +204,87 @@ export function createGuidanceResolver(layers: GuidanceLayers = {}) {
     }
     return item;
   }
-  async function resolveFile(file: string, selector: Selector = {}): Promise<GuidanceFile | undefined> {
-    const paths = candidates(file, selector);
-    const yaml = /\.ya?ml$/.test(file);
-    const layers = await Promise.all(roots.map(async ({ name, path: root }) => {
-      const local = name === "shipped" || name === "global" ? paths
-        : paths.map(path => path.replace(/^\.(agents|rules|tools|skills|workflows)\//, "$1/"));
-      const [config, files] = await Promise.all([
-        file === "config.yml" ? undefined : load(root, "config.yml"),
-        Promise.all(local.map(async path => Promise.all([load(root, path), load(root, path + ".disabled")]))),
+  function overlayFor(actorRole?: string, ctx?: Context) {
+    const key = actorRole ?? "*";
+    const inFlight = pending.get(key);
+    if (inFlight) return inFlight;
+    const prior = overlays.get(key);
+    const version = generation;
+    const request = options.overlay!.fetch({ actorRole, knownRevision: prior?.revision }, ctx).then(reply => {
+      if (version !== generation) return;
+      if (!reply) {
+        overlays.delete(key);
+        setDiskWatch(!overlays.size);
+        return;
+      }
+      setDiskWatch(false);
+      if (reply.unchanged) {
+        if (!prior || reply.revision !== prior.revision) throw new Error("guidance_overlay_revision");
+        return prior;
+      }
+      const current: ActiveOverlay = { revision: reply.revision, files: indexOverlay(reply.files), resolved: new Map() };
+      overlays.set(key, current);
+      return current;
+    }).finally(() => { if (pending.get(key) === request) pending.delete(key); });
+    pending.set(key, request);
+    return request;
+  }
+
+  async function resolveLayers(ranks: string[][], overlay?: ActiveOverlay): Promise<GuidanceFile | undefined> {
+    const readers: Reader[] = (overlay ? shipped : roots).map(({ path: root }) => async path => {
+      const content = await load(root, path);
+      return content === undefined ? undefined : { content };
+    });
+    if (overlay) readers.push(async path => overlay.files.get(path));
+
+    const layers = await Promise.all(readers.map(async (readEntry, index) => {
+      const disk = !overlay || index < shipped.length;
+      const [config, entries] = await Promise.all([
+        ranks[0][0] === "config.yml" ? undefined : readCandidate(readEntry, "config.yml"),
+        Promise.all(ranks.map(rank => Promise.all(rank.map(path => readCandidate(readEntry, path))))),
       ]);
-      const stack = config && parseYaml(config).stack;
-      const off = mapping(stack) && Array.isArray(stack.off) ? stack.off : [];
-      return { files, off };
+      const settings = config?.entry && parseEntry("config.yml", config.entry);
+      const stack = settings && !settings.disabled && settings.header.stack;
+      const off = new Set(mapping(stack) && Array.isArray(stack.off)
+        ? stack.off.filter(name => typeof name === "string").map(name => name.replace(/^\./, "")) : []);
+      return { disk, off, entries };
     }));
+
     let result: GuidanceFile | undefined;
-    for (const { files, off } of layers) {
-      if (paths.some(path => off.includes(path.replace(/^\./, "").replace(/\.(md|ya?ml)$/, ""))))
-        return { disabled: true, body: "", header: {} };
-      for (const [source, marker] of files) {
-        if (marker !== undefined) result = { disabled: true, body: "", header: {} };
-        else if (source !== undefined) {
-          if (!yaml) result = parseFrontmatter(source);
-          else {
-            const header = merge(result?.header ?? {}, parseYaml(source));
-            result = { body: "", header, disabled: header.disabled === true || header.enabled === false };
-          }
+    for (let rank = 0; rank < ranks.length; rank++) {
+      for (const { disk, off, entries } of layers) {
+        for (const { path, entry } of entries[rank]) {
+          const key = path.replace(/^\./, "");
+          const source = off.has(key) || off.has(key.replace(/\.(md|ya?ml)$/, "")) ? disabled : entry;
+          if (source) result = compose(result, parseEntry(path, source, disk));
         }
       }
     }
-    return result;
+    return result?.disabled ? suppressed : result;
+  }
+
+  async function resolveFile(file: string, selector: Selector = {}): Promise<GuidanceFile | undefined> {
+    const ranks = candidates(file, selector);
+    if (!options.overlay) return resolveLayers(ranks);
+    const version = generation;
+    const overlay = await overlayFor(selector.agent);
+    if (version !== generation) return resolveFile(file, selector);
+    if (!overlay) {
+      const value = await resolveLayers(ranks);
+      return version === generation ? value : resolveFile(file, selector);
+    }
+
+    const key = JSON.stringify([file, selector.tier, selector.lane, selector.profile]);
+    let result = overlay.resolved.get(key);
+    if (!result) {
+      result = resolveLayers(ranks, overlay).catch(error => {
+        if (overlay.resolved.get(key) === result) overlay.resolved.delete(key);
+        throw error;
+      });
+      overlay.resolved.set(key, result);
+    }
+    const value = await result;
+    return version === generation ? value : resolveFile(file, selector);
   }
   async function prompt(name: string, vars: Fields = {}, line?: string) {
     const file = await resolveFile(".prompts/" + name + ".md");
@@ -193,6 +294,16 @@ export function createGuidanceResolver(layers: GuidanceLayers = {}) {
     return source === undefined ? undefined : renderTemplate(source, vars).trim();
   }
   return { resolve: resolveFile, prompt, close,
+    hasActiveOverlay: () => overlays.size > 0,
+    async refreshOverlay(actorRole?: string, ctx?: Context): Promise<boolean> {
+      return !!options.overlay && !!await overlayFor(actorRole, ctx);
+    },
+    invalidateOverlay(revision?: string) {
+      reset();
+      options.overlay?.invalidate?.(revision);
+      for (const listener of listeners) listener();
+      return true;
+    },
     watch(listener: () => void) {
       listeners.add(listener);
       if (!interval) {

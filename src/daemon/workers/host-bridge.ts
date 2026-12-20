@@ -1,10 +1,10 @@
-// PLAN §1, 2.1.1.2, 2.1.1.9. Worker-side Chord V8 IPC bridge for host tools, live credentials/model
-// endpoints, and 4-layer guidance roots. Supports multi-session multiplexing over one shared Harness
+// CONTRACT §8.2. Worker-side Chord V8 IPC bridge for host tools, live credentials/model
+// endpoints and revisioned guidance. Supports multi-session multiplexing over one shared Harness
 // and reads native Pi-Durable ApprovalSignal verdicts before invoking confirm-lane host tools.
 import { randomUUID } from "node:crypto";
 import { linkSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Host } from "@earendil-works/chord";
+import { isChordError, type Host } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT, withAbortSignal, type Context } from "@earendil-works/chord/context";
 import {
   createAssistantMessageEventStream,
@@ -15,8 +15,12 @@ import {
 import { MODEL_THINKING_LEVELS } from "@earendil-works/pi-ai/providers/model-schema";
 import { defineExtension, defineTool, type Extension } from "@earendil-works/pi-durable";
 import {
+  HostGuidanceContract,
   HostModelsContract,
   HostToolsContract,
+  type HostGuidanceOverlayAsk,
+  type HostGuidanceOverlayFile,
+  type HostGuidanceOverlayResult,
   type HostModelAuth,
   type HostModelInfo,
   type HostModelResolved,
@@ -25,6 +29,7 @@ import {
   type JsonValue,
 } from "rp-harness/contracts";
 import { ActorState } from "../../core/index.ts";
+import type { GuidanceOverlaySource } from "../../guidance/index.ts";
 import { OPENAI_COMPATIBLE_PROVIDER, type RphModels, type SignInOptions } from "../../models/index.ts";
 import { canonicalModel, canonicalProvider } from "../../models/provider.ts";
 import { ApprovalSignal, type Start } from "./supervisor.ts";
@@ -34,6 +39,87 @@ export interface HostBridgeContext {
   resolveSessionId(conversationId?: number, ctx?: Context): Promise<string> | string;
   scopeFor(sessionId: string): Record<string, string> | undefined;
   getHost(sessionId?: string): Host | undefined;
+}
+
+export interface HostGuidanceOverlayBridge extends GuidanceOverlaySource {
+  invalidate(revision?: string): boolean;
+  getFiles(actorRole?: string, ctx?: Context): Promise<Readonly<Record<string, HostGuidanceOverlayFile>> | null>;
+  isActive(): boolean;
+}
+
+type Snapshot = Extract<HostGuidanceOverlayResult, { unchanged: false }>;
+
+async function fetchOverlay(host: Host, ask: HostGuidanceOverlayAsk, ctx: Context) {
+  // A call on a Chord hold waits through loading but rejects as soon as the
+  // optional facet is unserved. A get would wait for a future publication.
+  const ref = host.hold(HostGuidanceContract, {}, ctx);
+  try {
+    return await ref.overlay(ask, ctx);
+  } catch (error) {
+    if (isChordError(error, "unavailable") && error.message === HostGuidanceContract.name + " is not served here") return null;
+    throw error;
+  } finally { ref.release(); }
+}
+
+export function createHostGuidanceOverlay(bridge: HostBridgeContext): HostGuidanceOverlayBridge {
+  const snapshots = new Map<string, Snapshot>();
+  const pending = new Map<string, { ctx: Context; request: Promise<HostGuidanceOverlayResult | null> }>();
+  let generation = 0;
+
+  async function refresh(actorRole: string | undefined, ctx = BACKGROUND_CONTEXT):
+    Promise<{ snapshot: Snapshot; reply: HostGuidanceOverlayResult } | null> {
+    const sessionId = await bridge.resolveSessionId(undefined, ctx);
+    const scope = bridge.scopeFor(sessionId);
+    const scopeKey = scope && Object.keys(scope).sort().map(name => [name, scope[name]]);
+    const key = JSON.stringify([sessionId, scopeKey, actorRole ?? "*"]);
+    const host = bridge.getHost(sessionId);
+    if (!host) {
+      pending.delete(key);
+      snapshots.delete(key);
+      return null;
+    }
+    const version = generation;
+    const prior = snapshots.get(key);
+    const knownRevision = prior?.revision;
+    const current = pending.get(key);
+    const request = current?.ctx === ctx ? current.request : fetchOverlay(host, {
+      sessionId, ...(scope && { scope }), ...(actorRole && { actorRole }), ...(knownRevision && { knownRevision }),
+    }, ctx);
+    pending.set(key, { ctx, request });
+    try {
+      const reply = await request;
+      if (version !== generation) return refresh(actorRole, ctx);
+      if (!reply) {
+        if (pending.get(key)?.request === request) snapshots.delete(key);
+        return null;
+      }
+      const snapshot = reply.unchanged ? prior : reply;
+      if (!snapshot || snapshot.revision !== reply.revision) throw new Error("guidance_overlay_revision");
+      if (pending.get(key)?.request === request) snapshots.set(key, snapshot);
+      return { snapshot, reply };
+    } finally {
+      if (pending.get(key)?.request === request) pending.delete(key);
+    }
+  }
+
+  return {
+    async fetch({ actorRole, knownRevision }, ctx) {
+      const current = await refresh(actorRole, ctx);
+      if (!current) return null;
+      // A file tool may have fetched a newer map than the resolver holds.
+      return knownRevision === current.snapshot.revision ? current.reply : current.snapshot;
+    },
+    async getFiles(actorRole, ctx) {
+      return (await refresh(actorRole, ctx))?.snapshot.files ?? null;
+    },
+    invalidate() {
+      generation++;
+      snapshots.clear();
+      pending.clear();
+      return true;
+    },
+    isActive: () => snapshots.size > 0,
+  };
 }
 
 function defaultBridgeContext(start: Start, getHost?: () => Host | undefined): HostBridgeContext {

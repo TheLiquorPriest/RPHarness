@@ -79,10 +79,10 @@ const fingerprints = new WeakMap<PromptZoneBreakdown, readonly string[]>();
 export function compileZonedPrompt(
   blocks: readonly PromptZoneBlock[], options: CompileZonedPromptOptions = {},
 ): CompiledZonedPrompt {
-  const sorted = blocks.map(block => {
+  const sorted = blocks.map((block, index) => {
     const rank = volatility.indexOf(block.volatility);
-    const order = block.orderIndex === undefined ? 0 : block.orderIndex;
-    if (!zones.includes(block.zone) || rank < 0 || rank > block.zone || !Number.isSafeInteger(order) || order < 0)
+    const order = block.orderIndex ?? index;
+    if (!zones.includes(block.zone) || rank < 0 || rank > block.zone || !Number.isFinite(order))
       throw new PromptZoneViolationError(block);
     return { block, order };
   }).sort((a, b) => a.block.zone - b.block.zone || a.order - b.order ||

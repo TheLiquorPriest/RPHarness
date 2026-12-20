@@ -34,6 +34,7 @@ export type Start = {
   hostTools?: readonly HostToolSpec[];
   hostModels?: readonly HostModelInfo[];
   hasHostModels?: boolean;
+  hasHostGuidanceOverlay?: boolean;
   guidanceRoots?: HostGuidanceRoots;
   model?: ModelRef;
   thinkingLevel?: string;

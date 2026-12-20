@@ -230,6 +230,7 @@ export async function createRphDaemon(options: RphDaemonOptions) {
           ...(hostTools?.length ? { hostTools } : {}),
           ...(hostModels?.length ? { hostModels } : {}),
           ...(options.hostModels ? { hasHostModels: true } : {}),
+          ...(options.hostGuidance?.overlay ? { hasHostGuidanceOverlay: true } : {}),
           ...(guidanceRoots ? { guidanceRoots } : {}),
           ...(resolvedConvId !== undefined ? { conversationId: resolvedConvId } : {}),
           ...(initialModel ? { model: initialModel } : {}),

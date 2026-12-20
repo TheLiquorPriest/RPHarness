@@ -168,7 +168,7 @@ function projectTranscript(messages: readonly Message[], initial: SystemMessage,
       if (block.zone === 2) blocks.push(block);
     }
   }
-  if (base) blocks.push({ id: "content", slot: "content", role: "system", content: base,
+  if (base) blocks.unshift({ id: "content", slot: "content", role: "system", content: base,
     zone: 0, volatility: "static" });
   const compiled = compileZonedPrompt(blocks, { supportsEphemeralBreakpoints: true, statelessWindow });
   const segments = compiled.systemBlocks;

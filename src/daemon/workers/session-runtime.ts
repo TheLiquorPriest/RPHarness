@@ -35,7 +35,7 @@ import { guidanceText } from "../../tools/files/guidance-text.ts";
 import { createRphToolsExtensions, type RphToolsOptions } from "../../tools/window/tools.ts";
 import { createPostgresPool, ensurePostgresConnection, type PostgresHandle } from "../postgres/index.ts";
 import { loadConversationChain, queryFullWindowEntries } from "../read-plane/index.ts";
-import { bindHostModels, createHostToolsExtension, type HostBridgeContext, type HostModelBridge } from "./host-bridge.ts";
+import { bindHostModels, createHostGuidanceOverlay, createHostToolsExtension, type HostBridgeContext, type HostModelBridge } from "./host-bridge.ts";
 import { createRoom } from "./rooms.ts";
 import { createActorRuntimeExtension, createFauxActorTagExtension, createListWindow, createSessionRoomRouter, hostRetry,
   installFauxProvider, normalizeEnsureActor, readyModel, workerInput, workerSettings } from "./session-helpers.ts";
@@ -470,9 +470,18 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
     // PostgreSQL has no per-session directory. Do not mount the global root twice.
     session: hostRoots.session ?? (start.dbPath ? join(dirname(start.dbPath), "guidance") : undefined),
   };
+  const bridgeCtx: HostBridgeContext = {
+    dataDir: start.dataDir,
+    resolveSessionId: async () => start.id,
+    scopeFor: () => start.scope,
+    getHost: () => extensions.getHost?.(),
+  };
+  const hostOverlay = start.hasHostGuidanceOverlay && extensions.getHost
+    ? createHostGuidanceOverlay(bridgeCtx)
+    : undefined;
   const fileRoots = fileRootsFor(layers);
-  const guidance = deps?.guidance ?? createGuidanceResolver(layers);
-  const initial = await workerSettings(guidance);
+  const guidance = deps?.guidance ?? createGuidanceResolver(layers, hostOverlay ? { overlay: hostOverlay } : undefined);
+  const initial = hostOverlay ? { compaction: {}, retry: {}, attachments: {} } : await workerSettings(guidance);
   const loaded = {
     compaction: { ...initial.compaction, ...deps?.settings?.compaction },
     retry: { ...initial.retry, ...deps?.retry },
@@ -493,14 +502,9 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
   const specMap = new Map<string, HostToolSpec>();
   for (const spec of start.hostTools ?? []) specMap.set(spec.name, spec);
 
-  const bridgeCtx: HostBridgeContext = {
-    dataDir: start.dataDir,
-    resolveSessionId: async () => start.id,
-    scopeFor: () => start.scope,
-    getHost: () => extensions.getHost?.(),
-  };
-
-  const toolText = guidanceText(...layerOrder(fileRoots).map(name => fileRoots[name]), shipped);
+  const toolText = hostOverlay
+    ? guidanceText(layers.shipped, shipped)
+    : guidanceText(...layerOrder(fileRoots).map(name => fileRoots[name]), shipped);
   const customRequiresApproval = extensions.tools?.requiresApproval;
   const customApprovalPreview = extensions.tools?.approvalPreview;
 
@@ -518,6 +522,7 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
     room: createSessionRoomRouter(() => boundSession),
     files: {
       roots: fileRoots,
+      ...(hostOverlay ? { overlay: hostOverlay } : {}),
       unreached: hostRoots.unreached,
       allowedTopDirs: hostRoots.allowedTopDirs,
     },
@@ -714,6 +719,11 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
       extensions,
       (convId, _ctx, isFresh) => provenanceTracker!.track(convId, isFresh),
     );
+    const readyGuidance = async (callCtx: Context = ctx) => {
+      if (!hostOverlay) return;
+      await guidance.refreshOverlay(undefined, callCtx);
+      await refreshSettings();
+    };
     const resume = () => {
       if (resumed) return;
       resumed = true;
@@ -725,6 +735,7 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
       facet,
       submitInput,
       busy,
+      readyGuidance,
       resume,
       async close(context: Context) {
         detachRootPreview?.();

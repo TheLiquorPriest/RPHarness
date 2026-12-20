@@ -16,6 +16,7 @@ workerMain(async ({ address, start, parent, plugins, onClose }, ctx) => {
   const runtime = await openSessionWorker(info, ctx, { getHost: () => host });
   onClose(runtime.close);
   await plugins.load(host, { kind: "worker", core: [{ name: "rph.worker", facet: runtime.facet }] }, ctx);
+  await runtime.readyGuidance(ctx);
   runtime.resume();
   return { busy: runtime.busy };
 }, {

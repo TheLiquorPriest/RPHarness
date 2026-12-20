@@ -122,6 +122,7 @@ async function runPrebuiltWorker() {
         }
         const sent = await host.load([{ name: "rph.worker", facet: runtime.facet }], sessionCtx);
         if (sent.failed.length) throw sent.failed[0].error;
+        await runtime.readyGuidance(sessionCtx);
         runtime.resume();
         const busyWatch = await runtime.busy.watch(sessionCtx);
         entry.busyTasks = runtime.busy.value.tasks;

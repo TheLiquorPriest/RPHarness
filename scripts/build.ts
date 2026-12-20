@@ -19,6 +19,7 @@ const entries = ["index", "contracts/index", "helpers/index", "protocols/mcp/ind
 const required = [
   ...entries.flatMap(entry => [".js", ".js.map", ".d.ts", ".d.ts.map"].map(ext => entry + ext)),
   ...Object.keys(nodeBundles), "rph-app.js", "workers/quickjs.wasm", "workers/photon_rs_bg.wasm",
+  "workers/re2.wasm", "ui/re2.wasm",
 ];
 
 // tsc rewrites imports, but leaves asset and lazy-loader paths alone. Keep
@@ -48,7 +49,7 @@ function verify() {
     const file = relative(outDir, path).replaceAll("\\", "/");
     const source = readFileSync(path, "utf8");
     const bundled = file === "rph-server.js" || file.startsWith("workers/");
-    const browser = file === "rph-app.js" || /^(contracts|client|ui)\//.test(file);
+    const browser = file === "rph-app.js" || /^(contracts|client|ui|helpers)\//.test(file);
     if (bundled && source.includes("esbuild")) throw new Error(file + " bundled esbuild");
     for (const { path: specifier, kind } of parser.scanImports(source.replace(/^#!.*/, ""))) {
       if (/^\.\.?\//.test(specifier) && /\.tsx?(?:[?#]|$)/.test(specifier))
@@ -64,6 +65,17 @@ function verify() {
 
 rmSync(outDir, { recursive: true, force: true });
 mkdirSync(dist("workers"), { recursive: true });
+mkdirSync(dist("ui"), { recursive: true });
+
+// Stage the WASM runtimes before compiling their entry points. Resolve
+// QuickJS from Pi Codemode itself, including on non-hoisted installs.
+const codemode = createRequire(import.meta.resolve("@earendil-works/pi-codemode"));
+copyFileSync(codemode.resolve("quickjs-wasi/quickjs.wasm"), dist("workers/quickjs.wasm"));
+copyFileSync(new URL(import.meta.resolve("@earendil-works/pi-images/pi-images.wasm")), dist("workers/photon_rs_bg.wasm"));
+const re2 = createRequire(import.meta.url).resolve("re2-wasm/build/wasm/re2.wasm");
+copyFileSync(re2, dist("workers/re2.wasm"));
+copyFileSync(re2, dist("ui/re2.wasm"));
+
 const run = { cwd: root, stdio: "inherit" } as const;
 execFileSync("./node_modules/.bin/tsc", ["-p", "tsconfig.build.json"], run);
 const cli = dist("cli/index.js");
@@ -84,11 +96,6 @@ relocate("rph-server.js", {
   "./workers/plugin-supervisor.ts": "./daemon/workers/plugin-supervisor.js",
   "./ui-bundle.ts": "./daemon/http/ui-bundle.js",
 });
-
-// Use Pi Codemode's own dependency resolution, including non-hoisted installs.
-const codemode = createRequire(import.meta.resolve("@earendil-works/pi-codemode"));
-copyFileSync(codemode.resolve("quickjs-wasi/quickjs.wasm"), dist("workers/quickjs.wasm"));
-copyFileSync(new URL(import.meta.resolve("@earendil-works/pi-images/pi-images.wasm")), dist("workers/photon_rs_bg.wasm"));
 
 await esbuild({
   entryPoints: [resolve(root, "src/ui/standalone/entry.tsx")],

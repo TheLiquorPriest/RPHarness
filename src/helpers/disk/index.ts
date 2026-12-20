@@ -1,10 +1,5 @@
 // PLAN §1, 2.1.1.2. Host disk utilities built on unpatched Pi Durable's NodeExecutionEnv
 // plus Node fs inode/mode helpers and a dual-runtime (Bun + Node) time-bounded regex worker.
-import { randomUUID } from "node:crypto";
-import { constants } from "node:fs";
-import { chmod, lstat, open } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
-import { Worker } from "node:worker_threads";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type {
   ExecutionEnv,
@@ -16,7 +11,7 @@ import type {
   WatchTarget,
 } from "@earendil-works/pi-durable/env";
 import { getOrThrow } from "@earendil-works/pi-durable/env";
-import { NodeExecutionEnv, type NodeWatchOptions } from "@earendil-works/pi-durable/env/node";
+import type { NodeWatchOptions } from "@earendil-works/pi-durable/env/node";
 
 export type { ExecutionEnv, FileChange, FileSystem, FileWatcher, WatchTarget } from "@earendil-works/pi-durable/env";
 export type { NodeWatchOptions } from "@earendil-works/pi-durable/env/node";
@@ -28,6 +23,10 @@ export interface FileInfo extends PiFileInfo {
 }
 
 export function machineEnv(options: { cwd?: string; watch?: NodeWatchOptions } = {}): ExecutionEnv {
+  // Keep the public helpers entry browser-loadable without bundling Pi's Node host.
+  const require = process.getBuiltinModule("node:module").createRequire(import.meta.url);
+  const { NodeExecutionEnv }: typeof import("@earendil-works/pi-durable/env/node") =
+    require("@earendil-works/pi-durable/env/node");
   const watch: NodeWatchOptions | undefined = process.platform === "darwin" && options.watch?.mode === undefined
     ? { ...options.watch, mode: "polling" }
     : options.watch;
@@ -83,7 +82,7 @@ function present<T>(result: Result<T, FileError>): T | undefined {
 
 async function withInode(path: string, info: PiFileInfo): Promise<FileInfo> {
   try {
-    const st = await lstat(path);
+    const st = await process.getBuiltinModule("node:fs/promises").lstat(path);
     return { ...info, dev: st.dev, ino: st.ino };
   } catch {
     return info;
@@ -98,6 +97,7 @@ async function keyOf(env: ExecutionEnv, path: string): Promise<string> {
   if (found.ok) return found.value;
   if (found.error.code === "not_supported") return path;
   if (found.error.code !== "not_found") throw found.error;
+  const { basename, dirname, join } = process.getBuiltinModule("node:path");
   const folder = dirname(path);
   return folder === path ? path : join(await keyOf(env, folder), basename(path));
 }
@@ -164,6 +164,10 @@ function takePlace(env: ExecutionEnv): Place & { leave(): void } {
 }
 
 export function hostDisk(env: ExecutionEnv, options: HostDiskOptions = { flushFolders: false }): HostDisk {
+  const { basename, dirname, join } = process.getBuiltinModule("node:path");
+  const { randomUUID } = process.getBuiltinModule("node:crypto");
+  const { constants } = process.getBuiltinModule("node:fs");
+  const { open, chmod } = process.getBuiltinModule("node:fs/promises");
   const info = async (path: string): Promise<FileInfo | undefined> => {
     const found = present(await env.fileInfo(path, context));
     return found ? withInode(path, found) : undefined;
@@ -306,7 +310,7 @@ const INDEX = 1;
 const LENGTH = 2;
 const READY = 3;
 
-let running: { worker: Worker; shared: Int32Array } | undefined;
+let running: ReturnType<typeof startWorker> | undefined;
 let runs = 0;
 let inFlight = 0;
 let idleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -325,7 +329,8 @@ function armIdle(): void {
   idleTimer.unref?.();
 }
 
-function startWorker(): { worker: Worker; shared: Int32Array } {
+function startWorker() {
+  const { Worker } = process.getBuiltinModule("node:worker_threads");
   const worker = new Worker(WORKER_CODE, { eval: true });
   worker.unref();
   const buffer = new SharedArrayBuffer(4 * Int32Array.BYTES_PER_ELEMENT);

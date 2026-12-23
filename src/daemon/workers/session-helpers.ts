@@ -6,11 +6,11 @@ import type { StreamOptions } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 import { NOOP_TELEMETRY_CONTEXT } from "@earendil-works/pi-telemetry";
 import { AgentDoc, defineExtension, GenerationTask, hook, section, ToolTask,
-  type ConversationId, type Extension, type GenerationHooks, type Harness, type HookApi, type ModelRef,
+  type AgentState, type ConversationId, type Extension, type GenerationHooks, type Harness, type HookApi, type ModelRef,
   type SubmissionDraft } from "@earendil-works/pi-durable";
 import type { ActorLimits, ActorSampling, EnsureActorInputSchema } from "rp-harness/contracts";
 import { contextInventory } from "../../context/index.ts";
-import { ActorState, Rooms, visibleRoom, type Actor, type CoreSession } from "../../core/index.ts";
+import { ActorState, Rooms, visibleRoom, type Actor, type CoreDependencies, type CoreSession } from "../../core/index.ts";
 import { configureSeat } from "../../core/actors/state.ts";
 import { mapping, type GuidanceResolver } from "../../guidance/index.ts";
 import { clampThinkingLevel, classifyFailure, createRetryExtension, type RetryPolicy, type RphModels } from "../../models/index.ts";
@@ -47,6 +47,29 @@ export async function readyModel(session: CoreSession, id: ConversationId, ctx: 
   if (model && level !== undefined && clampThinkingLevel(model, level) !== level)
     return harness.commit(tx => configureSeat(models, tx, id), ctx);
   return model;
+}
+
+// Resolve saved choices against the loaded host before resuming Pi Durable.
+// Only the root inherits the startup model when its saved provider is gone.
+export async function warmSessionModels(
+  session: CoreSession,
+  rootId: ConversationId,
+  initialAgent: Partial<AgentState>,
+  actors: CoreDependencies["actors"],
+  ctx: Context,
+  host?: HostModelBridge,
+) {
+  let rootModel = await readyModel(session, rootId, ctx, host);
+  if (!rootModel && initialAgent.model) {
+    const { model, thinkingLevel } = initialAgent;
+    await session.harness.commit(tx => configureSeat(session.models, tx, rootId, { model, thinkingLevel }), ctx);
+    rootModel = await readyModel(session, rootId, ctx, host);
+  }
+  await Promise.all((actors ?? []).filter(actor => actor.id !== "lead").map(async actor => {
+    const conversation = await session.actors.find(actor.id, ctx);
+    if (conversation) await readyModel(session, conversation.id, ctx, host);
+  }));
+  return rootModel;
 }
 
 type Input = Omit<Extract<SubmissionDraft, { type: "input" }>, "type"> & { conversationId?: number };

@@ -38,7 +38,7 @@ import { loadConversationChain, queryFullWindowEntries } from "../read-plane/ind
 import { bindHostModels, createHostGuidanceOverlay, createHostToolsExtension, type HostBridgeContext, type HostModelBridge } from "./host-bridge.ts";
 import { createRoom } from "./rooms.ts";
 import { createActorRuntimeExtension, createFauxActorTagExtension, createListWindow, createSessionRoomRouter, hostRetry,
-  installFauxProvider, normalizeEnsureActor, readyModel, workerInput, workerSettings } from "./session-helpers.ts";
+  installFauxProvider, normalizeEnsureActor, readyModel, warmSessionModels, workerInput, workerSettings } from "./session-helpers.ts";
 import { ApprovalSignal, Cell, QuestionSignal, type Start } from "./supervisor.ts";
 
 export { ApprovalSignal, QuestionSignal };
@@ -671,11 +671,6 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
 
     const session = await core.bind(harness, root, ctx, { id: start.id, storage, sql: pgSql });
     boundSession = session;
-    await readyModel(session, root.id, ctx, hostModelBridge);
-    await Promise.all((deps?.actors ?? []).filter(actor => actor.id !== "lead").map(async actor => {
-      const conversation = await session.actors.find(actor.id, ctx);
-      if (conversation) await readyModel(session, conversation.id, ctx, hostModelBridge);
-    }));
     const submitInput = workerInput(session, images, hostModelBridge);
 
     // Headless provenance tracking across root, all actors, and delegated/background conversations
@@ -720,6 +715,7 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
       (convId, _ctx, isFresh) => provenanceTracker!.track(convId, isFresh),
     );
     const readyGuidance = async (callCtx: Context = ctx) => {
+      await warmSessionModels(session, root.id, initialAgent, deps?.actors, callCtx, hostModelBridge);
       if (!hostOverlay) return;
       await guidance.refreshOverlay(undefined, callCtx);
       await refreshSettings();
@@ -729,7 +725,10 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
       resumed = true;
       harness!.resume();
     };
-    if (!extensions.getHost) resume();
+    if (!extensions.getHost) {
+      await warmSessionModels(session, root.id, initialAgent, deps?.actors, ctx, hostModelBridge);
+      resume();
+    }
 
     return {
       facet,

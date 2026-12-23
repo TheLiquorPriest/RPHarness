@@ -33,7 +33,7 @@ import { createPostgresPool, ensurePostgresConnection } from "../postgres/index.
 import { loadConversationChain, queryFullWindowEntries } from "../read-plane/index.js";
 import { bindHostModels, createHostGuidanceOverlay, createHostToolsExtension } from "./host-bridge.js";
 import { createRoom } from "./rooms.js";
-import { createActorRuntimeExtension, createFauxActorTagExtension, createListWindow, createSessionRoomRouter, hostRetry, installFauxProvider, normalizeEnsureActor, readyModel, workerInput, workerSettings } from "./session-helpers.js";
+import { createActorRuntimeExtension, createFauxActorTagExtension, createListWindow, createSessionRoomRouter, hostRetry, installFauxProvider, normalizeEnsureActor, readyModel, warmSessionModels, workerInput, workerSettings } from "./session-helpers.js";
 import { ApprovalSignal, Cell, QuestionSignal } from "./supervisor.js";
 export { ApprovalSignal, QuestionSignal };
 export const SessionBindings = defineDoc({
@@ -649,12 +649,6 @@ export async function openSessionWorker(start, ctx, extensions = {}) {
         }
         const session = await core.bind(harness, root, ctx, { id: start.id, storage, sql: pgSql });
         boundSession = session;
-        await readyModel(session, root.id, ctx, hostModelBridge);
-        await Promise.all((deps?.actors ?? []).filter(actor => actor.id !== "lead").map(async (actor) => {
-            const conversation = await session.actors.find(actor.id, ctx);
-            if (conversation)
-                await readyModel(session, conversation.id, ctx, hostModelBridge);
-        }));
         const submitInput = workerInput(session, images, hostModelBridge);
         // Headless provenance tracking across root, all actors, and delegated/background conversations
         // regardless of UI contextInventory subscribers or storage backend.
@@ -697,6 +691,7 @@ export async function openSessionWorker(start, ctx, extensions = {}) {
         }
         const facet = createSessionWorkerFacet({ start, hostModels: hostModelBridge, pgSql, publicGraph, submitInput, refreshSettings, ...session }, extensions, (convId, _ctx, isFresh) => provenanceTracker.track(convId, isFresh));
         const readyGuidance = async (callCtx = ctx) => {
+            await warmSessionModels(session, root.id, initialAgent, deps?.actors, callCtx, hostModelBridge);
             if (!hostOverlay)
                 return;
             await guidance.refreshOverlay(undefined, callCtx);
@@ -708,8 +703,10 @@ export async function openSessionWorker(start, ctx, extensions = {}) {
             resumed = true;
             harness.resume();
         };
-        if (!extensions.getHost)
+        if (!extensions.getHost) {
+            await warmSessionModels(session, root.id, initialAgent, deps?.actors, ctx, hostModelBridge);
             resume();
+        }
         return {
             facet,
             submitInput,

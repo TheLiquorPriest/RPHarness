@@ -118299,6 +118299,7 @@ function prebuiltSupervisor(options, ctx) {
   const processes = new Map;
   const bySession = new Map;
   const starting = new Map;
+  const failedAt = new Map;
   let nextChannel = 1;
   let closing = false;
   const publish = (id, state) => {
@@ -118326,7 +118327,15 @@ function prebuiltSupervisor(options, ctx) {
       env: { ...process.env }
     });
     child.stdout?.resume();
-    child.stderr?.resume();
+    const stderr = Buffer.alloc(2048);
+    let stderrSize = 0;
+    child.stderr?.on("data", (chunk) => {
+      const tail = chunk.subarray(-stderr.length);
+      const keep = Math.min(stderrSize, stderr.length - tail.length);
+      stderr.copyWithin(0, stderrSize - keep, stderrSize);
+      stderr.set(tail, keep);
+      stderrSize = keep + tail.length;
+    });
     const startedAt = Date.now();
     const { promise: exited, resolve } = Promise.withResolvers();
     const proc = {
@@ -118339,22 +118348,42 @@ function prebuiltSupervisor(options, ctx) {
       channels: new Map
     };
     processes.set(sessionKey, proc);
-    const ended = (error) => {
+    const finishChannel = (ch, error) => {
+      proc.channels.delete(ch.channelId);
+      if (bySession.get(ch.sessionId) === ch)
+        bySession.delete(ch.sessionId);
+      const failed = !ch.stopping && !proc.stopping && !!error;
+      if (failed) {
+        failedAt.set(ch.sessionId, Date.now());
+        publish(ch.sessionId, { status: "failed", error, pid: proc.pid, startedAt: proc.startedAt });
+      } else {
+        publish(ch.sessionId, { status: "stopped" });
+      }
+      ch.end();
+      ch.resolveClosed();
+      return failed;
+    };
+    const ended = (reason) => {
       if (processes.get(sessionKey) !== proc)
         return;
       clearTimeout(proc.idle);
       clearTimeout(proc.grace);
       reap(child);
       processes.delete(sessionKey);
+      let first = 0;
+      while (first < stderrSize && (stderr[first] & 192) === 128)
+        first++;
+      const stderrTail = stderr.toString("utf8", first, stderrSize).trim();
+      const detail = stderrTail ? `${reason}: ${stderrTail}` : reason;
+      let unexpected = false;
       for (const ch of [...proc.channels.values()]) {
-        proc.channels.delete(ch.channelId);
-        if (bySession.get(ch.sessionId) === ch)
-          bySession.delete(ch.sessionId);
-        publish(ch.sessionId, ch.stopping || proc.stopping ? { status: "stopped" } : { status: "failed", error, pid: proc.pid, startedAt: proc.startedAt });
-        ch.end();
-        ch.resolveClosed();
+        if (finishChannel(ch, detail))
+          unexpected = true;
       }
       resolve();
+      if (!proc.stopping && (unexpected || stderrTail)) {
+        options.onError(new Error(`Session worker ${sessionKey} exited unexpectedly: ${detail}`));
+      }
     };
     child.once("exit", (code, signal) => ended(signal ?? "exit_" + code));
     child.on("error", (error) => {
@@ -118376,12 +118405,9 @@ function prebuiltSupervisor(options, ctx) {
         const ch = proc.channels.get(msg.channelId);
         if (!ch)
           return;
-        proc.channels.delete(msg.channelId);
-        if (bySession.get(ch.sessionId) === ch)
-          bySession.delete(ch.sessionId);
-        publish(ch.sessionId, ch.stopping || proc.stopping || !msg.error ? { status: "stopped" } : { status: "failed", error: msg.error, pid: proc.pid, startedAt: proc.startedAt });
-        ch.end();
-        ch.resolveClosed();
+        if (finishChannel(ch, msg.error)) {
+          options.onError(new Error(`Session worker ${ch.sessionId} failed: ${msg.error}`));
+        }
         return;
       }
       if (msg.kind === "idle") {
@@ -118436,8 +118462,14 @@ function prebuiltSupervisor(options, ctx) {
     const prev = bySession.get(id);
     if (prev)
       await prev.closed;
-    if (closing || changes.value[id]?.status === "failed")
+    if (closing)
       throw new Error("worker_unavailable");
+    if (changes.value[id]?.status === "failed") {
+      if (Date.now() - (failedAt.get(id) ?? 0) < 2000) {
+        throw new Error(changes.value[id]?.error || "worker_unavailable");
+      }
+      failedAt.delete(id);
+    }
     const info = await options.start(id);
     if (closing)
       throw new Error("daemon_closed");
@@ -118522,6 +118554,7 @@ function prebuiltSupervisor(options, ctx) {
         throw report.failed[0].error;
     },
     async retry(id) {
+      failedAt.delete(id);
       if (changes.value[id]?.status === "failed")
         publish(id, { status: "stopped" });
       route.retry(SessionKind({ id }));
@@ -118529,6 +118562,7 @@ function prebuiltSupervisor(options, ctx) {
     async stop(id) {
       route.suspend(SessionKind({ id }));
       await starting.get(id)?.catch(() => {});
+      failedAt.delete(id);
       const ch = bySession.get(id);
       if (ch)
         await closeChannel(ch);

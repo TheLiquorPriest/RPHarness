@@ -1,8 +1,8 @@
 import type { Static } from "@earendil-works/chord";
 import type { Context } from "@earendil-works/chord/context";
-import { type ConversationId, type Extension, type Harness, type SubmissionDraft } from "@earendil-works/pi-durable";
+import { type AgentState, type ConversationId, type Extension, type Harness, type SubmissionDraft } from "@earendil-works/pi-durable";
 import type { EnsureActorInputSchema } from "rp-harness/contracts";
-import { type Actor, type CoreSession } from "../../core/index.ts";
+import { type Actor, type CoreDependencies, type CoreSession } from "../../core/index.ts";
 import { type GuidanceResolver } from "../../guidance/index.ts";
 import { type RetryPolicy, type RphModels } from "../../models/index.ts";
 import type { createRphFitImagesExtension } from "../../tools/images/processor.ts";
@@ -11,6 +11,7 @@ import type { HostModelBridge } from "./host-bridge.ts";
 import type { FauxStep, Start } from "./supervisor.ts";
 export declare function normalizeEnsureActor(input: Static<typeof EnsureActorInputSchema>): Actor;
 export declare function readyModel(session: CoreSession, id: ConversationId, ctx: Context, host?: HostModelBridge): Promise<import("@earendil-works/pi-ai").Model<import("@earendil-works/pi-ai").Api> | undefined>;
+export declare function warmSessionModels(session: CoreSession, rootId: ConversationId, initialAgent: Partial<AgentState>, actors: CoreDependencies["actors"], ctx: Context, host?: HostModelBridge): Promise<import("@earendil-works/pi-ai").Model<import("@earendil-works/pi-ai").Api> | undefined>;
 type Input = Omit<Extract<SubmissionDraft, {
     type: "input";
 }>, "type"> & {

@@ -195793,6 +195793,20 @@ async function readyModel(session, id, ctx, host) {
     return harness.commit((tx) => configureSeat(models, tx, id), ctx);
   return model;
 }
+async function warmSessionModels(session, rootId, initialAgent, actors, ctx, host) {
+  let rootModel = await readyModel(session, rootId, ctx, host);
+  if (!rootModel && initialAgent.model) {
+    const { model, thinkingLevel } = initialAgent;
+    await session.harness.commit((tx) => configureSeat(session.models, tx, rootId, { model, thinkingLevel }), ctx);
+    rootModel = await readyModel(session, rootId, ctx, host);
+  }
+  await Promise.all((actors ?? []).filter((actor) => actor.id !== "lead").map(async (actor) => {
+    const conversation = await session.actors.find(actor.id, ctx);
+    if (conversation)
+      await readyModel(session, conversation.id, ctx, host);
+  }));
+  return rootModel;
+}
 function workerInput(session, images, host) {
   return async ({ conversationId, content, ...options }, ctx) => {
     const { harness, root } = session;
@@ -196739,12 +196753,6 @@ async function openSessionWorker(start, ctx, extensions = {}) {
     }
     const session = await core.bind(harness, root, ctx, { id: start.id, storage, sql: pgSql });
     boundSession = session;
-    await readyModel(session, root.id, ctx, hostModelBridge);
-    await Promise.all((deps?.actors ?? []).filter((actor) => actor.id !== "lead").map(async (actor) => {
-      const conversation = await session.actors.find(actor.id, ctx);
-      if (conversation)
-        await readyModel(session, conversation.id, ctx, hostModelBridge);
-    }));
     const submitInput = workerInput(session, images, hostModelBridge);
     await provenanceTracker.track(root.id, false);
     const actorObs = await harness.observeDoc(Actors, {
@@ -196784,6 +196792,7 @@ async function openSessionWorker(start, ctx, extensions = {}) {
     }
     const facet = createSessionWorkerFacet({ start, hostModels: hostModelBridge, pgSql, publicGraph, submitInput, refreshSettings, ...session }, extensions, (convId, _ctx, isFresh) => provenanceTracker.track(convId, isFresh));
     const readyGuidance = async (callCtx = ctx) => {
+      await warmSessionModels(session, root.id, initialAgent, deps?.actors, callCtx, hostModelBridge);
       if (!hostOverlay)
         return;
       await guidance.refreshOverlay(undefined, callCtx);
@@ -196795,8 +196804,10 @@ async function openSessionWorker(start, ctx, extensions = {}) {
       resumed = true;
       harness.resume();
     };
-    if (!extensions.getHost)
+    if (!extensions.getHost) {
+      await warmSessionModels(session, root.id, initialAgent, deps?.actors, ctx, hostModelBridge);
       resume();
+    }
     return {
       facet,
       submitInput,

@@ -36,6 +36,22 @@ export async function readyModel(session, id, ctx, host) {
         return harness.commit(tx => configureSeat(models, tx, id), ctx);
     return model;
 }
+// Resolve saved choices against the loaded host before resuming Pi Durable.
+// Only the root inherits the startup model when its saved provider is gone.
+export async function warmSessionModels(session, rootId, initialAgent, actors, ctx, host) {
+    let rootModel = await readyModel(session, rootId, ctx, host);
+    if (!rootModel && initialAgent.model) {
+        const { model, thinkingLevel } = initialAgent;
+        await session.harness.commit(tx => configureSeat(session.models, tx, rootId, { model, thinkingLevel }), ctx);
+        rootModel = await readyModel(session, rootId, ctx, host);
+    }
+    await Promise.all((actors ?? []).filter(actor => actor.id !== "lead").map(async (actor) => {
+        const conversation = await session.actors.find(actor.id, ctx);
+        if (conversation)
+            await readyModel(session, conversation.id, ctx, host);
+    }));
+    return rootModel;
+}
 export function workerInput(session, images, host) {
     return async ({ conversationId, content, ...options }, ctx) => {
         const { harness, root } = session;

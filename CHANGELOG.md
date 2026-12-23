@@ -2,6 +2,17 @@
 
 All notable changes to `rp-harness` are documented here, newest first.
 
+## 2.1.1.14.01 "Greenholm" (alpha), 22 Dec 2026
+
+### Mended
+
+- **Post-`host.load` Model Hydration & Stale Root Model Healing:** Deferred host-backed session model warming (`warmSessionModels`) until `readyGuidance` runs after `host.load(...)` and before `runtime.resume()` (unconditionally even when no guidance overlay is present), preventing `ChordError[not_ready]` when a persisted root conversation references a deleted host provider absent from `start.hostModels`. When the persisted root model cannot be resolved and a startup `model` is supplied, the root seat heals automatically onto the startup model and hydrates cleanly before resuming.
+- **Observable, Non-Sticky Prebuilt Worker Failure Reporting:** Captured a bounded `<= 2048`-byte UTF-8 `stderr` tail per prebuilt worker process, forwarded unexpected worker channel faults and unexpected process exits to `options.onError`, and replaced permanent sticky `status === "failed"` blocking in `prebuiltSupervisor.start` with a `2,000 ms` rapid-respawn cooldown (cleared immediately on `retry(sessionId)` or expiry).
+
+### For a host
+
+- No contract schema, export, setting, or guidance changes. Hosts using `prebuiltSupervisor` now receive unexpected worker channel and process-exit failures through `createRphDaemon({ onError })`, and sessions recover cleanly on retry or after the `2,000 ms` cooldown without requiring a daemon restart.
+
 ## 2.1.1.14.00 "Greenholm" (alpha), 20 Dec 2026
 
 - **Specificity-Preserving Dot Guidance & `mode: "append"`:** Fixed `src/guidance/loader/resolver.ts` so dot-prefixed directories (`.agents/`, `.rules/`, `.skills/`, `.tools/`, `.workflows/`) take precedence over non-dot fallbacks strictly within each specificity rank (`_all`, `_tier.<tier>`, `_lane.<lane>`, `<agentRole>`), preventing non-dot `_all` entries from clobbering dot-prefixed role definitions, and added deterministic `mode: "append"` Markdown `"\n\n"` / YAML deep-merge and non-destructive `off: true` layer composition.

@@ -4,7 +4,7 @@
 import type { Message, SystemMessage, UserMessage } from "@earendil-works/pi-ai";
 import { contentText, renderSystemMessageUpdate } from "@earendil-works/pi-ai/utils/text";
 import { getCurrentSystemMessage, getInitialSystemMessage } from "@earendil-works/pi-ai/utils/transcript";
-import { GenerationTask, hook, type HookApi } from "@earendil-works/pi-durable";
+import { AgentDoc, GenerationTask, hook, LiveDoc, type HookApi } from "@earendil-works/pi-durable";
 import { compileZonedPrompt, type CompiledPromptSegment, type CompileZonedPromptOptions,
   type PromptZoneBlock } from "./compiler.ts";
 
@@ -13,7 +13,7 @@ function sectionBlock(id: string, content: string): PromptZoneBlock {
   if (id === "instructions" || id.startsWith("z0.")) return { ...base, zone: 0, volatility: "static" };
   if (id === "rph.actor" || id === "rph.faux.actor" || id.startsWith("z1."))
     return { ...base, zone: 1, volatility: "session_stable" };
-  if (id === "rph.map" || id.startsWith("z2.") || /(^|[.:-])(working[-_]set|at_hand)($|[.:-])/.test(id))
+  if (id === "rph.map" || id.startsWith("z2.") || /(^|[.:-])working[-_]set($|[.:-])/.test(id))
     return { ...base, zone: 2, volatility: "working_set" };
   return { ...base, zone: 3, volatility: "volatile" };
 }
@@ -208,14 +208,33 @@ function projectTranscript(messages: readonly Message[], initial: SystemMessage,
   return { segments, messages: output };
 }
 
+// §8.7. Strip foreign signatures before Pi AI can turn private thinking into
+// ordinary text. Keep the assistant frame even when all of its blocks went.
+export function normalizeCrossProviderThinking(messages: readonly Message[], targetProvider: string): Message[] {
+  return messages.map(message => {
+    if (message.role !== "assistant" || message.provider === targetProvider) return message;
+    const content = message.content.filter(({ type }: { type: string }) =>
+      type !== "thinking" && type !== "redacted_thinking");
+    return content.length === message.content.length ? message : { ...message, content };
+  });
+}
+
 export function zonedPromptHook({ statelessWindow = false }: Pick<CompileZonedPromptOptions, "statelessWindow"> = {}) {
   // Pi reuses the invocation for provider retries. Concurrent seats and new
   // attempts must never share a rendered prefix.
   const prompts = new WeakMap<HookApi, readonly CompiledPromptSegment[]>();
   return hook(GenerationTask, {
-    beforeRequest({ messages }, api) {
+    async beforeRequest(request, api, ctx) {
+      const [agent, live] = await Promise.all([api.snapshot(AgentDoc, api.conversationId, ctx),
+        api.snapshot(LiveDoc, api.conversationId, ctx)]);
+      const provider = agent?.model?.provider;
+      let messages = provider ? normalizeCrossProviderThinking(request.messages, provider) : request.messages;
+      // Pi pins an attempt before calling hooks. A change during a hold
+      // must not forward the new provider's signatures to the pinned one.
+      const pinned = live?.generation?.model?.provider;
+      if (pinned && pinned !== provider) messages = normalizeCrossProviderThinking(messages, pinned);
       const initial = getInitialSystemMessage(messages);
-      if (!initial) return;
+      if (!initial) return { messages };
       const next = projectTranscript(messages, initial, statelessWindow);
       prompts.set(api, next.segments);
       return { messages: next.messages };

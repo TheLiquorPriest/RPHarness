@@ -5,13 +5,16 @@ import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context"
 import type { JsonValue } from "@earendil-works/chord/json";
 import { Watch } from "@earendil-works/chord/watch";
 import { defineSignal, type ModelRef } from "@earendil-works/pi-durable";
-import { bool, obj, str } from "@earendil-works/pi-schema";
+import { bool, int, num, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import type { HostGuidanceRoots, HostModelInfo, HostToolSpec, JsonObject, WorkerStatusRecord } from "rp-harness/contracts";
 import type { SessionCatalog } from "../catalog/index.ts";
 
 export const ApprovalSignal = defineSignal({ name: "rph.approval", version: 1,
-  schema: obj({ digest: str(), approved: bool() }) });
-export const QuestionSignal = defineSignal({ name: "rph.question", version: 1, schema: obj({ answer: str() }) });
+  schema: obj({ digest: str(), approved: bool(), callId: opt(str()), expectedRevision: opt(int()),
+    decision: opt(oneOf(["approve", "deny", "approve_spend_limit", "end_job"])), nextSpendLimitUsd: opt(num()) }) });
+export const QuestionSignal = defineSignal({ name: "rph.question", version: 1,
+  schema: obj({ answer: str(), callId: opt(str()), expectedRevision: opt(int()),
+    action: opt(oneOf(["pass_empty", "answer"])) }) });
 
 export type WorkerMap = Record<string, WorkerStatusRecord>;
 export type FauxStep =

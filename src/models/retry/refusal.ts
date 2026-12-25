@@ -1,14 +1,21 @@
-// CONTRACT §4.2, PLAN §§3,5 D43. Extend Pi's provider classification (A1)
+// CONTRACT §§4.2,8.7. Extend Pi's provider classification (A1)
 // and durable attempt decision (D1a). Pi schedules retries and compaction.
+import { createHash } from "node:crypto";
+import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
-import type { AssistantMessage } from "@earendil-works/pi-ai";
-import { isProviderLimitError, isRetryableAssistantError } from "@earendil-works/pi-ai/utils/retry";
+import type { AssistantMessage, AuthResult, Models } from "@earendil-works/pi-ai";
+import { isProviderLimitError, isRetryableAssistantError, retryDelayMs } from "@earendil-works/pi-ai/utils/retry";
 import { getOverflowPatterns, isContextOverflow } from "@earendil-works/pi-ai/utils/overflow";
-import { AgentDoc, configure, defineDocFamily, defineExtension, GenerationTask, hook, type Harness,
-  type HookApi, type ModelRef } from "@earendil-works/pi-durable";
+import { AgentDoc, DEFAULT_RETRY_POLICY, defineDocFamily, defineExtension, GenerationTask, hook, LiveDoc, type Harness,
+  type HookApi, type ModelRef, type Settings } from "@earendil-works/pi-durable";
+import { MuxSeatsDocToken, reportSeatFault } from "pi-multiplex";
+import { stopGeneration } from "../../core/actors/holds.ts";
+import { ActorState, configureSeat } from "../../core/actors/state.ts";
+import { seatId, type Multiplex } from "../../multiplex/adapter/index.ts";
+import { onConfigGenerationChange } from "../hotswap.ts";
 
 export type ProviderFailure = "policy_refusal" | "rate_limited" | "auth_expired" |
-  "context_overflow" | "transient_network" | "other";
+  "quota_exceeded" | "context_overflow" | "transient_network" | "other";
 export type RefusalReceipt = {
   timestamp: number;
   attempt: number;
@@ -32,10 +39,13 @@ export type RetryPolicy = {
   refusalRetries?: number;
   retries?: number;
   delayMs?: number | ((attempt: number) => number);
+  circuitWindowMs?: number;
+  onCircuitTripped?: (fault: CircuitFault) => void | Promise<void>;
   onReceipt?: (receipt: RefusalReceipt, key: string) => void | Promise<void>;
 };
 const refusal = /\brefusal\b|policy[_ -]refusal|request (?:was )?refused|refused to (?:complete|answer)|reverse engineering or duplicating model outputs|content[_ -]?(?:filter|policy)|safety[_ -]?(?:block|policy|filter)|blocked by (?:the )?(?:safety|policy)|\b(?:safety|sensitive|prohibited_content|blocklist)\b/i;
 const rate = /\b429\b|rate[ _-]?limit|too many requests|throttling(?:exception| error)|rate increased too quickly/i;
+const quota = /\b402\b|quota[_ -]exceeded|insufficient[_ -]quota|billing[_ -]hard[_ -]limit|credit balance (?:is )?too low/i;
 const expired = /\b(?:401|403|unauthorized|unauthenticated|invalid_grant|invalid_api_key|expired_token|token_expired)\b|(?:auth|oauth|token|credential|session)[ _-]?(?:has )?expired|expired (?:access )?token|invalid (?:api key|token)|oauth refresh failed/i;
 const network = /\b(?:408|500|502|503|504|520|524|525|EPIPE|ECONN\w+|ETIMEDOUT|ENOTFOUND|EAI_AGAIN)\b|network[_ -]?error|fetch failed|timed? out|timeout|socket hang up|connection (?:closed|lost|refused|reset)|service unavailable|overloaded/i;
 const overflowPatterns = getOverflowPatterns();
@@ -55,20 +65,23 @@ export function classifyProviderFailure(errorOrMessage: unknown, message?: Assis
   if (reply?.stopReason === "aborted") return "other";
   const cause = errorOrMessage instanceof Error ? errorOrMessage.cause : undefined;
   const error = [details(errorOrMessage), details(message), details(cause)].join(" ").trim();
+  if (quota.test(error)) return "quota_exceeded";
+  if (expired.test(error) || error.includes("auth_expired")) return "auth_expired";
   if (isProviderLimitError(error)) return "other";
   if (rate.test(error)) return "rate_limited";
   if ((reply && isContextOverflow(reply)) || overflowPatterns.some(pattern => pattern.test(error)) ||
       /context[_ -]overflow|maximum context length/i.test(error)) return "context_overflow";
   if (refusal.test(error)) return "policy_refusal";
-  if (expired.test(error)) return "auth_expired";
   if ((reply && isRetryableAssistantError(reply)) || network.test(error)) return "transient_network";
   return "other";
 }
 
 export function classifyFailure(message: AssistantMessage) {
   if (message.stopReason === "aborted") return "aborted";
+  const code = classifyProviderFailure(message);
+  if (code === "auth_expired" || code === "quota_exceeded") return code;
   if (isProviderLimitError(message.errorMessage ?? "")) return "limit";
-  switch (classifyProviderFailure(message)) {
+  switch (code) {
     case "context_overflow": return "overflow";
     case "policy_refusal": return "refusal";
     case "rate_limited": return "rate_limit";
@@ -98,54 +111,226 @@ function preserve(payload: unknown, ancestors = new Set<object>()): JsonValue {
   return copy;
 }
 
+type CircuitCode = "auth_expired" | "quota_exceeded";
+type Account = { provider: string; credentialFingerprint: string };
+type CircuitFault = Account & { code: CircuitCode; message: string };
+type OpenCircuit = CircuitFault & { until: number };
+
+export function credentialFingerprint(raw?: string | Record<string, unknown>): string {
+  const value = typeof raw === "string" ? raw : JSON.stringify(raw ?? null, (_, field) =>
+    field && typeof field === "object" && !Array.isArray(field)
+      ? Object.fromEntries(Object.keys(field).sort().map(key => [key, field[key]])) : field);
+  return createHash("sha256").update(value).digest("hex").slice(0, 24);
+}
+
+export class ProviderCircuitBreaker {
+  private readonly providers = new Map<string, Map<string, OpenCircuit>>();
+  constructor(private readonly windowMs = 15_000) {}
+
+  check(provider: string, fingerprint: string): Readonly<OpenCircuit> | undefined {
+    const entry = this.providers.get(provider)?.get(fingerprint);
+    if (!entry || entry.until > Date.now()) return entry;
+    this.reset(provider, fingerprint);
+  }
+  trip(provider: string, fingerprint: string, code: CircuitCode, message: string, windowMs = this.windowMs) {
+    const group = this.providers.get(provider) ?? new Map<string, OpenCircuit>();
+    const now = Date.now();
+    for (const [key, entry] of group) if (entry.until <= now) group.delete(key);
+    const fault = { provider, credentialFingerprint: fingerprint, code, message: clean(message), until: now + windowMs };
+    group.set(fingerprint, fault);
+    this.providers.set(provider, group);
+    return fault;
+  }
+  reset(provider: string, fingerprint?: string) {
+    const group = this.providers.get(provider);
+    if (fingerprint !== undefined) group?.delete(fingerprint);
+    if (fingerprint === undefined || !group?.size) this.providers.delete(provider);
+  }
+}
+export const providerCircuitBreaker = new ProviderCircuitBreaker();
+
+function account(provider: string, auth: AuthResult | undefined, apiKey?: string): Account {
+  const material = apiKey ?? auth?.auth.apiKey ?? (auth && { env: auth.env, headers: auth.auth.headers });
+  return { provider, credentialFingerprint: credentialFingerprint(material) };
+}
+const attempts = new WeakMap<AbortSignal, Account & { refused?: OpenCircuit }>();
+const guarded = new WeakSet<Models>();
+const guardedSessions = new WeakSet<Harness>();
+const multiplex = new WeakMap<Harness, Pick<Multiplex, "fault">>();
+
+// Pi's getAuth is the last common step before provider dispatch, including
+// live host connections. It sees the actual credential after token rotation.
+// Pi turns a rejection here into a terminal setup error without sending HTTP.
+export function guardProviderAuth(models: Models, harness?: Harness, mux?: Pick<Multiplex, "fault">) {
+  if (harness) guardedSessions.add(harness);
+  if (mux && harness) multiplex.set(harness, mux);
+  if (guarded.has(models)) return;
+  guarded.add(models);
+  const resolve = models.getAuth.bind(models);
+  models.getAuth = async (input, options) => {
+    if (typeof input === "string") return resolve(input, options);
+    let auth: AuthResult | undefined;
+    try {
+      auth = await resolve(input, options);
+    } catch (error) {
+      if (options?.signal) attempts.set(options.signal, account(input.provider, undefined, options.apiKey));
+      throw error;
+    }
+    const key = account(input.provider, auth, options?.apiKey);
+    const refused = providerCircuitBreaker.check(key.provider, key.credentialFingerprint);
+    if (options?.signal) attempts.set(options.signal, { ...key, refused });
+    if (refused) throw new Error(refused.code);
+    return auth;
+  };
+}
+
+async function publishFault(harness: Harness, policy: RetryPolicy, api: HookApi, ctx: Context, fault: CircuitFault) {
+  const { provider, credentialFingerprint, code, message } = fault;
+  const notify = async () => {
+    const [actor, roster] = await Promise.all([api.snapshot(ActorState, api.conversationId, ctx),
+      api.snapshot(MuxSeatsDocToken, "roster", ctx)]);
+    const key = actor?.id && seatId(actor.id);
+    if (!key) return;
+    if (roster?.seats[key]?.conversationId !== api.conversationId) return;
+    const record = { seatId: key, code, message, retryable: true, at: api.now() };
+    const mux = multiplex.get(harness);
+    if (mux) await mux.fault(record, ctx);
+    else await harness.commit(tx => reportSeatFault(tx, record), ctx);
+  };
+  await Promise.all([notify(), Promise.resolve().then(() =>
+    policy.onCircuitTripped?.({ provider, credentialFingerprint, code, message }))]);
+}
+
+// Pi's built-in retry checkpoint sleeps until an absolute deadline even
+// after an early wake. Wait before handing back a zero-delay retry so Pi
+// prepares a fresh request with the new AgentDoc immediately after a swap.
+async function backoff(harness: Harness, api: HookApi, ctx: Context, gen: number, delayMs: number, error: string) {
+  if (delayMs > 0 && Number.isFinite(delayMs)) {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const wake = () => resolve();
+    const off = onConfigGenerationChange(api.conversationId, next => { if (next !== gen) wake(); }, harness);
+    const from = api.now();
+    const timer = setTimeout(wake, delayMs);
+    ctx.abortSignal?.addEventListener("abort", wake, { once: true });
+    try {
+      ctx.abortSignal?.throwIfAborted();
+      const waiting = await harness.commit(async tx => {
+        const live = await tx.doc(LiveDoc, api.conversationId);
+        const actor = await tx.doc(ActorState, api.conversationId);
+        if ((actor.configGeneration ?? 0) !== gen || live.run?.taskId !== api.taskId || !live.generation) return false;
+        live.generation.retry = { from, at: from + delayMs, error };
+        return true;
+      }, ctx);
+      if (waiting) await promise;
+      ctx.abortSignal?.throwIfAborted();
+    } finally {
+      clearTimeout(timer);
+      off();
+      ctx.abortSignal?.removeEventListener("abort", wake);
+    }
+  }
+  return { retry: true, delayMs: 0 } as const;
+}
+
 export function createRetryExtension(getHarness: () => Harness, policy: RetryPolicy = {}) {
-  // Pi passes the same task runtime to hooks of this attempt. Do not retain
-  // successful turns or serialize a prompt unless there is an actual fallback.
-  const requests = new WeakMap<HookApi, { model?: ModelRef; payload: unknown }>();
+  // The worker may replay these hooks only after a failed host attempt.
+  // Prefer the account observed by Pi over another resolution in that case.
+  const requests = new WeakMap<HookApi, { model?: ModelRef; payload?: unknown; gen: number; account?: Account }>();
   return defineExtension({ name: "rph.retry", hooks: [hook(GenerationTask, {
-    beforeRequest(request, api) {
-      if (policy.fallback) requests.set(api, { payload: request });
+    async beforeRequest(request, api, ctx) {
+      const [actor, live] = await Promise.all([api.snapshot(ActorState, api.conversationId, ctx),
+        api.snapshot(LiveDoc, api.conversationId, ctx)]);
+      const gen = actor?.configGeneration ?? 0;
+      const known = ctx.abortSignal && attempts.get(ctx.abortSignal);
+      // Pi pins the request's model before these hooks. The live agent may
+      // already have been swapped while the old request was in flight.
+      const ref = live?.generation?.model ?? (await api.snapshot(AgentDoc, api.conversationId, ctx))?.model;
+      const model = ref && !known && !guardedSessions.has(getHarness()) && api.models.getModel(ref.provider, ref.modelId);
+      const key = known ?? (model ? account(model.provider, await api.models.getAuth(model, { signal: ctx.abortSignal })) : undefined);
+      requests.set(api, { gen, model: ref, account: key, ...(policy.fallback && { payload: request }) });
+      // A replay has already been refused by getAuth. Let onFailedAttempt
+      // deliver its receipt once and return the non-retrying decision.
+      if (!known && key) {
+        const fault = providerCircuitBreaker.check(key.provider, key.credentialFingerprint);
+        if (fault) {
+          try { await publishFault(getHarness(), policy, api, ctx, fault); }
+          finally { await stopGeneration(getHarness(), api.taskId, ctx); }
+        }
+      }
+      return undefined;
     },
     beforeProviderRequest({ model, payload }, api) {
-      if (policy.fallback && payload !== undefined)
-        requests.set(api, { model: { provider: model.provider, modelId: model.id }, payload });
+      const request = requests.get(api);
+      if (request && policy.fallback && payload !== undefined) {
+        request.model ??= { provider: model.provider, modelId: model.id };
+        request.payload = payload;
+      }
     },
     async onFailedAttempt({ attempt, message, overflow }, api, ctx) {
-      // Undefined keeps Pi's native one-compaction recovery and its no-cut failure.
-      if (overflow) return;
       if (!message) return { retry: false };
+      const request = requests.get(api);
+      const observed = ctx.abortSignal && attempts.get(ctx.abortSignal);
+      const auth = observed ?? request?.account ?? account(message.provider, undefined);
+      const open = observed?.refused ?? providerCircuitBreaker.check(auth.provider, auth.credentialFingerprint);
       const kind = classifyFailure(message);
+      const fault = open ?? (kind === "auth_expired" || kind === "quota_exceeded"
+        ? providerCircuitBreaker.trip(auth.provider, auth.credentialFingerprint, kind, kind, policy.circuitWindowMs)
+        : undefined);
+      if (fault) {
+        try {
+          await publishFault(getHarness(), policy, api, ctx, fault);
+        } catch (error) {
+          // Pi falls back to its own retries when a hook throws. Preserve the
+          // stop decision and surface only the failure class, never credentials.
+          console.error("circuit_notification_failed", error instanceof Error ? error.name : "unknown");
+        }
+        return { retry: false };
+      }
+      if (overflow) return;
+      const actor = await api.snapshot(ActorState, api.conversationId, ctx);
+      const gen = request?.gen ?? actor?.configGeneration ?? 0;
+      const pinned = request?.model ?? (await api.snapshot(LiveDoc, api.conversationId, ctx))?.generation?.model;
+      if ((actor?.configGeneration ?? 0) !== gen || (pinned && actor?.model &&
+          (actor.model.provider !== pinned.provider || actor.model.modelId !== pinned.modelId))) {
+        return { retry: true, delayMs: 0 };
+      }
       const delayMs = typeof policy.delayMs === "function" ? policy.delayMs(attempt) : policy.delayMs ?? 0;
+      const retry = (ms = delayMs, generation = gen) => backoff(getHarness(), api, ctx, generation, ms, kind);
+      const nativeRetry = () => {
+        const settings = "settings" in api ? (api.settings as Settings).retry : DEFAULT_RETRY_POLICY;
+        return settings.enabled && attempt <= settings.maxRetries && isRetryableAssistantError(message)
+          ? retry(retryDelayMs(settings, attempt)) : { retry: false } as const;
+      };
       if (kind === "refusal" || kind === "rate_limit") {
         const retries = kind === "refusal" ? policy.refusalRetries : policy.retries;
-        if (retries !== undefined && attempt <= retries) return { retry: true, delayMs };
+        if (retries !== undefined && attempt <= retries) return retry();
         const fallback = policy.fallback;
-        if (!fallback && kind === "rate_limit" && retries === undefined) return;
+        if (!fallback && kind === "rate_limit" && retries === undefined) return nativeRetry();
         if (!fallback || !api.models.getModel(fallback.provider, fallback.modelId)) return { retry: false };
-        const request = requests.get(api);
-        const { provider, modelId } = request?.model ?? { provider: message.provider, modelId: message.model };
+        const { provider, modelId } = pinned ?? { provider: message.provider, modelId: message.model };
         if (provider === fallback.provider && modelId === fallback.modelId) return { retry: false };
         const key = api.taskId + ":" + attempt;
         const receipt: RefusalReceipt = {
           timestamp: api.now(), attempt, reason: kind === "refusal" ? "policy_refusal" : "rate_limited",
           provider, modelId, fallbackProvider: fallback.provider, fallbackModelId: fallback.modelId,
           errorMessage: clean(message.errorMessage ?? message.rawStopReason ?? ""),
-          ...(request && { preservedRequest: preserve(request.payload) }),
+          ...(request?.payload !== undefined && { preservedRequest: preserve(request.payload) }),
         };
         const switched = await getHarness().commit(async tx => {
           const current = (await tx.doc(AgentDoc, api.conversationId)).model;
-          if (current?.provider !== provider || current.modelId !== modelId) return false;
+          const state = await tx.doc(ActorState, api.conversationId);
+          if (current?.provider !== provider || current.modelId !== modelId || (state.configGeneration ?? 0) !== gen) return;
           await tx.doc(RefusalReceiptDoc, api.conversationId, key, receipt);
-          await configure(tx, api.conversationId, { model: fallback });
-          return true;
+          await configureSeat(api.models, tx, api.conversationId, { model: fallback });
+          return state.configGeneration;
         }, ctx);
-        if (!switched) return { retry: false };
+        if (switched === undefined) return { retry: false };
         await policy.onReceipt?.(receipt, key);
-        return { retry: true, delayMs };
+        return retry(delayMs, switched);
       }
       if (kind === "retryable" && isRetryableAssistantError(message)) {
-        if (policy.retries === undefined) return;
-        if (attempt <= policy.retries) return { retry: true, delayMs };
+        if (policy.retries === undefined) return nativeRetry();
+        if (attempt <= policy.retries) return retry();
       }
       return { retry: false };
     },

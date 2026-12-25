@@ -1,14 +1,19 @@
-// PLAN §§3–4,7 W4. Pi Durable parks ToolTask before intent, or ask_user
+// CONTRACT §8.6. Pi Durable parks ToolTask before intent, or ask_user
 // inside execution. Use exactly the signal tokens consumed by SessionContract.
 // HookApi is read-only, so the host supplies the owning Harness for UI docs.
 import { createHash } from "node:crypto";
+import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { Self } from "@earendil-works/chord";
 import { copyJson, type JsonValue } from "@earendil-works/chord/json";
-import { defineDoc, defineExtension, defineTool, hook, ToolTask,
+import { defineDoc, defineExtension, defineTool, defineTask, GenerationTask, hook, LiveDoc, ToolTask,
+  type TaskId, type Tx,
   type Harness, type HookApi, type ToolHookCall } from "@earendil-works/pi-durable";
 import { arr, obj, opt, str } from "@earendil-works/pi-schema";
-import type { JsonObject, PendingApproval, PendingQuestion } from "rp-harness/contracts";
-import { ApprovalSignal, QuestionSignal } from "../../daemon/workers/session-runtime.ts";
+import type { AnswerApprovalInput, AnswerQuestionInput, HumanGateResolveOutcome, JsonObject,
+  PendingApproval, PendingQuestion, PendingHumanGateBase } from "rp-harness/contracts";
+import { ApprovalSignal, QuestionSignal } from "../../daemon/workers/supervisor.ts";
+import { currentRunEpoch, runGenerationGate, stopGeneration } from "../../core/actors/holds.ts";
+import { ActorState } from "../../core/actors/state.ts";
 import { failure, guidanceText, result, type TextProvider } from "../files/guidance-text.ts";
 export { createWorkflowObligationsExtension } from "./workflow.ts";
 
@@ -51,8 +56,111 @@ function canonical(value: JsonValue): string {
   if (Array.isArray(value)) return "[" + value.map(canonical).join(",") + "]";
   return "{" + Object.keys(value).sort().map(k => JSON.stringify(k) + ":" + canonical(value[k])).join(",") + "}";
 }
-export function approvalDigest(tool: string, args: unknown) {
-  return createHash("sha256").update(canonical({ tool, args: copyJson(args) })).digest("hex");
+export function approvalDigest(tool: string, args: unknown, kind: PendingApproval["kind"] = "tool_approval",
+  baseStateRevision?: string) {
+  return createHash("sha256").update(canonical({ kind, tool, args: copyJson(args),
+    ...(baseStateRevision !== undefined && { baseStateRevision }) })).digest("hex");
+}
+
+type Receipt = { id: string; key: string; taskId: number; callId: string; revision: number; digest?: string };
+export const ResolvedGates = defineDoc<{ recent: Receipt[]; revision: number }>({
+  kind: "rph.resolved-gates", version: 1, scope: "session", checkpointWhen: () => true,
+  initial: () => ({ recent: [], revision: 0 }),
+});
+type Snapshot = NonNullable<PendingApproval["spendSnapshot"]>;
+const SpendLimit = defineDoc<{ nextSpendLimitUsd?: number; run?: string }>({
+  kind: "rph.spend-limit", version: 1, scope: "conversation", history: "latest", fork: "initial",
+  checkpointWhen: () => true, initial: () => ({}),
+});
+
+async function gateBase(tx: Tx, api: Pick<HookApi, "taskId" | "conversationId" | "now">,
+  key: string, callId: string): Promise<PendingHumanGateBase | undefined> {
+  const { conversationId, taskId } = api;
+  const resolved = await tx.doc(ResolvedGates);
+  // A wake can race a registry-triggered rerun after it read the signal.
+  if (resolved.recent.some(item => item.taskId === taskId && item.key === key)) return;
+  const actorId = (await tx.doc(ActorState, conversationId)).id;
+  if (!actorId) throw new Error("actor_missing");
+  const runEpochId = await currentRunEpoch(tx, conversationId);
+  return { id: key, actorId, callId, taskId, revision: ++resolved.revision, createdAt: api.now(),
+    ...(runEpochId && { runEpochId }) };
+}
+
+function changed(record: PendingHumanGateBase): HumanGateResolveOutcome {
+  return { status: "target_changed", currentRevision: String(record.revision) };
+}
+
+async function resolveGate(harness: Harness, input: AnswerApprovalInput | AnswerQuestionInput,
+  ctx: Context): Promise<HumanGateResolveOutcome> {
+  const { key, taskId, callId, expectedRevision } = input;
+  const approval = "decision" in input;
+  let abort: TaskId | undefined;
+  const outcome = await harness.commit<HumanGateResolveOutcome>(async tx => {
+    const pending = approval ? await tx.doc(PendingApprovals) : await tx.doc(PendingQuestions);
+    const { recent } = await tx.doc(ResolvedGates);
+    const record = pending.byTask[taskId];
+    if (!record || record.key !== key || record.taskId !== taskId) {
+      if (recent.some(item => item.taskId === taskId && item.key === key && item.callId === callId &&
+          item.revision === expectedRevision && item.digest === (approval ? input.digest : undefined)))
+        return { status: "already_answered" };
+      return { status: "expired" };
+    }
+    if (record.callId !== callId || record.revision !== expectedRevision) return changed(record);
+    if (approval) {
+      if (!("digest" in record) || record.digest !== input.digest) return changed(record);
+      const spend = record.kind === "spend_limit";
+      if (input.decision !== "end_job" && spend !== (input.decision === "approve_spend_limit")) return changed(record);
+      if (input.nextSpendLimitUsd !== undefined && (input.decision !== "approve_spend_limit" ||
+          !Number.isFinite(input.nextSpendLimitUsd) || input.nextSpendLimitUsd < 0)) return changed(record);
+    }
+    const task = await tx.task(taskId as TaskId);
+    const token = approval ? ApprovalSignal : QuestionSignal;
+    if (!task || task.abortRequested || task.state.status === "terminal" || task.state.status === "completing" ||
+        task.conversationId !== record.conversationId ||
+        (task.state.status === "sleeping" && !task.state.signals?.some(s => s.signal === token.name && s.key === key))) {
+      delete pending.byTask[taskId];
+      return { status: "expired" };
+    }
+    const live = await tx.doc(LiveDoc, task.conversationId);
+    const spend = record.kind === "spend_limit";
+    const matches = spend
+      ? task.kind === SpendWait.definition.name && task.owner === live.run?.taskId
+      : record.kind === "artifact_hold" || (task.kind === ToolTask.definition.name &&
+        (live.tools?.some(slot => slot.taskId === taskId && slot.callId === callId && slot.status !== "done") ||
+         live.nestedTools?.some(slot => slot.taskId === taskId && slot.callId === callId && slot.status !== "done")));
+    if (!matches) {
+      delete pending.byTask[taskId];
+      return { status: "expired" };
+    }
+    const { id, runEpochId } = record;
+    const sent = approval
+      ? await tx.signal(task.id, ApprovalSignal, key, { digest: input.digest, callId, expectedRevision,
+          approved: input.decision === "approve" || input.decision === "approve_spend_limit", decision: input.decision,
+          ...(input.nextSpendLimitUsd !== undefined && { nextSpendLimitUsd: input.nextSpendLimitUsd }) })
+      : await tx.signal(task.id, QuestionSignal, key, { action: input.action, callId, expectedRevision,
+          answer: input.action === "pass_empty" ? "" : (input.answer ?? "") });
+    if (sent === "invalid") throw new Error("invalid_gate_signal");
+    delete pending.byTask[taskId];
+    if (sent !== "delivered") return { status: "expired" };
+    if (approval && input.nextSpendLimitUsd !== undefined) {
+      const limit = await tx.doc(SpendLimit, task.conversationId);
+      limit.run = runEpochId ?? "submission:" + live.run?.inputs[0];
+      limit.nextSpendLimitUsd = input.nextSpendLimitUsd;
+    }
+    if (approval && input.decision === "end_job") abort = live.run?.taskId;
+    recent.push({ id, key, taskId, callId, revision: expectedRevision, ...(approval && { digest: input.digest }) });
+    if (recent.length > 500) recent.splice(0, recent.length - 500);
+    return { status: "resolved" };
+  }, ctx);
+  if (abort !== undefined) await harness.abortTask(abort, BACKGROUND_CONTEXT);
+  return outcome;
+}
+
+export function resolvePendingApproval(harness: Harness, input: AnswerApprovalInput, ctx: Context): Promise<HumanGateResolveOutcome> {
+  return resolveGate(harness, input, ctx);
+}
+export function resolvePendingQuestion(harness: Harness, input: AnswerQuestionInput, ctx: Context): Promise<HumanGateResolveOutcome> {
+  return resolveGate(harness, input, ctx);
 }
 
 export interface ApprovalOptions {
@@ -67,41 +175,32 @@ export function createApprovalGateExtension({ harness, requiresApproval, preview
       const previous = await api.memo<string>("rph.approval.digest", ctx);
       if (previous === undefined && !await requiresApproval(call, api)) return;
       const args = copyJson(call.arguments, { omitUndefinedProperties: true });
-      const digest = approvalDigest(call.name, args);
+      const previewData = await preview?.(call, api);
+      const baseStateRevision = typeof previewData?.baseStateRevision === "string" ? previewData.baseStateRevision : undefined;
+      const digest = approvalDigest(call.name, args, "tool_approval", baseStateRevision);
       const expected = previous ?? await api.memo("rph.approval.digest", digest, ctx);
       const key = "approval-" + api.taskId;
       const signal = await api.readSignal(ApprovalSignal, key, ctx);
       const waiting = digest === expected && !signal;
-      const previewData = waiting && preview ? await preview(call, api) : undefined;
       await harness().commit(async tx => {
         const doc = await tx.doc(PendingApprovals);
-        if (waiting) {
-          doc.byTask[api.taskId] = {
-            id: key,
-            kind: "tool_approval",
-            actorId: String(api.conversationId),
-            taskId: api.taskId,
-            callId: String(api.taskId),
-            revision: 1,
-            createdAt: api.now(),
-            key,
-            tool: call.name,
-            digest,
-            args,
-            conversationId: api.conversationId,
-            ...(previewData ? { preview: previewData } : {}),
-          };
-        } else {
+        if (!waiting) {
           delete doc.byTask[api.taskId];
+          return;
         }
+        if (doc.byTask[api.taskId]) return;
+        const base = await gateBase(tx, api, key, call.id);
+        if (base) doc.byTask[api.taskId] = { ...base, key, kind: "tool_approval", tool: call.name, args,
+          digest, conversationId: api.conversationId, ...(previewData && { preview: previewData }),
+          ...(baseStateRevision !== undefined && { baseStateRevision }) };
       }, ctx);
       if (waiting) return { sleep: { signals: [ApprovalSignal.key(key)] } };
-      const block = digest !== expected || signal?.kind !== "value" || signal.value.digest !== expected
-        ? "digest_mismatch" : !signal.value.approved ? "approval_denied" : undefined;
+      const block = digest !== expected || signal?.kind !== "value" || signal.value.digest !== expected ||
+        (signal.value.callId !== undefined && signal.value.callId !== call.id)
+        ? "digest_mismatch" : !signal.value.approved || signal.value.decision === "end_job" ? "approval_denied" : undefined;
       if (block) return { block: await api.memo("rph.approval.block", block, ctx) };
     },
     async afterTool(_call, outcome, api, ctx) {
-      // A task cancelled at the gate has no tool intent and never calls cancel().
       if (!outcome.isError) return;
       if ((await api.snapshot(PendingApprovals, ctx))?.byTask[api.taskId]) {
         await harness().commit(async tx => { delete (await tx.doc(PendingApprovals)).byTask[api.taskId]; }, ctx);
@@ -124,25 +223,79 @@ export function createAskUserTool(text = guidanceText()) {
       await api.commit(async tx => {
         const doc = await tx.doc(PendingQuestions);
         if (signal) delete doc.byTask[api.taskId];
-        else doc.byTask[api.taskId] = {
-          id: key,
-          kind: "question",
-          actorId: String(api.conversationId),
-          taskId: api.taskId,
-          callId: String(api.taskId),
-          revision: 1,
-          createdAt: api.now(),
-          key,
-          question,
-          conversationId: api.conversationId,
-          ...(choices ? { choices } : {}),
-        };
+        else if (!doc.byTask[api.taskId]) {
+          const base = await gateBase(tx, api, key, api.callId);
+          if (base) doc.byTask[api.taskId] = { ...base, key, kind: "question", question,
+            conversationId: api.conversationId, ...(choices && { choices }) };
+        }
       }, ctx);
       if (!signal) return { kind: "sleep", signals: [QuestionSignal.key(key)] };
-      return signal.kind === "value" ? result(signal.value) : failure("question_expired");
+      if (signal.kind !== "value" || (signal.value.callId !== undefined && signal.value.callId !== api.callId))
+        return failure("question_expired");
+      return result({ answer: signal.value.action === "pass_empty" ? "" : signal.value.answer });
     },
     async cancel(_args, api, ctx) {
       await api.commit(async tx => { delete (await tx.doc(PendingQuestions)).byTask[api.taskId]; }, ctx);
     },
   });
+}
+
+// Pi can sleep before tool intent. A model request instead waits on an
+// owned, cancellable child whose admission and approval row commit together.
+const SpendWait = defineTask<{ spendSnapshot: Snapshot; callId: string }, { phase: "check" }, boolean>({
+  name: "rph.spend.wait", version: 1, initial: () => ({ phase: "check" }),
+  phases: {
+    async check({ input }, runtime, ctx) {
+      const { taskId, conversationId } = runtime;
+      const { spendSnapshot, callId } = input;
+      const key = "spend-" + taskId;
+      const digest = approvalDigest("spend_limit", spendSnapshot, "spend_limit");
+      const signal = await runtime.readSignal(ApprovalSignal, key, ctx);
+      await runtime.commit(async tx => {
+        const { byTask } = await tx.doc(PendingApprovals);
+        if (signal) {
+          delete byTask[taskId];
+          const approved = signal.kind === "value" && signal.value.callId === callId &&
+            signal.value.digest === digest && signal.value.approved && signal.value.decision === "approve_spend_limit";
+          return { status: "terminal", outcome: { status: "completed", result: approved } };
+        }
+        const base = byTask[taskId] ?? await gateBase(tx, runtime, key, callId);
+        if (base) byTask[taskId] = { ...base, key, kind: "spend_limit", tool: "spend_limit",
+          args: spendSnapshot, digest, spendSnapshot, conversationId };
+        return { status: "sleeping", signals: [ApprovalSignal.key(key)], checkpoint: { phase: "check" } };
+      }, ctx);
+    },
+  },
+  async abort(_, runtime, ctx) {
+    await runtime.commit(async tx => {
+      delete (await tx.doc(PendingApprovals)).byTask[runtime.taskId];
+      return { status: "terminal", outcome: { status: "aborted" } };
+    }, ctx);
+  },
+});
+
+export function createSpendLimitGate(getHarness: () => Harness,
+  readSpend: (api: HookApi, ctx: Context) => Snapshot | undefined | Promise<Snapshot | undefined>) {
+  return defineExtension({ name: "rph.spend", tasks: [SpendWait], hooks: [hook(GenerationTask, {
+    async beforeRequest(_, api, ctx) {
+      const harness = getHarness();
+      await runGenerationGate(harness, api.taskId, ctx, async () => {
+        const snapshot = await readSpend(api, ctx);
+        if (!snapshot) return;
+        const wait = await harness.commit(async tx => {
+          const limit = await tx.doc(SpendLimit, api.conversationId);
+          const live = await tx.doc(LiveDoc, api.conversationId);
+          const run = await currentRunEpoch(tx, api.conversationId) ?? "submission:" + live.run?.inputs[0];
+          const limitUsd = limit.run === run ? limit.nextSpendLimitUsd ?? snapshot.limitUsd : snapshot.limitUsd;
+          if (snapshot.currentUsd < limitUsd) return;
+          const callId = `spend:${api.taskId}:${live.generation?.attempt ?? 1}`;
+          return tx.createTask(SpendWait, { callId, spendSnapshot: { ...snapshot, limitUsd } },
+            { ownership: { kind: "task", taskId: api.taskId }, abandonOnRestart: true });
+        }, ctx);
+        if (wait === undefined) return;
+        const { outcome } = (await harness.waitForTask(wait, ctx)).state;
+        if (outcome.status !== "completed" || !outcome.result) await stopGeneration(harness, api.taskId, ctx);
+      });
+    },
+  })] });
 }

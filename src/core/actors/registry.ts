@@ -1,11 +1,13 @@
-// CONTRACT §§5.2,8.2. Pi Durable owns each conversation's AgentDoc and
+// CONTRACT §§2.6,5.2,8.2. Pi Durable owns each conversation's AgentDoc and
 // rewindable configuration. Actor identity, sampling and the session roster
 // share its transaction so Pi AI sees the same choices after a restart.
 import type { Models } from "@earendil-works/pi-ai";
-import { AgentDoc, configure, defineDoc, type AgentChange, type Conversation,
-  type ConversationId, type EntryId, type Harness, type JsonObject, type Tx } from "@earendil-works/pi-durable";
-import type { Context } from "@earendil-works/chord/context";
-import type { ActorLimits, ActorSampling, ActorToolsSpec, Effort } from "rp-harness/contracts";
+import { AgentDoc, configure, defineDoc, InboxDoc, LiveDoc, type AgentChange, type Conversation,
+  type ConversationId, type EntryId, type Harness, type JsonObject, type SubmissionId, type SubmissionRecord, type TaskId, type Tx } from "@earendil-works/pi-durable";
+import { withAbortSignal, type Context } from "@earendil-works/chord/context";
+import { assertNotHelperAncestorWait, hostWait, waitPriority } from "../rooms/wait-graph.ts";
+import type { AbortEpochInput, AbortEpochResult, ActorLimits, ActorSampling, ActorToolsSpec, Effort, HoldsDoc,
+  JoinStandingActorsInput, JoinStandingActorsResult, WakeStandingActorsInput, WakeStandingActorsResult } from "rp-harness/contracts";
 import { Actors, ActorState, configureSeat, isActorToolMap } from "./state.ts";
 export { Actors, ActorState } from "./state.ts";
 
@@ -143,6 +145,14 @@ export function createActorRegistry(harness: Harness, root: Conversation, models
     return harness.commit(tx => ensureRootActor(tx, root.id, actor, models), ctx);
   }
   return { ensure, ensureRoot, find,
+    async standing(tx: Tx, actorId: string) {
+      const actor = (await tx.doc(Actors)).byId["actor:" + actorId];
+      if (!actor) throw new Error("actor_missing");
+      const id = actor.conversationId as ConversationId;
+      const state = await tx.doc(ActorState, id);
+      if (state.id !== actorId || !state.standing) throw new Error("actor_not_standing");
+      return id;
+    },
     async stretch(actorId: string, ctx: Context) {
       const actor = await find(actorId, ctx);
       if (!actor) throw new Error("actor_missing");
@@ -159,3 +169,202 @@ export function createActorRegistry(harness: Harness, root: Conversation, models
   };
 }
 export type ActorRegistry = ReturnType<typeof createActorRegistry>;
+
+type Epoch = {
+  tasks: number[];
+  submissions: { conversationId: number; submissionId: number }[];
+  silentAborted?: boolean;
+  updatedAt: number;
+};
+export const RunEpochRegistry = defineDoc<{ epochs: Record<string, Epoch> }>({
+  kind: "rph.run-epochs", version: 1, scope: "session", initial: () => ({ epochs: {} }), checkpointWhen: () => true,
+});
+const Holds = defineDoc<HoldsDoc>({
+  kind: "rph.holds", version: 1, scope: "session", checkpointWhen: () => true,
+  initial: () => ({ runEpochId: "", actorHolds: {}, roomHolds: {}, revision: 0 }),
+});
+// Look up dispatch ancestry by active input, without scanning historical epochs.
+const InputEpochs = defineDoc<{ byInput: Record<string, string> }>({
+  kind: "rph.input-epochs", version: 1, scope: "conversation", history: "latest", fork: "initial",
+  initial: () => ({ byInput: {} }), checkpointWhen: () => true,
+});
+
+async function epochFor(tx: Tx, id: string, abort = false) {
+  if (!id || Object.hasOwn(Object.prototype, id)) throw new Error("invalid_run_epoch");
+  const { epochs } = await tx.doc(RunEpochRegistry);
+  if (!epochs[id]) epochs[id] = { tasks: [], submissions: [], updatedAt: Date.now() };
+  const epoch = epochs[id];
+  if (!abort && epoch.silentAborted !== undefined) throw new Error("epoch_aborted");
+  epoch.updatedAt = Date.now();
+  return epoch;
+}
+export async function recordRunEpochTask(tx: Tx, runEpochId: string, taskId: number) {
+  const epoch = await epochFor(tx, runEpochId);
+  if (!epoch.tasks.includes(taskId)) epoch.tasks.push(taskId);
+}
+
+export async function recordRunEpochSubmission(tx: Tx, runEpochId: string, conversationId: number, submissionId: number) {
+  const conv = conversationId as ConversationId;
+  const epoch = await epochFor(tx, runEpochId);
+  const { byInput } = await tx.doc(InputEpochs, conv);
+  if (byInput[submissionId] && byInput[submissionId] !== runEpochId) throw new Error("submission_epoch_mismatch");
+  const run = (await tx.doc(LiveDoc, conv)).run;
+  const pending = new Set<number>([...run?.inputs ?? [], ...(await tx.doc(InboxDoc, conv)).items.map(i => i.id)]);
+  for (const key of Object.keys(byInput)) if (!pending.has(Number(key))) delete byInput[key];
+  if (pending.has(submissionId)) byInput[submissionId] = runEpochId;
+  if (!epoch.submissions.some(s => s.submissionId === submissionId)) epoch.submissions.push({ conversationId, submissionId });
+  if (run?.inputs.includes(submissionId as SubmissionId)) await recordRunEpochTask(tx, runEpochId, run.taskId);
+}
+
+export async function activeRunEpoch(tx: Tx, conversationId: ConversationId) {
+  const run = (await tx.doc(LiveDoc, conversationId)).run;
+  if (!run) return;
+  const { byInput } = await tx.doc(InputEpochs, conversationId);
+  for (const id of run.inputs) if (byInput[id]) return byInput[id];
+}
+
+export async function wakeStandingActors(harness: Harness, actors: ActorRegistry, input: WakeStandingActorsInput,
+  ctx: Context): Promise<WakeStandingActorsResult> {
+  const { runEpochId } = input;
+  // Pi permits one admission per Tx. Check the live binding again inside
+  // each admission so an intervening fork cannot receive a stale delivery.
+  const woken = await Promise.all(input.targets.map(async ({ actorId, text, purpose, sliceTag, requestId }) => {
+    for (;;) {
+      ctx.abortSignal?.throwIfAborted();
+      const conversation = await actors.find(actorId, ctx);
+      if (!conversation) throw new Error("actor_missing");
+      const receipt = await harness.commit(async tx => {
+        const conversationId = await actors.standing(tx, actorId);
+        if (conversation.id !== conversationId) return;
+        const data = { actorId, ...(runEpochId !== undefined && { runEpochId }),
+          ...(purpose !== undefined && { purpose }), ...(sliceTag !== undefined && { sliceTag }) };
+        const submissionId = await conversation.admit(tx, { type: "input", content: text, requestId,
+          whenBusy: "followUp", entry: { kind: "rph.actor.wake", data } });
+        if (runEpochId !== undefined) await recordRunEpochSubmission(tx, runEpochId, conversationId, submissionId);
+        return { actorId, conversationId, submissionId, ...(requestId !== undefined && { requestId }) };
+      }, ctx);
+      if (receipt) return receipt;
+    }
+  }));
+  return { woken };
+}
+
+type Joined = JoinStandingActorsResult["settled"][number];
+function joined(actorId: string, conversationId: ConversationId, record?: SubmissionRecord): Joined {
+  if (!record) return { actorId, conversationId, status: "done" };
+  if (record.conversationId !== conversationId) throw new Error("submission_mismatch");
+  const status = record.status === "done" ? "done" : record.reason === "aborted" ? "aborted"
+    : record.reason === "faulted" || record.reason === "orphaned" ? "faulted" : "unanswered";
+  return { actorId, conversationId, submissionId: record.id, status, ...(record.answer && { answer: record.answer }) };
+}
+
+export async function joinStandingActors(harness: Harness, actors: ActorRegistry, input: JoinStandingActorsInput,
+  ctx: Context, options: { waiterNodeId?: string; waiterConversationId?: ConversationId } = {}): Promise<JoinStandingActorsResult> {
+  const settled: Joined[] = [];
+  const pending: { actorId: string; conversationId: ConversationId; submissionId: SubmissionId }[] = [];
+  const ids = new Set(input.actorIds);
+  const deadline = input.timeoutMs === undefined ? undefined : Date.now() + input.timeoutMs;
+  const waiter = options.waiterConversationId;
+  const result = await hostWait(harness, ctx, async (tx, signalKey) => {
+    const state = waiter && await tx.doc(ActorState, waiter);
+    const waiterNodeId = options.waiterNodeId ?? (state?.id ? "actor:" + state.id : "task:" + signalKey);
+    const targets: ConversationId[] = [];
+    for (const actorId of ids) {
+      const conversationId = await actors.standing(tx, actorId);
+      targets.push(conversationId);
+      const explicit = input.submissionIds?.[actorId];
+      const submissionId = (explicit ?? (await tx.doc(LiveDoc, conversationId)).run?.inputs.at(-1)) as SubmissionId | undefined;
+      const record = submissionId && await tx.submission(submissionId);
+      if (submissionId && (!record || record.conversationId !== conversationId)) throw new Error("submission_mismatch");
+      if (record && (record.status === "placed" || record.status === "queued"))
+        pending.push({ actorId, conversationId, submissionId: record.id });
+      else settled.push(joined(actorId, conversationId, record || undefined));
+    }
+    if (waiter) await assertNotHelperAncestorWait(tx, waiter, targets);
+    return { waiterNodeId, signalKey, kind: "actor_join", priority: waiter ? waitPriority(waiter, !!state?.standing) : 100,
+      targetNodeIds: input.mode === "any" && settled.length ? [] : pending.map(p => "actor:" + p.actorId), createdAt: Date.now() };
+  }, async (cycle, release) => {
+    const stop = new AbortController();
+    const waitCtx = withAbortSignal(ctx.abortSignal ? AbortSignal.any([ctx.abortSignal, stop.signal]) : stop.signal, ctx);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      if (!pending.length || (input.mode === "any" && settled.length)) return "settled" as const;
+      const waits = pending.map(async ({ actorId, conversationId, submissionId }) => {
+        const submission = await harness.submission(submissionId, waitCtx);
+        if (!submission) throw new Error("submission_missing");
+        const record = await submission.wait(waitCtx);
+        if (!stop.signal.aborted) {
+          settled.push(joined(actorId, conversationId, record));
+          if (input.mode === "all" && settled.length < ids.size) await release("actor:" + actorId);
+        }
+        return "settled" as const;
+      });
+      const complete = input.mode === "any" ? Promise.race(waits) : Promise.all(waits).then(() => "settled" as const);
+      const timeout = new Promise<"timed_out">(resolve => {
+        if (deadline !== undefined) timer = setTimeout(() => resolve("timed_out"), Math.max(0, deadline - Date.now()));
+      });
+      return await Promise.race([cycle, complete, timeout]);
+    } finally {
+      clearTimeout(timer);
+      stop.abort();
+    }
+  });
+  if (typeof result !== "string") return { status: "cycle_detected", cyclePath: result.cyclePath,
+    brokenEdge: result.brokenEdge, settled };
+  return { status: result === "settled" && settled.some(s => s.status === "faulted") ? "faulted" : result, settled };
+}
+
+export async function abortRunEpoch(harness: Harness, input: AbortEpochInput, ctx: Context): Promise<AbortEpochResult> {
+  const { runEpochId } = input;
+  const { tasks, submissionsAborted } = await harness.commit(async tx => {
+    const epoch = await epochFor(tx, runEpochId, true);
+    epoch.silentAborted = input.silent !== false;
+    const holds = await tx.doc(Holds);
+    const matches = (hold: { runEpochId?: string }) => (hold.runEpochId ?? holds.runEpochId) === runEpochId;
+    let changed = holds.runEpochId === runEpochId;
+    if (holds.sessionHold && matches(holds.sessionHold)) {
+      delete holds.sessionHold;
+      changed = true;
+    }
+    for (const group of [holds.roomHolds, holds.actorHolds]) {
+      for (const key of Object.keys(group)) if (matches(group[key])) {
+        delete group[key];
+        changed = true;
+      }
+    }
+    if (holds.runEpochId === runEpochId) holds.runEpochId = "";
+    if (changed) holds.revision++;
+    const ids = new Set(epoch.tasks);
+    const queued: { conv: ConversationId; id: SubmissionId }[] = [];
+    // Pi hands a live run from generation to generation. Follow the exact
+    // placed inputs, never abort a newer run just because it uses that seat.
+    for (const { conversationId, submissionId } of epoch.submissions) {
+      const conv = conversationId as ConversationId, id = submissionId as SubmissionId;
+      const record = await tx.submission(id);
+      if (!record || record.conversationId !== conv) throw new Error("submission_mismatch");
+      if (record.status === "queued") queued.push({ conv, id });
+      if (record.status === "placed") {
+        const run = (await tx.doc(LiveDoc, conv)).run;
+        if (run?.inputs.includes(id)) ids.add(run.taskId);
+      }
+    }
+    const tasks: TaskId[] = [];
+    for (const id of ids) {
+      const task = await tx.task(id as TaskId);
+      if (task && !task.abortRequested && task.state.status !== "terminal" && task.state.status !== "completing")
+        tasks.push(task.id);
+    }
+    // Withdraw while holding the same commit as the epoch fence so no
+    // boundary can place a queued input between selection and cancellation.
+    for (const { conv, id } of queued) {
+      const { items } = await tx.doc(InboxDoc, conv);
+      const index = items.findIndex(item => item.id === id);
+      if (index < 0) throw new Error("submission_queue_mismatch");
+      items.splice(index, 1);
+      tx.settleSubmission(id, { status: "unanswered", reason: "aborted" });
+    }
+    return { tasks, submissionsAborted: queued.length };
+  }, ctx);
+  const aborted = await Promise.all(tasks.map(id => harness.abortTask(id, ctx)));
+  return { ok: true, runEpochId, tasksAborted: aborted.filter(status => status === "marked").length, submissionsAborted };
+}

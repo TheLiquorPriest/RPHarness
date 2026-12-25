@@ -4,13 +4,14 @@
 import type { Context } from "@earendil-works/chord/context";
 import { defineTool, type ToolExecutionApi, type ToolPark } from "@earendil-works/pi-durable";
 import { arr, bool, int, obj, opt, str, union, type Static } from "@earendil-works/pi-schema";
-import type { RoomMessage, RoomSummary } from "rp-harness/contracts";
+import { clearWaitEdge } from "../../core/rooms/wait-graph.ts";
+import type { RoomListenArgs, RoomListenResult, RoomMessage, RoomSummary } from "rp-harness/contracts";
 import { failure, guidanceText, result } from "../files/guidance-text.ts";
 
 const attachment = obj({ name: str(), text: opt(str()), required: opt(bool()), unreached: opt(bool()), outline: opt(str()) });
 const say = obj({ room: opt(str()), to: union([str(), arr(str())]), text: str(), attach: opt(arr(attachment)),
   wake: opt(bool()), urgent: opt(bool()) });
-const listen = obj({ room: opt(str()), from: opt(str()), until: opt(int()) });
+const listen = obj({ room: opt(str()), from: opt(union([str(), arr(str())])), until: opt(int()), wakeOnQuiescence: opt(bool()) });
 const windowWrite = obj({
   window: str(),
   part: str(),
@@ -36,7 +37,7 @@ export interface RoomMembersArgs {
 export interface RoomRouter {
   actorId(api: ToolExecutionApi, ctx: Context): Promise<string | undefined>;
   say(actorId: string, args: Static<typeof say>, ctx: Context): Promise<RoomMessage>;
-  listen(args: Static<typeof listen>, api: ToolExecutionApi, ctx: Context): Promise<ToolPark | RoomMessage | undefined>;
+  listen(args: RoomListenArgs, api: ToolExecutionApi, ctx: Context): Promise<ToolPark | RoomListenResult | undefined>;
   cancel?(args: Static<typeof listen>, api: ToolExecutionApi, ctx: Context): Promise<void>;
   makeRoom?(actorId: string, args: RoomMakeArgs, ctx: Context): Promise<RoomSummary>;
   changeMembers?(actorId: string, args: RoomMembersArgs, ctx: Context): Promise<RoomSummary>;
@@ -59,8 +60,9 @@ export function createRoomTools(router: RoomRouter, text = guidanceText()) {
       return "kind" in received ? received : result(received);
     },
     async cancel(args, api, ctx) {
-      if (router.cancel) await router.cancel(args, api, ctx);
-      else await router.listen({ ...args, until: api.now() }, api, ctx);
+      const actor = await router.actorId(api, ctx);
+      if (actor) await api.commit(tx => clearWaitEdge(tx, "actor:" + actor, "wait:" + api.taskId), ctx);
+      await router.cancel?.(args, api, ctx);
     } });
   const writeTool = router.writePart
     ? [defineTool({ name: "window_write", description: text.tool("window_write"), parameters: windowWrite,

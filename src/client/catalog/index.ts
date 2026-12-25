@@ -57,6 +57,8 @@ export async function catalog(host: Host, scope: ReturnType<typeof lifetime>, cl
     readStandingSummary: args => ref.readStandingSummary(args, context),
     listCompactions: args => ref.listCompactions(args, context),
     readUsageWindow: args => ref.readUsageWindow(args, context),
+    curateWindowDirect: args => ref.curateWindowDirect(args, context),
+    readDocumentSlice: args => ref.readDocumentSlice(args, context),
     async listModels(ask = {}) {
       const cfg = await host.get(ConfigContract, {}, context);
       try { return await cfg.listModels(ask, context); }

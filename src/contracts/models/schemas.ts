@@ -3,10 +3,20 @@
 import { arr, bool, int, lit, map, nul, num, obj, oneOf, opt, str, union, type Schema } from "@earendil-works/pi-schema";
 import { JsonValueSchema, MuxArtifactActionSchema, MuxArtifactDocSchema, MuxArtifactPartDocSchema,
   MuxDeliveryModeSchema, MuxDispositionSchema, MuxMembraneSpecSchema, MuxChannelArchetypeSchema } from "pi-multiplex/schemas";
-import type { ActorLimits, ActorSampling, ActorToolsSpec, Effort, HostGuidanceOverlayFile, HostGuidanceOverlayResult,
+import type { ActorLimits, ActorSampling, ActorToolsSpec, Effort, HoldScopeKind, HostActorHeldEvent,
+  HostGuidanceOverlayFile, HostGuidanceOverlayResult,
   HostModelAuth, HostModelCost, HostModelDefault, HostModelInfo, HostModelResolved,
   HostToolCall, HostToolContentBlock, HostToolResult, HostToolSpec } from "../host-types.ts";
-import type { ActorSummary } from "./types.ts";
+import type {
+  AbortEpochInput, AbortEpochResult, ActiveHoldsSummary, ActorSummary, AnswerApprovalInput, AnswerQuestionInput,
+  CurateWindowDirectInput, CurateWindowDirectResult, EditQueuedSubmissionInput, EditQueuedSubmissionResult,
+  HoldsDoc, HotSwapModelInput, HotSwapModelResult, HumanGateResolveOutcome, JoinStandingActorsInput,
+  JoinStandingActorsResult, MuxArtifactLockState, MuxPartReadiness, PendingApprovalView, PendingQuestionView,
+  ReadDocumentSliceInput, ReadDocumentSliceResult, ReadEventsInput, ReadEventsResult, ScopedHoldInput,
+  ScopedHoldRecord, ScopedHoldResult, SessionStreamEvent, SubmissionDeliveryPhase, WaitGraphDoc, WaitGraphEdgeRecord,
+  WakeActorNowInput, WakeActorNowResult, WakeStandingActorsInput, WakeStandingActorsResult,
+  WithdrawQueuedSubmissionInput, WithdrawQueuedSubmissionResult,
+} from "./types.ts";
 
 // Chord's closed argument vocabulary spells records with patternProperties.
 // Preserve the Pi schema's item constraints, including recursive JSON references.
@@ -91,8 +101,11 @@ export const RoomMessageSchema = obj({ id: positive, roomId: name, actorId: name
   delivery: opt(MuxDeliveryModeSchema), stage: opt(name) });
 export const RoomReadResultSchema = obj({ rooms: arr(RoomSummarySchema), messages: opt(arr(RoomMessageSchema)) });
 const change = { ...target, id: name, kind: opt(name), expectedRevision: opt(natural), revision: opt(positive) };
-const part = { ...change, partId: name, metadata: opt(jsonObject) };
+const part = { ...change, partId: name, metadata: opt(jsonObject), basedOnArtifactRevision: opt(positive),
+  feedsFromSectionIds: opt(arr(name)) };
 const content = [{ content: str() }, { text: str() }] as const;
+export const MuxArtifactLockStateSchema: Schema<MuxArtifactLockState> = oneOf(["drafting", "locked", "amending"]);
+export const MuxPartReadinessSchema: Schema<MuxPartReadiness> = oneOf(["drafting", "anchored", "superseded", "released"]);
 export const ArtifactMutationSchema = union([
   chordRecords(MuxArtifactActionSchema),
   obj({ ...change, action: lit("create"), kind: name, text: opt(str()), authorSeatId: opt(name), membrane: opt(MuxMembraneSpecSchema) }),
@@ -105,17 +118,28 @@ export const ArtifactMutationSchema = union([
   obj({ ...change, action: lit("signOff"), seatId: name }),
   obj({ ...change, action: lit("lock"), seatId: opt(name) }),
   obj({ ...change, action: lit("amend"), seatId: opt(name), reason: name, text: opt(str()) }),
+  obj({ ...target, artifactId: name, action: lit("beginAmend"), expectedLockedRevision: positive, actorSeatId: name }),
+  obj({ ...target, id: name, action: lit("beginAmend"), expectedLockedRevision: positive, actorSeatId: name }),
+  obj({ ...target, artifactId: name, action: lit("relockAmend"), expectedDraftRevision: positive,
+    amendedSectionIds: arr(str()), content: opt(str()), text: opt(str()) }),
+  obj({ ...target, id: name, action: lit("relockAmend"), expectedDraftRevision: positive,
+    amendedSectionIds: arr(str()), content: opt(str()), text: opt(str()) }),
+  obj({ ...target, artifactId: name, action: lit("cancelAmend"), expectedDraftRevision: positive }),
+  obj({ ...target, id: name, action: lit("cancelAmend"), expectedDraftRevision: positive }),
 ]);
-const meta = { id: name, kind: name, revision: positive, locked: bool() };
+const meta = { id: name, kind: name, revision: positive, locked: bool(), lockState: opt(MuxArtifactLockStateSchema),
+  lockedRevision: opt(natural), draftRevision: opt(natural) };
 const fact = union([num(), str(), bool()]);
 const obligation = obj({ id: name, kind: name, mustLock: opt(bool()), before: opt(arr(str())),
   when: opt(obj({ field: str(), op: oneOf(["gt", "gte", "eq", "lt", "lte"]), value: fact })),
   active: bool(), satisfied: bool(), currentRevision: opt(positive), locked: opt(bool()) });
 export const ArtifactListSchema = obj({ items: arr(obj(meta)), total: natural, workflow: union([str(), nul()]),
-  turnId: union([str(), nul()]), facts: map(fact), obligations: arr(obligation) });
+  turnId: union([str(), nul()]), facts: chordRecords(map(fact)), obligations: arr(obligation) });
 export const ArtifactReadSchema = obj({ ...meta, text: str(), history: opt(arr(obj({ revision: positive, text: str() }))) });
 export const ArtifactMutationResultSchema = obj({ ok: bool(), item: opt(obj(meta)), artifact: opt(MuxArtifactDocSchema),
-  part: opt(MuxArtifactPartDocSchema), currentRevision: opt(natural), error: opt(str()) });
+  part: opt(MuxArtifactPartDocSchema), lockState: opt(MuxArtifactLockStateSchema), lockedRevision: opt(natural),
+  draftRevision: opt(natural), partReadiness: opt(chordRecords(map(MuxPartReadinessSchema))),
+  currentRevision: opt(natural), error: opt(str()) });
 
 export const HostGuidanceOverlayFileSchema: Schema<HostGuidanceOverlayFile> = obj({
   content: str(),
@@ -158,6 +182,8 @@ export const ActorSummarySchema: Schema<ActorSummary> = obj({
   name: str(),
   conversationId: positive,
   standing: opt(bool()),
+  standingPaused: opt(bool()),
+  configGeneration: opt(natural),
   model: opt(ActorModelRefSchema),
   thinkingLevel: opt(EffortSchema),
   sampling: opt(ActorSamplingSchema),
@@ -185,8 +211,267 @@ export const EnsureActorOutputSchema = obj({
   name: str(),
   conversationId: positive,
   standing: bool(),
+  standingPaused: opt(bool()),
+  configGeneration: opt(natural),
   model: opt(ActorModelRefSchema),
   thinkingLevel: opt(EffortSchema),
   sampling: opt(ActorSamplingSchema),
   limits: opt(ActorLimitsSchema),
+});
+
+export const HoldScopeKindSchema: Schema<HoldScopeKind> = oneOf(["actor", "room", "session", "standing_actor"]);
+export const HostActorHeldEventSchema: Schema<HostActorHeldEvent> = obj({
+  sessionId: name,
+  actorId: name,
+  scope: HoldScopeKindSchema,
+});
+
+export const WaitGraphEdgeRecordSchema: Schema<WaitGraphEdgeRecord> = obj({
+  waiterNodeId: name,
+  targetNodeIds: arr(name),
+  kind: oneOf(["room_listen", "actor_join", "delegate_wait"]),
+  signalKey: name,
+  priority: num(),
+  createdAt: num(),
+});
+export const WaitGraphDocSchema: Schema<WaitGraphDoc> = obj({
+  edges: chordRecords(map(WaitGraphEdgeRecordSchema)),
+  revision: natural,
+});
+
+export const ScopedHoldRecordSchema: Schema<ScopedHoldRecord> = obj({
+  scope: HoldScopeKindSchema,
+  targetId: opt(str()),
+  runEpochId: opt(str()),
+  reason: opt(str()),
+  heldAt: num(),
+});
+export const HoldsDocSchema: Schema<HoldsDoc> = obj({
+  runEpochId: str(),
+  sessionHold: opt(ScopedHoldRecordSchema),
+  roomHolds: chordRecords(map(ScopedHoldRecordSchema)),
+  actorHolds: chordRecords(map(ScopedHoldRecordSchema)),
+  revision: natural,
+});
+export const ActiveHoldsSummarySchema: Schema<ActiveHoldsSummary> = obj({
+  sessionHeld: bool(),
+  roomHeldIds: arr(str()),
+  actorHeldIds: arr(str()),
+  standingPausedActorIds: arr(str()),
+});
+export const ScopedHoldInputSchema: Schema<ScopedHoldInput> = obj({
+  scope: HoldScopeKindSchema,
+  targetId: opt(str()),
+  action: oneOf(["hold", "resume"]),
+  runEpochId: opt(str()),
+  expectedExecutionRev: opt(str()),
+  reason: opt(str()),
+});
+export const ScopedHoldResultSchema: Schema<ScopedHoldResult> = obj({
+  ok: bool(),
+  code: opt(oneOf(["target_changed", "not_found"])),
+  currentExecutionRev: str(),
+  activeHolds: ActiveHoldsSummarySchema,
+});
+
+export const SubmissionDeliveryPhaseSchema: Schema<SubmissionDeliveryPhase> = oneOf([
+  "waiting_to_send", "held_at_seat", "delivered_to_model", "acted_on", "withdrawn", "rejected",
+]);
+export const EditQueuedSubmissionInputSchema: Schema<EditQueuedSubmissionInput> = obj({
+  conversationId: opt(positive),
+  actorId: opt(name),
+  requestId: name,
+  text: str(),
+});
+export const EditQueuedSubmissionResultSchema: Schema<EditQueuedSubmissionResult> = union([
+  obj({ ok: lit(true), phase: SubmissionDeliveryPhaseSchema }),
+  obj({ ok: lit(false), code: oneOf(["already_delivered", "not_found"]), phase: opt(SubmissionDeliveryPhaseSchema) }),
+]);
+export const WithdrawQueuedSubmissionInputSchema: Schema<WithdrawQueuedSubmissionInput> = obj({
+  conversationId: opt(positive),
+  actorId: opt(name),
+  requestId: name,
+});
+export const WithdrawQueuedSubmissionResultSchema: Schema<WithdrawQueuedSubmissionResult> = union([
+  obj({ ok: lit(true) }),
+  obj({ ok: lit(false), code: oneOf(["already_delivered", "not_found"]) }),
+]);
+export const WakeActorNowInputSchema: Schema<WakeActorNowInput> = obj({
+  actorId: name,
+  requestId: opt(name),
+});
+export const WakeActorNowResultSchema: Schema<WakeActorNowResult> = obj({
+  ok: bool(),
+  submissionId: opt(positive),
+});
+
+export const WakeStandingActorsInputSchema: Schema<WakeStandingActorsInput> = obj({
+  runEpochId: opt(str()),
+  targets: arr(obj({
+    actorId: name,
+    text: str(),
+    purpose: opt(str()),
+    sliceTag: opt(str()),
+    requestId: opt(str()),
+  })),
+});
+export const WakeStandingActorsResultSchema: Schema<WakeStandingActorsResult> = obj({
+  woken: arr(obj({
+    actorId: name,
+    conversationId: positive,
+    submissionId: positive,
+    requestId: opt(str()),
+  })),
+});
+export const JoinStandingActorsInputSchema: Schema<JoinStandingActorsInput> = obj({
+  actorIds: arr(name),
+  submissionIds: opt(chordRecords(map(positive))),
+  mode: oneOf(["any", "all"]),
+  timeoutMs: opt(natural),
+});
+export const JoinStandingActorsResultSchema: Schema<JoinStandingActorsResult> = obj({
+  status: oneOf(["settled", "timed_out", "cycle_detected", "faulted"]),
+  settled: arr(obj({
+    actorId: name,
+    conversationId: positive,
+    submissionId: opt(positive),
+    status: oneOf(["done", "unanswered", "aborted", "faulted"]),
+    answer: opt(positive),
+  })),
+  cyclePath: opt(arr(str())),
+  brokenEdge: opt(obj({ fromNodeId: name, toNodeId: name })),
+});
+export const AbortEpochInputSchema: Schema<AbortEpochInput> = obj({
+  runEpochId: name,
+  silent: opt(bool()),
+});
+export const AbortEpochResultSchema: Schema<AbortEpochResult> = obj({
+  ok: bool(),
+  runEpochId: name,
+  tasksAborted: natural,
+  submissionsAborted: natural,
+});
+
+const humanGateBase = {
+  id: name,
+  runEpochId: opt(str()),
+  actorId: str(),
+  taskId: positive,
+  callId: str(),
+  revision: positive,
+  createdAt: num(),
+};
+export const PendingQuestionViewSchema: Schema<PendingQuestionView> = obj({
+  ...humanGateBase,
+  kind: oneOf(["question", "artifact_hold"]),
+  key: name,
+  question: str(),
+  choices: opt(arr(str())),
+  conversationId: opt(positive),
+});
+export const PendingApprovalViewSchema: Schema<PendingApprovalView> = obj({
+  ...humanGateBase,
+  kind: oneOf(["tool_approval", "spend_limit"]),
+  key: name,
+  tool: opt(str()),
+  args: opt(JsonValueSchema),
+  digest: str(),
+  baseStateRevision: opt(str()),
+  conversationId: opt(positive),
+  preview: opt(jsonObject),
+  spendSnapshot: opt(obj({ currentUsd: num(), limitUsd: num(), tokensUsed: natural })),
+});
+export const HumanGateResolveOutcomeSchema: Schema<HumanGateResolveOutcome> = union([
+  obj({ status: lit("resolved") }),
+  obj({ status: lit("already_answered") }),
+  obj({ status: lit("target_changed"), currentRevision: opt(str()) }),
+  obj({ status: lit("expired") }),
+]);
+export const AnswerQuestionInputSchema: Schema<AnswerQuestionInput> = obj({
+  taskId: positive,
+  key: name,
+  callId: str(),
+  expectedRevision: positive,
+  action: oneOf(["pass_empty", "answer"]),
+  answer: opt(str()),
+});
+export const AnswerApprovalInputSchema: Schema<AnswerApprovalInput> = obj({
+  taskId: positive,
+  key: name,
+  callId: str(),
+  expectedRevision: positive,
+  digest: str(),
+  decision: oneOf(["approve", "deny", "approve_spend_limit", "end_job"]),
+  nextSpendLimitUsd: opt(num()),
+});
+
+export const HotSwapModelInputSchema: Schema<HotSwapModelInput> = obj({
+  actorId: name,
+  expectedExecutionRev: opt(str()),
+  model: ActorModelRefSchema,
+  thinkingLevel: opt(EffortSchema),
+  sampling: opt(union([ActorSamplingSchema, nul()])),
+  persistDefault: opt(bool()),
+  previewOnly: opt(bool()),
+});
+export const HotSwapModelResultSchema: Schema<HotSwapModelResult> = obj({
+  ok: bool(),
+  status: oneOf(["preview", "pending_next_call", "applied", "target_changed", "expired", "invalid_effort"]),
+  fitsContextWindow: bool(),
+  currentTokens: natural,
+  targetContextWindow: natural,
+  handleRescueTokensEstimated: natural,
+  prefixCacheResetRequired: lit(true),
+  configGeneration: natural,
+});
+
+export const SessionStreamEventSchema: Schema<SessionStreamEvent> = obj({
+  eventSeq: positive,
+  sourceId: name,
+  sourceSeq: natural,
+  callId: str(),
+  kind: oneOf(["delta", "call_state", "structural"]),
+  at: num(),
+  text: opt(str()),
+  state: opt(str()),
+  data: opt(jsonObject),
+});
+export const ReadEventsInputSchema: Schema<ReadEventsInput> = obj({
+  afterEventSeq: natural,
+  limit: opt(int({ minimum: 1, maximum: 200 })),
+});
+export const ReadEventsResultSchema: Schema<ReadEventsResult> = obj({
+  events: arr(SessionStreamEventSchema),
+  headEventSeq: natural,
+  gapDetected: bool(),
+});
+
+export const CurateWindowDirectInputSchema: Schema<CurateWindowDirectInput> = obj({
+  id: name,
+  conversationId: opt(positive),
+  expectedHeadEntryId: natural,
+  action: oneOf(["let_go", "bring_back", "handoff"]),
+  entryIds: opt(arr(positive)),
+  text: opt(str()),
+  housekeepingCheckpoint: opt(bool()),
+});
+export const CurateWindowDirectResultSchema: Schema<CurateWindowDirectResult> = obj({
+  ok: bool(),
+  conflict: opt(bool()),
+  newHeadEntryId: natural,
+  tokens: natural,
+});
+export const ReadDocumentSliceInputSchema: Schema<ReadDocumentSliceInput> = obj({
+  id: name,
+  documentId: positive,
+  seq: opt(positive),
+  byteOffset: natural,
+  maxBytes: opt(int({ minimum: 1, maximum: 65_536 })),
+});
+export const ReadDocumentSliceResultSchema: Schema<ReadDocumentSliceResult> = obj({
+  sliceText: str(),
+  byteOffset: natural,
+  nextByteOffset: union([natural, nul()]),
+  totalBytes: natural,
+  seq: positive,
 });

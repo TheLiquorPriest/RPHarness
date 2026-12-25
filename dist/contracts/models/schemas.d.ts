@@ -1,6 +1,6 @@
 import { type Schema } from "@earendil-works/pi-schema";
-import type { ActorLimits, ActorSampling, ActorToolsSpec, Effort, HostGuidanceOverlayFile, HostGuidanceOverlayResult, HostModelAuth, HostModelCost, HostModelDefault, HostModelInfo, HostModelResolved, HostToolCall, HostToolContentBlock, HostToolResult, HostToolSpec } from "../host-types.ts";
-import type { ActorSummary } from "./types.ts";
+import type { ActorLimits, ActorSampling, ActorToolsSpec, Effort, HoldScopeKind, HostActorHeldEvent, HostGuidanceOverlayFile, HostGuidanceOverlayResult, HostModelAuth, HostModelCost, HostModelDefault, HostModelInfo, HostModelResolved, HostToolCall, HostToolContentBlock, HostToolResult, HostToolSpec } from "../host-types.ts";
+import type { AbortEpochInput, AbortEpochResult, ActiveHoldsSummary, ActorSummary, AnswerApprovalInput, AnswerQuestionInput, CurateWindowDirectInput, CurateWindowDirectResult, EditQueuedSubmissionInput, EditQueuedSubmissionResult, HoldsDoc, HotSwapModelInput, HotSwapModelResult, HumanGateResolveOutcome, JoinStandingActorsInput, JoinStandingActorsResult, MuxArtifactLockState, MuxPartReadiness, PendingApprovalView, PendingQuestionView, ReadDocumentSliceInput, ReadDocumentSliceResult, ReadEventsInput, ReadEventsResult, ScopedHoldInput, ScopedHoldRecord, ScopedHoldResult, SessionStreamEvent, SubmissionDeliveryPhase, WaitGraphDoc, WaitGraphEdgeRecord, WakeActorNowInput, WakeActorNowResult, WakeStandingActorsInput, WakeStandingActorsResult, WithdrawQueuedSubmissionInput, WithdrawQueuedSubmissionResult } from "./types.ts";
 export declare function chordRecords<T>(schema: Schema<T>): Schema<T>;
 export declare const ConfigStateSchema: {
     settings: Schema<Record<string, import("pi-multiplex").JsonValue>>;
@@ -105,6 +105,8 @@ export declare const RoomReadResultSchema: Schema<{
         stage?: string | undefined;
     }[] | undefined;
 }>;
+export declare const MuxArtifactLockStateSchema: Schema<MuxArtifactLockState>;
+export declare const MuxPartReadinessSchema: Schema<MuxPartReadiness>;
 export declare const ArtifactMutationSchema: Schema<{
     conversationId?: number | undefined;
     id: string;
@@ -166,12 +168,52 @@ export declare const ArtifactMutationSchema: Schema<{
     text?: string | undefined;
 } | {
     conversationId?: number | undefined;
+    artifactId: string;
+    action: "beginAmend";
+    expectedLockedRevision: number;
+    actorSeatId: string;
+} | {
+    conversationId?: number | undefined;
+    id: string;
+    action: "beginAmend";
+    expectedLockedRevision: number;
+    actorSeatId: string;
+} | {
+    conversationId?: number | undefined;
+    artifactId: string;
+    action: "relockAmend";
+    expectedDraftRevision: number;
+    amendedSectionIds: string[];
+    content?: string | undefined;
+    text?: string | undefined;
+} | {
+    conversationId?: number | undefined;
+    id: string;
+    action: "relockAmend";
+    expectedDraftRevision: number;
+    amendedSectionIds: string[];
+    content?: string | undefined;
+    text?: string | undefined;
+} | {
+    conversationId?: number | undefined;
+    artifactId: string;
+    action: "cancelAmend";
+    expectedDraftRevision: number;
+} | {
+    conversationId?: number | undefined;
+    id: string;
+    action: "cancelAmend";
+    expectedDraftRevision: number;
+} | {
+    conversationId?: number | undefined;
     id: string;
     kind?: string | undefined;
     expectedRevision?: number | undefined;
     revision?: number | undefined;
     partId: string;
     metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+    basedOnArtifactRevision?: number | undefined;
+    feedsFromSectionIds?: string[] | undefined;
     content: string;
     action: "upsertPart";
     authorSeatId: string;
@@ -185,6 +227,8 @@ export declare const ArtifactMutationSchema: Schema<{
     revision?: number | undefined;
     partId: string;
     metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+    basedOnArtifactRevision?: number | undefined;
+    feedsFromSectionIds?: string[] | undefined;
     content: string;
     action: "upsertPart";
     authorSeatId: string;
@@ -198,6 +242,8 @@ export declare const ArtifactMutationSchema: Schema<{
     revision?: number | undefined;
     partId: string;
     metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+    basedOnArtifactRevision?: number | undefined;
+    feedsFromSectionIds?: string[] | undefined;
     text: string;
     action: "upsertPart";
     authorSeatId: string;
@@ -211,6 +257,8 @@ export declare const ArtifactMutationSchema: Schema<{
     revision?: number | undefined;
     partId: string;
     metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+    basedOnArtifactRevision?: number | undefined;
+    feedsFromSectionIds?: string[] | undefined;
     text: string;
     action: "upsertPart";
     authorSeatId: string;
@@ -224,6 +272,8 @@ export declare const ArtifactMutationSchema: Schema<{
     revision?: number | undefined;
     partId: string;
     metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+    basedOnArtifactRevision?: number | undefined;
+    feedsFromSectionIds?: string[] | undefined;
     content: string;
     action: "editPart";
     authorSeatId?: string | undefined;
@@ -236,6 +286,8 @@ export declare const ArtifactMutationSchema: Schema<{
     revision?: number | undefined;
     partId: string;
     metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+    basedOnArtifactRevision?: number | undefined;
+    feedsFromSectionIds?: string[] | undefined;
     content: string;
     action: "editPart";
     authorSeatId?: string | undefined;
@@ -248,6 +300,8 @@ export declare const ArtifactMutationSchema: Schema<{
     revision?: number | undefined;
     partId: string;
     metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+    basedOnArtifactRevision?: number | undefined;
+    feedsFromSectionIds?: string[] | undefined;
     text: string;
     action: "editPart";
     authorSeatId?: string | undefined;
@@ -260,6 +314,8 @@ export declare const ArtifactMutationSchema: Schema<{
     revision?: number | undefined;
     partId: string;
     metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+    basedOnArtifactRevision?: number | undefined;
+    feedsFromSectionIds?: string[] | undefined;
     text: string;
     action: "editPart";
     authorSeatId?: string | undefined;
@@ -329,6 +385,9 @@ export declare const ArtifactListSchema: Schema<{
         kind: string;
         revision: number;
         locked: boolean;
+        lockState?: "amending" | "drafting" | "locked" | undefined;
+        lockedRevision?: number | undefined;
+        draftRevision?: number | undefined;
     }[];
     total: number;
     workflow: string | null;
@@ -355,6 +414,9 @@ export declare const ArtifactReadSchema: Schema<{
     kind: string;
     revision: number;
     locked: boolean;
+    lockState?: "amending" | "drafting" | "locked" | undefined;
+    lockedRevision?: number | undefined;
+    draftRevision?: number | undefined;
     text: string;
     history?: {
         revision: number;
@@ -368,6 +430,9 @@ export declare const ArtifactMutationResultSchema: Schema<{
         kind: string;
         revision: number;
         locked: boolean;
+        lockState?: "amending" | "drafting" | "locked" | undefined;
+        lockedRevision?: number | undefined;
+        draftRevision?: number | undefined;
     } | undefined;
     artifact?: {
         id: string;
@@ -395,6 +460,10 @@ export declare const ArtifactMutationResultSchema: Schema<{
         authorSeatId: string;
         updatedAt: number;
     } | undefined;
+    lockState?: "amending" | "drafting" | "locked" | undefined;
+    lockedRevision?: number | undefined;
+    draftRevision?: number | undefined;
+    partReadiness?: Record<string, MuxPartReadiness> | undefined;
     currentRevision?: number | undefined;
     error?: string | undefined;
 }>;
@@ -449,6 +518,8 @@ export declare const EnsureActorOutputSchema: Schema<{
     name: string;
     conversationId: number;
     standing: boolean;
+    standingPaused?: boolean | undefined;
+    configGeneration?: number | undefined;
     model?: {
         provider: string;
         modelId: string;
@@ -457,4 +528,40 @@ export declare const EnsureActorOutputSchema: Schema<{
     sampling?: ActorSampling | undefined;
     limits?: ActorLimits | undefined;
 }>;
+export declare const HoldScopeKindSchema: Schema<HoldScopeKind>;
+export declare const HostActorHeldEventSchema: Schema<HostActorHeldEvent>;
+export declare const WaitGraphEdgeRecordSchema: Schema<WaitGraphEdgeRecord>;
+export declare const WaitGraphDocSchema: Schema<WaitGraphDoc>;
+export declare const ScopedHoldRecordSchema: Schema<ScopedHoldRecord>;
+export declare const HoldsDocSchema: Schema<HoldsDoc>;
+export declare const ActiveHoldsSummarySchema: Schema<ActiveHoldsSummary>;
+export declare const ScopedHoldInputSchema: Schema<ScopedHoldInput>;
+export declare const ScopedHoldResultSchema: Schema<ScopedHoldResult>;
+export declare const SubmissionDeliveryPhaseSchema: Schema<SubmissionDeliveryPhase>;
+export declare const EditQueuedSubmissionInputSchema: Schema<EditQueuedSubmissionInput>;
+export declare const EditQueuedSubmissionResultSchema: Schema<EditQueuedSubmissionResult>;
+export declare const WithdrawQueuedSubmissionInputSchema: Schema<WithdrawQueuedSubmissionInput>;
+export declare const WithdrawQueuedSubmissionResultSchema: Schema<WithdrawQueuedSubmissionResult>;
+export declare const WakeActorNowInputSchema: Schema<WakeActorNowInput>;
+export declare const WakeActorNowResultSchema: Schema<WakeActorNowResult>;
+export declare const WakeStandingActorsInputSchema: Schema<WakeStandingActorsInput>;
+export declare const WakeStandingActorsResultSchema: Schema<WakeStandingActorsResult>;
+export declare const JoinStandingActorsInputSchema: Schema<JoinStandingActorsInput>;
+export declare const JoinStandingActorsResultSchema: Schema<JoinStandingActorsResult>;
+export declare const AbortEpochInputSchema: Schema<AbortEpochInput>;
+export declare const AbortEpochResultSchema: Schema<AbortEpochResult>;
+export declare const PendingQuestionViewSchema: Schema<PendingQuestionView>;
+export declare const PendingApprovalViewSchema: Schema<PendingApprovalView>;
+export declare const HumanGateResolveOutcomeSchema: Schema<HumanGateResolveOutcome>;
+export declare const AnswerQuestionInputSchema: Schema<AnswerQuestionInput>;
+export declare const AnswerApprovalInputSchema: Schema<AnswerApprovalInput>;
+export declare const HotSwapModelInputSchema: Schema<HotSwapModelInput>;
+export declare const HotSwapModelResultSchema: Schema<HotSwapModelResult>;
+export declare const SessionStreamEventSchema: Schema<SessionStreamEvent>;
+export declare const ReadEventsInputSchema: Schema<ReadEventsInput>;
+export declare const ReadEventsResultSchema: Schema<ReadEventsResult>;
+export declare const CurateWindowDirectInputSchema: Schema<CurateWindowDirectInput>;
+export declare const CurateWindowDirectResultSchema: Schema<CurateWindowDirectResult>;
+export declare const ReadDocumentSliceInputSchema: Schema<ReadDocumentSliceInput>;
+export declare const ReadDocumentSliceResultSchema: Schema<ReadDocumentSliceResult>;
 //# sourceMappingURL=schemas.d.ts.map

@@ -122,6 +122,8 @@ export async function serve(services, listen) {
             readStandingSummary: (args, callCtx) => readPlane.readStandingSummary(args, callCtx),
             listCompactions: args => readPlane.listCompactions(args),
             readUsageWindow: (args, callCtx) => readPlane.readUsageWindow(args, callCtx),
+            curateWindowDirect: (args, callCtx) => readPlane.curateWindowDirect(args, callCtx),
+            readDocumentSlice: (args, callCtx) => readPlane.readDocumentSlice(args, callCtx),
         }));
         server.serve(ConfigContract, (_params, _principal, self) => ({
             settings: self.follow(settings.follow),
@@ -142,6 +144,11 @@ export async function serve(services, listen) {
             server.serve(HostToolsContract, () => ({
                 definitions: (ask, callCtx) => hostTools.definitions(ask, callCtx),
                 invoke: (call, callCtx) => hostTools.invoke(call, callCtx),
+                onActorHeld: async (event, callCtx) => {
+                    if (hostTools.onActorHeld)
+                        await hostTools.onActorHeld(event, callCtx);
+                    return true;
+                },
             }));
         }
         if (services.hostModels) {

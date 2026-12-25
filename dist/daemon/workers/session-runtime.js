@@ -234,6 +234,9 @@ export function createSessionWorkerFacet(runtime, extensions = {}, onTrackConver
             const pending = pendingViews(harness, self);
             return {
                 pid: constant(process.pid),
+                headEventSeq: constant(0),
+                waitGraph: constant({ edges: {}, revision: 0 }),
+                holds: constant({ runEpochId: "", roomHolds: {}, actorHolds: {}, revision: 0 }),
                 multiplexSummary: followMultiplex(runtime, self),
                 async registerSeat(input, ctx) {
                     const seat = await mux.register(input, ctx);
@@ -268,6 +271,15 @@ export function createSessionWorkerFacet(runtime, extensions = {}, onTrackConver
                     }
                     return { id: sub.id, conversationId: id };
                 },
+                editQueuedSubmission: async () => { throw new Error("session_controls_unwired"); },
+                withdrawQueuedSubmission: async () => { throw new Error("session_controls_unwired"); },
+                wakeActorNow: async () => { throw new Error("session_controls_unwired"); },
+                wakeActors: async () => { throw new Error("standing_actors_unwired"); },
+                joinActors: async () => { throw new Error("standing_actors_unwired"); },
+                abortEpoch: async () => { throw new Error("abort_epoch_unwired"); },
+                holdScope: async () => { throw new Error("holds_unwired"); },
+                hotSwapModel: async () => { throw new Error("hotswap_unwired"); },
+                readEvents: async () => ({ events: [], headEventSeq: 0, gapDetected: false }),
                 async continueRun({ conversationId, requestId }, ctx) {
                     const conversation = await target(conversationId, ctx);
                     await onTrackConversation?.(conversation.id, ctx, false);
@@ -397,11 +409,14 @@ export function createSessionWorkerFacet(runtime, extensions = {}, onTrackConver
                     const all = (await harness.snapshot(Rooms, ctx))?.byId ?? {};
                     return Object.values(all).filter(room => visibleRoom(room, seatId(actorId)));
                 },
-                async answerApproval({ taskId, key, ...answer }, ctx) {
-                    return await harness.signal(taskId, ApprovalSignal, key, answer, ctx) === "delivered";
+                async answerApproval({ taskId, key, digest, decision }, ctx) {
+                    const approved = decision === "approve" || decision === "approve_spend_limit";
+                    const delivered = await harness.signal(taskId, ApprovalSignal, key, { digest, approved }, ctx) === "delivered";
+                    return delivered ? { status: "resolved" } : { status: "expired" };
                 },
-                async answerQuestion({ taskId, key, ...answer }, ctx) {
-                    return await harness.signal(taskId, QuestionSignal, key, answer, ctx) === "delivered";
+                async answerQuestion({ taskId, key, action, answer }, ctx) {
+                    const delivered = await harness.signal(taskId, QuestionSignal, key, { answer: action === "pass_empty" ? "" : (answer ?? "") }, ctx) === "delivered";
+                    return delivered ? { status: "resolved" } : { status: "expired" };
                 },
                 ...extensions.session?.(runtime, self),
             };

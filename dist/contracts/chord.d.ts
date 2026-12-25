@@ -1,6 +1,6 @@
 import { type Schema } from "@earendil-works/chord";
 import type { ConversationView, EntryRecord, Page, TaskGraph } from "@earendil-works/pi-durable";
-import type { ActorSummary, CompactionSummaryItem, ContextInventory, MigrationReport, PendingApproval, PendingQuestion, ReadConversationResult, StandingSummaryRead, UsageWindowRead } from "./models/types.ts";
+import type { CompactionSummaryItem, ContextInventory, MigrationReport, ReadConversationResult, StandingSummaryRead, UsageWindowRead } from "./models/types.ts";
 import type { HostGuidanceRoots, SessionKindTag } from "./host-types.ts";
 export declare const ServerKind: import("@earendil-works/chord").HostKind<"rph.server", {}>;
 export declare const SessionKind: import("@earendil-works/chord").HostKind<"rph.session", {
@@ -183,7 +183,7 @@ export declare const CatalogContract: import("@earendil-works/chord").Contract<{
                 }>, Schema<ContextInventory | null>>;
                 readonly readActors: import("@earendil-works/chord").Method<Schema<{
                     id: string;
-                }>, Schema<ActorSummary[]>>;
+                }>, Schema<import("./index.ts").ActorSummary[]>>;
                 readonly readRooms: import("@earendil-works/chord").Method<Schema<{
                     id: string;
                     actorId?: string | undefined;
@@ -320,6 +320,8 @@ export declare const CatalogContract: import("@earendil-works/chord").Contract<{
                     id: string;
                     conversationId?: number | undefined;
                 }>, Schema<UsageWindowRead | null>>;
+                readonly curateWindowDirect: import("@earendil-works/chord").Method<Schema<import("./index.ts").CurateWindowDirectInput>, Schema<import("./index.ts").CurateWindowDirectResult>>;
+                readonly readDocumentSlice: import("@earendil-works/chord").Method<Schema<import("./index.ts").ReadDocumentSliceInput>, Schema<import("./index.ts").ReadDocumentSliceResult | null>>;
             };
             events: Record<never, never>;
         };
@@ -332,25 +334,18 @@ export declare const windowOperation: Schema<{
     action: "bring_back" | "handoff" | "let_go";
     entryIds?: number[] | undefined;
     text?: string | undefined;
+    housekeepingCheckpoint?: boolean | undefined;
 }>;
 export declare const sendInput: Schema<{
     conversationId?: number | undefined;
     text: string;
     requestId?: string | undefined;
+    runEpochId?: string | undefined;
     whenBusy?: "followUp" | "reject" | "steer" | undefined;
     onAbort?: "keep" | "withdraw" | undefined;
 }>;
-export declare const approvalAnswer: Schema<{
-    taskId: number;
-    key: string;
-    digest: string;
-    approved: boolean;
-}>;
-export declare const questionAnswer: Schema<{
-    taskId: number;
-    key: string;
-    answer: string;
-}>;
+export declare const approvalAnswer: Schema<import("./index.ts").AnswerApprovalInput>;
+export declare const questionAnswer: Schema<import("./index.ts").AnswerQuestionInput>;
 export declare const sessionConfiguration: Schema<{
     conversationId?: number | undefined;
     model?: {
@@ -370,9 +365,12 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
         members: {
             state: {
                 readonly pid: import("@earendil-works/chord").NumberSchema<number>;
+                readonly headEventSeq: import("@earendil-works/chord").IntegerSchema<number>;
                 readonly view: Schema<ConversationView>;
                 readonly taskGraph: Schema<TaskGraph>;
-                readonly actors: Schema<ActorSummary[]>;
+                readonly waitGraph: Schema<import("./index.ts").WaitGraphDoc>;
+                readonly holds: Schema<import("./index.ts").HoldsDoc>;
+                readonly actors: Schema<import("./index.ts").ActorSummary[]>;
                 readonly rooms: Schema<{
                     id: string;
                     members: string[];
@@ -392,8 +390,8 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                     label?: string | undefined;
                     coordinationSummary: string[];
                 }>;
-                readonly pendingApprovals: Schema<PendingApproval[]>;
-                readonly pendingQuestions: Schema<PendingQuestion[]>;
+                readonly pendingApprovals: Schema<import("./index.ts").PendingApprovalView[]>;
+                readonly pendingQuestions: Schema<import("./index.ts").PendingQuestionView[]>;
                 readonly contextInventory: Schema<ContextInventory>;
             };
             methods: {
@@ -406,12 +404,18 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                     conversationId?: number | undefined;
                     text: string;
                     requestId?: string | undefined;
+                    runEpochId?: string | undefined;
                     whenBusy?: "followUp" | "reject" | "steer" | undefined;
                     onAbort?: "keep" | "withdraw" | undefined;
                 }>, Schema<{
                     id: number;
                     conversationId: number;
                 }>>;
+                readonly editQueuedSubmission: import("@earendil-works/chord").Method<Schema<import("./index.ts").EditQueuedSubmissionInput>, Schema<import("./index.ts").EditQueuedSubmissionResult>>;
+                readonly withdrawQueuedSubmission: import("@earendil-works/chord").Method<Schema<import("./index.ts").WithdrawQueuedSubmissionInput>, Schema<import("./index.ts").WithdrawQueuedSubmissionResult>>;
+                readonly wakeActorNow: import("@earendil-works/chord").Method<Schema<import("./index.ts").WakeActorNowInput>, Schema<import("./index.ts").WakeActorNowResult>>;
+                readonly wakeActors: import("@earendil-works/chord").Method<Schema<import("./index.ts").WakeStandingActorsInput>, Schema<import("./index.ts").WakeStandingActorsResult>>;
+                readonly joinActors: import("@earendil-works/chord").Method<Schema<import("./index.ts").JoinStandingActorsInput>, Schema<import("./index.ts").JoinStandingActorsResult>>;
                 readonly continueRun: import("@earendil-works/chord").Method<Schema<{
                     conversationId?: number | undefined;
                     requestId?: string | undefined;
@@ -423,6 +427,10 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                     conversationId?: number | undefined;
                     submissionId?: number | undefined;
                 }>, import("@earendil-works/chord").BooleanSchema>;
+                readonly abortEpoch: import("@earendil-works/chord").Method<Schema<import("./index.ts").AbortEpochInput>, Schema<import("./index.ts").AbortEpochResult>>;
+                readonly holdScope: import("@earendil-works/chord").Method<Schema<import("./index.ts").ScopedHoldInput>, Schema<import("./index.ts").ScopedHoldResult>>;
+                readonly hotSwapModel: import("@earendil-works/chord").Method<Schema<import("./index.ts").HotSwapModelInput>, Schema<import("./index.ts").HotSwapModelResult>>;
+                readonly readEvents: import("@earendil-works/chord").Method<Schema<import("./index.ts").ReadEventsInput>, Schema<import("./index.ts").ReadEventsResult>>;
                 readonly entries: import("@earendil-works/chord").Method<Schema<{
                     conversationId?: number | undefined;
                     minEntryId?: number | undefined;
@@ -479,6 +487,8 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                     name: string;
                     conversationId: number;
                     standing: boolean;
+                    standingPaused?: boolean | undefined;
+                    configGeneration?: number | undefined;
                     model?: {
                         provider: string;
                         modelId: string;
@@ -642,18 +652,10 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                     action: "bring_back" | "handoff" | "let_go";
                     entryIds?: number[] | undefined;
                     text?: string | undefined;
+                    housekeepingCheckpoint?: boolean | undefined;
                 }>, import("@earendil-works/chord").BooleanSchema>;
-                readonly answerApproval: import("@earendil-works/chord").Method<Schema<{
-                    taskId: number;
-                    key: string;
-                    digest: string;
-                    approved: boolean;
-                }>, import("@earendil-works/chord").BooleanSchema>;
-                readonly answerQuestion: import("@earendil-works/chord").Method<Schema<{
-                    taskId: number;
-                    key: string;
-                    answer: string;
-                }>, import("@earendil-works/chord").BooleanSchema>;
+                readonly answerApproval: import("@earendil-works/chord").Method<Schema<import("./index.ts").AnswerApprovalInput>, Schema<import("./index.ts").HumanGateResolveOutcome>>;
+                readonly answerQuestion: import("@earendil-works/chord").Method<Schema<import("./index.ts").AnswerQuestionInput>, Schema<import("./index.ts").HumanGateResolveOutcome>>;
                 readonly excise: import("@earendil-works/chord").Method<Schema<{
                     conversationId?: number | undefined;
                     actorId: string;
@@ -686,6 +688,9 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                         kind: string;
                         revision: number;
                         locked: boolean;
+                        lockState?: "amending" | "drafting" | "locked" | undefined;
+                        lockedRevision?: number | undefined;
+                        draftRevision?: number | undefined;
                     }[];
                     total: number;
                     workflow: string | null;
@@ -718,6 +723,9 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                     kind: string;
                     revision: number;
                     locked: boolean;
+                    lockState?: "amending" | "drafting" | "locked" | undefined;
+                    lockedRevision?: number | undefined;
+                    draftRevision?: number | undefined;
                     text: string;
                     history?: {
                         revision: number;
@@ -785,12 +793,52 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                     text?: string | undefined;
                 } | {
                     conversationId?: number | undefined;
+                    artifactId: string;
+                    action: "beginAmend";
+                    expectedLockedRevision: number;
+                    actorSeatId: string;
+                } | {
+                    conversationId?: number | undefined;
+                    id: string;
+                    action: "beginAmend";
+                    expectedLockedRevision: number;
+                    actorSeatId: string;
+                } | {
+                    conversationId?: number | undefined;
+                    artifactId: string;
+                    action: "relockAmend";
+                    expectedDraftRevision: number;
+                    amendedSectionIds: string[];
+                    content?: string | undefined;
+                    text?: string | undefined;
+                } | {
+                    conversationId?: number | undefined;
+                    id: string;
+                    action: "relockAmend";
+                    expectedDraftRevision: number;
+                    amendedSectionIds: string[];
+                    content?: string | undefined;
+                    text?: string | undefined;
+                } | {
+                    conversationId?: number | undefined;
+                    artifactId: string;
+                    action: "cancelAmend";
+                    expectedDraftRevision: number;
+                } | {
+                    conversationId?: number | undefined;
+                    id: string;
+                    action: "cancelAmend";
+                    expectedDraftRevision: number;
+                } | {
+                    conversationId?: number | undefined;
                     id: string;
                     kind?: string | undefined;
                     expectedRevision?: number | undefined;
                     revision?: number | undefined;
                     partId: string;
                     metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+                    basedOnArtifactRevision?: number | undefined;
+                    feedsFromSectionIds?: string[] | undefined;
                     content: string;
                     action: "upsertPart";
                     authorSeatId: string;
@@ -804,6 +852,8 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                     revision?: number | undefined;
                     partId: string;
                     metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+                    basedOnArtifactRevision?: number | undefined;
+                    feedsFromSectionIds?: string[] | undefined;
                     content: string;
                     action: "upsertPart";
                     authorSeatId: string;
@@ -817,6 +867,8 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                     revision?: number | undefined;
                     partId: string;
                     metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+                    basedOnArtifactRevision?: number | undefined;
+                    feedsFromSectionIds?: string[] | undefined;
                     text: string;
                     action: "upsertPart";
                     authorSeatId: string;
@@ -830,6 +882,8 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                     revision?: number | undefined;
                     partId: string;
                     metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+                    basedOnArtifactRevision?: number | undefined;
+                    feedsFromSectionIds?: string[] | undefined;
                     text: string;
                     action: "upsertPart";
                     authorSeatId: string;
@@ -843,6 +897,8 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                     revision?: number | undefined;
                     partId: string;
                     metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+                    basedOnArtifactRevision?: number | undefined;
+                    feedsFromSectionIds?: string[] | undefined;
                     content: string;
                     action: "editPart";
                     authorSeatId?: string | undefined;
@@ -855,6 +911,8 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                     revision?: number | undefined;
                     partId: string;
                     metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+                    basedOnArtifactRevision?: number | undefined;
+                    feedsFromSectionIds?: string[] | undefined;
                     content: string;
                     action: "editPart";
                     authorSeatId?: string | undefined;
@@ -867,6 +925,8 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                     revision?: number | undefined;
                     partId: string;
                     metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+                    basedOnArtifactRevision?: number | undefined;
+                    feedsFromSectionIds?: string[] | undefined;
                     text: string;
                     action: "editPart";
                     authorSeatId?: string | undefined;
@@ -879,6 +939,8 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                     revision?: number | undefined;
                     partId: string;
                     metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+                    basedOnArtifactRevision?: number | undefined;
+                    feedsFromSectionIds?: string[] | undefined;
                     text: string;
                     action: "editPart";
                     authorSeatId?: string | undefined;
@@ -948,6 +1010,9 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                         kind: string;
                         revision: number;
                         locked: boolean;
+                        lockState?: "amending" | "drafting" | "locked" | undefined;
+                        lockedRevision?: number | undefined;
+                        draftRevision?: number | undefined;
                     } | undefined;
                     artifact?: {
                         id: string;
@@ -975,6 +1040,10 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                         authorSeatId: string;
                         updatedAt: number;
                     } | undefined;
+                    lockState?: "amending" | "drafting" | "locked" | undefined;
+                    lockedRevision?: number | undefined;
+                    draftRevision?: number | undefined;
+                    partReadiness?: Record<string, import("./index.ts").MuxPartReadiness> | undefined;
                     currentRevision?: number | undefined;
                     error?: string | undefined;
                 }>>;
@@ -1076,6 +1145,7 @@ export declare const RoomContract: import("@earendil-works/chord").Contract<{
                 }>, import("@earendil-works/chord").BooleanSchema>;
                 readonly addMember: import("@earendil-works/chord").Method<Schema<{
                     actorId: string;
+                    partitionKey?: string | undefined;
                 }>, import("@earendil-works/chord").BooleanSchema>;
                 readonly removeMember: import("@earendil-works/chord").Method<Schema<{
                     actorId: string;
@@ -1131,6 +1201,7 @@ export declare const HostToolsContract: import("@earendil-works/chord").Contract
                     scope?: Record<string, string> | undefined;
                 }>, Schema<import("./host-types.ts").HostToolSpec[]>>;
                 readonly invoke: import("@earendil-works/chord").Method<Schema<import("./host-types.ts").HostToolCall>, Schema<import("./host-types.ts").HostToolResult>>;
+                readonly onActorHeld: import("@earendil-works/chord").Method<Schema<import("./host-types.ts").HostActorHeldEvent>, import("@earendil-works/chord").BooleanSchema>;
             };
             events: Record<never, never>;
         };

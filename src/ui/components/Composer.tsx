@@ -12,18 +12,31 @@ import { capitalizeEffort, effortOptions, findModelInfo, formatConnectionLabel, 
 
 function Approval({ item, slots, session, client }: ChatProps & { item: PendingApproval }) {
   const { busy, run, error } = useAction();
-  const { taskId, key, digest } = item;
-  const answer = (approved: boolean) => run(() => client.answerApproval({ taskId, key, digest, approved }));
+  const { taskId, key, callId, revision, digest } = item;
+  const answer = (decision: "approve" | "deny" | "approve_spend_limit" | "end_job") =>
+    run(async () => {
+      const outcome = await client.answerApproval({ taskId, key, callId, expectedRevision: revision, digest, decision });
+      if (outcome.status !== "resolved") throw new Error(outcome.status);
+    });
   const preview = slots?.renderApprovalPreview?.(item, session);
+  const isSpend = item.kind === "spend_limit";
   return <section class="gate">
-    <strong>Allow {humanizeToolName(item.tool)}?</strong>
+    <strong>{isSpend ? "Spend limit reached" : `Allow ${humanizeToolName(item.tool ?? "action")}?`}</strong>
     {preview}
-    {preview
+    {isSpend && item.spendSnapshot && <p class="subtle">
+      Spent ${item.spendSnapshot.currentUsd.toFixed(4)} / ${item.spendSnapshot.limitUsd.toFixed(4)} ({item.spendSnapshot.tokensUsed.toLocaleString()} tokens)
+    </p>}
+    {item.args !== undefined && (preview
       ? <details class="tool-raw"><summary>Arguments</summary><pre>{JSON.stringify(item.args, null, 2)}</pre></details>
-      : <pre>{JSON.stringify(item.args, null, 2)}</pre>}
+      : <pre>{JSON.stringify(item.args, null, 2)}</pre>)}
     <div class="actions">
-      <button class="primary" disabled={busy} onClick={() => answer(true)}>Approve</button>
-      <button disabled={busy} onClick={() => answer(false)}>Deny</button>
+      {isSpend ? <>
+        <button class="primary" disabled={busy} onClick={() => answer("approve_spend_limit")}>Approve Spend Limit</button>
+        <button disabled={busy} onClick={() => answer("end_job")}>End Job</button>
+      </> : <>
+        <button class="primary" disabled={busy} onClick={() => answer("approve")}>Approve</button>
+        <button disabled={busy} onClick={() => answer("deny")}>Deny</button>
+      </>}
     </div>
     {error && <p role="alert">{error}</p>}
   </section>;
@@ -32,13 +45,22 @@ function Approval({ item, slots, session, client }: ChatProps & { item: PendingA
 function Question({ item, client }: ChatProps & { item: PendingQuestion }) {
   const { busy, run, error } = useAction();
   const [text, setText] = useState("");
-  const { taskId, key } = item;
-  const reply = (answer: string) => run(() => client.answerQuestion({ taskId, key, answer }));
+  const { taskId, key, callId, revision } = item;
+  const reply = (action: "answer" | "pass_empty", answer?: string) =>
+    run(async () => {
+      const outcome = await client.answerQuestion({
+        taskId, key, callId, expectedRevision: revision, action, ...(answer !== undefined ? { answer } : {}),
+      });
+      if (outcome.status !== "resolved") throw new Error(outcome.status);
+    });
   return <section class="gate">
     <strong>{item.question}</strong>
-    <div class="actions">{item.choices?.map(answer =>
-      <button type="button" class="choice" disabled={busy} onClick={() => reply(answer)}>{answer}</button>)}</div>
-    <form onSubmit={e => { e.preventDefault(); if (text.trim()) void reply(text); }}>
+    <div class="actions">
+      {item.choices?.map(answer =>
+        <button type="button" class="choice" disabled={busy} onClick={() => reply("answer", answer)}>{answer}</button>)}
+      <button type="button" disabled={busy} onClick={() => reply("pass_empty")}>Go on (no note)</button>
+    </div>
+    <form onSubmit={e => { e.preventDefault(); if (text.trim()) void reply("answer", text); }}>
       <input value={text} onInput={e => setText(e.currentTarget.value)} placeholder="Your reply" aria-label="Your reply" />
       <button disabled={busy || !text.trim()}>Reply</button>
     </form>

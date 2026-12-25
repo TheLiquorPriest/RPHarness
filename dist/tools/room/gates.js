@@ -60,7 +60,13 @@ export function createApprovalGateExtension({ harness, requiresApproval, preview
                         const doc = await tx.doc(PendingApprovals);
                         if (waiting) {
                             doc.byTask[api.taskId] = {
+                                id: key,
+                                kind: "tool_approval",
+                                actorId: String(api.conversationId),
                                 taskId: api.taskId,
+                                callId: String(api.taskId),
+                                revision: 1,
+                                createdAt: api.now(),
                                 key,
                                 tool: call.name,
                                 digest,
@@ -109,7 +115,17 @@ export function createAskUserTool(text = guidanceText()) {
                     delete doc.byTask[api.taskId];
                 else
                     doc.byTask[api.taskId] = {
-                        taskId: api.taskId, key, question, conversationId: api.conversationId, ...(choices ? { choices } : {}),
+                        id: key,
+                        kind: "question",
+                        actorId: String(api.conversationId),
+                        taskId: api.taskId,
+                        callId: String(api.taskId),
+                        revision: 1,
+                        createdAt: api.now(),
+                        key,
+                        question,
+                        conversationId: api.conversationId,
+                        ...(choices ? { choices } : {}),
                     };
             }, ctx);
             if (!signal)

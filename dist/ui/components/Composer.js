@@ -1,4 +1,4 @@
-import { jsx as _jsx, jsxs as _jsxs } from "preact/jsx-runtime";
+import { Fragment as _Fragment, jsx as _jsx, jsxs as _jsxs } from "preact/jsx-runtime";
 // PLAN §§4, 2.1.1.10 (W4). Pi inbox withdrawals address one submission. An answer
 // belongs to the exact gate the writer saw. Explicit Connection · Model & Effort pickers,
 // and Continue shown strictly when the previous turn ended interrupted/errored.
@@ -10,20 +10,31 @@ import { canonicalProvider } from "../../models/provider.js";
 import { capitalizeEffort, effortOptions, findModelInfo, formatConnectionLabel, humanConnection, humanizeToolName, shouldShowContinue } from "./entry-helpers.js";
 function Approval({ item, slots, session, client }) {
     const { busy, run, error } = useAction();
-    const { taskId, key, digest } = item;
-    const answer = (approved) => run(() => client.answerApproval({ taskId, key, digest, approved }));
+    const { taskId, key, callId, revision, digest } = item;
+    const answer = (decision) => run(async () => {
+        const outcome = await client.answerApproval({ taskId, key, callId, expectedRevision: revision, digest, decision });
+        if (outcome.status !== "resolved")
+            throw new Error(outcome.status);
+    });
     const preview = slots?.renderApprovalPreview?.(item, session);
-    return _jsxs("section", { class: "gate", children: [_jsxs("strong", { children: ["Allow ", humanizeToolName(item.tool), "?"] }), preview, preview
+    const isSpend = item.kind === "spend_limit";
+    return _jsxs("section", { class: "gate", children: [_jsx("strong", { children: isSpend ? "Spend limit reached" : `Allow ${humanizeToolName(item.tool ?? "action")}?` }), preview, isSpend && item.spendSnapshot && _jsxs("p", { class: "subtle", children: ["Spent $", item.spendSnapshot.currentUsd.toFixed(4), " / $", item.spendSnapshot.limitUsd.toFixed(4), " (", item.spendSnapshot.tokensUsed.toLocaleString(), " tokens)"] }), item.args !== undefined && (preview
                 ? _jsxs("details", { class: "tool-raw", children: [_jsx("summary", { children: "Arguments" }), _jsx("pre", { children: JSON.stringify(item.args, null, 2) })] })
-                : _jsx("pre", { children: JSON.stringify(item.args, null, 2) }), _jsxs("div", { class: "actions", children: [_jsx("button", { class: "primary", disabled: busy, onClick: () => answer(true), children: "Approve" }), _jsx("button", { disabled: busy, onClick: () => answer(false), children: "Deny" })] }), error && _jsx("p", { role: "alert", children: error })] });
+                : _jsx("pre", { children: JSON.stringify(item.args, null, 2) })), _jsx("div", { class: "actions", children: isSpend ? _jsxs(_Fragment, { children: [_jsx("button", { class: "primary", disabled: busy, onClick: () => answer("approve_spend_limit"), children: "Approve Spend Limit" }), _jsx("button", { disabled: busy, onClick: () => answer("end_job"), children: "End Job" })] }) : _jsxs(_Fragment, { children: [_jsx("button", { class: "primary", disabled: busy, onClick: () => answer("approve"), children: "Approve" }), _jsx("button", { disabled: busy, onClick: () => answer("deny"), children: "Deny" })] }) }), error && _jsx("p", { role: "alert", children: error })] });
 }
 function Question({ item, client }) {
     const { busy, run, error } = useAction();
     const [text, setText] = useState("");
-    const { taskId, key } = item;
-    const reply = (answer) => run(() => client.answerQuestion({ taskId, key, answer }));
-    return _jsxs("section", { class: "gate", children: [_jsx("strong", { children: item.question }), _jsx("div", { class: "actions", children: item.choices?.map(answer => _jsx("button", { type: "button", class: "choice", disabled: busy, onClick: () => reply(answer), children: answer })) }), _jsxs("form", { onSubmit: e => { e.preventDefault(); if (text.trim())
-                    void reply(text); }, children: [_jsx("input", { value: text, onInput: e => setText(e.currentTarget.value), placeholder: "Your reply", "aria-label": "Your reply" }), _jsx("button", { disabled: busy || !text.trim(), children: "Reply" })] }), error && _jsx("p", { role: "alert", children: error })] });
+    const { taskId, key, callId, revision } = item;
+    const reply = (action, answer) => run(async () => {
+        const outcome = await client.answerQuestion({
+            taskId, key, callId, expectedRevision: revision, action, ...(answer !== undefined ? { answer } : {}),
+        });
+        if (outcome.status !== "resolved")
+            throw new Error(outcome.status);
+    });
+    return _jsxs("section", { class: "gate", children: [_jsx("strong", { children: item.question }), _jsxs("div", { class: "actions", children: [item.choices?.map(answer => _jsx("button", { type: "button", class: "choice", disabled: busy, onClick: () => reply("answer", answer), children: answer })), _jsx("button", { type: "button", disabled: busy, onClick: () => reply("pass_empty"), children: "Go on (no note)" })] }), _jsxs("form", { onSubmit: e => { e.preventDefault(); if (text.trim())
+                    void reply("answer", text); }, children: [_jsx("input", { value: text, onInput: e => setText(e.currentTarget.value), placeholder: "Your reply", "aria-label": "Your reply" }), _jsx("button", { disabled: busy || !text.trim(), children: "Reply" })] }), error && _jsx("p", { role: "alert", children: error })] });
 }
 export function GateCards(props) {
     const { pendingApprovals, pendingQuestions, status } = props.session;

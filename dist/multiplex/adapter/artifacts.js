@@ -10,6 +10,9 @@ const Revision = defineDocFamily({
     kind: "rph.artifact.revision", family: true, initial: text => ({ text }),
 });
 function actionOf(input, actor) {
+    if (input.action === "beginAmend" || input.action === "relockAmend" || input.action === "cancelAmend") {
+        throw new Error("amend_workflow_unwired");
+    }
     if ("artifactId" in input)
         return input;
     const { id: artifactId, action, revision, expectedRevision = revision } = input;

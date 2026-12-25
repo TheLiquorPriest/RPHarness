@@ -18,11 +18,15 @@ import type {
   ActorSummary,
   CompactionSummaryItem,
   ContextInventory,
+  CurateWindowDirectInput,
+  CurateWindowDirectResult,
   EntryProvenance,
   HostModelInfo,
   PendingApproval,
   PendingQuestion,
   ReadConversationResult,
+  ReadDocumentSliceInput,
+  ReadDocumentSliceResult,
   RoomMessage,
   RoomReadResult,
   RoomSummary,
@@ -529,8 +533,8 @@ export function createReadPlane(options: ReadPlaneOptions) {
 
     const live = (liveDoc ?? {}) as LiveState;
     const activeRun = Boolean(live.run || live.compactions?.length || Object.keys(taskGraph.tasks).length > 0);
-    const pendingApprovals = Object.values((approvalsDoc?.byTask ?? {}) as Record<string, PendingApproval>);
-    const pendingQuestions = Object.values((questionsDoc?.byTask ?? {}) as Record<string, PendingQuestion>);
+    const pendingApprovals = Object.values((approvalsDoc?.byTask ?? {}) as unknown as Record<string, PendingApproval>);
+    const pendingQuestions = Object.values((questionsDoc?.byTask ?? {}) as unknown as Record<string, PendingQuestion>);
     const actorName = cleanActorName(actorStateDoc?.name)
       ?? cleanActorName(actors.find(a => a.conversationId === convId)?.name);
 
@@ -669,6 +673,12 @@ export function createReadPlane(options: ReadPlaneOptions) {
     readStandingSummary,
     listCompactions,
     readUsageWindow,
+    curateWindowDirect: async (_args: CurateWindowDirectInput, _ctx: Context): Promise<CurateWindowDirectResult> => {
+      throw new Error("curate_window_direct_unwired");
+    },
+    readDocumentSlice: async (_args: ReadDocumentSliceInput, _ctx: Context): Promise<ReadDocumentSliceResult | null> => {
+      throw new Error("read_document_slice_unwired");
+    },
   };
 }
 

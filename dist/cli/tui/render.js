@@ -128,7 +128,7 @@ export function paint(screen) {
         (state ? lineage(state.multiplexSummary).label + "  ·  " + safeTitle : "");
     const hint = screen.stage && screen.notice ? screen.notice : screen.list ? "↑ ↓ Browse   Esc Back" :
         screen.stage ? "/seat   /room   /context   Esc Conversation" :
-            approval ? "[y/n] " + humanizeToolName(approval.tool) + " " + JSON.stringify(approval.args) :
+            approval ? "[y/n] " + humanizeToolName(approval.tool ?? "action") + " " + JSON.stringify(approval.args) :
                 question ? "Reply  " + question.question + " " + (question.choices ?? []).join(" / ") :
                     screen.notice || (live?.runFailure && "Interrupted") || (screen.offset ? "↑ Earlier   ↓ Later   End Latest" :
                         "/sessions  /seat  /room  /fork [list]  /context  /thinking  /new  /compact  /abort  /quit");

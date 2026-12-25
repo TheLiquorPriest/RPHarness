@@ -80,7 +80,12 @@ export async function followTurn(client, prompt, emit, signal, decide) {
             void decide(approval).then(async (approved) => {
                 if (finished || signal.aborted)
                     return;
-                if (!await client.answerApproval({ taskId, key, digest, approved }))
+                const { callId, revision } = approval;
+                const decision = approved
+                    ? (approval.kind === "spend_limit" ? "approve_spend_limit" : "approve")
+                    : (approval.kind === "spend_limit" ? "end_job" : "deny");
+                const outcome = await client.answerApproval({ taskId, key, callId, expectedRevision: revision, digest, decision });
+                if (outcome.status !== "resolved")
                     fail("approval_stale");
             }).catch(() => fail("approval_failed"));
         }

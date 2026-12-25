@@ -1,6 +1,6 @@
 import type { Context } from "@earendil-works/chord/context";
 import { type ConversationRecord, type EntryRecord, type JsonObject } from "@earendil-works/pi-durable";
-import type { ActorSummary, CompactionSummaryItem, ContextInventory, HostModelInfo, ReadConversationResult, RoomReadResult, StandingSummaryRead, UsageWindowRead } from "rp-harness/contracts";
+import type { ActorSummary, CompactionSummaryItem, ContextInventory, CurateWindowDirectInput, CurateWindowDirectResult, HostModelInfo, ReadConversationResult, ReadDocumentSliceInput, ReadDocumentSliceResult, RoomReadResult, StandingSummaryRead, UsageWindowRead } from "rp-harness/contracts";
 import type { ISql, Sql } from "postgres";
 import { type ViewQuery } from "../../multiplex/adapter/views.ts";
 import type { SessionCatalog } from "../catalog/index.ts";
@@ -254,6 +254,8 @@ export declare function createReadPlane(options: ReadPlaneOptions): {
         id: string;
         conversationId?: number;
     }, ctx: Context) => Promise<UsageWindowRead | null>;
+    curateWindowDirect: (_args: CurateWindowDirectInput, _ctx: Context) => Promise<CurateWindowDirectResult>;
+    readDocumentSlice: (_args: ReadDocumentSliceInput, _ctx: Context) => Promise<ReadDocumentSliceResult | null>;
 };
 export type ReadPlane = ReturnType<typeof createReadPlane>;
 //# sourceMappingURL=index.d.ts.map

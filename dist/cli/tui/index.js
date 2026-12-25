@@ -197,15 +197,24 @@ export function runRphTui({ terminal, theme, catalog, sessionId, ownsScreen = tr
                 throw Error("No approval is pending");
             if (!/^(y|n|\/approve|\/deny)$/i.test(line))
                 throw Error("Choose y or n");
-            const { taskId, key, digest } = approval;
-            if (!await client.answerApproval({ taskId, key, digest, approved: /^(y|\/approve)$/i.test(line) }))
+            const { taskId, key, callId, revision, digest } = approval;
+            const decision = /^(y|\/approve)$/i.test(line)
+                ? (approval.kind === "spend_limit" ? "approve_spend_limit" : "approve")
+                : (approval.kind === "spend_limit" ? "end_job" : "deny");
+            const outcome = await client.answerApproval({ taskId, key, callId, expectedRevision: revision, digest, decision });
+            if (outcome.status !== "resolved")
                 throw Error("Approval expired");
         }
         else if (question) {
             if (shown?.id !== client.getSnapshot().id)
                 throw Error("Question expired");
-            const { taskId, key } = question;
-            if (!await client.answerQuestion({ taskId, key, answer: line }))
+            const { taskId, key, callId, revision } = question;
+            const outcome = await client.answerQuestion({
+                taskId, key, callId, expectedRevision: revision,
+                action: line.trim() ? "answer" : "pass_empty",
+                ...(line.trim() ? { answer: line } : {}),
+            });
+            if (outcome.status !== "resolved")
                 throw Error("Question expired");
         }
         else if (line.startsWith("/"))

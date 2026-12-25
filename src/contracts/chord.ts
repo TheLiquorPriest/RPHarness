@@ -4,12 +4,9 @@ import { arr, bool, hostKind, int, map, method, nul, num, obj, oneOf, opt, remot
   str, union, unknown, type Schema } from "@earendil-works/chord";
 import type { ConversationView, Cursor, EntryRecord, Page, TaskGraph } from "@earendil-works/pi-durable";
 import type {
-  ActorSummary,
   CompactionSummaryItem,
   ContextInventory,
   MigrationReport,
-  PendingApproval,
-  PendingQuestion,
   ReadConversationResult,
   StandingSummaryRead,
   UsageWindowRead,
@@ -18,12 +15,20 @@ import type { HostGuidanceRoots, SessionKindTag } from "./host-types.ts";
 import { CreateChannelOptionsSchema, DrainStageOptionsSchema, MuxChannelDocSchema, MuxMessageDocSchema,
   MuxSeatRecordSchema, ReadMultiplexViewResultSchema, RegisterSeatInputSchema, SeatFaultRecordSchema,
   MuxDeliveryModeSchema, MuxDispositionSchema, MuxArtifactViewSchema } from "pi-multiplex/schemas";
-import { ActorSummarySchema, ArtifactListSchema, ArtifactReadSchema, RoomReadResultSchema,
-  chordRecords, ArtifactMutationResultSchema, ArtifactMutationSchema, ConfigStateSchema, EnsureActorInputSchema,
-  EnsureActorOutputSchema, ForkResultSchema, HostGuidanceOverlayResultSchema,
-  HostModelDefaultSchema, HostModelInfoSchema, HostModelResolvedSchema, HostToolCallSchema, HostToolResultSchema,
-  HostToolSpecSchema, MultiplexQuerySchema, MultiplexSummarySchema, RoomMessageSchema, RoomSummarySchema,
-  SessionBranchSchema, SessionForkSchema } from "./models/schemas.ts";
+import { AbortEpochInputSchema, AbortEpochResultSchema, ActorSummarySchema, AnswerApprovalInputSchema,
+  AnswerQuestionInputSchema, ArtifactListSchema, ArtifactReadSchema, RoomReadResultSchema,
+  chordRecords, ArtifactMutationResultSchema, ArtifactMutationSchema, ConfigStateSchema,
+  CurateWindowDirectInputSchema, CurateWindowDirectResultSchema, EditQueuedSubmissionInputSchema,
+  EditQueuedSubmissionResultSchema, EnsureActorInputSchema, EnsureActorOutputSchema, ForkResultSchema,
+  HoldsDocSchema, HostActorHeldEventSchema, HostGuidanceOverlayResultSchema, HostModelDefaultSchema,
+  HostModelInfoSchema, HostModelResolvedSchema, HostToolCallSchema, HostToolResultSchema, HostToolSpecSchema,
+  HotSwapModelInputSchema, HotSwapModelResultSchema, HumanGateResolveOutcomeSchema,
+  JoinStandingActorsInputSchema, JoinStandingActorsResultSchema, MultiplexQuerySchema, MultiplexSummarySchema,
+  PendingApprovalViewSchema, PendingQuestionViewSchema, ReadDocumentSliceInputSchema, ReadDocumentSliceResultSchema,
+  ReadEventsInputSchema, ReadEventsResultSchema, RoomMessageSchema, RoomSummarySchema, ScopedHoldInputSchema,
+  ScopedHoldResultSchema, SessionBranchSchema, SessionForkSchema, WaitGraphDocSchema,
+  WakeActorNowInputSchema, WakeActorNowResultSchema, WakeStandingActorsInputSchema, WakeStandingActorsResultSchema,
+  WithdrawQueuedSubmissionInputSchema, WithdrawQueuedSubmissionResultSchema } from "./models/schemas.ts";
 
 export const ServerKind = hostKind("rph.server", {});
 export const SessionKind = hostKind("rph.session", { id: str() });
@@ -91,6 +96,8 @@ export const CatalogContract = remote("rph.catalog", {
     readStandingSummary: method(obj({ ...readTarget }), union([unknown() as Schema<StandingSummaryRead>, nul()])),
     listCompactions: method(obj({ ...readTarget, limit }), unknown() as Schema<CompactionSummaryItem[]>),
     readUsageWindow: method(obj({ ...readTarget }), union([unknown() as Schema<UsageWindowRead>, nul()])),
+    curateWindowDirect: method(CurateWindowDirectInputSchema, CurateWindowDirectResultSchema),
+    readDocumentSlice: method(ReadDocumentSliceInputSchema, union([ReadDocumentSliceResultSchema, nul()])),
   },
 });
 
@@ -99,31 +106,43 @@ const entryIds = arr(int({ min: 1 }));
 const receipt = obj({ id: int(), conversationId: int() });
 const model = obj({ provider: str(), modelId: str() });
 export const windowOperation = obj({ ...target, action: oneOf("let_go", "bring_back", "handoff"),
-  entryIds: opt(entryIds), text: opt(str()) });
-export const sendInput = obj({ ...target, text: str(), requestId: opt(str()),
+  entryIds: opt(entryIds), text: opt(str()), housekeepingCheckpoint: opt(bool()) });
+export const sendInput = obj({ ...target, text: str(), requestId: opt(str()), runEpochId: opt(str()),
   whenBusy: opt(oneOf("steer", "followUp", "reject")), onAbort: opt(oneOf("keep", "withdraw")) });
-export const approvalAnswer = obj({ taskId: int(), key: str(), digest: str(), approved: bool() });
-export const questionAnswer = obj({ taskId: int(), key: str(), answer: str() });
+export const approvalAnswer = AnswerApprovalInputSchema;
+export const questionAnswer = AnswerQuestionInputSchema;
 export const sessionConfiguration = obj({ ...target, model: opt(union([model, nul()])),
   thinkingLevel: opt(oneOf("off", "minimal", "low", "medium", "high", "xhigh", "max")) });
 export const SessionContract = remote("rph.session", {
   version: 1, params: { id: str() }, hostAddress: worker,
   state: {
     pid: num(),
+    headEventSeq: int({ min: 0 }),
     view: unknown() as Schema<ConversationView>,
     taskGraph: unknown() as Schema<TaskGraph>,
+    waitGraph: WaitGraphDocSchema,
+    holds: HoldsDocSchema,
     actors: arr(ActorSummarySchema),
     rooms: arr(RoomSummarySchema),
     multiplexSummary: MultiplexSummarySchema,
-    pendingApprovals: unknown() as Schema<PendingApproval[]>,
-    pendingQuestions: unknown() as Schema<PendingQuestion[]>,
+    pendingApprovals: arr(PendingApprovalViewSchema),
+    pendingQuestions: arr(PendingQuestionViewSchema),
     contextInventory: unknown() as Schema<ContextInventory>,
   },
   methods: {
     ping: method(empty, obj({ pid: int(), id: str(), conversationId: int() })),
     submit: method(sendInput, receipt),
+    editQueuedSubmission: method(EditQueuedSubmissionInputSchema, EditQueuedSubmissionResultSchema),
+    withdrawQueuedSubmission: method(WithdrawQueuedSubmissionInputSchema, WithdrawQueuedSubmissionResultSchema),
+    wakeActorNow: method(WakeActorNowInputSchema, WakeActorNowResultSchema),
+    wakeActors: method(WakeStandingActorsInputSchema, WakeStandingActorsResultSchema),
+    joinActors: method(JoinStandingActorsInputSchema, JoinStandingActorsResultSchema),
     continueRun: method(obj({ ...target, requestId: opt(str()) }), receipt),
     abort: method(obj({ ...target, submissionId: opt(int()) }), bool()),
+    abortEpoch: method(AbortEpochInputSchema, AbortEpochResultSchema),
+    holdScope: method(ScopedHoldInputSchema, ScopedHoldResultSchema),
+    hotSwapModel: method(HotSwapModelInputSchema, HotSwapModelResultSchema),
+    readEvents: method(ReadEventsInputSchema, ReadEventsResultSchema),
     entries: method(obj({ ...target, minEntryId: opt(int()), maxEntryId: opt(int()), limit,
       order: opt(oneOf("ascending", "descending")), cursor: opt(map(unknown())) }),
       unknown() as Schema<Page<EntryRecord, Cursor>>),
@@ -140,8 +159,8 @@ export const SessionContract = remote("rph.session", {
     discardBranch: method(empty, MuxDispositionSchema),
     compact: method(obj({ ...target, instructions: opt(str()) }), obj({ taskId: int() })),
     windowOp: method(windowOperation, bool()),
-    answerApproval: method(approvalAnswer, bool()),
-    answerQuestion: method(questionAnswer, bool()),
+    answerApproval: method(approvalAnswer, HumanGateResolveOutcomeSchema),
+    answerQuestion: method(questionAnswer, HumanGateResolveOutcomeSchema),
     excise: method(obj({ ...target, actorId: str(), entryIds, replacement: opt(str()) }), bool()),
     setWorkflow: method(obj({
       ...target,
@@ -174,6 +193,7 @@ export const ConversationContract = remote("rph.conversation", {
 });
 
 const member = obj({ actorId: str() });
+const addMemberInput = obj({ actorId: str(), partitionKey: opt(str()) });
 export const RoomContract = remote("rph.room", {
   version: 1, params: { id: str(), roomId: str() }, hostAddress: worker,
   state: { room: RoomSummarySchema },
@@ -182,7 +202,7 @@ export const RoomContract = remote("rph.room", {
       delivery: opt(MuxDeliveryModeSchema), stage: opt(str({ min: 1 })) }), RoomMessageSchema),
     listMessages: method(obj({ before: opt(int()), limit, actorId: opt(str()) }), arr(RoomMessageSchema)),
     updatePart: method(obj({ part: str(), text: str(), revision: int(), actorId: opt(str()) }), bool()),
-    addMember: method(member, bool()),
+    addMember: method(addMemberInput, bool()),
     removeMember: method(member, bool()),
   },
 });
@@ -205,6 +225,7 @@ export const HostToolsContract = remote("rph.host.tools", {
   methods: {
     definitions: method(obj({ sessionId: str(), scope: opt(scope) }), arr(HostToolSpecSchema)),
     invoke: method(HostToolCallSchema, HostToolResultSchema),
+    onActorHeld: method(HostActorHeldEventSchema, bool()),
   },
 });
 

@@ -566,6 +566,12 @@ export function createReadPlane(options) {
         readStandingSummary,
         listCompactions,
         readUsageWindow,
+        curateWindowDirect: async (_args, _ctx) => {
+            throw new Error("curate_window_direct_unwired");
+        },
+        readDocumentSlice: async (_args, _ctx) => {
+            throw new Error("read_document_slice_unwired");
+        },
     };
 }
 //# sourceMappingURL=index.js.map

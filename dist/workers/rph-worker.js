@@ -155931,8 +155931,16 @@ var RoomMessageSchema = obj({
 });
 var RoomReadResultSchema = obj({ rooms: arr(RoomSummarySchema), messages: opt(arr(RoomMessageSchema)) });
 var change2 = { ...target, id: name2, kind: opt(name2), expectedRevision: opt(natural2), revision: opt(positive2) };
-var part3 = { ...change2, partId: name2, metadata: opt(jsonObject) };
+var part3 = {
+  ...change2,
+  partId: name2,
+  metadata: opt(jsonObject),
+  basedOnArtifactRevision: opt(positive2),
+  feedsFromSectionIds: opt(arr(name2))
+};
 var content = [{ content: str() }, { text: str() }];
+var MuxArtifactLockStateSchema = oneOf(["drafting", "locked", "amending"]);
+var MuxPartReadinessSchema = oneOf(["drafting", "anchored", "superseded", "released"]);
 var ArtifactMutationSchema = union([
   chordRecords(MuxArtifactActionSchema),
   obj({ ...change2, action: lit("create"), kind: name2, text: opt(str()), authorSeatId: opt(name2), membrane: opt(MuxMembraneSpecSchema) }),
@@ -155955,9 +155963,39 @@ var ArtifactMutationSchema = union([
   obj({ ...change2, action: lit("releaseThrough"), partId: name2 }),
   obj({ ...change2, action: lit("signOff"), seatId: name2 }),
   obj({ ...change2, action: lit("lock"), seatId: opt(name2) }),
-  obj({ ...change2, action: lit("amend"), seatId: opt(name2), reason: name2, text: opt(str()) })
+  obj({ ...change2, action: lit("amend"), seatId: opt(name2), reason: name2, text: opt(str()) }),
+  obj({ ...target, artifactId: name2, action: lit("beginAmend"), expectedLockedRevision: positive2, actorSeatId: name2 }),
+  obj({ ...target, id: name2, action: lit("beginAmend"), expectedLockedRevision: positive2, actorSeatId: name2 }),
+  obj({
+    ...target,
+    artifactId: name2,
+    action: lit("relockAmend"),
+    expectedDraftRevision: positive2,
+    amendedSectionIds: arr(str()),
+    content: opt(str()),
+    text: opt(str())
+  }),
+  obj({
+    ...target,
+    id: name2,
+    action: lit("relockAmend"),
+    expectedDraftRevision: positive2,
+    amendedSectionIds: arr(str()),
+    content: opt(str()),
+    text: opt(str())
+  }),
+  obj({ ...target, artifactId: name2, action: lit("cancelAmend"), expectedDraftRevision: positive2 }),
+  obj({ ...target, id: name2, action: lit("cancelAmend"), expectedDraftRevision: positive2 })
 ]);
-var meta = { id: name2, kind: name2, revision: positive2, locked: bool() };
+var meta = {
+  id: name2,
+  kind: name2,
+  revision: positive2,
+  locked: bool(),
+  lockState: opt(MuxArtifactLockStateSchema),
+  lockedRevision: opt(natural2),
+  draftRevision: opt(natural2)
+};
 var fact = union([num(), str(), bool()]);
 var obligation = obj({
   id: name2,
@@ -155975,7 +156013,7 @@ var ArtifactListSchema = obj({
   total: natural2,
   workflow: union([str(), nul()]),
   turnId: union([str(), nul()]),
-  facts: map(fact),
+  facts: chordRecords(map(fact)),
   obligations: arr(obligation)
 });
 var ArtifactReadSchema = obj({ ...meta, text: str(), history: opt(arr(obj({ revision: positive2, text: str() }))) });
@@ -155984,6 +156022,10 @@ var ArtifactMutationResultSchema = obj({
   item: opt(obj(meta)),
   artifact: opt(MuxArtifactDocSchema),
   part: opt(MuxArtifactPartDocSchema),
+  lockState: opt(MuxArtifactLockStateSchema),
+  lockedRevision: opt(natural2),
+  draftRevision: opt(natural2),
+  partReadiness: opt(chordRecords(map(MuxPartReadinessSchema))),
   currentRevision: opt(natural2),
   error: opt(str())
 });
@@ -156027,6 +156069,8 @@ var ActorSummarySchema = obj({
   name: str(),
   conversationId: positive2,
   standing: opt(bool()),
+  standingPaused: opt(bool()),
+  configGeneration: opt(natural2),
   model: opt(ActorModelRefSchema),
   thinkingLevel: opt(EffortSchema),
   sampling: opt(ActorSamplingSchema),
@@ -156053,10 +156097,265 @@ var EnsureActorOutputSchema = obj({
   name: str(),
   conversationId: positive2,
   standing: bool(),
+  standingPaused: opt(bool()),
+  configGeneration: opt(natural2),
   model: opt(ActorModelRefSchema),
   thinkingLevel: opt(EffortSchema),
   sampling: opt(ActorSamplingSchema),
   limits: opt(ActorLimitsSchema)
+});
+var HoldScopeKindSchema = oneOf(["actor", "room", "session", "standing_actor"]);
+var HostActorHeldEventSchema = obj({
+  sessionId: name2,
+  actorId: name2,
+  scope: HoldScopeKindSchema
+});
+var WaitGraphEdgeRecordSchema = obj({
+  waiterNodeId: name2,
+  targetNodeIds: arr(name2),
+  kind: oneOf(["room_listen", "actor_join", "delegate_wait"]),
+  signalKey: name2,
+  priority: num(),
+  createdAt: num()
+});
+var WaitGraphDocSchema = obj({
+  edges: chordRecords(map(WaitGraphEdgeRecordSchema)),
+  revision: natural2
+});
+var ScopedHoldRecordSchema = obj({
+  scope: HoldScopeKindSchema,
+  targetId: opt(str()),
+  runEpochId: opt(str()),
+  reason: opt(str()),
+  heldAt: num()
+});
+var HoldsDocSchema = obj({
+  runEpochId: str(),
+  sessionHold: opt(ScopedHoldRecordSchema),
+  roomHolds: chordRecords(map(ScopedHoldRecordSchema)),
+  actorHolds: chordRecords(map(ScopedHoldRecordSchema)),
+  revision: natural2
+});
+var ActiveHoldsSummarySchema = obj({
+  sessionHeld: bool(),
+  roomHeldIds: arr(str()),
+  actorHeldIds: arr(str()),
+  standingPausedActorIds: arr(str())
+});
+var ScopedHoldInputSchema = obj({
+  scope: HoldScopeKindSchema,
+  targetId: opt(str()),
+  action: oneOf(["hold", "resume"]),
+  runEpochId: opt(str()),
+  expectedExecutionRev: opt(str()),
+  reason: opt(str())
+});
+var ScopedHoldResultSchema = obj({
+  ok: bool(),
+  code: opt(oneOf(["target_changed", "not_found"])),
+  currentExecutionRev: str(),
+  activeHolds: ActiveHoldsSummarySchema
+});
+var SubmissionDeliveryPhaseSchema = oneOf([
+  "waiting_to_send",
+  "held_at_seat",
+  "delivered_to_model",
+  "acted_on",
+  "withdrawn",
+  "rejected"
+]);
+var EditQueuedSubmissionInputSchema = obj({
+  conversationId: opt(positive2),
+  actorId: opt(name2),
+  requestId: name2,
+  text: str()
+});
+var EditQueuedSubmissionResultSchema = union([
+  obj({ ok: lit(true), phase: SubmissionDeliveryPhaseSchema }),
+  obj({ ok: lit(false), code: oneOf(["already_delivered", "not_found"]), phase: opt(SubmissionDeliveryPhaseSchema) })
+]);
+var WithdrawQueuedSubmissionInputSchema = obj({
+  conversationId: opt(positive2),
+  actorId: opt(name2),
+  requestId: name2
+});
+var WithdrawQueuedSubmissionResultSchema = union([
+  obj({ ok: lit(true) }),
+  obj({ ok: lit(false), code: oneOf(["already_delivered", "not_found"]) })
+]);
+var WakeActorNowInputSchema = obj({
+  actorId: name2,
+  requestId: opt(name2)
+});
+var WakeActorNowResultSchema = obj({
+  ok: bool(),
+  submissionId: opt(positive2)
+});
+var WakeStandingActorsInputSchema = obj({
+  runEpochId: opt(str()),
+  targets: arr(obj({
+    actorId: name2,
+    text: str(),
+    purpose: opt(str()),
+    sliceTag: opt(str()),
+    requestId: opt(str())
+  }))
+});
+var WakeStandingActorsResultSchema = obj({
+  woken: arr(obj({
+    actorId: name2,
+    conversationId: positive2,
+    submissionId: positive2,
+    requestId: opt(str())
+  }))
+});
+var JoinStandingActorsInputSchema = obj({
+  actorIds: arr(name2),
+  submissionIds: opt(chordRecords(map(positive2))),
+  mode: oneOf(["any", "all"]),
+  timeoutMs: opt(natural2)
+});
+var JoinStandingActorsResultSchema = obj({
+  status: oneOf(["settled", "timed_out", "cycle_detected", "faulted"]),
+  settled: arr(obj({
+    actorId: name2,
+    conversationId: positive2,
+    submissionId: opt(positive2),
+    status: oneOf(["done", "unanswered", "aborted", "faulted"]),
+    answer: opt(positive2)
+  })),
+  cyclePath: opt(arr(str())),
+  brokenEdge: opt(obj({ fromNodeId: name2, toNodeId: name2 }))
+});
+var AbortEpochInputSchema = obj({
+  runEpochId: name2,
+  silent: opt(bool())
+});
+var AbortEpochResultSchema = obj({
+  ok: bool(),
+  runEpochId: name2,
+  tasksAborted: natural2,
+  submissionsAborted: natural2
+});
+var humanGateBase = {
+  id: name2,
+  runEpochId: opt(str()),
+  actorId: str(),
+  taskId: positive2,
+  callId: str(),
+  revision: positive2,
+  createdAt: num()
+};
+var PendingQuestionViewSchema = obj({
+  ...humanGateBase,
+  kind: oneOf(["question", "artifact_hold"]),
+  key: name2,
+  question: str(),
+  choices: opt(arr(str())),
+  conversationId: opt(positive2)
+});
+var PendingApprovalViewSchema = obj({
+  ...humanGateBase,
+  kind: oneOf(["tool_approval", "spend_limit"]),
+  key: name2,
+  tool: opt(str()),
+  args: opt(JsonValueSchema),
+  digest: str(),
+  baseStateRevision: opt(str()),
+  conversationId: opt(positive2),
+  preview: opt(jsonObject),
+  spendSnapshot: opt(obj({ currentUsd: num(), limitUsd: num(), tokensUsed: natural2 }))
+});
+var HumanGateResolveOutcomeSchema = union([
+  obj({ status: lit("resolved") }),
+  obj({ status: lit("already_answered") }),
+  obj({ status: lit("target_changed"), currentRevision: opt(str()) }),
+  obj({ status: lit("expired") })
+]);
+var AnswerQuestionInputSchema = obj({
+  taskId: positive2,
+  key: name2,
+  callId: str(),
+  expectedRevision: positive2,
+  action: oneOf(["pass_empty", "answer"]),
+  answer: opt(str())
+});
+var AnswerApprovalInputSchema = obj({
+  taskId: positive2,
+  key: name2,
+  callId: str(),
+  expectedRevision: positive2,
+  digest: str(),
+  decision: oneOf(["approve", "deny", "approve_spend_limit", "end_job"]),
+  nextSpendLimitUsd: opt(num())
+});
+var HotSwapModelInputSchema = obj({
+  actorId: name2,
+  expectedExecutionRev: opt(str()),
+  model: ActorModelRefSchema,
+  thinkingLevel: opt(EffortSchema),
+  sampling: opt(union([ActorSamplingSchema, nul()])),
+  persistDefault: opt(bool()),
+  previewOnly: opt(bool())
+});
+var HotSwapModelResultSchema = obj({
+  ok: bool(),
+  status: oneOf(["preview", "pending_next_call", "applied", "target_changed", "expired", "invalid_effort"]),
+  fitsContextWindow: bool(),
+  currentTokens: natural2,
+  targetContextWindow: natural2,
+  handleRescueTokensEstimated: natural2,
+  prefixCacheResetRequired: lit(true),
+  configGeneration: natural2
+});
+var SessionStreamEventSchema = obj({
+  eventSeq: positive2,
+  sourceId: name2,
+  sourceSeq: natural2,
+  callId: str(),
+  kind: oneOf(["delta", "call_state", "structural"]),
+  at: num(),
+  text: opt(str()),
+  state: opt(str()),
+  data: opt(jsonObject)
+});
+var ReadEventsInputSchema = obj({
+  afterEventSeq: natural2,
+  limit: opt(int({ minimum: 1, maximum: 200 }))
+});
+var ReadEventsResultSchema = obj({
+  events: arr(SessionStreamEventSchema),
+  headEventSeq: natural2,
+  gapDetected: bool()
+});
+var CurateWindowDirectInputSchema = obj({
+  id: name2,
+  conversationId: opt(positive2),
+  expectedHeadEntryId: natural2,
+  action: oneOf(["let_go", "bring_back", "handoff"]),
+  entryIds: opt(arr(positive2)),
+  text: opt(str()),
+  housekeepingCheckpoint: opt(bool())
+});
+var CurateWindowDirectResultSchema = obj({
+  ok: bool(),
+  conflict: opt(bool()),
+  newHeadEntryId: natural2,
+  tokens: natural2
+});
+var ReadDocumentSliceInputSchema = obj({
+  id: name2,
+  documentId: positive2,
+  seq: opt(positive2),
+  byteOffset: natural2,
+  maxBytes: opt(int({ minimum: 1, maximum: 65536 }))
+});
+var ReadDocumentSliceResultSchema = obj({
+  sliceText: str(),
+  byteOffset: natural2,
+  nextByteOffset: union([natural2, nul()]),
+  totalBytes: natural2,
+  seq: positive2
 });
 
 // dist/contracts/chord.js
@@ -156131,7 +156430,9 @@ var CatalogContract = remote("rph.catalog", {
     readMultiplexView: method(MultiplexQuerySchema, union2([ReadMultiplexViewResultSchema, nul2()])),
     readStandingSummary: method(obj2({ ...readTarget }), union2([unknown2(), nul2()])),
     listCompactions: method(obj2({ ...readTarget, limit }), unknown2()),
-    readUsageWindow: method(obj2({ ...readTarget }), union2([unknown2(), nul2()]))
+    readUsageWindow: method(obj2({ ...readTarget }), union2([unknown2(), nul2()])),
+    curateWindowDirect: method(CurateWindowDirectInputSchema, CurateWindowDirectResultSchema),
+    readDocumentSlice: method(ReadDocumentSliceInputSchema, union2([ReadDocumentSliceResultSchema, nul2()]))
   }
 });
 var target2 = { conversationId: opt(int2({ min: 1 })) };
@@ -156142,17 +156443,19 @@ var windowOperation = obj2({
   ...target2,
   action: oneOf2("let_go", "bring_back", "handoff"),
   entryIds: opt(entryIds),
-  text: opt(str2())
+  text: opt(str2()),
+  housekeepingCheckpoint: opt(bool2())
 });
 var sendInput = obj2({
   ...target2,
   text: str2(),
   requestId: opt(str2()),
+  runEpochId: opt(str2()),
   whenBusy: opt(oneOf2("steer", "followUp", "reject")),
   onAbort: opt(oneOf2("keep", "withdraw"))
 });
-var approvalAnswer = obj2({ taskId: int2(), key: str2(), digest: str2(), approved: bool2() });
-var questionAnswer = obj2({ taskId: int2(), key: str2(), answer: str2() });
+var approvalAnswer = AnswerApprovalInputSchema;
+var questionAnswer = AnswerQuestionInputSchema;
 var sessionConfiguration = obj2({
   ...target2,
   model: opt(union2([model2, nul2()])),
@@ -156164,20 +156467,32 @@ var SessionContract = remote("rph.session", {
   hostAddress: worker,
   state: {
     pid: num2(),
+    headEventSeq: int2({ min: 0 }),
     view: unknown2(),
     taskGraph: unknown2(),
+    waitGraph: WaitGraphDocSchema,
+    holds: HoldsDocSchema,
     actors: arr2(ActorSummarySchema),
     rooms: arr2(RoomSummarySchema),
     multiplexSummary: MultiplexSummarySchema,
-    pendingApprovals: unknown2(),
-    pendingQuestions: unknown2(),
+    pendingApprovals: arr2(PendingApprovalViewSchema),
+    pendingQuestions: arr2(PendingQuestionViewSchema),
     contextInventory: unknown2()
   },
   methods: {
     ping: method(empty, obj2({ pid: int2(), id: str2(), conversationId: int2() })),
     submit: method(sendInput, receipt),
+    editQueuedSubmission: method(EditQueuedSubmissionInputSchema, EditQueuedSubmissionResultSchema),
+    withdrawQueuedSubmission: method(WithdrawQueuedSubmissionInputSchema, WithdrawQueuedSubmissionResultSchema),
+    wakeActorNow: method(WakeActorNowInputSchema, WakeActorNowResultSchema),
+    wakeActors: method(WakeStandingActorsInputSchema, WakeStandingActorsResultSchema),
+    joinActors: method(JoinStandingActorsInputSchema, JoinStandingActorsResultSchema),
     continueRun: method(obj2({ ...target2, requestId: opt(str2()) }), receipt),
     abort: method(obj2({ ...target2, submissionId: opt(int2()) }), bool2()),
+    abortEpoch: method(AbortEpochInputSchema, AbortEpochResultSchema),
+    holdScope: method(ScopedHoldInputSchema, ScopedHoldResultSchema),
+    hotSwapModel: method(HotSwapModelInputSchema, HotSwapModelResultSchema),
+    readEvents: method(ReadEventsInputSchema, ReadEventsResultSchema),
     entries: method(obj2({
       ...target2,
       minEntryId: opt(int2()),
@@ -156199,8 +156514,8 @@ var SessionContract = remote("rph.session", {
     discardBranch: method(empty, MuxDispositionSchema),
     compact: method(obj2({ ...target2, instructions: opt(str2()) }), obj2({ taskId: int2() })),
     windowOp: method(windowOperation, bool2()),
-    answerApproval: method(approvalAnswer, bool2()),
-    answerQuestion: method(questionAnswer, bool2()),
+    answerApproval: method(approvalAnswer, HumanGateResolveOutcomeSchema),
+    answerQuestion: method(questionAnswer, HumanGateResolveOutcomeSchema),
     excise: method(obj2({ ...target2, actorId: str2(), entryIds, replacement: opt(str2()) }), bool2()),
     setWorkflow: method(obj2({
       ...target2,
@@ -156232,6 +156547,7 @@ var ConversationContract = remote("rph.conversation", {
   methods: {}
 });
 var member2 = obj2({ actorId: str2() });
+var addMemberInput = obj2({ actorId: str2(), partitionKey: opt(str2()) });
 var RoomContract = remote("rph.room", {
   version: 1,
   params: { id: str2(), roomId: str2() },
@@ -156248,7 +156564,7 @@ var RoomContract = remote("rph.room", {
     }), RoomMessageSchema),
     listMessages: method(obj2({ before: opt(int2()), limit, actorId: opt(str2()) }), arr2(RoomMessageSchema)),
     updatePart: method(obj2({ part: str2(), text: str2(), revision: int2(), actorId: opt(str2()) }), bool2()),
-    addMember: method(member2, bool2()),
+    addMember: method(addMemberInput, bool2()),
     removeMember: method(member2, bool2())
   }
 });
@@ -156268,7 +156584,8 @@ var HostToolsContract = remote("rph.host.tools", {
   state: {},
   methods: {
     definitions: method(obj2({ sessionId: str2(), scope: opt(scope) }), arr2(HostToolSpecSchema)),
-    invoke: method(HostToolCallSchema, HostToolResultSchema)
+    invoke: method(HostToolCallSchema, HostToolResultSchema),
+    onActorHeld: method(HostActorHeldEventSchema, bool2())
   }
 });
 var HostModelsContract = remote("rph.host.models", {
@@ -183988,7 +184305,13 @@ function createApprovalGateExtension({ harness, requiresApproval, preview, text 
         const doc = await tx.doc(PendingApprovals);
         if (waiting) {
           doc.byTask[api.taskId] = {
+            id: key,
+            kind: "tool_approval",
+            actorId: String(api.conversationId),
             taskId: api.taskId,
+            callId: String(api.taskId),
+            revision: 1,
+            createdAt: api.now(),
             key,
             tool: call.name,
             digest,
@@ -184039,7 +184362,13 @@ function createAskUserTool(text = guidanceText()) {
           delete doc.byTask[api.taskId];
         else
           doc.byTask[api.taskId] = {
+            id: key,
+            kind: "question",
+            actorId: String(api.conversationId),
             taskId: api.taskId,
+            callId: String(api.taskId),
+            revision: 1,
+            createdAt: api.now(),
             key,
             question,
             conversationId: api.conversationId,
@@ -186848,6 +187177,9 @@ var Revision2 = defineDocFamily({
   initial: (text) => ({ text })
 });
 function actionOf(input, actor) {
+  if (input.action === "beginAmend" || input.action === "relockAmend" || input.action === "cancelAmend") {
+    throw new Error("amend_workflow_unwired");
+  }
   if ("artifactId" in input)
     return input;
   const { id: artifactId, action, revision, expectedRevision = revision } = input;
@@ -196348,6 +196680,9 @@ function createSessionWorkerFacet(runtime, extensions = {}, onTrackConversation)
       const pending = pendingViews(harness, self2);
       return {
         pid: constant(process.pid),
+        headEventSeq: constant(0),
+        waitGraph: constant({ edges: {}, revision: 0 }),
+        holds: constant({ runEpochId: "", roomHolds: {}, actorHolds: {}, revision: 0 }),
         multiplexSummary: followMultiplex(runtime, self2),
         async registerSeat(input, ctx) {
           const seat = await mux.register(input, ctx);
@@ -196382,6 +196717,31 @@ function createSessionWorkerFacet(runtime, extensions = {}, onTrackConversation)
           }
           return { id: sub.id, conversationId: id };
         },
+        editQueuedSubmission: async () => {
+          throw new Error("session_controls_unwired");
+        },
+        withdrawQueuedSubmission: async () => {
+          throw new Error("session_controls_unwired");
+        },
+        wakeActorNow: async () => {
+          throw new Error("session_controls_unwired");
+        },
+        wakeActors: async () => {
+          throw new Error("standing_actors_unwired");
+        },
+        joinActors: async () => {
+          throw new Error("standing_actors_unwired");
+        },
+        abortEpoch: async () => {
+          throw new Error("abort_epoch_unwired");
+        },
+        holdScope: async () => {
+          throw new Error("holds_unwired");
+        },
+        hotSwapModel: async () => {
+          throw new Error("hotswap_unwired");
+        },
+        readEvents: async () => ({ events: [], headEventSeq: 0, gapDetected: false }),
         async continueRun({ conversationId, requestId }, ctx) {
           const conversation = await target(conversationId, ctx);
           await onTrackConversation?.(conversation.id, ctx, false);
@@ -196513,11 +196873,14 @@ function createSessionWorkerFacet(runtime, extensions = {}, onTrackConversation)
           const all = (await harness.snapshot(Rooms, ctx))?.byId ?? {};
           return Object.values(all).filter((room) => visibleRoom(room, seatId(actorId)));
         },
-        async answerApproval({ taskId, key, ...answer }, ctx) {
-          return await harness.signal(taskId, ApprovalSignal, key, answer, ctx) === "delivered";
+        async answerApproval({ taskId, key, digest, decision }, ctx) {
+          const approved = decision === "approve" || decision === "approve_spend_limit";
+          const delivered = await harness.signal(taskId, ApprovalSignal, key, { digest, approved }, ctx) === "delivered";
+          return delivered ? { status: "resolved" } : { status: "expired" };
         },
-        async answerQuestion({ taskId, key, ...answer }, ctx) {
-          return await harness.signal(taskId, QuestionSignal, key, answer, ctx) === "delivered";
+        async answerQuestion({ taskId, key, action, answer }, ctx) {
+          const delivered = await harness.signal(taskId, QuestionSignal, key, { answer: action === "pass_empty" ? "" : answer ?? "" }, ctx) === "delivered";
+          return delivered ? { status: "resolved" } : { status: "expired" };
         },
         ...extensions.session?.(runtime, self2)
       };

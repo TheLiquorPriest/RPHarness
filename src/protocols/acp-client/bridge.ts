@@ -149,7 +149,20 @@ export class AcpPiBridge implements AcpCallbacks {
         data: { method: "session/request_permission", taskId: id, key, digest, request } as JsonValue });
       return id;
     }, ctx);
-    const pending = { taskId, key, digest, tool: request.toolCall.toolCallId, args: structuredClone(request) };
+    const pending = {
+      id: key,
+      kind: "tool_approval" as const,
+      actorId: sessionId,
+      taskId,
+      callId: request.toolCall.toolCallId,
+      revision: 1,
+      createdAt: Date.now(),
+      key,
+      digest,
+      tool: request.toolCall.toolCallId,
+      args: structuredClone(request) as unknown as JsonValue,
+      conversationId: conversation.id,
+    };
     const abort = () => { void harness.abortTask(taskId, ctx).catch(() => {}); };
     signal.addEventListener("abort", abort, { once: true });
     try {

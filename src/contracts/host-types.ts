@@ -106,6 +106,14 @@ export interface HostToolResult {
   readonly isError?: boolean;
 }
 
+export type HoldScopeKind = "actor" | "room" | "session" | "standing_actor";
+
+export interface HostActorHeldEvent {
+  readonly sessionId: string;
+  readonly actorId: string;
+  readonly scope: HoldScopeKind;
+}
+
 export interface HostModelResolveAsk {
   readonly sessionId: string;
   readonly provider: string;

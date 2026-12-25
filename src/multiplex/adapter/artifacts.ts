@@ -19,6 +19,9 @@ const Revision = defineDocFamily<{ text: string }, string>({
 });
 type Mutation = Static<typeof ArtifactMutationSchema>;
 function actionOf(input: Mutation, actor: string): MuxArtifactAction {
+  if (input.action === "beginAmend" || input.action === "relockAmend" || input.action === "cancelAmend") {
+    throw new Error("amend_workflow_unwired");
+  }
   if ("artifactId" in input) return input;
   const { id: artifactId, action, revision, expectedRevision = revision } = input;
   if (revision !== undefined && expectedRevision !== revision) throw new Error("ambiguous_revision");

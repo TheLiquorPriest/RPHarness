@@ -50,6 +50,7 @@ function fromRead(catalog: RphCatalogClient, initial: ReadConversationResult, op
   const toSnapshot = (r: ReadConversationResult): SessionSnapshot => ({
     id: r.session.id,
     pid: 0,
+    headEventSeq: 0,
     view: r.view,
     taskGraph: r.taskGraph,
     actors: r.actors,
@@ -178,8 +179,17 @@ function fromRead(catalog: RphCatalogClient, initial: ReadConversationResult, op
     },
     ping: async args => (await ensureLive()).ping(args),
     submit: async args => (await ensureLive()).submit(args),
+    editQueuedSubmission: async args => (await ensureLive()).editQueuedSubmission(args),
+    withdrawQueuedSubmission: async args => (await ensureLive()).withdrawQueuedSubmission(args),
+    wakeActorNow: async args => (await ensureLive()).wakeActorNow(args),
+    wakeActors: async args => (await ensureLive()).wakeActors(args),
+    joinActors: async args => (await ensureLive()).joinActors(args),
     continueRun: async args => (await ensureLive()).continueRun(args),
     abort: async args => (await ensureLive()).abort(args),
+    abortEpoch: async args => (await ensureLive()).abortEpoch(args),
+    holdScope: async args => (await ensureLive()).holdScope(args),
+    hotSwapModel: async args => (await ensureLive()).hotSwapModel(args),
+    readEvents: async args => (await ensureLive()).readEvents(args),
     entries: async args => {
       if (liveClient) return liveClient.entries(args);
       const res = await catalog.readConversation({

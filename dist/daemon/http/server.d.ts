@@ -1,7 +1,7 @@
 import { type Host } from "@earendil-works/chord";
 import { type Context } from "@earendil-works/chord/context";
 import { type Authenticator } from "@earendil-works/chord/http";
-import { type HostGuidanceOverlayAsk, type HostGuidanceOverlayResult, type HostGuidanceRoots, type HostModelDefault, type HostModelDefaultAsk, type HostModelInfo, type HostModelResolveAsk, type HostModelResolved, type HostToolCall, type HostToolResult, type HostToolSpec, type MigrationReport } from "rp-harness/contracts";
+import { type HostActorHeldEvent, type HostGuidanceOverlayAsk, type HostGuidanceOverlayResult, type HostGuidanceRoots, type HostModelDefault, type HostModelDefaultAsk, type HostModelInfo, type HostModelResolveAsk, type HostModelResolved, type HostToolCall, type HostToolResult, type HostToolSpec, type MigrationReport } from "rp-harness/contracts";
 import { type McpDomainAction, type McpServerBackend } from "../../protocols/index.ts";
 import { type SessionCatalog } from "../catalog/index.ts";
 import type { ReadPlane } from "../read-plane/index.ts";
@@ -12,6 +12,7 @@ export type HostToolsProvider = {
         scope?: Record<string, string>;
     }, ctx: Context): Promise<HostToolSpec[]>;
     invoke(call: HostToolCall, ctx: Context): Promise<HostToolResult>;
+    onActorHeld?(event: HostActorHeldEvent, ctx: Context): Promise<void>;
 };
 export type HostModelsProvider = {
     resolve(ask: HostModelResolveAsk, ctx: Context): Promise<HostModelResolved | null>;

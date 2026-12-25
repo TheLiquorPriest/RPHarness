@@ -107,14 +107,21 @@ async function bindSession(host, id, scope, ref, sessionScope, sharedTranscript,
     const { context, observe, own, close } = scope;
     const current = child?.ref ?? ref;
     const target = child ? { conversationId: child.conversationId } : {};
-    const shared = child ? [] : [ref.pid, ref.taskGraph, ref.actors, ref.rooms, ref.multiplexSummary, ref.pendingApprovals, ref.pendingQuestions];
+    const shared = child ? [] : [
+        ref.pid, ref.headEventSeq, ref.taskGraph, ref.waitGraph, ref.holds,
+        ref.actors, ref.rooms, ref.multiplexSummary, ref.pendingApprovals, ref.pendingQuestions,
+    ];
     const read = () => {
         const source = child?.parent.getSnapshot();
         return {
             id, pid: source?.pid ?? ref.pid.value,
+            headEventSeq: source?.headEventSeq ?? ref.headEventSeq.value,
             view: current.view.value, contextInventory: current.contextInventory.value,
             status: source && source.status !== "live" ? source.status : statusOf(current),
-            taskGraph: source?.taskGraph ?? ref.taskGraph.value, rooms: source?.rooms ?? ref.rooms.value,
+            taskGraph: source?.taskGraph ?? ref.taskGraph.value,
+            waitGraph: source?.waitGraph ?? ref.waitGraph.value,
+            holds: source?.holds ?? ref.holds.value,
+            rooms: source?.rooms ?? ref.rooms.value,
             multiplexSummary: source?.multiplexSummary ?? ref.multiplexSummary.value,
             actors: source?.actors ?? ref.actors.value,
             pendingQuestions: source?.pendingQuestions ?? ref.pendingQuestions.value,
@@ -144,8 +151,17 @@ async function bindSession(host, id, scope, ref, sessionScope, sharedTranscript,
         },
         ping: args => ref.ping(args, context),
         submit: args => ref.submit({ ...target, ...args }, context),
+        editQueuedSubmission: args => ref.editQueuedSubmission({ ...target, ...args }, context),
+        withdrawQueuedSubmission: args => ref.withdrawQueuedSubmission({ ...target, ...args }, context),
+        wakeActorNow: args => ref.wakeActorNow(args, context),
+        wakeActors: args => ref.wakeActors(args, context),
+        joinActors: args => ref.joinActors(args, context),
         continueRun: args => ref.continueRun({ ...target, ...args }, context),
         abort: args => ref.abort({ ...target, ...args }, context),
+        abortEpoch: args => ref.abortEpoch(args, context),
+        holdScope: args => ref.holdScope(args, context),
+        hotSwapModel: args => ref.hotSwapModel(args, context),
+        readEvents: args => ref.readEvents(args, context),
         entries: args => ref.entries({ ...target, ...args }, context),
         configure: args => ref.configure({ ...target, ...args }, context),
         ensureActor: args => ref.ensureActor(args, context),

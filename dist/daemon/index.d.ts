@@ -281,6 +281,8 @@ export declare function createRphDaemon(options: RphDaemonOptions): Promise<{
             id: string;
             conversationId?: number;
         }, ctx: import("@earendil-works/chord/context").Context) => Promise<import("rp-harness/contracts").UsageWindowRead | null>;
+        curateWindowDirect: (_args: import("rp-harness/contracts").CurateWindowDirectInput, _ctx: import("@earendil-works/chord/context").Context) => Promise<import("rp-harness/contracts").CurateWindowDirectResult>;
+        readDocumentSlice: (_args: import("rp-harness/contracts").ReadDocumentSliceInput, _ctx: import("@earendil-works/chord/context").Context) => Promise<import("rp-harness/contracts").ReadDocumentSliceResult | null>;
     };
     workers: WorkerSupervisor;
     hostInstance: import("@earendil-works/chord").Host<Principal, import("pi-multiplex").JsonValue>;

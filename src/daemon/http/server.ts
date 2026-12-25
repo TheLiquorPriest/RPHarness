@@ -18,6 +18,7 @@ import {
   HostToolsContract,
   sessionCreate,
   sessionList,
+  type HostActorHeldEvent,
   type HostGuidanceOverlayAsk,
   type HostGuidanceOverlayResult,
   type HostGuidanceRoots,
@@ -51,6 +52,7 @@ const viewQuery = compile(MultiplexQuerySchema);
 export type HostToolsProvider = {
   definitions(ask: { sessionId: string; scope?: Record<string, string> }, ctx: Context): Promise<HostToolSpec[]>;
   invoke(call: HostToolCall, ctx: Context): Promise<HostToolResult>;
+  onActorHeld?(event: HostActorHeldEvent, ctx: Context): Promise<void>;
 };
 
 export type HostModelsProvider = {
@@ -175,6 +177,8 @@ export async function serve(services: Services, listen: { host: string; port: nu
       readStandingSummary: (args, callCtx) => readPlane.readStandingSummary(args, callCtx),
       listCompactions: args => readPlane.listCompactions(args),
       readUsageWindow: (args, callCtx) => readPlane.readUsageWindow(args, callCtx),
+      curateWindowDirect: (args, callCtx) => readPlane.curateWindowDirect(args, callCtx),
+      readDocumentSlice: (args, callCtx) => readPlane.readDocumentSlice(args, callCtx),
     }));
     server.serve(ConfigContract, (_params, _principal, self) => ({
       settings: self.follow(settings.follow),
@@ -195,6 +199,10 @@ export async function serve(services: Services, listen: { host: string; port: nu
       server.serve(HostToolsContract, () => ({
         definitions: (ask, callCtx) => hostTools.definitions(ask, callCtx),
         invoke: (call, callCtx) => hostTools.invoke(call, callCtx),
+        onActorHeld: async (event, callCtx) => {
+          if (hostTools.onActorHeld) await hostTools.onActorHeld(event, callCtx);
+          return true;
+        },
       }));
     }
     if (services.hostModels) {

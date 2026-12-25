@@ -18,7 +18,7 @@ export declare function pendingViews(harness: Harness, self: Self, belongs?: (it
     conversationId?: number;
 }, depValues: readonly unknown[]) => boolean, deps?: readonly Parameters<Self["derive"]>[0][number][]): {
     pendingApprovals: import("@earendil-works/chord").Watchable<Approval[]>;
-    pendingQuestions: import("@earendil-works/chord").Watchable<PendingQuestion[]>;
+    pendingQuestions: import("@earendil-works/chord").Watchable<import("rp-harness/contracts").PendingQuestionView[]>;
 };
 export declare function approvalDigest(tool: string, args: unknown): string;
 export interface ApprovalOptions {

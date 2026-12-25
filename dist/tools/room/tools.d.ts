@@ -1,7 +1,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import { type ToolExecutionApi, type ToolPark } from "@earendil-works/pi-durable";
 import { type Static } from "@earendil-works/pi-schema";
-import type { RoomMessage, RoomSummary } from "rp-harness/contracts";
+import type { RoomListenArgs, RoomListenResult, RoomMessage, RoomSummary } from "rp-harness/contracts";
 declare const say: import("@earendil-works/pi-schema").Schema<{
     room?: string | undefined;
     to: string | string[];
@@ -18,8 +18,9 @@ declare const say: import("@earendil-works/pi-schema").Schema<{
 }>;
 declare const listen: import("@earendil-works/pi-schema").Schema<{
     room?: string | undefined;
-    from?: string | undefined;
+    from?: string | string[] | undefined;
     until?: number | undefined;
+    wakeOnQuiescence?: boolean | undefined;
 }>;
 declare const windowWrite: import("@earendil-works/pi-schema").Schema<{
     window: string;
@@ -55,7 +56,7 @@ export interface RoomMembersArgs {
 export interface RoomRouter {
     actorId(api: ToolExecutionApi, ctx: Context): Promise<string | undefined>;
     say(actorId: string, args: Static<typeof say>, ctx: Context): Promise<RoomMessage>;
-    listen(args: Static<typeof listen>, api: ToolExecutionApi, ctx: Context): Promise<ToolPark | RoomMessage | undefined>;
+    listen(args: RoomListenArgs, api: ToolExecutionApi, ctx: Context): Promise<ToolPark | RoomListenResult | undefined>;
     cancel?(args: Static<typeof listen>, api: ToolExecutionApi, ctx: Context): Promise<void>;
     makeRoom?(actorId: string, args: RoomMakeArgs, ctx: Context): Promise<RoomSummary>;
     changeMembers?(actorId: string, args: RoomMembersArgs, ctx: Context): Promise<RoomSummary>;
@@ -82,8 +83,9 @@ export declare function createRoomTools(router: RoomRouter, text?: import("../in
     urgent?: boolean | undefined;
 }>, import("pi-multiplex").JsonValue, import("pi-multiplex").JsonValue> | import("@earendil-works/pi-durable").ToolRegistration<import("@earendil-works/pi-schema").Schema<{
     room?: string | undefined;
-    from?: string | undefined;
+    from?: string | string[] | undefined;
     until?: number | undefined;
+    wakeOnQuiescence?: boolean | undefined;
 }>, import("pi-multiplex").JsonValue, import("pi-multiplex").JsonValue> | import("@earendil-works/pi-durable").ToolRegistration<import("@earendil-works/pi-schema").Schema<{
     window: string;
     part: string;

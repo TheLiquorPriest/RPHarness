@@ -1,11 +1,14 @@
 import type { Context } from "@earendil-works/chord/context";
-import { type ConversationId, type Harness, type ToolExecutionApi, type ToolPark } from "@earendil-works/pi-durable";
+import { type ConversationId, type Harness, type ToolExecutionApi, type ToolPark, type Tx } from "@earendil-works/pi-durable";
 import { MuxWaitSignal, type CreateChannelOptions, type DrainStageOptions, type MuxDeliveryMode } from "pi-multiplex";
 import { type Multiplex } from "../../multiplex/adapter/index.ts";
-import type { RoomMessage, RoomSummary } from "rp-harness/contracts";
+import type { MuxLeaseDoc, RoomListenArgs, RoomListenResult, RoomMessage, RoomSummary } from "rp-harness/contracts";
 import type { GuidanceResolver } from "../../guidance/index.ts";
 import { type Attachment, type AttachmentLimits, type EvidenceItem } from "../../context/index.ts";
 import { type ActorRegistry } from "../actors/registry.ts";
+export declare const MuxLeaseDocFamily: import("@earendil-works/pi-durable").SessionDocFamilyToken<MuxLeaseDoc, MuxLeaseDoc>;
+export declare function filterMessagesByLease(messages: readonly RoomMessage[], lease: MuxLeaseDoc | undefined): RoomMessage[];
+export declare function notifyQuiescence(tx: Tx): Promise<void>;
 export declare const Rooms: import("@earendil-works/pi-durable").SessionDocToken<{
     byId: Record<string, RoomSummary>;
 }>;
@@ -15,6 +18,8 @@ export declare const RoomInbox: import("@earendil-works/pi-durable").SessionDocF
 export { MuxWaitSignal as RoomSpeechSignal };
 type Delivery = {
     recipient: ConversationId;
+    recipientSeatId?: string;
+    runEpochId?: string;
     message: RoomMessage;
     content: string;
     evidence: EvidenceItem[];
@@ -23,6 +28,7 @@ type Delivery = {
 };
 type Phase = {
     phase: "deliver";
+    recipient?: ConversationId;
 };
 export declare const RoomDelivery: import("@earendil-works/pi-durable").Task<Delivery, Phase, null, object>;
 export declare function visibleRoom(room: RoomSummary, actor: string): boolean;
@@ -37,13 +43,11 @@ export type Say = {
     delivery?: MuxDeliveryMode;
     stage?: string;
 };
-export type Listen = {
-    room?: string;
-    from?: string;
-    until?: number;
-};
+export type Listen = RoomListenArgs;
 export declare function createRoomEngine(harness: Harness, actors: ActorRegistry, mux: Multiplex, guidance: GuidanceResolver, limits?: AttachmentLimits): {
-    addMember: (id: string, actorId: string, ctx: Context) => Promise<boolean>;
+    addMember: (id: string, actorId: string, ctx: Context, options?: {
+        partitionKey?: string;
+    }) => Promise<boolean>;
     create: (input: CreateChannelOptions, ctx: Context) => Promise<{
         id: string;
         archetype: "backstage" | "private" | "public" | "ruling";
@@ -57,7 +61,7 @@ export declare function createRoomEngine(harness: Harness, actors: ActorRegistry
     view: (id: string, actor: string, ctx: Context) => Promise<RoomSummary>;
     messages: (id: string, actor: string, ctx: Context, before?: number, limit?: number) => Promise<RoomMessage[]>;
     say: (actorId: string, speech: Say, ctx: Context) => Promise<RoomMessage>;
-    listen: (args: Listen, api: ToolExecutionApi, ctx: Context) => Promise<ToolPark | RoomMessage | undefined>;
+    listen: (args: RoomListenArgs, api: ToolExecutionApi, ctx: Context) => Promise<ToolPark | RoomListenResult | undefined>;
     drain: (input: DrainStageOptions, ctx: Context) => Promise<{
         channelId: string;
         fromSeatId: string;

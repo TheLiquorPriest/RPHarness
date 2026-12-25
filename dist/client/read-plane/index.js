@@ -1,15 +1,30 @@
+// CONTRACT §§8.2, 8.8–8.9, 9.2. Keep Pi Durable's transcript across the first Chord mutation.
+// Passive catalog reads do not start a worker.
+import { withCancel, BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { compile } from "@earendil-works/pi-schema";
+import { HoldsDocSchema, WaitGraphDocSchema } from "rp-harness/contracts";
+import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { createTranscriptHandle } from "../transcript/index.js";
+const waitGraphDoc = compile(WaitGraphDocSchema);
+const holdsDoc = compile(HoldsDocSchema);
 export function createReadPlaneSessionClient(catalog, initial, openTarget) {
     if (typeof initial === "string")
         return catalog.readConversation({ id: initial }).then(read => {
             if (!read)
                 throw new Error("session_missing");
+            if (read.session.id !== initial)
+                throw new Error("session_mismatch");
             return createReadPlaneSessionClient(catalog, read);
         });
     return fromRead(catalog, initial, openTarget);
 }
-function fromRead(catalog, initial, openTarget) {
+function fromRead(catalog, initial, openTarget, parent, sharedTranscript) {
+    const id = initial.session.id;
+    const { context, cancel } = withCancel(BACKGROUND_CONTEXT);
+    const children = new Set();
     let latest = initial;
+    let refreshGeneration = 0;
+    let refresh;
     const provenanceMap = { ...(initial.provenance ?? {}) };
     let liveClient;
     let upgrading;
@@ -20,131 +35,257 @@ function fromRead(catalog, initial, openTarget) {
         for (const fn of listeners)
             fn();
     };
-    const catalogStatus = () => catalog.getSnapshot().status ?? "live";
-    const toSnapshot = (r) => ({
-        id: r.session.id,
-        pid: 0,
-        headEventSeq: 0,
-        view: r.view,
-        taskGraph: r.taskGraph,
-        actors: r.actors,
-        rooms: r.rooms,
-        multiplexSummary: r.multiplexSummary,
-        pendingApprovals: r.pendingApprovals,
-        pendingQuestions: r.pendingQuestions,
-        contextInventory: r.contextInventory,
-        status: catalogStatus(),
-    });
+    function bound(input) {
+        if (closed)
+            throw new Error("client_closed");
+        if (input.id !== undefined && input.id !== id)
+            throw new Error("session_mismatch");
+        return { ...input, id };
+    }
+    // A catalog notification may describe any session. Only the worker for
+    // this ID can affect this handle. A stopped worker is normal on idle reads.
+    const workerStatus = () => catalog.getSnapshot().workers[id]?.status;
+    let worker = workerStatus();
+    let localFailure;
+    const status = () => localFailure ?? (worker === "failed" ? "failed" : "live");
+    function toSnapshot(r, previous) {
+        const graph = r.view.docs["rph.wait-graph"];
+        const holds = r.view.docs["rph.holds"];
+        if (graph && !waitGraphDoc.check(graph))
+            throw new Error("invalid_wait_graph");
+        if (holds && !holdsDoc.check(holds))
+            throw new Error("invalid_holds");
+        return {
+            id, pid: 0, status: status(),
+            headEventSeq: Math.max(previous?.headEventSeq ?? 0, r.headEventSeq ?? 0),
+            waitGraph: r.waitGraph ?? graph ?? previous?.waitGraph,
+            holds: r.holds ?? holds ?? previous?.holds,
+            view: r.view,
+            taskGraph: r.taskGraph,
+            actors: r.actors,
+            rooms: r.rooms,
+            multiplexSummary: r.multiplexSummary,
+            pendingApprovals: r.pendingApprovals,
+            pendingQuestions: r.pendingQuestions,
+            contextInventory: r.contextInventory,
+        };
+    }
     let snapshot = toSnapshot(initial);
+    function publishStatus() {
+        if (!closed && !liveClient && snapshot.status !== status()) {
+            snapshot = { ...snapshot, status: status() };
+            emit();
+        }
+    }
     const catalogUnsub = catalog.subscribe(() => {
-        if (!liveClient && !closed) {
-            const nextStatus = catalogStatus();
-            if (snapshot.status !== nextStatus) {
-                snapshot = { ...snapshot, status: nextStatus };
-                emit();
+        if (liveClient || closed)
+            return;
+        const next = workerStatus();
+        if (worker === next)
+            return;
+        worker = next;
+        if (next === "running")
+            localFailure = undefined;
+        publishStatus();
+    });
+    async function readConversation(input = {}) {
+        const conversationId = input.conversationId ?? latest.conversationId;
+        const read = await catalog.readConversation({ ...bound(input), conversationId });
+        if (read && (read.session.id !== id || read.conversationId !== conversationId))
+            throw new Error("session_mismatch");
+        return read;
+    }
+    const entries = async (args) => {
+        if (closed)
+            throw new Error("client_closed");
+        if (liveClient)
+            return liveClient.entries(args);
+        const { cursor, ...query } = args;
+        const order = args.order ?? cursor?.order ?? "descending";
+        if (order !== "ascending" && order !== "descending")
+            throw new Error("invalid_order");
+        if (cursor) {
+            const after = cursor.after;
+            if (typeof after !== "number" || !Number.isSafeInteger(after) || after < 1
+                || (cursor.order !== undefined && cursor.order !== order))
+                throw new Error("invalid_cursor");
+            if (order === "ascending")
+                query.minEntryId = Math.max(query.minEntryId ?? 1, after + 1);
+            else {
+                const max = Math.min(query.maxEntryId ?? after, after - 1);
+                if (max < (query.minEntryId ?? 1))
+                    return { items: [] };
+                query.maxEntryId = max;
             }
         }
-    });
-    const transcript = createTranscriptHandle(async (query, limit) => {
-        if (liveClient)
-            return liveClient.entries({ ...query, limit });
-        const page = await catalog.readConversation({
-            id: initial.session.id,
-            conversationId: latest.conversationId,
-            limit,
-            minEntryId: query.minEntryId,
-            maxEntryId: query.maxEntryId,
-            order: query.order ?? "descending",
-        });
-        if (page?.provenance)
+        const page = await readConversation({ ...query, order });
+        if (!page)
+            throw new Error("session_missing");
+        if (page.provenance && page.conversationId === latest.conversationId)
             Object.assign(provenanceMap, page.provenance);
-        const items = page?.entries ?? [];
-        return {
-            items,
-            ...(page?.hasEarlier && items.length ? { next: { after: items.at(-1).id, order: query.order ?? "descending" } } : {}),
-        };
-    }, initial.view);
+        const items = page.entries;
+        return { items, ...(page.hasEarlier && items.length ? { next: { after: items.at(-1).id, order } } : {}) };
+    };
+    const transcript = sharedTranscript ?? createTranscriptHandle((query, limit) => entries({ ...query, limit }), initial.view, undefined, context);
+    sharedTranscript?.merge(initial.view);
+    // A caller can start directly on a child read. Never merge a root view
+    // into that transcript, even briefly, while acquiring the child reference.
+    let ownedRoot;
+    async function openLive() {
+        if (openTarget)
+            return openTarget(transcript);
+        if (latest.conversationId === (latest.session.conversationId ?? ROOT_CONVERSATION_ID))
+            return catalog.openSession(id, transcript);
+        const root = await catalog.openSession(id);
+        try {
+            if (closed)
+                throw new Error("client_closed");
+            const target = root.getSnapshot().view.conversation.id === latest.conversationId
+                ? root : await root.openChild(latest.conversationId, transcript);
+            if (closed)
+                throw new Error("client_closed");
+            if (target !== root)
+                ownedRoot = root;
+            return target;
+        }
+        catch (error) {
+            await root.close();
+            throw error;
+        }
+    }
     async function ensureLive() {
         if (closed)
             throw new Error("client_closed");
         if (liveClient)
             return liveClient;
         if (!upgrading) {
-            const opening = openTarget ? openTarget(transcript) : catalog.openSession(initial.session.id, transcript);
-            upgrading = opening.then(client => {
-                if (closed) {
-                    void client.close();
-                    throw new Error("client_closed");
+            upgrading = openLive().then(async (client) => {
+                const first = client.getSnapshot();
+                if (closed || first.id !== id || first.view.conversation.id !== latest.conversationId) {
+                    await client.close();
+                    await ownedRoot?.close();
+                    ownedRoot = undefined;
+                    throw new Error(closed ? "client_closed" : "session_mismatch");
                 }
                 liveClient = client;
-                snapshot = client.getSnapshot();
-                if (client.transcript !== transcript)
-                    transcript.merge(snapshot.view);
-                liveDetach = client.subscribe(() => {
-                    snapshot = client.getSnapshot();
+                catalogUnsub();
+                const sync = () => {
+                    if (closed)
+                        return;
+                    const next = client.getSnapshot();
+                    snapshot = {
+                        ...next, headEventSeq: Math.max(snapshot.headEventSeq, next.headEventSeq),
+                        waitGraph: next.waitGraph ?? snapshot.waitGraph,
+                        holds: next.holds ?? snapshot.holds,
+                    };
                     if (client.transcript !== transcript)
                         transcript.merge(snapshot.view);
                     emit();
-                });
-                emit();
+                };
+                liveDetach = client.subscribe(sync);
+                sync();
                 return client;
+            }).catch(error => {
+                localFailure = "failed";
+                publishStatus();
+                throw error;
             }).finally(() => {
                 upgrading = undefined;
             });
         }
         return upgrading;
     }
-    async function refreshRead() {
+    function refreshRead(force = false) {
         if (closed)
-            return null;
-        const next = await catalog.readConversation({
-            id: initial.session.id,
-            conversationId: latest.conversationId,
-            limit: 50,
-        });
-        if (next && !liveClient && !closed) {
+            return Promise.reject(new Error("client_closed"));
+        if (refresh && !force)
+            return refresh;
+        const generation = ++refreshGeneration;
+        const current = () => generation === refreshGeneration && !liveClient && !closed;
+        refresh = readConversation({ limit: 50 }).then(async (next) => {
+            if (!current())
+                return next;
+            if (!next) {
+                localFailure = "failed";
+                publishStatus();
+                return null;
+            }
+            localFailure = undefined;
+            snapshot = toSnapshot(next, snapshot);
             latest = next;
             if (next.provenance)
                 Object.assign(provenanceMap, next.provenance);
-            snapshot = toSnapshot(next);
             transcript.merge(next.view);
             emit();
             if (next.activeRun)
                 await ensureLive();
+            return next;
+        }).catch(error => {
+            if (current()) {
+                localFailure = "failed";
+                publishStatus();
+            }
+            throw error;
+        }).finally(() => {
+            if (generation === refreshGeneration)
+                refresh = undefined;
+        });
+        return refresh;
+    }
+    async function curateWindowDirect(input) {
+        const conversationId = input.conversationId ?? latest.conversationId;
+        const result = await catalog.curateWindowDirect({ ...bound(input), conversationId });
+        // A failed follow-up read marks the snapshot stale. Preserve the actual
+        // receipt so a caller never retries an edit that already committed.
+        if (conversationId === latest.conversationId && !liveClient && !closed) {
+            try {
+                await refreshRead(true);
+            }
+            catch (error) {
+                if (!closed)
+                    console.error("window_refresh_failed", { cause: error instanceof Error ? error.name : "read_failed" });
+            }
         }
-        return next;
+        return result;
     }
     if (initial.activeRun)
-        void ensureLive().catch(() => {
-            if (!closed && !liveClient) {
-                snapshot = { ...snapshot, status: "failed" };
-                emit();
-            }
+        void ensureLive().catch(error => {
+            if (!closed)
+                console.error("session_upgrade_failed", { cause: error instanceof Error ? error.name : "open_failed" });
         });
-    return {
+    const client = {
         get isReadOnly() { return !liveClient; },
         get provenance() { return provenanceMap; },
-        refreshRead,
+        refreshRead: () => refreshRead(),
+        readConversation,
+        readRooms: async (input = {}) => catalog.readRooms(bound(input)),
+        readContextInventory: async (input = {}) => catalog.readContextInventory({
+            ...bound(input), conversationId: input.conversationId ?? latest.conversationId,
+        }),
+        curateWindowDirect,
+        readDocumentSlice: async (input) => catalog.readDocumentSlice(bound(input)),
         ensureLive,
         transcript,
-        getSnapshot: () => (liveClient ? liveClient.getSnapshot() : snapshot),
+        getSnapshot: () => snapshot,
         subscribe(listener) {
-            listeners.add(listener);
+            if (!closed)
+                listeners.add(listener);
             return () => { listeners.delete(listener); };
         },
-        async openChild(conversationId) {
+        async openChild(conversationId, childTranscript) {
+            if (closed)
+                throw new Error("client_closed");
             if (liveClient)
-                return liveClient.openChild(conversationId);
-            const childRead = await catalog.readConversation({ id: initial.session.id, conversationId, limit: 50 });
-            if (!childRead) {
-                const live = await ensureLive();
-                return live.openChild(conversationId);
-            }
-            const childClient = createReadPlaneSessionClient(catalog, childRead, async (shared) => {
+                return liveClient.openChild(conversationId, childTranscript);
+            const childRead = await readConversation({ conversationId, limit: 50 });
+            if (closed)
+                throw new Error("client_closed");
+            if (!childRead)
+                throw new Error("conversation_missing");
+            return fromRead(catalog, childRead, async (shared) => {
                 const live = await ensureLive();
                 return live.openChild(conversationId, shared);
-            });
-            return childClient;
+            }, children, childTranscript);
         },
         async listModels() {
             return catalog.listModels?.({ sessionId: initial.session.id, scope: initial.session.scope }) ?? [];
@@ -153,11 +294,13 @@ function fromRead(catalog, initial, openTarget) {
             if (closed)
                 return;
             closed = true;
-            catalogUnsub();
+            parent?.delete(client);
+            cancel();
+            if (!liveClient)
+                catalogUnsub();
             liveDetach?.();
             listeners.clear();
-            if (liveClient)
-                await liveClient.close();
+            await Promise.all([...Array.from(children, child => child.close()), liveClient?.close(), ownedRoot?.close()]);
         },
         ping: async (args) => (await ensureLive()).ping(args),
         submit: async (args) => (await ensureLive()).submit(args),
@@ -172,20 +315,7 @@ function fromRead(catalog, initial, openTarget) {
         holdScope: async (args) => (await ensureLive()).holdScope(args),
         hotSwapModel: async (args) => (await ensureLive()).hotSwapModel(args),
         readEvents: async (args) => (await ensureLive()).readEvents(args),
-        entries: async (args) => {
-            if (liveClient)
-                return liveClient.entries(args);
-            const res = await catalog.readConversation({
-                id: initial.session.id,
-                conversationId: args.conversationId ?? latest.conversationId,
-                limit: args.limit,
-                minEntryId: args.minEntryId,
-                maxEntryId: args.maxEntryId,
-                order: args.order,
-            });
-            const items = res?.entries ?? [];
-            return { items };
-        },
+        entries,
         configure: async (args) => (await ensureLive()).configure(args),
         ensureActor: async (args) => (await ensureLive()).ensureActor(args),
         invalidateGuidance: async (args) => (await ensureLive()).invalidateGuidance(args),
@@ -198,7 +328,20 @@ function fromRead(catalog, initial, openTarget) {
         discardBranch: async (args) => (await ensureLive()).discardBranch(args),
         fork: async (args) => (await ensureLive()).fork(args),
         compact: async (args) => (await ensureLive()).compact(args),
-        windowOp: async (args) => (await ensureLive()).windowOp(args),
+        async windowOp(args) {
+            if (liveClient)
+                return liveClient.windowOp(args);
+            const conversationId = args.conversationId ?? latest.conversationId;
+            const read = conversationId === latest.conversationId ? latest : await readConversation({ conversationId, limit: 1 });
+            if (!read)
+                throw new Error("conversation_missing");
+            const tip = read.view.entries.at(-1);
+            const expectedHeadEntryId = tip?.conversationId === conversationId ? tip.id : 0;
+            const result = await curateWindowDirect({ ...args, conversationId, expectedHeadEntryId });
+            if (result.conflict)
+                throw new Error("window_conflict");
+            return result.ok;
+        },
         answerApproval: async (args) => (await ensureLive()).answerApproval(args),
         answerQuestion: async (args) => (await ensureLive()).answerQuestion(args),
         excise: async (args) => (await ensureLive()).excise(args),
@@ -209,8 +352,10 @@ function fromRead(catalog, initial, openTarget) {
         listRoomsForActor: async (args) => {
             if (liveClient)
                 return liveClient.listRoomsForActor(args);
-            return (await catalog.readRooms({ id: initial.session.id, actorId: args.actorId })).rooms;
+            return (await catalog.readRooms(bound({ id, actorId: args.actorId }))).rooms;
         },
     };
+    parent?.add(client);
+    return client;
 }
 //# sourceMappingURL=index.js.map

@@ -3,6 +3,12 @@
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createPostgresStorageResolver, lineageOf } from "../../multiplex/adapter/postgres.js";
 import { project, summaryOf } from "../../multiplex/adapter/views.js";
+import { materializeDoc } from "./windows.js";
+function messageAllowedByLease(seq, lease) {
+    if (!lease)
+        return true;
+    return lease.intervals.some(iv => seq >= iv.joinedAtSeq && (iv.partedAtSeq == null || seq <= iv.partedAtSeq));
+}
 export function multiplexReads(sql) {
     async function load(args) {
         const resolver = createPostgresStorageResolver(sql);
@@ -11,7 +17,18 @@ export function multiplexReads(sql) {
             if (!lineage || lineage.sessionId !== args.id)
                 return null;
             const view = await project(await resolver.bind(lineage), args, ctx);
-            return view && { view, summary: summaryOf(view, lineage) };
+            if (!view)
+                return null;
+            if (view.messages.length) {
+                const channelIds = [...new Set(view.messages.map(m => m.channelId))];
+                const leases = new Map();
+                await Promise.all(channelIds.map(async (chId) => {
+                    const doc = await materializeDoc(sql, args.id, "mux.lease", "session", 0, `${chId}:${args.viewerSeatId}`);
+                    leases.set(chId, doc);
+                }));
+                view.messages = view.messages.filter(m => messageAllowedByLease(m.seq, leases.get(m.channelId)));
+            }
+            return { view, summary: summaryOf(view, lineage) };
         }
         finally {
             await resolver.close();

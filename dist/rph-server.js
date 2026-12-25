@@ -63538,6 +63538,13 @@ function withAbortSignal(signal, context) {
 function withoutAbortSignal(context) {
   return withContextValue(ABORT_SIGNAL_CONTEXT_KEY, undefined, context);
 }
+function withCancel(context) {
+  const controller = new AbortController;
+  return {
+    context: withAbortSignal(controller.signal, context),
+    cancel: (reason) => controller.abort(reason)
+  };
+}
 function awaitWithContext(promise, context) {
   const signal = context.abortSignal;
   if (signal === undefined)
@@ -92003,7 +92010,8 @@ var windowOperation = obj2({
   action: oneOf2("let_go", "bring_back", "handoff"),
   entryIds: opt(entryIds),
   text: opt(str2()),
-  housekeepingCheckpoint: opt(bool2())
+  housekeepingCheckpoint: opt(bool2()),
+  expectedHeadEntryId: opt(int2({ min: 0 }))
 });
 var sendInput = obj2({
   ...target2,
@@ -92084,6 +92092,7 @@ var SessionContract = remote("rph.session", {
         id: str2(),
         kind: str2(),
         mustLock: opt(bool2()),
+        requiresFreshLock: opt(str2()),
         before: opt(arr2(str2())),
         when: opt(obj2({ field: str2(), op: oneOf2("gt", "gte", "eq", "lt", "lte"), value: union2([num2(), str2(), bool2()]) }))
       }))),
@@ -95482,6 +95491,52 @@ var OVERFLOW_PATTERNS = [
 function getOverflowPatterns() {
   return [...OVERFLOW_PATTERNS];
 }
+
+// node_modules/@earendil-works/pi-durable/dist/harness/inbox.js
+var InboxDoc = defineDoc({
+  kind: "pi.inbox",
+  version: 1,
+  scope: "conversation",
+  history: "latest",
+  fork: "initial",
+  initial: () => ({ items: [] }),
+  checkpointWhen: (value) => value.items.length === 0
+});
+
+// node_modules/@earendil-works/pi-durable/dist/harness/live.js
+var LiveDoc = defineDoc({
+  kind: "pi.live",
+  version: 4,
+  scope: "conversation",
+  history: "latest",
+  fork: "initial",
+  initial: () => ({}),
+  migrate: (value) => {
+    const live = value;
+    const { run, generation, compactions, compactionFailure } = live;
+    return {
+      ...value,
+      ...run === undefined ? {} : { run: { ...run, turns: typeof run.turns === "number" ? run.turns : 0 } },
+      ...generation === undefined ? {} : { generation: startRetry(generation) },
+      ...compactions === undefined ? {} : { compactions: compactions.map((status) => startRetry(renameReason(status))) },
+      ...compactionFailure === undefined ? {} : { compactionFailure: renameReason(compactionFailure) }
+    };
+  },
+  checkpointWhen: (value) => value.generation === undefined && !(value.tools ?? []).some((slot) => slot.status === "running") && !(value.nestedTools ?? []).some((slot) => slot.status === "running")
+});
+function renameReason(value) {
+  return Object.fromEntries(Object.entries(value).map(([key, field]) => [key === "reason" ? "trigger" : key, field]));
+}
+function startRetry(value) {
+  const retry = value.retry;
+  if (retry === undefined)
+    return value;
+  return { ...value, retry: { from: retry.at, ...retry } };
+}
+var RUN_TASK_KINDS = new Set(["pi.generation"]);
+var TOOL_TASK_KIND = "pi.tool";
+var COMPACTION_TASK_KIND = "pi.compaction";
+var LIMITS_RESTARTS = new Set([...RUN_TASK_KINDS, TOOL_TASK_KIND, COMPACTION_TASK_KIND]);
 // node_modules/@earendil-works/pi-durable/dist/storage/scan.js
 function scanStart(requested, cursor, fallback) {
   if (requested !== undefined && requested !== "ascending" && requested !== "descending") {
@@ -97998,6 +98053,384 @@ class PostgresStorage {
 function openPostgresStorage(sql, sessionId, options) {
   return PostgresStorage.open(sql, sessionId, options);
 }
+// src/models/provider.ts
+function canonicalProvider(provider) {
+  return provider.replace(/^connection:/, "");
+}
+function canonicalModel(model) {
+  const provider = canonicalProvider(model.provider);
+  return provider === model.provider ? model : { ...model, provider };
+}
+function matchModel(models, provider, modelId) {
+  if (!modelId)
+    return;
+  const key = provider && canonicalProvider(provider);
+  let fallback;
+  let ambiguous = false;
+  for (const m of models) {
+    if (m.modelId !== modelId)
+      continue;
+    if (canonicalProvider(m.provider) === key)
+      return m;
+    if (!key || m.targetProvider && canonicalProvider(m.targetProvider) === key) {
+      if (fallback)
+        ambiguous = true;
+      fallback = m;
+    }
+  }
+  if (!ambiguous)
+    return fallback;
+}
+function normalizeModelProviders(value) {
+  if (!value || typeof value !== "object")
+    return false;
+  let changed = false;
+  const model = "model" in value && value.model;
+  if (model && typeof model === "object" && "provider" in model && typeof model.provider === "string" && model.provider.startsWith("connection:")) {
+    model.provider = canonicalProvider(model.provider);
+    changed = true;
+  }
+  for (const child of Object.values(value)) {
+    if (normalizeModelProviders(child))
+      changed = true;
+  }
+  return changed;
+}
+
+// src/daemon/read-plane/windows.ts
+var parse = (raw) => JSON.parse(raw);
+async function materializeDoc(sql, sessionId, kind, scopeKind, ownerId, key) {
+  const family = key === undefined ? 0 : 1;
+  const keyValue = key ?? "";
+  const [doc] = await sql`
+    SELECT id FROM rph_documents
+    WHERE session_id = ${sessionId}
+      AND kind = ${kind}
+      AND scope_kind = ${scopeKind}
+      AND owner_id = ${ownerId}
+      AND family = ${family}
+      AND key_value = ${keyValue}
+      AND retired_at IS NULL
+    ORDER BY created_at DESC LIMIT 1
+  `;
+  if (!doc)
+    return;
+  const current = await materializeDocById(sql, sessionId, doc.id);
+  if (current && kind === "pi.agent")
+    normalizeModelProviders(current.value);
+  return current?.value;
+}
+async function materializeDocById(sql, sessionId, docId) {
+  const [base, ...tail] = await sql`
+    SELECT version, content FROM rph_document_revisions
+    WHERE session_id = ${sessionId} AND document_id = ${docId} AND seq >= (
+      SELECT seq FROM rph_document_revisions
+      WHERE session_id = ${sessionId} AND document_id = ${docId} AND kind = 'base'
+      ORDER BY seq DESC LIMIT 1
+    ) ORDER BY seq
+  `;
+  if (!base)
+    return;
+  let value = parse(base.content);
+  for (const rev of tail) {
+    if (rev.version !== base.version)
+      throw new Error("invalid_document_delta");
+    value = apply(value, parse(rev.content));
+  }
+  return { value, version: base.version };
+}
+async function loadConversationChain(sql, sessionId, conversationId) {
+  const [firstRow] = await sql`
+    SELECT record FROM rph_conversations WHERE session_id = ${sessionId} AND id = ${conversationId}
+  `;
+  if (!firstRow)
+    return;
+  const root = parse(firstRow.record);
+  const segments = [];
+  let conv = root;
+  let upper;
+  while (conv) {
+    segments.push({ conversationId: conv.id, upper });
+    if (!conv.parent)
+      break;
+    upper = upper === undefined ? conv.parent.at : Math.min(upper, conv.parent.at);
+    const parentRows = await sql`
+      SELECT record FROM rph_conversations WHERE session_id = ${sessionId} AND id = ${conv.parent.conversationId}
+    `;
+    const parentRow = parentRows[0];
+    conv = parentRow ? parse(parentRow.record) : undefined;
+  }
+  return { root, segments };
+}
+async function queryFullWindowEntries(sql, sessionId, segments) {
+  let headLowerBound = 1;
+  for (const seg of segments) {
+    const rows = seg.upper === undefined ? await sql`
+          SELECT head FROM rph_entries
+          WHERE session_id = ${sessionId} AND conversation_id = ${seg.conversationId} AND head IS NOT NULL
+          ORDER BY id DESC LIMIT 1
+        ` : await sql`
+          SELECT head FROM rph_entries
+          WHERE session_id = ${sessionId} AND conversation_id = ${seg.conversationId} AND head IS NOT NULL AND id <= ${seg.upper}
+          ORDER BY id DESC LIMIT 1
+        `;
+    if (rows[0]) {
+      headLowerBound = Number(rows[0].head);
+      break;
+    }
+  }
+  const collected = [];
+  for (const seg of [...segments].reverse()) {
+    if (seg.upper !== undefined && seg.upper < headLowerBound)
+      continue;
+    const rows = seg.upper === undefined ? await sql`
+          SELECT record FROM rph_entries
+          WHERE session_id = ${sessionId} AND conversation_id = ${seg.conversationId} AND id >= ${headLowerBound}
+          ORDER BY id ASC
+        ` : await sql`
+          SELECT record FROM rph_entries
+          WHERE session_id = ${sessionId} AND conversation_id = ${seg.conversationId} AND id >= ${headLowerBound} AND id <= ${seg.upper}
+          ORDER BY id ASC
+        `;
+    for (const r of rows)
+      collected.push(parse(r.record));
+  }
+  return collected;
+}
+async function resolveConversationId(sql, sessionId, explicit, catalogConvId) {
+  if (explicit !== undefined)
+    return explicit;
+  if (catalogConvId !== undefined)
+    return catalogConvId;
+  const bindings = await materializeDoc(sql, sessionId, "rph.session.bindings", "session", 0);
+  const bySession = bindings?.bySession;
+  const bound = bySession?.[sessionId];
+  if (typeof bound === "number")
+    return bound;
+  const [first] = await sql`
+    SELECT id FROM rph_conversations WHERE session_id = ${sessionId} ORDER BY id ASC LIMIT 1
+  `;
+  return first ? Number(first.id) : ROOT_CONVERSATION_ID;
+}
+async function selectedEntries(sql, id, chain, ids, window2) {
+  const entries = new Map(window2.map((entry) => [entry.id, entry]));
+  const missing = [...ids].filter((target) => !entries.has(target));
+  if (missing.length) {
+    const bounds = new Map(chain.segments.map((segment) => [segment.conversationId, segment.upper]));
+    const rows = await sql`
+      SELECT record FROM rph_entries WHERE session_id = ${id} AND id = ANY(${missing}::bigint[])
+    `;
+    for (const row of rows) {
+      const entry = parse(row.record);
+      const upper = bounds.get(entry.conversationId);
+      if (bounds.has(entry.conversationId) && (upper === undefined || entry.id <= upper))
+        entries.set(entry.id, entry);
+    }
+  }
+  return entries;
+}
+async function windowEntry(sql, input, chain, window2, id) {
+  const handoff = input.action === "handoff";
+  const checkpoint = handoff || input.housekeepingCheckpoint === true;
+  const ids = new Set(input.entryIds);
+  if (!ids.size && !handoff)
+    throw new Error("entry_missing");
+  const edits = [];
+  const restored = [];
+  const sources = [];
+  const released = [];
+  let note = input.text === undefined ? undefined : { role: "user", content: input.text, timestamp: Date.now() };
+  if (handoff && note)
+    restored.push(note);
+  if (ids.size) {
+    const zoom = await materializeDoc(sql, input.id, "rph.zoom", "conversation", chain.root.id);
+    const removed = zoom?.removed;
+    const receipts = zoom?.restored;
+    const pending = [...ids].flatMap((target) => receipts?.[target] ? [receipts[target]] : []);
+    if (pending.length) {
+      const [queued] = await sql`SELECT 1 FROM rph_submissions WHERE session_id = ${input.id}
+        AND id = ANY(${pending}::bigint[]) AND status = 'queued' LIMIT 1`;
+      if (queued)
+        throw new Error("window_pending");
+    }
+    const groups = new Map;
+    const members = new Map;
+    const needed = new Set(ids);
+    for (const entry of window2) {
+      if (entry.kind !== "rph.window" && entry.kind !== "rph.excise")
+        continue;
+      const data = entry.data;
+      if (Array.isArray(data?.released))
+        for (const key of data.released)
+          groups.delete(key);
+      if (!entry.model?.length || !Array.isArray(data?.sources))
+        continue;
+      const keys = data.sources;
+      members.set(entry.id, keys);
+      for (const key of keys)
+        groups.set(key, entry);
+    }
+    for (const target of ids) {
+      const group = groups.get(target);
+      if (group)
+        for (const key of members.get(group.id))
+          needed.add(key);
+    }
+    const entries = await selectedEntries(sql, input.id, chain, needed, window2);
+    const visible = new Map(buildContextInventory([...entries.values()].sort((a, b) => a.id - b.id)).items.map((item) => [item.entryId, item.inContext]));
+    const head = window2.findLast((entry) => entry.head !== undefined)?.head;
+    const changed = new Set;
+    for (const target of ids) {
+      const entry = entries.get(target);
+      if (!entry || !visible.has(target))
+        throw new Error("entry_missing");
+      if (input.action === "bring_back" && visible.get(target) && !checkpoint)
+        continue;
+      if (input.action !== "let_go") {
+        if (removed?.[target] || entry.kind === "rph.window" || entry.kind === "rph.excise")
+          throw new Error("entry_retracted");
+        if (!entry.model?.length)
+          throw new Error("entry_missing");
+      }
+      if (handoff) {
+        sources.push(target);
+        restored.push(...entry.model);
+        continue;
+      }
+      const messages = input.action === "bring_back" ? entry.model : note && [note];
+      if (head !== undefined && target < head) {
+        if (input.action === "let_go")
+          released.push(target);
+        const group = groups.get(target);
+        if (group && !changed.has(group.id)) {
+          changed.add(group.id);
+          const kept = [];
+          if (group.data.handoffNote && group.model?.[0])
+            kept.push(group.model[0]);
+          for (const key of members.get(group.id)) {
+            if (ids.has(key) || groups.get(key) !== group)
+              continue;
+            const original = entries.get(key);
+            if (!original?.model)
+              throw new Error("entry_missing");
+            kept.push(...original.model);
+          }
+          edits.push(kept.length ? { target: group.id, action: "replace", messages: kept } : { target: group.id, action: "omit" });
+        }
+        if (messages) {
+          sources.push(target);
+          restored.push(...messages);
+        }
+      } else {
+        edits.push(messages ? { target, action: "replace", messages } : { target, action: "omit" });
+        if (checkpoint && messages) {
+          sources.push(target);
+          restored.push(...messages);
+        }
+      }
+      note = undefined;
+    }
+    if (!checkpoint && !edits.length && !sources.length && !released.length)
+      return;
+  }
+  const data = {
+    ...checkpoint && { handoff: true },
+    ...handoff && note && { handoffNote: true },
+    ...released.length && { released },
+    ...sources.length && { sources, ...input.action !== "let_go" && { restored: true } }
+  };
+  return {
+    id,
+    conversationId: chain.root.id,
+    kind: "rph.window",
+    edits,
+    ...checkpoint && { head: id },
+    ...restored.length && { model: restored },
+    ...Object.keys(data).length && { data }
+  };
+}
+async function curateWindowDirect(sql, catalog, input, ctx) {
+  ctx.abortSignal?.throwIfAborted();
+  return sql.begin(async (tx) => {
+    const session = catalog.sql`SELECT id, conversation_id FROM rph_catalog_sessions WHERE id = ${input.id}`;
+    const [meta] = await tx`
+      SELECT m.next_id, m.next_seq, s.conversation_id FROM rph_durable_metadata m
+      JOIN (${session}) s ON s.id = m.session_id WHERE m.session_id = ${input.id} FOR UPDATE OF m
+    `;
+    if (!meta) {
+      const [exists] = await tx`SELECT 1 FROM rph_catalog_sessions WHERE id = ${input.id}`;
+      throw new Error(exists ? "session_uninitialized" : "session_missing");
+    }
+    ctx.abortSignal?.throwIfAborted();
+    const conv = await resolveConversationId(tx, input.id, input.conversationId, meta.conversation_id === null ? undefined : Number(meta.conversation_id));
+    const chain = await loadConversationChain(tx, input.id, conv);
+    if (!chain)
+      throw new Error("conversation_missing");
+    const [tip] = await tx`SELECT id FROM rph_entries
+      WHERE session_id = ${input.id} AND conversation_id = ${conv} ORDER BY id DESC LIMIT 1`;
+    const currentHeadId = Number(tip?.id ?? 0);
+    const fullWindow = () => queryFullWindowEntries(tx, input.id, chain.segments);
+    const tokens = (entries) => buildContextInventory(entries, { completeWindow: true }).tokens;
+    if (input.expectedHeadEntryId !== currentHeadId) {
+      return { ok: false, conflict: true, newHeadEntryId: currentHeadId, tokens: tokens(await fullWindow()) };
+    }
+    const newHeadEntryId = Number(meta.next_id);
+    if (!Number.isSafeInteger(newHeadEntryId) || !Number.isSafeInteger(Number(meta.next_seq)))
+      throw new Error("id_exhausted");
+    const window2 = input.entryIds?.length ? await fullWindow() : [];
+    const entry = await windowEntry(tx, input, chain, window2, newHeadEntryId);
+    if (!entry)
+      return { ok: true, newHeadEntryId: currentHeadId, tokens: tokens(window2) };
+    ctx.abortSignal?.throwIfAborted();
+    await tx`UPDATE rph_durable_metadata SET next_id = next_id + 1, next_seq = next_seq + 1
+      WHERE session_id = ${input.id}`;
+    await tx`INSERT INTO rph_record_ids (session_id, id, record_type) VALUES (${input.id}, ${newHeadEntryId}, 'entry')`;
+    await tx`INSERT INTO rph_entries (session_id, id, conversation_id, head, commit_seq, record)
+      VALUES (${input.id}, ${newHeadEntryId}, ${conv}, ${entry.head ?? null}, ${meta.next_seq}, ${JSON.stringify(entry)})`;
+    const updated = await fullWindow();
+    ctx.abortSignal?.throwIfAborted();
+    return { ok: true, newHeadEntryId, tokens: tokens(updated) };
+  });
+}
+var continuation = (byte) => (byte & 192) === 128;
+async function readDocumentSlice(sql, input) {
+  const maxBytes = Math.min(Math.max(1, input.maxBytes ?? 65536), 65536);
+  const requestedOffset = Math.max(0, Math.floor(input.byteOffset));
+  const start1Based = Math.min(requestedOffset + 1, 1073741824);
+  const readLen = Math.max(maxBytes, 4) + 4;
+  const [row] = await sql`
+    SELECT seq, octet_length(convert_to(content, 'UTF8')) AS total_bytes,
+      substring(convert_to(content, 'UTF8') FROM ${start1Based} FOR ${readLen}) AS raw_bytes
+    FROM rph_document_revisions
+    WHERE session_id = ${input.id} AND document_id = ${input.documentId}
+      ${input.seq === undefined ? sql`` : sql`AND seq = ${input.seq}`}
+    ORDER BY seq DESC LIMIT 1
+  `;
+  if (!row)
+    return null;
+  const bytes = row.raw_bytes;
+  let first = 0;
+  while (first < bytes.length && continuation(bytes[first]))
+    first++;
+  let end = Math.min(bytes.length, first + maxBytes);
+  while (end > first && end < bytes.length && continuation(bytes[end]))
+    end--;
+  if (end === first && first < bytes.length) {
+    end++;
+    while (end < bytes.length && continuation(bytes[end]))
+      end++;
+  }
+  const byteOffset = requestedOffset + first;
+  const next = byteOffset + end - first;
+  const sliceText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(first, end));
+  return {
+    sliceText,
+    byteOffset,
+    nextByteOffset: next < row.total_bytes ? next : null,
+    totalBytes: row.total_bytes,
+    seq: Number(row.seq)
+  };
+}
 // src/multiplex/adapter/postgres.ts
 function createPostgresStorageResolver(sql) {
   const handles = new Map;
@@ -98146,6 +98579,11 @@ async function project(source, { id: sessionId, ...opts }, ctx) {
 }
 
 // src/daemon/read-plane/multiplex.ts
+function messageAllowedByLease(seq, lease) {
+  if (!lease)
+    return true;
+  return lease.intervals.some((iv) => seq >= iv.joinedAtSeq && (iv.partedAtSeq == null || seq <= iv.partedAtSeq));
+}
 function multiplexReads(sql) {
   async function load(args) {
     const resolver = createPostgresStorageResolver(sql);
@@ -98154,7 +98592,18 @@ function multiplexReads(sql) {
       if (!lineage || lineage.sessionId !== args.id)
         return null;
       const view = await project(await resolver.bind(lineage), args, BACKGROUND_CONTEXT);
-      return view && { view, summary: summaryOf(view, lineage) };
+      if (!view)
+        return null;
+      if (view.messages.length) {
+        const channelIds = [...new Set(view.messages.map((m) => m.channelId))];
+        const leases = new Map;
+        await Promise.all(channelIds.map(async (chId) => {
+          const doc = await materializeDoc(sql, args.id, "mux.lease", "session", 0, `${chId}:${args.viewerSeatId}`);
+          leases.set(chId, doc);
+        }));
+        view.messages = view.messages.filter((m) => messageAllowedByLease(m.seq, leases.get(m.channelId)));
+      }
+      return { view, summary: summaryOf(view, lineage) };
     } finally {
       await resolver.close();
     }
@@ -98215,70 +98664,44 @@ var ActorState = defineDoc({
   fork: "initial",
   checkpointWhen: () => true,
   kind: "rph.actor.state",
-  initial: () => ({ id: "", name: "", standing: false, stretch: 0 })
+  initial: () => ({ id: "", name: "", standing: false, stretch: 0, configGeneration: 0 })
 });
 
-// src/core/actors/registry.ts
-var rewind = {
-  version: 1,
-  scope: "conversation",
-  history: "rewindable",
-  fork: "asOf",
-  checkpointWhen: () => true
-};
-var Todo = defineDoc({
-  ...rewind,
-  kind: "rph.todo",
-  initial: () => ({ work: null, items: [] })
+// src/core/rooms/wait-graph.ts
+var session = { scope: "session", version: 1, checkpointWhen: () => true };
+var WaitGraph = defineDoc({
+  ...session,
+  kind: "rph.wait-graph",
+  initial: () => ({ edges: {}, revision: 0 })
 });
-var Workflow = defineDoc({
-  ...rewind,
-  kind: "rph.workflow",
-  initial: () => ({ work: null, chosen: null, loaded: [], skills: [] })
+var cycle = obj({
+  kind: lit("cycle_detected"),
+  cyclePath: arr(str()),
+  brokenEdge: obj({ fromNodeId: str(), toNodeId: str() })
 });
-
-// src/multiplex/adapter/turns.ts
-var Turns = defineDocFamily({
-  scope: "session",
-  kind: "rph.seat.turns",
+var wake = union([
+  cycle,
+  obj({
+    kind: lit("room_idle"),
+    channelId: opt(str()),
+    idleSeats: arr(str()),
+    parkedOnHumanSeats: arr(str()),
+    faultedSeats: arr(SeatFaultRecordSchema)
+  }),
+  obj({ kind: lit("preempted"), reason: oneOf(["urgent_steer", "priority_escalation"]), message: RoomMessageSchema })
+]);
+var WaitGraphWakeSignal = defineSignal({ name: "rph.wait.wake", version: 1, schema: wake });
+var Waiters2 = defineDoc({
+  ...session,
+  kind: "rph.waiters",
+  initial: () => ({ byNode: {} })
+});
+var Interrupted = defineDocFamily({
+  ...session,
+  kind: "rph.wait.interrupted",
   family: true,
-  version: 1,
-  initial: () => ({ pending: [] }),
-  checkpointWhen: () => true
+  initial: (seed) => seed
 });
-var complete = { status: "terminal", outcome: { status: "completed", result: null } };
-var seatTurnKind = "rph.seat.turn";
-var SeatTurnTask = defineTask({
-  name: seatTurnKind,
-  version: 1,
-  initial: () => ({ phase: "start" }),
-  phases: {
-    async start({ input: { seatId, key, answer } }, runtime, ctx) {
-      await runtime.commit(async (tx) => {
-        if (!answer)
-          return { status: "sleeping", signals: [SeatTurnSignal.key(key)], checkpoint: { phase: "receive" } };
-        const sent = await tx.signal(answer.taskId, SeatTurnSignal, key, { seatId, value: answer.value });
-        if (sent !== "delivered" && sent !== "closed")
-          throw new Error("seat_turn_" + sent);
-        return complete;
-      }, ctx);
-    },
-    async receive({ input }, runtime, ctx) {
-      const reply = await runtime.readSignal(SeatTurnSignal, input.key, ctx);
-      if (reply?.kind !== "value" || reply.value.seatId !== input.seatId)
-        throw new Error("seat_turn_mismatch");
-      await runtime.commit(() => reply.value.value === null ? { status: "terminal", outcome: { status: "aborted" } } : complete, ctx);
-    }
-  },
-  async abort(_, runtime, ctx) {
-    await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), ctx);
-  }
-});
-
-// src/multiplex/adapter/index.ts
-function seatId(id) {
-  return id.includes(":") || id.startsWith("actor%") ? "actor%" + encodeURIComponent(id) : id;
-}
 
 // src/context/attachments/fidelity.ts
 var Evidence = defineDocFamily({
@@ -98300,11 +98723,114 @@ var suppressed = Object.freeze({ disabled: true, body: "", header: Object.freeze
 // src/guidance/loader/roots.ts
 var layers = ["session", "workspace", "global", "shipped"];
 var builtins = new Set(layers);
+// src/core/actors/registry.ts
+var rewind = {
+  version: 1,
+  scope: "conversation",
+  history: "rewindable",
+  fork: "asOf",
+  checkpointWhen: () => true
+};
+var Todo = defineDoc({
+  ...rewind,
+  kind: "rph.todo",
+  initial: () => ({ work: null, items: [] })
+});
+var Workflow = defineDoc({
+  ...rewind,
+  kind: "rph.workflow",
+  initial: () => ({ work: null, chosen: null, loaded: [], skills: [] })
+});
+var RunEpochRegistry = defineDoc({
+  kind: "rph.run-epochs",
+  version: 1,
+  scope: "session",
+  initial: () => ({ epochs: {} }),
+  checkpointWhen: () => true
+});
+var Holds = defineDoc({
+  kind: "rph.holds",
+  version: 1,
+  scope: "session",
+  checkpointWhen: () => true,
+  initial: () => ({ runEpochId: "", actorHolds: {}, roomHolds: {}, revision: 0 })
+});
+var InputEpochs = defineDoc({
+  kind: "rph.input-epochs",
+  version: 1,
+  scope: "conversation",
+  history: "latest",
+  fork: "initial",
+  initial: () => ({ byInput: {} }),
+  checkpointWhen: () => true
+});
+async function epochFor(tx, id, abort = false) {
+  if (!id || Object.hasOwn(Object.prototype, id))
+    throw new Error("invalid_run_epoch");
+  const { epochs } = await tx.doc(RunEpochRegistry);
+  if (!epochs[id])
+    epochs[id] = { tasks: [], submissions: [], updatedAt: Date.now() };
+  const epoch = epochs[id];
+  if (!abort && epoch.silentAborted !== undefined)
+    throw new Error("epoch_aborted");
+  epoch.updatedAt = Date.now();
+  return epoch;
+}
+async function recordRunEpochTask(tx, runEpochId, taskId) {
+  const epoch = await epochFor(tx, runEpochId);
+  if (!epoch.tasks.includes(taskId))
+    epoch.tasks.push(taskId);
+}
+async function recordRunEpochSubmission(tx, runEpochId, conversationId, submissionId) {
+  const conv = conversationId;
+  const epoch = await epochFor(tx, runEpochId);
+  const { byInput } = await tx.doc(InputEpochs, conv);
+  if (byInput[submissionId] && byInput[submissionId] !== runEpochId)
+    throw new Error("submission_epoch_mismatch");
+  const run = (await tx.doc(LiveDoc, conv)).run;
+  const pending = new Set([...run?.inputs ?? [], ...(await tx.doc(InboxDoc, conv)).items.map((i) => i.id)]);
+  for (const key of Object.keys(byInput))
+    if (!pending.has(Number(key)))
+      delete byInput[key];
+  if (pending.has(submissionId))
+    byInput[submissionId] = runEpochId;
+  if (!epoch.submissions.some((s) => s.submissionId === submissionId))
+    epoch.submissions.push({ conversationId, submissionId });
+  if (run?.inputs.includes(submissionId))
+    await recordRunEpochTask(tx, runEpochId, run.taskId);
+}
+
 // src/core/rooms/engine.ts
-var session = { version: 1, scope: "session", checkpointWhen: () => true };
-var family = { ...session, family: true };
+var session2 = { version: 1, scope: "session", checkpointWhen: () => true };
+var family = { ...session2, family: true };
+var MuxLeaseDocFamily = defineDocFamily({
+  ...family,
+  kind: "mux.lease",
+  initial: (seed) => seed
+});
+function filterMessagesByLease(messages, lease) {
+  return messages.filter((m) => !lease || lease.intervals.some((iv) => m.id >= iv.joinedAtSeq && (iv.partedAtSeq == null || m.id <= iv.partedAtSeq)));
+}
+function leaseOf(tx, channelId, seatId) {
+  return tx.doc(MuxLeaseDocFamily, channelId + ":" + seatId, {
+    channelId,
+    seatId,
+    intervals: [{ joinedAtSeq: 1 }],
+    active: true,
+    updatedAt: Date.now()
+  });
+}
+function gate(kind) {
+  return defineDoc({
+    ...session2,
+    kind,
+    initial: () => ({ byTask: {} })
+  });
+}
+var approvals = gate("rph.pending-approvals");
+var questions = gate("rph.pending-questions");
 var Rooms = defineDoc({
-  ...session,
+  ...session2,
   kind: "rph.rooms",
   initial: () => ({ byId: {} })
 });
@@ -98316,24 +98842,38 @@ var RoomInbox = defineDocFamily({
   initial: () => ({ received: 0 })
 });
 var inboxKey = (id) => "actor:" + id;
-var complete2 = { status: "terminal", outcome: { status: "completed", result: null } };
+var complete = { status: "terminal", outcome: { status: "completed", result: null } };
 var RoomDelivery = defineTask({
   name: "rph.room.delivery",
   version: 1,
   initial: () => ({ phase: "deliver" }),
   phases: {
-    async deliver({ input }, runtime, ctx) {
-      const { recipient, message, content, evidence, wake, urgent } = input;
+    async deliver({ input, state }, runtime, ctx) {
+      const { recipientSeatId, runEpochId, message, content, evidence, wake, urgent } = input;
+      const recipient = state.checkpoint.recipient ?? input.recipient;
       const conversation = await runtime.conversation(recipient, ctx);
       if (!conversation)
         throw new Error("actor_missing");
       await runtime.commit(async (tx) => {
+        if (runEpochId && (await tx.doc(RunEpochRegistry)).epochs[runEpochId]?.silentAborted)
+          return { status: "terminal", outcome: { status: "aborted" } };
+        if (recipientSeatId) {
+          const current = (await tx.doc(Actors)).byId["actor:" + actorIdOf(recipientSeatId)];
+          if (!current)
+            throw new Error("actor_missing");
+          if (current.conversationId !== recipient)
+            return { status: "running", checkpoint: { phase: "deliver", recipient: current.conversationId } };
+          const lease = await leaseOf(tx, message.roomId, recipientSeatId);
+          if (!filterMessagesByLease([message], lease).length)
+            throw new Error("room_member_required");
+        }
         const inbox = await tx.doc(RoomInbox, inboxKey(recipient), null);
         const { id, actorId, roomId } = message;
         const data = {
           roomId,
           id,
           actorId,
+          ...runEpochId && { runEpochId },
           text: message.text,
           urgent,
           evidence,
@@ -98348,9 +98888,11 @@ var RoomDelivery = defineTask({
           onAbort: "keep",
           ...message.delivery === "steer" && { whenIdle: "reject" }
         } : { type: "write", entry: { ...entry, model: [{ role: "user", content, timestamp: message.at }] } });
+        if (runEpochId)
+          await recordRunEpochSubmission(tx, runEpochId, recipient, receipt);
         inbox.received++;
         await recordEvidence(tx, recipient, String(receipt), evidence);
-        return complete2;
+        return complete;
       }, ctx);
     }
   },
@@ -98362,115 +98904,54 @@ function visibleRoom(room, actor) {
   return (room.observers ?? room.members).includes(actor);
 }
 
-// src/models/provider.ts
-function canonicalProvider(provider) {
-  return provider.replace(/^connection:/, "");
-}
-function canonicalModel(model) {
-  const provider = canonicalProvider(model.provider);
-  return provider === model.provider ? model : { ...model, provider };
-}
-function matchModel(models, provider, modelId) {
-  if (!modelId)
-    return;
-  const key = provider && canonicalProvider(provider);
-  let fallback;
-  let ambiguous = false;
-  for (const m of models) {
-    if (m.modelId !== modelId)
-      continue;
-    if (canonicalProvider(m.provider) === key)
-      return m;
-    if (!key || m.targetProvider && canonicalProvider(m.targetProvider) === key) {
-      if (fallback)
-        ambiguous = true;
-      fallback = m;
+// src/multiplex/adapter/turns.ts
+var Turns = defineDocFamily({
+  scope: "session",
+  kind: "rph.seat.turns",
+  family: true,
+  version: 1,
+  initial: () => ({ pending: [] }),
+  checkpointWhen: () => true
+});
+var complete2 = { status: "terminal", outcome: { status: "completed", result: null } };
+var seatTurnKind = "rph.seat.turn";
+var SeatTurnTask = defineTask({
+  name: seatTurnKind,
+  version: 1,
+  initial: () => ({ phase: "start" }),
+  phases: {
+    async start({ input: { seatId, key, answer } }, runtime, ctx) {
+      await runtime.commit(async (tx) => {
+        if (!answer)
+          return { status: "sleeping", signals: [SeatTurnSignal.key(key)], checkpoint: { phase: "receive" } };
+        const sent = await tx.signal(answer.taskId, SeatTurnSignal, key, { seatId, value: answer.value });
+        if (sent !== "delivered" && sent !== "closed")
+          throw new Error("seat_turn_" + sent);
+        return complete2;
+      }, ctx);
+    },
+    async receive({ input }, runtime, ctx) {
+      const reply = await runtime.readSignal(SeatTurnSignal, input.key, ctx);
+      if (reply?.kind !== "value" || reply.value.seatId !== input.seatId)
+        throw new Error("seat_turn_mismatch");
+      await runtime.commit(() => reply.value.value === null ? { status: "terminal", outcome: { status: "aborted" } } : complete2, ctx);
     }
+  },
+  async abort(_, runtime, ctx) {
+    await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), ctx);
   }
-  if (!ambiguous)
-    return fallback;
+});
+
+// src/multiplex/adapter/index.ts
+function seatId(id) {
+  return id.includes(":") || id.startsWith("actor%") ? "actor%" + encodeURIComponent(id) : id;
 }
-function normalizeModelProviders(value) {
-  if (!value || typeof value !== "object")
-    return false;
-  let changed = false;
-  const model = "model" in value && value.model;
-  if (model && typeof model === "object" && "provider" in model && typeof model.provider === "string" && model.provider.startsWith("connection:")) {
-    model.provider = canonicalProvider(model.provider);
-    changed = true;
-  }
-  for (const child of Object.values(value)) {
-    if (normalizeModelProviders(child))
-      changed = true;
-  }
-  return changed;
+function actorIdOf(key) {
+  return key.startsWith("actor%") ? decodeURIComponent(key.slice(6)) : key;
 }
 
 // src/daemon/read-plane/index.ts
-var parse = (raw) => JSON.parse(raw);
-async function materializeDoc(sql, sessionId, kind, scopeKind, ownerId, key) {
-  const family = key === undefined ? 0 : 1;
-  const keyValue = key ?? "";
-  const [doc] = await sql`
-    SELECT id FROM rph_documents
-    WHERE session_id = ${sessionId}
-      AND kind = ${kind}
-      AND scope_kind = ${scopeKind}
-      AND owner_id = ${ownerId}
-      AND family = ${family}
-      AND key_value = ${keyValue}
-      AND retired_at IS NULL
-    ORDER BY created_at DESC LIMIT 1
-  `;
-  if (!doc)
-    return;
-  const current = await materializeDocById(sql, sessionId, doc.id);
-  if (current && kind === "pi.agent")
-    normalizeModelProviders(current.value);
-  return current?.value;
-}
-async function materializeDocById(sql, sessionId, docId) {
-  const [base, ...tail] = await sql`
-    SELECT version, content FROM rph_document_revisions
-    WHERE session_id = ${sessionId} AND document_id = ${docId} AND seq >= (
-      SELECT seq FROM rph_document_revisions
-      WHERE session_id = ${sessionId} AND document_id = ${docId} AND kind = 'base'
-      ORDER BY seq DESC LIMIT 1
-    ) ORDER BY seq
-  `;
-  if (!base)
-    return;
-  let value = parse(base.content);
-  for (const rev of tail) {
-    if (rev.version !== base.version)
-      throw new Error("invalid_document_delta");
-    value = apply(value, parse(rev.content));
-  }
-  return { value, version: base.version };
-}
-async function loadConversationChain(sql, sessionId, conversationId) {
-  const [firstRow] = await sql`
-    SELECT record FROM rph_conversations WHERE session_id = ${sessionId} AND id = ${conversationId}
-  `;
-  if (!firstRow)
-    return;
-  const root = parse(firstRow.record);
-  const segments = [];
-  let conv = root;
-  let upper;
-  while (conv) {
-    segments.push({ conversationId: conv.id, upper });
-    if (!conv.parent)
-      break;
-    upper = upper === undefined ? conv.parent.at : Math.min(upper, conv.parent.at);
-    const parentRows = await sql`
-      SELECT record FROM rph_conversations WHERE session_id = ${sessionId} AND id = ${conv.parent.conversationId}
-    `;
-    const parentRow = parentRows[0];
-    conv = parentRow ? parse(parentRow.record) : undefined;
-  }
-  return { root, segments };
-}
+var parse2 = (raw) => JSON.parse(raw);
 async function queryEntryPage(sql, sessionId, segments, opts) {
   const ascending = opts.order === "ascending";
   const values = [];
@@ -98497,60 +98978,10 @@ async function queryEntryPage(sql, sessionId, segments, opts) {
       if (values.length === opts.limit) {
         return { items: values, hasMore: true, before: ascending ? undefined : Number(row.id) };
       }
-      values.push(parse(row.record));
+      values.push(parse2(row.record));
     }
   }
   return { items: values, hasMore: false };
-}
-async function queryFullWindowEntries(sql, sessionId, segments) {
-  let headLowerBound = 1;
-  for (const seg of segments) {
-    const rows = seg.upper === undefined ? await sql`
-          SELECT head FROM rph_entries
-          WHERE session_id = ${sessionId} AND conversation_id = ${seg.conversationId} AND head IS NOT NULL
-          ORDER BY id DESC LIMIT 1
-        ` : await sql`
-          SELECT head FROM rph_entries
-          WHERE session_id = ${sessionId} AND conversation_id = ${seg.conversationId} AND head IS NOT NULL AND id <= ${seg.upper}
-          ORDER BY id DESC LIMIT 1
-        `;
-    if (rows[0]) {
-      headLowerBound = Number(rows[0].head);
-      break;
-    }
-  }
-  const collected = [];
-  for (const seg of [...segments].reverse()) {
-    if (seg.upper !== undefined && seg.upper < headLowerBound)
-      continue;
-    const rows = seg.upper === undefined ? await sql`
-          SELECT record FROM rph_entries
-          WHERE session_id = ${sessionId} AND conversation_id = ${seg.conversationId} AND id >= ${headLowerBound}
-          ORDER BY id ASC
-        ` : await sql`
-          SELECT record FROM rph_entries
-          WHERE session_id = ${sessionId} AND conversation_id = ${seg.conversationId} AND id >= ${headLowerBound} AND id <= ${seg.upper}
-          ORDER BY id ASC
-        `;
-    for (const r of rows)
-      collected.push(parse(r.record));
-  }
-  return collected;
-}
-async function resolveConversationId(sql, sessionId, explicit, catalogConvId) {
-  if (explicit !== undefined)
-    return explicit;
-  if (catalogConvId !== undefined)
-    return catalogConvId;
-  const bindings = await materializeDoc(sql, sessionId, "rph.session.bindings", "session", 0);
-  const bySession = bindings?.bySession;
-  const bound = bySession?.[sessionId];
-  if (typeof bound === "number")
-    return bound;
-  const [first] = await sql`
-    SELECT id FROM rph_conversations WHERE session_id = ${sessionId} ORDER BY id ASC LIMIT 1
-  `;
-  return first ? Number(first.id) : ROOT_CONVERSATION_ID;
 }
 async function readTaskGraph(sql, sessionId) {
   const rows = await sql`
@@ -98560,7 +98991,7 @@ async function readTaskGraph(sql, sessionId) {
   `;
   const tasks = {};
   for (const r of rows) {
-    const t = parse(r.record);
+    const t = parse2(r.record);
     if (t.kind === seatTurnKind)
       continue;
     tasks[String(t.id)] = {
@@ -98718,6 +99149,15 @@ function createReadPlane(options) {
   }
   const inventories = new Map;
   let cachedItems = 0;
+  function invalidateInventories(id) {
+    const prefix = `[${JSON.stringify(id)},`;
+    for (const [key, projection] of inventories) {
+      if (!key.startsWith(prefix))
+        continue;
+      cachedItems -= projection.items.length;
+      inventories.delete(key);
+    }
+  }
   async function inventoryFor(id, chain, capacity, complete) {
     const [tip] = await sql`SELECT id, xmin FROM rph_entries
       WHERE session_id = ${id} AND conversation_id = ${chain.root.id} ORDER BY id DESC LIMIT 1`;
@@ -98761,7 +99201,23 @@ function createReadPlane(options) {
     const chain = await loadConversationChain(sql, args.id, convId);
     const limit = args.limit ?? 50;
     const head = multiplex({ id: args.id, viewerSeatId: "lead", limit: 0 });
-    const [agentDoc, liveDoc, inboxDoc, usageDoc, actorStateDoc, provenanceDoc, actors, roomsRes, coordination, approvalsDoc, questionsDoc, taskGraph, models] = await Promise.all([
+    const [
+      agentDoc,
+      liveDoc,
+      inboxDoc,
+      usageDoc,
+      actorStateDoc,
+      provenanceDoc,
+      actors,
+      roomsRes,
+      coordination,
+      approvalsDoc,
+      questionsDoc,
+      waitGraph,
+      holds,
+      taskGraph,
+      models
+    ] = await Promise.all([
       materializeDoc(sql, args.id, "pi.agent", "conversation", convId),
       materializeDoc(sql, args.id, "pi.live", "conversation", convId),
       materializeDoc(sql, args.id, "pi.inbox", "conversation", convId),
@@ -98773,6 +99229,8 @@ function createReadPlane(options) {
       head,
       materializeDoc(sql, args.id, "rph.pending-approvals", "session", 0),
       materializeDoc(sql, args.id, "rph.pending-questions", "session", 0),
+      materializeDoc(sql, args.id, "rph.wait-graph", "session", 0),
+      materializeDoc(sql, args.id, "rph.holds", "session", 0),
       readTaskGraph(sql, args.id),
       resolveModels(args.id, session.scope, ctx)
     ]);
@@ -98800,6 +99258,10 @@ function createReadPlane(options) {
       docs["pi.usage"] = usageDoc;
     if (provenanceDoc)
       docs["rph.provenance"] = provenanceDoc;
+    if (waitGraph)
+      docs["rph.wait-graph"] = waitGraph;
+    if (holds)
+      docs["rph.holds"] = holds;
     const conversation = chain?.root ?? { id: convId };
     const view = {
       conversation,
@@ -98886,7 +99348,7 @@ function createReadPlane(options) {
     `;
     const items = [];
     for (const row of rows) {
-      const entry = parse(row.record);
+      const entry = parse2(row.record);
       if (entry.kind !== "pi.compaction" && entry.kind !== "pi.reset")
         continue;
       const firstMsg = entry.model?.[0];
@@ -98932,11 +99394,16 @@ function createReadPlane(options) {
     readStandingSummary,
     listCompactions,
     readUsageWindow,
-    curateWindowDirect: async (_args, _ctx) => {
-      throw new Error("curate_window_direct_unwired");
+    async curateWindowDirect(input, ctx) {
+      const result = await curateWindowDirect(sql, catalog, input, ctx);
+      if (result.ok)
+        invalidateInventories(input.id);
+      return result;
     },
-    readDocumentSlice: async (_args, _ctx) => {
-      throw new Error("read_document_slice_unwired");
+    invalidateInventories,
+    readDocumentSlice(input, ctx) {
+      ctx.abortSignal?.throwIfAborted();
+      return readDocumentSlice(sql, input);
     }
   };
 }
@@ -101006,7 +101473,7 @@ var Execute = one(execute);
 var Cancel = one(cancel);
 var Startup = one(startup);
 var SASL = one(sasl);
-var Parse = one(parse2);
+var Parse = one(parse3);
 var Bind = one(bind);
 var Run = one(run);
 function one(fn) {
@@ -101034,7 +101501,7 @@ function unbroken(k, x) {
 function sasl(w, mechanism, initial) {
   return w.type(p).str(mechanism).i32(Buffer.byteLength(initial)).bytes(initial).end();
 }
-function parse2(w, name, text, oids = []) {
+function parse3(w, name, text, oids = []) {
   w.type(P).str(name).str(text).u16(oids.length);
   for (let j = 0;j < oids.length; j++)
     w.i32(oids[j] | 0);
@@ -101927,7 +102394,7 @@ function Connection(ready, options, events) {
       x.describing = x.synced = x.flushing = x.open = false;
       if (x.batch) {
         x.entry = null;
-        parse2(out, "", refused2);
+        parse3(out, "", refused2);
         x.parses = [""];
         abort(x);
       } else if (!x.own || x.kind === "step" || !connection.lease) {
@@ -102137,7 +102604,7 @@ function Connection(ready, options, events) {
     }
     if (x.retried) {
       x.verify = true;
-      parse2(out, "", statement.text, built.oids);
+      parse3(out, "", statement.text, built.oids);
       describe2(out, "S", "");
       flush(out);
       x.describing = true;
@@ -102188,7 +102655,7 @@ function Connection(ready, options, events) {
     return out;
   }
   function parse(x, name, text, oids) {
-    parse2(out, name, text, oids);
+    parse3(out, name, text, oids);
     x.parses.push(name);
   }
   function run2(x, name) {
@@ -102262,7 +102729,7 @@ function Connection(ready, options, events) {
       run2(x, name);
     } catch (error) {
       x.own = error;
-      x.batch ? (parse2(out, "", refused2), x.parses.push(""), abort(x)) : sync2(x, !!connection.lease);
+      x.batch ? (parse3(out, "", refused2), x.parses.push(""), abort(x)) : sync2(x, !!connection.lease);
     }
   }
   function same(entry, params, columns) {
@@ -102272,7 +102739,7 @@ function Connection(ready, options, events) {
   function describe(statement, oids, query) {
     return new Promise((resolve, reject) => {
       const x = Exchange("describe", null, connection.lease, (x) => {
-        parse2(out, "", statement.text, oids);
+        parse3(out, "", statement.text, oids);
         describe2(out, "S", "");
         sync2(x);
       });
@@ -103971,7 +104438,7 @@ function Subscribe(postgres, options) {
     function data(x) {
       if (x[0] === 119) {
         received = max(received, x.readBigUInt64BE(9));
-        parse3(x.subarray(25), relations, sql.options.parsers, message, options.transform);
+        parse4(x.subarray(25), relations, sql.options.parsers, message, options.transform);
       } else if (x[0] === 107) {
         received = max(received, x.readBigUInt64BE(1));
         idle() && (acked = max(acked, received));
@@ -104102,7 +104569,7 @@ function max(a, b) {
 function Time(x) {
   return new Date(Date.UTC(2000, 0, 1) + Number(x / 1000n));
 }
-function parse3(x, relations, parsers, message, transform) {
+function parse4(x, relations, parsers, message, transform) {
   const type = x[0];
   if (type === 82) {
     let i = 1;
@@ -108442,7 +108909,100 @@ OPTIONS_LINE: /[ \t]*\/\/ @options:[^\r\n]*/
 NEWLINE: /\r?\n/
 SOURCE: /[\s\S]+/
 `;
+// src/core/actors/holds.ts
+var Holds2 = defineDoc({
+  kind: "rph.holds",
+  version: 1,
+  scope: "session",
+  initial: () => ({ runEpochId: "", roomHolds: {}, actorHolds: {}, revision: 0 }),
+  checkpointWhen: () => true
+});
+var HoldResumeSignal = defineSignal({
+  name: "rph.hold.resume",
+  version: 1,
+  schema: obj({ scope: str(), revision: int() })
+});
+var RunEpochs = defineDoc({
+  kind: "rph.hold.epochs",
+  version: 1,
+  scope: "session",
+  initial: () => ({ inputs: {} }),
+  checkpointWhen: () => true
+});
+async function currentRunEpoch(tx, conversationId) {
+  const { run } = await tx.doc(LiveDoc, conversationId);
+  if (!run)
+    return;
+  const { inputs } = await tx.doc(RunEpochs);
+  for (const id of run.inputs)
+    if (inputs[id])
+      return inputs[id].runEpochId;
+}
+var observing = new WeakSet;
+async function isActorHeldInTx(tx, conversationId) {
+  const { id: actorId, standingPaused } = await tx.doc(ActorState, conversationId);
+  const holds = await tx.doc(Holds2);
+  const epoch = await currentRunEpoch(tx, conversationId);
+  const active = (record) => record && (!epoch || !record.runEpochId || epoch === record.runEpochId);
+  if (active(holds.sessionHold))
+    return { held: true, scope: "session", actorId };
+  if (Object.hasOwn(holds.actorHolds, actorId) && active(holds.actorHolds[actorId]))
+    return { held: true, scope: "actor", actorId };
+  if (standingPaused)
+    return { held: true, scope: "standing_actor", actorId };
+  const rooms = Object.keys(holds.roomHolds);
+  if (rooms.length) {
+    const { byId } = await tx.doc(Rooms);
+    const member = seatId(actorId);
+    if (rooms.some((id) => active(holds.roomHolds[id]) && byId["room:" + id]?.members.includes(member)))
+      return { held: true, scope: "room", actorId };
+  }
+  return { held: false, actorId };
+}
+var Parked = defineDoc({
+  kind: "rph.hold.waiters",
+  version: 1,
+  scope: "session",
+  initial: () => ({ byTask: {} }),
+  checkpointWhen: () => true
+});
+var HoldWait = defineTask({
+  name: "rph.hold.wait",
+  version: 1,
+  initial: () => ({ phase: "gate", sequence: 0 }),
+  phases: {
+    async gate({ state }, runtime, ctx) {
+      const { taskId, conversationId } = runtime;
+      await runtime.commit(async (tx) => {
+        const { byTask } = await tx.doc(Parked);
+        if (!(await isActorHeldInTx(tx, conversationId)).held) {
+          delete byTask[taskId];
+          return { status: "terminal", outcome: { status: "completed", result: null } };
+        }
+        const sequence = state.checkpoint.sequence + 1;
+        const key = `hold-${taskId}-${sequence}`;
+        byTask[taskId] = { taskId, conversationId, key };
+        return { status: "sleeping", signals: [HoldResumeSignal.key(key)], checkpoint: { phase: "gate", sequence } };
+      }, ctx);
+    }
+  },
+  async abort(_, runtime, ctx) {
+    await runtime.commit(async (tx) => {
+      delete (await tx.doc(Parked)).byTask[runtime.taskId];
+      return { status: "terminal", outcome: { status: "aborted" } };
+    }, ctx);
+  }
+});
 // src/core/delegation/manager.ts
+var DelegationScopeDoc = defineDoc({
+  kind: "rph.delegate.scope",
+  version: 1,
+  scope: "conversation",
+  history: "latest",
+  fork: "initial",
+  initial: () => ({}),
+  checkpointWhen: () => true
+});
 var Targets = defineDocFamily({
   kind: "rph.delegate",
   version: 1,
@@ -108471,20 +109031,28 @@ var DelegationTask = defineTask({
       if (!child)
         throw new Error("delegate_missing");
       await runtime.commit(async (tx) => {
+        if (input.runEpochId && (await tx.doc(RunEpochRegistry)).epochs[input.runEpochId]?.silentAborted)
+          return { status: "terminal", outcome: { status: "aborted" } };
         const notify = { taskId: id, key: key3 };
         const submissionId = await child.admit(tx, input.text === undefined ? { type: "continue", notify } : { type: "input", content: input.text, notify });
+        if (input.runEpochId)
+          await recordRunEpochSubmission(tx, input.runEpochId, child.id, submissionId);
         return { status: "sleeping", signals: [SubmissionSettled.key(key3)], checkpoint: { phase: "settle", submissionId } };
       }, ctx);
     },
-    async settle({ state }, runtime, ctx) {
+    async settle({ input, state }, runtime, ctx) {
       const receipt = await runtime.readSignal(SubmissionSettled, key3, ctx);
       if (receipt?.kind !== "value" || receipt.value.id !== state.checkpoint.submissionId)
         throw new Error("delegate_receipt");
       const { conversationId, status, answer, id } = receipt.value;
-      await runtime.commit(() => ({ status: "terminal", outcome: {
-        status: "completed",
-        result: { conversationId, status, submissionId: id, ...answer ? { answer } : {} }
-      } }), ctx);
+      await runtime.commit(async (tx) => {
+        if (input.runEpochId && (await tx.doc(RunEpochRegistry)).epochs[input.runEpochId]?.silentAborted)
+          return { status: "terminal", outcome: { status: "aborted" } };
+        return { status: "terminal", outcome: {
+          status: "completed",
+          result: { conversationId, status, submissionId: id, ...answer ? { answer } : {} }
+        } };
+      }, ctx);
     }
   },
   async abort(_, runtime, ctx) {
@@ -115973,6 +116541,8 @@ function registerBunOAuthFlows() {
 
 // src/models/index.ts
 init_models();
+// src/models/hotswap.ts
+var configListeners = new Map;
 // src/models/retry/refusal.ts
 var RefusalReceiptDoc = defineDocFamily({
   kind: "rph.refusal.receipts",
@@ -115985,6 +116555,45 @@ var RefusalReceiptDoc = defineDocFamily({
   checkpointWhen: () => true
 });
 var overflowPatterns = getOverflowPatterns();
+function clean(text) {
+  return text.replace(/\b(?:Bearer|Basic)\s+[^\s"']+|\bsk-[\w-]+|\beyJ[\w-]+\.[\w.-]+/gi, "[redacted]").replace(/((?:api[_-]?key|token|secret|authorization|password|signature|cookie)["']?\s*[:=]\s*["']?)[^\s"',&}]+/gi, "$1[redacted]").replace(/(https?:\/\/)[^/\s@]+@/gi, "$1[redacted]@");
+}
+class ProviderCircuitBreaker {
+  windowMs;
+  providers = new Map;
+  constructor(windowMs = 15000) {
+    this.windowMs = windowMs;
+  }
+  check(provider, fingerprint) {
+    const entry = this.providers.get(provider)?.get(fingerprint);
+    if (!entry || entry.until > Date.now())
+      return entry;
+    this.reset(provider, fingerprint);
+  }
+  trip(provider, fingerprint, code, message, windowMs = this.windowMs) {
+    const group = this.providers.get(provider) ?? new Map;
+    const now = Date.now();
+    for (const [key, entry] of group)
+      if (entry.until <= now)
+        group.delete(key);
+    const fault = { provider, credentialFingerprint: fingerprint, code, message: clean(message), until: now + windowMs };
+    group.set(fingerprint, fault);
+    this.providers.set(provider, group);
+    return fault;
+  }
+  reset(provider, fingerprint) {
+    const group = this.providers.get(provider);
+    if (fingerprint !== undefined)
+      group?.delete(fingerprint);
+    if (fingerprint === undefined || !group?.size)
+      this.providers.delete(provider);
+  }
+}
+var providerCircuitBreaker = new ProviderCircuitBreaker;
+var attempts = new WeakMap;
+var guarded = new WeakSet;
+var guardedSessions = new WeakSet;
+var multiplex = new WeakMap;
 // src/models/index.ts
 var OPENAI_COMPATIBLE_PROVIDER = "openai-compatible";
 function openaiCompatibleProvider() {
@@ -116199,95 +116808,32 @@ async function openNodeSqliteDatabase(path, options = {}) {
   }
 }
 
-// src/tools/room/workflow.ts
-var semantics = {
-  scope: "conversation",
-  history: "rewindable",
-  fork: "asOf",
-  version: 1,
-  checkpointWhen: () => true
-};
-var Artifacts2 = defineDoc({
-  ...semantics,
-  kind: "rph.artifact.index",
-  initial: () => ({ items: {} })
-});
-var WorkflowObligations = defineDoc({
-  ...semantics,
-  kind: "rph.workflow.obligations",
-  initial: () => ({ workflow: null, turnId: null, required: [], facts: {} })
-});
-var Revision = defineDocFamily({
-  ...semantics,
-  kind: "rph.artifact.revision",
-  family: true,
-  initial: (text) => ({ text })
-});
-
 // src/tools/room/gates.ts
-var PendingApprovals = defineDoc({
-  kind: "rph.pending-approvals",
-  version: 1,
-  scope: "session",
-  checkpointWhen: () => true,
-  initial: () => ({ byTask: {} })
-});
-var PendingQuestions = defineDoc({
-  kind: "rph.pending-questions",
-  version: 1,
-  scope: "session",
-  checkpointWhen: () => true,
-  initial: () => ({ byTask: {} })
-});
-
-// node_modules/@earendil-works/pi-codemode/dist/ranking.js
-var wordSegmenter = new Intl.Segmenter(undefined, { granularity: "word" });
-var STOP_WORDS = new Set([
-  "a",
-  "an",
-  "and",
-  "are",
-  "as",
-  "at",
-  "be",
-  "by",
-  "for",
-  "from",
-  "in",
-  "is",
-  "it",
-  "of",
-  "on",
-  "or",
-  "that",
-  "the",
-  "this",
-  "to",
-  "with"
-]);
-
-// src/tools/files/search.ts
-var seatPolicy = Symbol("rph.seat.tools");
-
-// src/multiplex/adapter/artifacts.ts
-var Revision2 = defineDocFamily({
-  scope: "conversation",
-  history: "rewindable",
-  fork: "asOf",
-  version: 1,
-  checkpointWhen: () => true,
-  kind: "rph.artifact.revision",
-  family: true,
-  initial: (text) => ({ text })
-});
+import { createHash as createHash3 } from "node:crypto";
 
 // src/daemon/workers/supervisor.ts
 var ApprovalSignal = defineSignal({
   name: "rph.approval",
   version: 1,
-  schema: obj({ digest: str(), approved: bool() })
+  schema: obj({
+    digest: str(),
+    approved: bool(),
+    callId: opt(str()),
+    expectedRevision: opt(int()),
+    decision: opt(oneOf(["approve", "deny", "approve_spend_limit", "end_job"])),
+    nextSpendLimitUsd: opt(num())
+  })
 });
-var QuestionSignal = defineSignal({ name: "rph.question", version: 1, schema: obj({ answer: str() }) });
+var QuestionSignal = defineSignal({
+  name: "rph.question",
+  version: 1,
+  schema: obj({
+    answer: str(),
+    callId: opt(str()),
+    expectedRevision: opt(int()),
+    action: opt(oneOf(["pass_empty", "answer"]))
+  })
+});
 function formatChordError(error, depth = 0) {
   if (error instanceof Error) {
     const code = error.code;
@@ -116432,6 +116978,187 @@ class Cell {
   };
 }
 
+// src/multiplex/adapter/artifacts.ts
+var ArtifactAmendments = defineDocFamily({
+  kind: "rph.artifact.amendment",
+  version: 1,
+  scope: "session",
+  family: true,
+  initial: (seed) => seed,
+  checkpointWhen: () => true
+});
+var Revision = defineDocFamily({
+  scope: "conversation",
+  history: "rewindable",
+  fork: "asOf",
+  version: 1,
+  checkpointWhen: () => true,
+  kind: "rph.artifact.revision",
+  family: true,
+  initial: (text) => ({ text })
+});
+
+// src/tools/room/workflow.ts
+var semantics = {
+  scope: "conversation",
+  history: "rewindable",
+  fork: "asOf",
+  version: 1,
+  checkpointWhen: () => true
+};
+var Artifacts2 = defineDoc({
+  ...semantics,
+  kind: "rph.artifact.index",
+  initial: () => ({ items: {} })
+});
+var WorkflowObligations = defineDoc({
+  ...semantics,
+  kind: "rph.workflow.obligations",
+  initial: () => ({ workflow: null, turnId: null, required: [], facts: {} })
+});
+var Revision2 = defineDocFamily({
+  ...semantics,
+  kind: "rph.artifact.revision",
+  family: true,
+  initial: (text) => ({ text })
+});
+
+// src/tools/room/gates.ts
+var PendingApprovals = defineDoc({
+  kind: "rph.pending-approvals",
+  version: 1,
+  scope: "session",
+  checkpointWhen: () => true,
+  initial: () => ({ byTask: {} })
+});
+var PendingQuestions = defineDoc({
+  kind: "rph.pending-questions",
+  version: 1,
+  scope: "session",
+  checkpointWhen: () => true,
+  initial: () => ({ byTask: {} })
+});
+function canonical3(value) {
+  if (value === null || typeof value !== "object")
+    return JSON.stringify(value);
+  if (Array.isArray(value))
+    return "[" + value.map(canonical3).join(",") + "]";
+  return "{" + Object.keys(value).sort().map((k) => JSON.stringify(k) + ":" + canonical3(value[k])).join(",") + "}";
+}
+function approvalDigest(tool, args, kind = "tool_approval", baseStateRevision) {
+  return createHash3("sha256").update(canonical3({
+    kind,
+    tool,
+    args: copyJson(args),
+    ...baseStateRevision !== undefined && { baseStateRevision }
+  })).digest("hex");
+}
+var ResolvedGates = defineDoc({
+  kind: "rph.resolved-gates",
+  version: 1,
+  scope: "session",
+  checkpointWhen: () => true,
+  initial: () => ({ recent: [], revision: 0 })
+});
+var SpendLimit3 = defineDoc({
+  kind: "rph.spend-limit",
+  version: 1,
+  scope: "conversation",
+  history: "latest",
+  fork: "initial",
+  checkpointWhen: () => true,
+  initial: () => ({})
+});
+async function gateBase(tx, api, key, callId) {
+  const { conversationId, taskId } = api;
+  const resolved = await tx.doc(ResolvedGates);
+  if (resolved.recent.some((item) => item.taskId === taskId && item.key === key))
+    return;
+  const actorId = (await tx.doc(ActorState, conversationId)).id;
+  if (!actorId)
+    throw new Error("actor_missing");
+  const runEpochId = await currentRunEpoch(tx, conversationId);
+  return {
+    id: key,
+    actorId,
+    callId,
+    taskId,
+    revision: ++resolved.revision,
+    createdAt: api.now(),
+    ...runEpochId && { runEpochId }
+  };
+}
+var SpendWait = defineTask({
+  name: "rph.spend.wait",
+  version: 1,
+  initial: () => ({ phase: "check" }),
+  phases: {
+    async check({ input }, runtime, ctx) {
+      const { taskId, conversationId } = runtime;
+      const { spendSnapshot, callId } = input;
+      const key = "spend-" + taskId;
+      const digest = approvalDigest("spend_limit", spendSnapshot, "spend_limit");
+      const signal = await runtime.readSignal(ApprovalSignal, key, ctx);
+      await runtime.commit(async (tx) => {
+        const { byTask } = await tx.doc(PendingApprovals);
+        if (signal) {
+          delete byTask[taskId];
+          const approved = signal.kind === "value" && signal.value.callId === callId && signal.value.digest === digest && signal.value.approved && signal.value.decision === "approve_spend_limit";
+          return { status: "terminal", outcome: { status: "completed", result: approved } };
+        }
+        const base = byTask[taskId] ?? await gateBase(tx, runtime, key, callId);
+        if (base)
+          byTask[taskId] = {
+            ...base,
+            key,
+            kind: "spend_limit",
+            tool: "spend_limit",
+            args: spendSnapshot,
+            digest,
+            spendSnapshot,
+            conversationId
+          };
+        return { status: "sleeping", signals: [ApprovalSignal.key(key)], checkpoint: { phase: "check" } };
+      }, ctx);
+    }
+  },
+  async abort(_, runtime, ctx) {
+    await runtime.commit(async (tx) => {
+      delete (await tx.doc(PendingApprovals)).byTask[runtime.taskId];
+      return { status: "terminal", outcome: { status: "aborted" } };
+    }, ctx);
+  }
+});
+
+// node_modules/@earendil-works/pi-codemode/dist/ranking.js
+var wordSegmenter = new Intl.Segmenter(undefined, { granularity: "word" });
+var STOP_WORDS = new Set([
+  "a",
+  "an",
+  "and",
+  "are",
+  "as",
+  "at",
+  "be",
+  "by",
+  "for",
+  "from",
+  "in",
+  "is",
+  "it",
+  "of",
+  "on",
+  "or",
+  "that",
+  "the",
+  "this",
+  "to",
+  "with"
+]);
+
+// src/tools/files/search.ts
+var seatPolicy = Symbol("rph.seat.tools");
+
 // src/prompts/zones/compiler.ts
 var fingerprints = new WeakMap;
 
@@ -116496,23 +117223,27 @@ var DelegateTask = defineTask({
       const key = state.pending[0];
       const signal = await runtime.readSignal(SubmissionSettled, key, ctx);
       if (!signal) {
-        if (key === "start") {
-          const child = await runtime.conversation(job.conversationId, ctx);
-          if (!child)
-            throw new Error("delegate_missing");
-          const options = { requestId: "delegate-" + task.id, notify: { taskId: task.id, key } };
-          await child.submit(task.input.prompt === undefined ? { type: "continue", ...options } : { type: "input", content: task.input.prompt, ...options }, ctx);
-        }
-        await runtime.commit(() => ({
-          status: "sleeping",
-          checkpoint: { phase: "run" },
-          signals: [SubmissionSettled.key(key)]
-        }), ctx);
+        const child = key === "start" ? await runtime.conversation(job.conversationId, ctx) : undefined;
+        if (key === "start" && !child)
+          throw new Error("delegate_missing");
+        await runtime.commit(async (tx) => {
+          if (job.runEpochId && (await tx.doc(RunEpochRegistry)).epochs[job.runEpochId]?.silentAborted)
+            return { status: "terminal", outcome: { status: "aborted" } };
+          if (child) {
+            const options = { requestId: "delegate-" + task.id, notify: { taskId: task.id, key } };
+            const id = await child.admit(tx, task.input.prompt === undefined ? { type: "continue", ...options } : { type: "input", content: task.input.prompt, ...options });
+            if (job.runEpochId)
+              await recordRunEpochSubmission(tx, job.runEpochId, child.id, id);
+          }
+          return { status: "sleeping", checkpoint: { phase: "run" }, signals: [SubmissionSettled.key(key)] };
+        }, ctx);
         return;
       }
       if (signal.kind !== "value" || signal.value.conversationId !== job.conversationId)
         throw new Error("delegate_signal");
       await runtime.commit(async (tx) => {
+        if (job.runEpochId && (await tx.doc(RunEpochRegistry)).epochs[job.runEpochId]?.silentAborted)
+          return { status: "terminal", outcome: { status: "aborted" } };
         const doc = await tx.doc(Jobs2, runtime.conversationId, String(task.id), job);
         doc.pending.shift();
         if (doc.pending.length)
@@ -116530,6 +117261,7 @@ var DelegateTask = defineTask({
     await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), ctx);
   }
 });
+var DelegateJoined = defineSignal({ name: "rph.delegate.joined", version: 1, schema: obj({ taskId: int() }) });
 var Join2 = defineTask({
   name: "rph.delegate.join",
   version: 1,
@@ -116538,8 +117270,15 @@ var Join2 = defineTask({
     async join(task, runtime, ctx) {
       await runtime.commit(() => ({ status: "waiting", ...task.input, checkpoint: { phase: "done" } }), ctx);
     },
-    async done(_, runtime, ctx) {
-      await runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result: null } }), ctx);
+    async done(task, runtime, ctx) {
+      await runtime.commit(async (tx) => {
+        if (!task.owner)
+          throw new Error("delegate_join_owner");
+        const outcome = await tx.signal(task.owner, DelegateJoined, "join", { taskId: task.id });
+        if (outcome === "invalid" || outcome === "not_found")
+          throw new Error("delegate_join_" + outcome);
+        return { status: "terminal", outcome: { status: "completed", result: null } };
+      }, ctx);
     }
   },
   async abort(_, runtime, ctx) {
@@ -116557,7 +117296,7 @@ var say = obj({
   wake: opt(bool()),
   urgent: opt(bool())
 });
-var listen = obj({ room: opt(str()), from: opt(str()), until: opt(int()) });
+var listen = obj({ room: opt(str()), from: opt(union([str(), arr(str())])), until: opt(int()), wakeOnQuiescence: opt(bool()) });
 var windowWrite = obj({
   window: str(),
   part: str(),
@@ -116568,6 +117307,18 @@ var windowWrite = obj({
   revision: opt(int()),
   reason: opt(str())
 });
+
+// src/daemon/workers/event-stream.ts
+var structural = new Set([
+  "rph.wait-graph",
+  "rph.holds",
+  "rph.actors",
+  "rph.rooms",
+  "rph.pending-approvals",
+  "rph.pending-questions",
+  "mux.artifact",
+  "rph.artifact.amendment"
+]);
 
 // src/daemon/workers/session-helpers.ts
 init_dist();
@@ -117044,6 +117795,8 @@ body { margin: 0; background: ${theme === "light" ? "#faf9f6" : "#111318"} }
 var UI_CSP = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; " + "connect-src 'self' ws: wss:; img-src 'self' data: blob:; font-src 'self' data:; " + "base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 var create = compile(sessionCreate);
 var list = compile(sessionList);
+var curation = compile(CurateWindowDirectInputSchema);
+var slice = compile(ReadDocumentSliceInputSchema);
 var branch = compile(SessionBranchSchema);
 var viewQuery = compile(MultiplexQuerySchema);
 var cachedBundles = new Map;
@@ -117117,6 +117870,74 @@ async function serve(services, listen) {
     const models = await services.hostModels?.listModels?.(ask, callCtx) ?? [];
     return models.map(({ auth, apiKey, authKind, env, baseUrl, headers, fallback, ...info }) => info);
   }
+  const curations = new Map;
+  async function curate(input, callCtx) {
+    const { id, expectedHeadEntryId, entryIds, ...op } = input;
+    const previous = curations.get(id);
+    const { promise, resolve } = Promise.withResolvers();
+    curations.set(id, promise);
+    try {
+      await previous;
+      callCtx.abortSignal?.throwIfAborted();
+      const active = () => {
+        const state = workers.state()[id]?.status;
+        return state === "running" || state === "starting";
+      };
+      if (!active()) {
+        const started = new Error("worker_started");
+        const idle = withCancel(callCtx);
+        const watch = await workers.changes.follow({
+          advance() {
+            if (active())
+              idle.cancel(started);
+          },
+          end() {
+            idle.cancel(new Error("supervisor_closed"));
+          }
+        });
+        try {
+          if (!active())
+            return await readPlane.curateWindowDirect(input, idle.context);
+        } catch (error) {
+          if (error !== started || !active())
+            throw error;
+        } finally {
+          watch.detach();
+          idle.cancel();
+        }
+      }
+      const ref = await host.get(SessionContract, { id }, callCtx);
+      try {
+        const conversationId = input.conversationId ?? ref.view.value.conversation.id;
+        const head = async () => {
+          const page = await ref.entries({ conversationId, limit: 1, order: "descending" }, callCtx);
+          const tip = page.items[0];
+          return tip?.conversationId === conversationId ? tip.id : 0;
+        };
+        const tokens = async () => {
+          const inventory = await readPlane.readContextInventory({ id, conversationId }, callCtx);
+          if (inventory?.tokens === undefined)
+            throw new Error("inventory_unavailable");
+          return inventory.tokens;
+        };
+        const before = await head();
+        if (before !== expectedHeadEntryId) {
+          return { ok: false, conflict: true, newHeadEntryId: before, tokens: await tokens() };
+        }
+        const ok = await ref.windowOp({ ...op, conversationId, expectedHeadEntryId, ...entryIds && { entryIds: [...entryIds] } }, callCtx);
+        if (ok)
+          readPlane.invalidateInventories(id);
+        const newHeadEntryId = await head();
+        return { ok, ...!ok && newHeadEntryId !== before && { conflict: true }, newHeadEntryId, tokens: await tokens() };
+      } finally {
+        ref.release();
+      }
+    } finally {
+      if (curations.get(id) === promise)
+        curations.delete(id);
+      resolve();
+    }
+  }
   const facet = defineFacet((server, plugin) => {
     server.serve(CatalogContract, (_params, _principal, self2) => ({
       sessions: self2.follow(sessions.follow),
@@ -117138,7 +117959,7 @@ async function serve(services, listen) {
       readStandingSummary: (args, callCtx) => readPlane.readStandingSummary(args, callCtx),
       listCompactions: (args) => readPlane.listCompactions(args),
       readUsageWindow: (args, callCtx) => readPlane.readUsageWindow(args, callCtx),
-      curateWindowDirect: (args, callCtx) => readPlane.curateWindowDirect(args, callCtx),
+      curateWindowDirect: curate,
       readDocumentSlice: (args, callCtx) => readPlane.readDocumentSlice(args, callCtx)
     }));
     server.serve(ConfigContract, (_params, _principal, self2) => ({
@@ -117279,6 +118100,45 @@ async function serve(services, listen) {
           const ok = await retry(params.id);
           return { kind: "json", status: ok ? 200 : 404, value: { ok } };
         },
+        "POST /api/v2/sessions/:id/window-curate": async (request, callCtx) => {
+          const body = await request.json();
+          const { id } = request.params;
+          if (!body || typeof body !== "object" || Array.isArray(body) || "id" in body && body.id !== id)
+            throw new HttpFailure(400, "invalid_window_curation");
+          const input = curation.validate({ ...body, id });
+          if (!input.ok)
+            throw new HttpFailure(400, "invalid_window_curation");
+          try {
+            const result = await curate(input.value, callCtx);
+            return { kind: "json", value: { ...result } };
+          } catch (error) {
+            if (error instanceof Error) {
+              if (["session_missing", "conversation_missing", "entry_missing"].includes(error.message))
+                throw new HttpFailure(404, error.message);
+              if (["session_uninitialized", "entry_retracted", "window_pending"].includes(error.message))
+                throw new HttpFailure(409, error.message);
+            }
+            throw error;
+          }
+        },
+        "GET /api/v2/sessions/:id/documents/:docId/slice": async ({ params, query }, callCtx) => {
+          const args = {};
+          for (const [key, raw] of query) {
+            if (!["seq", "byteOffset", "maxBytes"].includes(key) || key in args || !/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw)))
+              throw new HttpFailure(400, "invalid_query");
+            args[key] = Number(raw);
+          }
+          const documentId = Number(params.docId);
+          if (!/^\d+$/.test(params.docId) || !Number.isSafeInteger(documentId))
+            throw new HttpFailure(400, "invalid_document");
+          const input = slice.validate({ id: params.id, documentId, ...args });
+          if (!input.ok)
+            throw new HttpFailure(400, "invalid_query");
+          const result = await readPlane.readDocumentSlice(input.value, callCtx);
+          if (!result)
+            throw new HttpFailure(404, "document_missing");
+          return { kind: "json", value: { ...result } };
+        },
         "GET /api/v2/sessions/:id/read": async ({ params, query }) => {
           const q = Object.fromEntries(query);
           const result = await readPlane.readConversation({
@@ -117378,7 +118238,7 @@ async function serve(services, listen) {
 }
 
 // src/daemon/migrate/pg-migrator.ts
-import { createHash as createHash3 } from "node:crypto";
+import { createHash as createHash4 } from "node:crypto";
 import { existsSync as existsSync5 } from "node:fs";
 import { opendir, readFile as readFile4, stat as stat3 } from "node:fs/promises";
 import { basename as basename3, dirname as dirname3, join as join4, relative, resolve as resolve5, sep } from "node:path";
@@ -118412,7 +119272,7 @@ async function migrateSqliteTreeToPostgres(dataDir, catalog, signal) {
             const job = metadata.get(`jobs/${sessionKey}`);
             const rec = talk ?? job;
             const kind = k.startsWith("standing:") ? "actor" : talk || k.startsWith("talk:") ? "assistant" : job || k.startsWith("job:") ? "job" : "chat";
-            const sessionId = "legacy-" + createHash3("sha256").update(`${relative(root, absPath)}#${k}`).digest("hex").slice(0, 32);
+            const sessionId = "legacy-" + createHash4("sha256").update(`${relative(root, absPath)}#${k}`).digest("hex").slice(0, 32);
             const chat = rec?.chat ?? chatDir;
             const createdAt = rec?.opened ?? rec?.started ?? Math.floor(info.birthtimeMs);
             const updatedAt = rec?.last ?? Math.floor(info.mtimeMs);
@@ -118446,7 +119306,7 @@ async function migrateSqliteTreeToPostgres(dataDir, catalog, signal) {
           const job = metadata.get(`jobs/${session}`);
           const rec = talk ?? job;
           const kind = primaryKey?.startsWith("standing:") || name.startsWith("st-") ? "actor" : talk || primaryKey?.startsWith("talk:") ? "assistant" : job || primaryKey?.startsWith("job:") ? "job" : "chat";
-          const sessionId = "legacy-" + createHash3("sha256").update(relative(root, absPath)).digest("hex").slice(0, 32);
+          const sessionId = "legacy-" + createHash4("sha256").update(relative(root, absPath)).digest("hex").slice(0, 32);
           const chat = rec?.chat ?? chatDir;
           const conversationId = talk?.agent && keys[`talk:${session}:${talk.agent}`] || (primaryKey ? keys[primaryKey] : undefined);
           const createdAt = rec?.opened ?? rec?.started ?? Math.floor(info.birthtimeMs);

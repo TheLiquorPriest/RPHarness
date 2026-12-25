@@ -211,7 +211,7 @@ export async function serve(services: Services, listen: { host: string; port: nu
         if (before !== expectedHeadEntryId) {
           return { ok: false, conflict: true, newHeadEntryId: before, tokens: await tokens() };
         }
-        const ok = await ref.windowOp({ ...op, conversationId, ...(entryIds && { entryIds: [...entryIds] }) }, callCtx);
+        const ok = await ref.windowOp({ ...op, conversationId, expectedHeadEntryId, ...(entryIds && { entryIds: [...entryIds] }) }, callCtx);
         if (ok) readPlane.invalidateInventories(id);
         const newHeadEntryId = await head();
         return { ok, ...(!ok && newHeadEntryId !== before && { conflict: true }), newHeadEntryId, tokens: await tokens() };

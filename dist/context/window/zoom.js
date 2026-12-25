@@ -274,6 +274,18 @@ export async function windowOp(conversation, op, ctx = BACKGROUND_CONTEXT, excis
     if (op.conversationId !== undefined && op.conversationId !== conversation.id)
         return false;
     if (op.action === "handoff" && !op.entryIds?.length) {
+        if (op.expectedHeadEntryId !== undefined) {
+            const tip = await conversation.commit(async (tx) => {
+                const current = (await tx.latestEntryId(conversation.id)) ?? 0;
+                if (current !== op.expectedHeadEntryId)
+                    return false;
+                const note = op.text === undefined ? undefined : [{ role: "user", content: op.text, timestamp: Date.now() }];
+                await conversation.admit(tx, { type: "write", entry: { kind: "rph.window", edits: [], head: "self",
+                        ...(note && { model: note }), data: { handoff: true, ...(note && { handoffNote: true }) } } });
+                return true;
+            }, ctx);
+            return tip;
+        }
         await conversation.reset(op.text, ctx);
         return true;
     }
@@ -286,16 +298,20 @@ export async function windowOp(conversation, op, ctx = BACKGROUND_CONTEXT, excis
     const snapshot = await selection((limit, cursor) => conversation.entries({}, limit, cursor, ctx), requested, ctx);
     return conversation.commit(async (tx) => {
         const id = conversation.id;
+        const latestId = (await tx.latestEntryId(id)) ?? 0;
+        if (op.expectedHeadEntryId !== undefined && latestId !== op.expectedHeadEntryId)
+            return false;
         if (excise) {
             const live = await tx.doc(LiveDoc, id);
             if (live.run || live.compactions?.length)
                 throw new Error("actor_busy");
         }
-        const { targets } = await tx.latestEntryId(id) === snapshot.tip ? snapshot :
+        const { targets } = latestId === snapshot.tip ? snapshot :
             await selection((limit, cursor) => tx.scanEntries({ conversationId: id }, limit, cursor), requested, ctx);
         if (targets.size !== requested.size)
             throw new Error("entry_missing");
-        const selected = new Set(ids.filter(target => op.action !== "bring_back" || !targets.get(target).inContext));
+        const checkpoint = op.action === "handoff" || op.housekeepingCheckpoint === true;
+        const selected = new Set(ids.filter(target => op.action !== "bring_back" || !targets.get(target).inContext || checkpoint));
         if (!selected.size)
             return true;
         const head = await tx.latestHeadMarker(id);
@@ -365,10 +381,11 @@ export async function windowOp(conversation, op, ctx = BACKGROUND_CONTEXT, excis
         // A plain Pi reset carries only a user note. When sources are requested,
         // put the reset and their original roles in one Pi self-headed admission.
         const draft = { kind: excise ? "rph.excise" : "rph.window", edits,
-            ...(handoff ? { head: "self" } : {}),
+            ...(checkpoint ? { head: "self" } : {}),
             ...(restored.length ? { model: restored } : {}),
-            ...(restored.length || released.length ? { data: {
-                    ...(released.length ? { released } : { restored: true }),
+            ...(checkpoint || restored.length || released.length ? { data: {
+                    ...(checkpoint ? { handoff: true } : {}),
+                    ...(released.length ? { released } : restored.length ? { restored: true } : {}),
                     ...(restoring.length ? { sources: restoring } : {}),
                     ...(handoff && replacement ? { handoffNote: true } : {}),
                 } } : {}) };

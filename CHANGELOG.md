@@ -2,6 +2,20 @@
 
 All notable changes to `rp-harness` are documented here, newest first.
 
+## 2.1.1.15.00 "Hardbottle" (alpha), 25 Dec 2026
+
+### Added
+
+- **Quiescence-Safe Room Waits, Wait-Graph Cycle Detector & Partitioned Membership Leases (`CONTRACT-SPEC.md §2.3`–`§2.5`):** Upgraded `RoomRouter.listen` to a single-transaction check-before-park contract returning `{ status: "room_idle", idleSeats, parkedOnHumanSeats, faultedSeats }` when all target peers are idle, faulted, or parked on human gates, and `{ status: "preempted", reason, message }` immediately on urgent steer or priority escalation. Added the persistent `rph.wait-graph` DFS cycle detector (`{ status: "cycle_detected", cyclePath, brokenEdge }`) breaking cycles deterministically on the lowest-priority edge, mechanically blocking ephemeral helpers (`standing === false`) from waiting on ancestor conversations (`helper_ancestor_wait_forbidden`), and enforcing `mux.lease` membership intervals (`joinedAtSeq`, `partedAtSeq`, `partitionKey`) across `readMessages`, `listen`, and `readMultiplexView`.
+- **Standing-Seat Parallel Wakes/Joins, Silent Epoch Drain, Path-Confined Helpers & Incremental Artifact Amendments (`CONTRACT-SPEC.md §2.6`–`§2.7`):** Added `SessionContract.wakeActors`, `SessionContract.joinActors`, and `SessionContract.abortEpoch({ runEpochId, silent })` (`0` second-hop failure wakes on silent epoch cancellation), runtime `allowedPaths` confinement + parallel read execution for delegated file tools (`file_read`, `file_find`, `file_write`), and transactional `beginAmend` / `relockAmend` / `cancelAmend` on `mutateArtifact` tracking `MuxPartReadiness` (`drafting | anchored | superseded | released`) with `requiresFreshLock` workflow gating.
+- **Orthogonal Scoped Holds, Pre-Admission Queued Submission `Edit / Withdraw` & `Wake Now` (`CONTRACT-SPEC.md §8.4`–`§8.5`):** Separated run-scoped holds (`actor | room | session` in `rph.holds`, auto-cleared on run end/abort) from persistent `standing_actor` pauses (`ActorState.standingPaused`) with `expectedExecutionRev` CAS and `HostToolsContract.onActorHeld` lock-yield notification; added atomic `editQueuedSubmission`, `withdrawQueuedSubmission` (`already_delivered` once claimed by `GenerationTask`), and `wakeActorNow`.
+- **Exact-Call CAS Human Gates, Mid-Run `hotSwapModel` & Passive Auth/Quota Circuit Breaker (`CONTRACT-SPEC.md §8.6`–`§8.7`):** Bound `answerQuestion` (`pass_empty | answer`) and `answerApproval` (`approve | deny | approve_spend_limit | end_job`) to `(taskId, key, callId, expectedRevision, digest)` with fail-closed `{ status: "expired" }` and deterministic `{ status: "already_answered" }` / `{ status: "target_changed" }` receipts; added `hotSwapModel` with context-window fit preview, cross-provider signed thinking-block normalization preserving `EntryProvenance.thinkingSummary`, `configGeneration` backoff-timer wake, and passive `(provider, credentialFingerprint)` `401`/`402`/`403` circuit breaking (`< 50 ms` fail-fast).
+- **Unified Monotonic Event Watermarks & Worker-Free `PostgresStorage` Window/Slice Plane (`CONTRACT-SPEC.md §8.8`–`§8.9`, `§9.2`–`§9.3`):** Added strictly monotonic per-session `headEventSeq`, UTF-16 surrogate-safe delta streaming, `SessionContract.readEvents({ afterEventSeq, limit })` gap detection, per-`sessionId` transport-reset isolation in `rp-harness/client`, `0`-worker `CatalogContract.curateWindowDirect` (`housekeepingCheckpoint`) and `<= 64 KiB` UTF-8/UTF-16-safe `CatalogContract.readDocumentSlice` (plus `/api/v2/sessions/:id/{window-curate,documents/:docId/slice}`), and `rp-harness/ui` Coordination Strip hold/wait status + `DocumentSliceViewer`.
+
+### Mended
+
+- Removed legacy `at_hand` regex residue from `src/prompts/zones/requests.ts` zone classification.
+
 ## 2.1.1.14.01 "Greenholm" (alpha), 22 Dec 2026
 
 ### Mended

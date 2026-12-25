@@ -1,10 +1,11 @@
 import { defineTool } from "@earendil-works/pi-durable";
 import { arr, bool, int, obj, opt, str, union } from "@earendil-works/pi-schema";
+import { clearWaitEdge } from "../../core/rooms/wait-graph.js";
 import { failure, guidanceText, result } from "../files/guidance-text.js";
 const attachment = obj({ name: str(), text: opt(str()), required: opt(bool()), unreached: opt(bool()), outline: opt(str()) });
 const say = obj({ room: opt(str()), to: union([str(), arr(str())]), text: str(), attach: opt(arr(attachment)),
     wake: opt(bool()), urgent: opt(bool()) });
-const listen = obj({ room: opt(str()), from: opt(str()), until: opt(int()) });
+const listen = obj({ room: opt(str()), from: opt(union([str(), arr(str())])), until: opt(int()), wakeOnQuiescence: opt(bool()) });
 const windowWrite = obj({
     window: str(),
     part: str(),
@@ -31,10 +32,10 @@ export function createRoomTools(router, text = guidanceText()) {
             return "kind" in received ? received : result(received);
         },
         async cancel(args, api, ctx) {
-            if (router.cancel)
-                await router.cancel(args, api, ctx);
-            else
-                await router.listen({ ...args, until: api.now() }, api, ctx);
+            const actor = await router.actorId(api, ctx);
+            if (actor)
+                await api.commit(tx => clearWaitEdge(tx, "actor:" + actor, "wait:" + api.taskId), ctx);
+            await router.cancel?.(args, api, ctx);
         } });
     const writeTool = router.writePart
         ? [defineTool({ name: "window_write", description: text.tool("window_write"), parameters: windowWrite,

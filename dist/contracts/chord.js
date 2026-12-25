@@ -76,7 +76,7 @@ const entryIds = arr(int({ min: 1 }));
 const receipt = obj({ id: int(), conversationId: int() });
 const model = obj({ provider: str(), modelId: str() });
 export const windowOperation = obj({ ...target, action: oneOf("let_go", "bring_back", "handoff"),
-    entryIds: opt(entryIds), text: opt(str()), housekeepingCheckpoint: opt(bool()) });
+    entryIds: opt(entryIds), text: opt(str()), housekeepingCheckpoint: opt(bool()), expectedHeadEntryId: opt(int({ min: 0 })) });
 export const sendInput = obj({ ...target, text: str(), requestId: opt(str()), runEpochId: opt(str()),
     whenBusy: opt(oneOf("steer", "followUp", "reject")), onAbort: opt(oneOf("keep", "withdraw")) });
 export const approvalAnswer = AnswerApprovalInputSchema;
@@ -139,6 +139,7 @@ export const SessionContract = remote("rph.session", {
                 id: str(),
                 kind: str(),
                 mustLock: opt(bool()),
+                requiresFreshLock: opt(str()),
                 before: opt(arr(str())),
                 when: opt(obj({ field: str(), op: oneOf("gt", "gte", "eq", "lt", "lte"), value: union([num(), str(), bool()]) })),
             }))),

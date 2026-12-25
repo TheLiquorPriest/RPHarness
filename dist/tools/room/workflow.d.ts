@@ -11,6 +11,7 @@ export type WorkflowRequirement = {
     id: string;
     kind: string;
     mustLock?: boolean;
+    requiresFreshLock?: string;
     before?: string[];
     when?: WhenRule;
 };

@@ -415,7 +415,8 @@ export function StudioLayout(props: Props) {
         {!preview && (!desktop || !showDesktopInspector) && <ContextMeter inventory={session.contextInventory} open={openContext} compact />}
       </header>
       {renameAction.error && <p role="alert">{renameAction.error}</p>}
-      {multiple && view && <Coordination view={view} viewer={mux.viewer} choose={chooseSeat} />}
+      {multiple && view && <Coordination view={view} viewer={mux.viewer} choose={chooseSeat}
+        holds={session.holds} waitGraph={session.waitGraph} />}
       {mux.error && <div role="alert">{mux.error} <button onClick={mux.refresh}>Retry</button></div>}
       {stage ? <>
         {view && library ? <Stage key={JSON.stringify([mux.viewer, roomId])} {...props} catalog={library.catalog}

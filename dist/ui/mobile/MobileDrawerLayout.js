@@ -21,7 +21,7 @@ export function ContextMeter({ inventory, open, compact }) {
     const { tokens, capacity } = inventory;
     return _jsxs("button", { class: "meter", "data-rph": "context-meter", onClick: open, "aria-label": "Context window, " + count(tokens) + (capacity ? " / " + count(capacity) : "") + " tokens", children: [_jsx("span", { class: "ring", style: { "--used": (capacity && tokens ? Math.min(100, tokens / capacity * 100) : 0) + "%" } }), count(tokens, compact), capacity ? " / " + count(capacity, compact) : " tokens"] });
 }
-function InventoryItem({ client, item, disabled, activeSpeakerName }) {
+function InventoryItem({ client, item, disabled, activeSpeakerName, housekeepingCheckpoint }) {
     const { run, busy, error } = useAction();
     const badge = contextBadge(item, activeSpeakerName);
     const dropped = Boolean(item.omitted);
@@ -29,12 +29,14 @@ function InventoryItem({ client, item, disabled, activeSpeakerName }) {
                         ? "Include this entry in the model's active prompt window again."
                         : "Removes this entry from the model's active prompt window without deleting it from your history.", onClick: () => run(() => client.windowOp({
                         action: dropped ? "bring_back" : "let_go", entryIds: [item.entryId],
+                        ...(housekeepingCheckpoint ? { housekeepingCheckpoint: true } : {}),
                     })), children: dropped ? "Restore" : "Drop from memory" }) }), error && _jsx("p", { role: "alert", children: error })] });
 }
 export function ContextDrawer({ session, client, mode, speakerName, compact, open }) {
     const { tokens, capacity, items } = session.contextInventory;
     const zones = cacheStatus(session.contextInventory);
     const [limit, setLimit] = useState(40);
+    const [checkpoint, setCheckpoint] = useState(false);
     const { run, busy, error } = useAction();
     const [confirmFresh, setConfirmFresh] = useState(false);
     const disabled = busy || session.status !== "live";
@@ -43,6 +45,6 @@ export function ContextDrawer({ session, client, mode, speakerName, compact, ope
         ? "Assistant"
         : (cleanDisplayName(speakerName) ?? cleanDisplayName(activeActor?.name) ?? "Assistant");
     return _jsxs("section", { class: "inventory", "data-rph": "context", children: [_jsx("div", { class: "section-title", children: "Context window" }), _jsxs("div", { class: "usage", children: [_jsx("strong", { children: count(tokens) }), capacity ? " / " + count(capacity) : "", " tokens"] }), capacity && tokens != null && _jsx("progress", { "aria-label": "Context used", max: capacity, value: tokens }), !!zones.length && _jsxs("section", { class: "cache-zones", children: [_jsx("strong", { children: "Prompt cache" }), zones.map((label, i) => _jsx("small", { children: label }, i))] }), tokens == null && _jsx("small", { children: "Only part of this window is available." }), compact ? _jsxs("button", { class: "inspect-context", onClick: open, children: ["Review ", items.length, " ", items.length === 1 ? "entry" : "entries", " \u2192"] }) : _jsxs(_Fragment, { children: [_jsx("p", { class: "subtle inv-hint", children: "Compact older turns to free space. Dropping entries keeps them in your history." }), _jsxs("div", { class: "actions", children: [_jsx("button", { disabled: disabled, title: "Summarize older turns in this window to reduce prompt size.", onClick: () => run(() => client.compact({})), children: "Compact now" }), !confirmFresh ? _jsx("button", { disabled: disabled, title: "Start a fresh prompt window while keeping your earlier messages in history.", onClick: () => setConfirmFresh(true), children: "Start fresh window" })
-                                : _jsxs("span", { class: "confirm-fresh", children: [_jsx("button", { class: "primary", disabled: disabled, onClick: () => run(() => client.windowOp({ action: "handoff" }), () => setConfirmFresh(false)), children: "Confirm fresh window" }), _jsx("button", { disabled: disabled, onClick: () => setConfirmFresh(false), children: "Cancel" })] })] }), error && _jsx("p", { role: "alert", children: error }), _jsxs("div", { class: "section-title", children: ["Entries in window ", _jsx("span", { children: items.length })] }), _jsx("ul", { children: items.slice(0, limit).map(item => _jsx(InventoryItem, { item, client, disabled, activeSpeakerName }, item.entryId)) }), items.length > limit && _jsx("button", { onClick: () => setLimit(limit + 40), children: "Show more entries" }), !items.length && _jsx("p", { class: "subtle", children: "No entries in context" })] })] });
+                                : _jsxs("span", { class: "confirm-fresh", children: [_jsx("button", { class: "primary", disabled: disabled, onClick: () => run(() => client.windowOp({ action: "handoff" }), () => setConfirmFresh(false)), children: "Confirm fresh window" }), _jsx("button", { disabled: disabled, onClick: () => setConfirmFresh(false), children: "Cancel" })] })] }), error && _jsx("p", { role: "alert", children: error }), _jsxs("label", { class: "subtle", children: [_jsx("input", { type: "checkbox", checked: checkpoint, onChange: e => setCheckpoint(e.currentTarget.checked) }), " Save edits as housekeeping checkpoint"] }), _jsxs("div", { class: "section-title", children: ["Entries in window ", _jsx("span", { children: items.length })] }), _jsx("ul", { children: items.slice(0, limit).map(item => _jsx(InventoryItem, { item, client, disabled, activeSpeakerName, housekeepingCheckpoint: checkpoint }, item.entryId)) }), items.length > limit && _jsx("button", { onClick: () => setLimit(limit + 40), children: "Show more entries" }), !items.length && _jsx("p", { class: "subtle", children: "No entries in context" })] })] });
 }
 //# sourceMappingURL=MobileDrawerLayout.js.map

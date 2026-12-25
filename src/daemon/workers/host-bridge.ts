@@ -188,7 +188,7 @@ export function createHostToolsExtension(
             sessionId,
             conversationId: api.conversationId,
             actorId,
-            callId: String(api.taskId),
+            callId: api.callId ?? String(api.taskId),
             tool: spec.name,
             args: (args ?? {}) as JsonObject,
             ...(approved ? { approved: true } : {}),

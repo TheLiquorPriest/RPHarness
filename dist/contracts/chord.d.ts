@@ -335,6 +335,7 @@ export declare const windowOperation: Schema<{
     entryIds?: number[] | undefined;
     text?: string | undefined;
     housekeepingCheckpoint?: boolean | undefined;
+    expectedHeadEntryId?: number | undefined;
 }>;
 export declare const sendInput: Schema<{
     conversationId?: number | undefined;
@@ -653,6 +654,7 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                     entryIds?: number[] | undefined;
                     text?: string | undefined;
                     housekeepingCheckpoint?: boolean | undefined;
+                    expectedHeadEntryId?: number | undefined;
                 }>, import("@earendil-works/chord").BooleanSchema>;
                 readonly answerApproval: import("@earendil-works/chord").Method<Schema<import("./index.ts").AnswerApprovalInput>, Schema<import("./index.ts").HumanGateResolveOutcome>>;
                 readonly answerQuestion: import("@earendil-works/chord").Method<Schema<import("./index.ts").AnswerQuestionInput>, Schema<import("./index.ts").HumanGateResolveOutcome>>;
@@ -670,6 +672,7 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                         id: string;
                         kind: string;
                         mustLock?: boolean | undefined;
+                        requiresFreshLock?: string | undefined;
                         before?: string[] | undefined;
                         when?: {
                             field: string;

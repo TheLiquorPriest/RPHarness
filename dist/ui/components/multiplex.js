@@ -69,9 +69,22 @@ export function seatStatus(seat) {
         return seat.lastFault ? faults[seat.lastFault.code] : "Paused";
     return { idle: "Idle", running: "Working…", parked: "Waiting" }[seat.status];
 }
-export function coordination(view) {
+export function coordination(view, live) {
     const seats = new Map(seatHealth(view).map(s => [s.id, s]));
+    const seatLabel = (nodeId) => {
+        const id = nodeId.startsWith("actor:") ? nodeId.slice(6) : nodeId;
+        return seatName(seats.get(id));
+    };
     const lines = [];
+    if (live?.holds?.sessionHold)
+        lines.push("Session held");
+    for (const roomId of Object.keys(live?.holds?.roomHolds ?? {})) {
+        const channel = view.visibleChannels.find(c => c.id === roomId);
+        lines.push((channel ? channelName(channel) : "Room") + " held");
+    }
+    for (const actorId of Object.keys(live?.holds?.actorHolds ?? {})) {
+        lines.push(seatLabel(actorId) + " paused");
+    }
     for (const b of view.activeBarriers) {
         if (b.status !== "waiting")
             continue;
@@ -82,6 +95,13 @@ export function coordination(view) {
         const remaining = b.mode.kind === "quorum" ? b.mode.count - b.satisfiedBy.length : undefined;
         const who = remaining ? remaining + " of " + targets.join(", ") : targets.join(b.mode.kind === "any" ? " or " : " and ");
         lines.push(seatName(seats.get(b.waitingSeatId)) + " is waiting on " + who);
+    }
+    const barrierWaiters = new Set(view.activeBarriers.map(b => b.waitingSeatId));
+    for (const edge of Object.values(live?.waitGraph?.edges ?? {})) {
+        const waiterId = edge.waiterNodeId.startsWith("actor:") ? edge.waiterNodeId.slice(6) : edge.waiterNodeId;
+        if (barrierWaiters.has(waiterId) || !edge.targetNodeIds.length)
+            continue;
+        lines.push(seatLabel(edge.waiterNodeId) + " is waiting on " + edge.targetNodeIds.map(seatLabel).join(" and "));
     }
     const waiting = new Set(view.activeBarriers.map(b => b.waitingSeatId));
     for (const seat of seats.values()) {

@@ -1,7 +1,7 @@
 import type { Context } from "@earendil-works/chord/context";
-import { type ConversationRecord, type EntryRecord, type JsonObject } from "@earendil-works/pi-durable";
 import type { ActorSummary, CompactionSummaryItem, ContextInventory, CurateWindowDirectInput, CurateWindowDirectResult, HostModelInfo, ReadConversationResult, ReadDocumentSliceInput, ReadDocumentSliceResult, RoomReadResult, StandingSummaryRead, UsageWindowRead } from "rp-harness/contracts";
-import type { ISql, Sql } from "postgres";
+import type { Sql } from "postgres";
+export { loadConversationChain, materializeDocById, queryFullWindowEntries } from "./windows.ts";
 import { type ViewQuery } from "../../multiplex/adapter/views.ts";
 import type { SessionCatalog } from "../catalog/index.ts";
 export type ReadPlaneOptions = {
@@ -12,21 +12,6 @@ export type ReadPlaneOptions = {
         scope?: Record<string, string>;
     }, ctx: Context) => Promise<HostModelInfo[]>;
 };
-export declare function materializeDocById(sql: ISql, sessionId: string, docId: string): Promise<{
-    value: JsonObject;
-    version: number;
-} | undefined>;
-export declare function loadConversationChain(sql: Sql, sessionId: string, conversationId: number): Promise<{
-    root: ConversationRecord;
-    segments: Array<{
-        conversationId: number;
-        upper?: number;
-    }>;
-} | undefined>;
-export declare function queryFullWindowEntries(sql: Sql, sessionId: string, segments: Array<{
-    conversationId: number;
-    upper?: number;
-}>): Promise<EntryRecord[]>;
 export declare function createReadPlane(options: ReadPlaneOptions): {
     readConversation: (args: {
         id: string;
@@ -254,8 +239,9 @@ export declare function createReadPlane(options: ReadPlaneOptions): {
         id: string;
         conversationId?: number;
     }, ctx: Context) => Promise<UsageWindowRead | null>;
-    curateWindowDirect: (_args: CurateWindowDirectInput, _ctx: Context) => Promise<CurateWindowDirectResult>;
-    readDocumentSlice: (_args: ReadDocumentSliceInput, _ctx: Context) => Promise<ReadDocumentSliceResult | null>;
+    curateWindowDirect(input: CurateWindowDirectInput, ctx: Context): Promise<CurateWindowDirectResult>;
+    invalidateInventories: (id: string) => void;
+    readDocumentSlice(input: ReadDocumentSliceInput, ctx: Context): Promise<ReadDocumentSliceResult | null>;
 };
 export type ReadPlane = ReturnType<typeof createReadPlane>;
 //# sourceMappingURL=index.d.ts.map

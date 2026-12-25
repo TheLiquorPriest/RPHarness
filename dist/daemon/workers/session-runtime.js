@@ -8,18 +8,18 @@ import { loadQuickJSWasm } from "@earendil-works/pi-codemode";
 import { compile } from "@earendil-works/pi-schema";
 import { constant, defineFacet } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { Actors, ActorState, Rooms, createCoreSessionExtensions, registerActor, visibleRoom } from "../../core/index.js";
+import { abortRunEpoch, Actors, ActorState, bindRunEpoch, createHoldGateExtension, Holds, joinStandingActors, recordRunEpochSubmission, Rooms, WaitGraph, wakeStandingActors, createCoreSessionExtensions, registerActor, visibleRoom } from "../../core/index.js";
 import { actorSummary, configureSeat, isActorToolMap } from "../../core/actors/state.js";
-import { autoTitleFromText, buildContextInventory, contextInventory, exciseActorEntries, isRawMachineTitle, previewFromEntry, windowOp } from "../../context/index.js";
+import { buildContextInventory, contextInventory, exciseActorEntries, previewFromEntry, windowOp } from "../../context/index.js";
 import { createGuidanceResolver, resolveShippedGuidanceDir } from "../../guidance/index.js";
 import { fileRootsFor, layerOrder } from "../../guidance/loader/roots.js";
 import { canonicalModel, canonicalProvider, matchModel } from "../../models/provider.js";
 import { createRphModels } from "../../models/index.js";
 import { ROOT_CONVERSATION_ID, AgentDoc, configure, defineDoc, Harness } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { CatalogContract, ConversationContract, hostGuidanceRoots, RoomContract, SessionContract, sessionKindLabel } from "rp-harness/contracts";
+import { CatalogContract, ConversationContract, hostGuidanceRoots, RoomContract, SessionContract } from "rp-harness/contracts";
 import { openPostgresStorage } from "../../storage/postgres/index.js";
-import { pendingViews } from "../../tools/room/gates.js";
+import { createSpendLimitGate, pendingViews } from "../../tools/room/gates.js";
 import { createToolAllowlistGuardExtension } from "../../tools/files/search.js";
 import { createRphFitImagesExtension } from "../../tools/images/processor.js";
 import { seatId } from "../../multiplex/adapter/index.js";
@@ -33,7 +33,9 @@ import { createPostgresPool, ensurePostgresConnection } from "../postgres/index.
 import { loadConversationChain, queryFullWindowEntries } from "../read-plane/index.js";
 import { bindHostModels, createHostGuidanceOverlay, createHostToolsExtension } from "./host-bridge.js";
 import { createRoom } from "./rooms.js";
-import { createActorRuntimeExtension, createFauxActorTagExtension, createListWindow, createSessionRoomRouter, hostRetry, installFauxProvider, normalizeEnsureActor, readyModel, warmSessionModels, workerInput, workerSettings } from "./session-helpers.js";
+import { createSessionEventStream } from "./event-stream.js";
+import { createSessionControls } from "./session-controls.js";
+import { createActorRuntimeExtension, createFauxActorTagExtension, createListWindow, createSessionRoomRouter, hostRetry, installFauxProvider, normalizeEnsureActor, readConversationSpend, readyModel, syncCatalogMetadata, warmSessionModels, workerInput, workerSettings } from "./session-helpers.js";
 import { ApprovalSignal, Cell, QuestionSignal } from "./supervisor.js";
 export { ApprovalSignal, QuestionSignal };
 export const SessionBindings = defineDoc({
@@ -52,31 +54,6 @@ export const ProvenanceDoc = defineDoc({
     initial: () => ({ byEntryId: {} }),
     checkpointWhen: (_, __, info) => info.deltasSinceBase >= 64,
 });
-async function syncCatalogMetadata(sql, sessionId, patch) {
-    if (!sql)
-        return;
-    try {
-        const [row] = await sql `
-      SELECT title, kind, created_at FROM rph_catalog_sessions WHERE id = ${sessionId}
-    `;
-        if (!row)
-            return;
-        const nextTitle = patch.autoTitleText && isRawMachineTitle(row.title)
-            ? autoTitleFromText(patch.autoTitleText, Number(row.created_at), sessionKindLabel(row.kind))
-            : row.title;
-        const preview = patch.preview ?? null;
-        const now = Date.now();
-        await sql `
-      UPDATE rph_catalog_sessions
-      SET title = ${nextTitle},
-          preview = COALESCE(${preview}, preview),
-          updated_at = GREATEST(updated_at, ${now}),
-          conversation_id = COALESCE(${patch.conversationId ?? null}, conversation_id)
-      WHERE id = ${sessionId}
-    `;
-    }
-    catch { /* catalog sync is best-effort */ }
-}
 function createProvenanceTracker(harness, start) {
     const watchers = new Map();
     const chains = new Map();
@@ -165,7 +142,7 @@ function createProvenanceTracker(harness, start) {
     return { track, flush, close };
 }
 export function createSessionWorkerFacet(runtime, extensions = {}, onTrackConversation) {
-    const { harness, root, rootActorId, models, actors, hostModels, start, pgSql, mux, rooms } = runtime;
+    const { harness, root, rootActorId, models, actors, hostModels, start, pgSql, mux, rooms, eventStream, controls } = runtime;
     async function target(id, ctx) {
         if (id === undefined || id === root.id)
             return root;
@@ -231,12 +208,20 @@ export function createSessionWorkerFacet(runtime, extensions = {}, onTrackConver
             const taskGraph = self.follow(runtime.publicGraph.follow);
             const roster = self.follow((observer, ctx) => harness.observeDoc(Actors, observer, ctx));
             const index = self.follow((observer, ctx) => harness.observeDoc(Rooms, observer, ctx));
+            const waitGraph = self.follow(async (observer, ctx) => {
+                await harness.commit(async (tx) => { await tx.doc(WaitGraph); }, ctx);
+                return harness.observeDoc(WaitGraph, observer, ctx);
+            });
+            const holds = self.follow(async (observer, ctx) => {
+                await harness.commit(async (tx) => { await tx.doc(Holds); }, ctx);
+                return harness.observeDoc(Holds, observer, ctx);
+            });
             const pending = pendingViews(harness, self);
             return {
                 pid: constant(process.pid),
-                headEventSeq: constant(0),
-                waitGraph: constant({ edges: {}, revision: 0 }),
-                holds: constant({ runEpochId: "", roomHolds: {}, actorHolds: {}, revision: 0 }),
+                headEventSeq: self.follow(eventStream.headEventSeq.follow),
+                waitGraph,
+                holds,
                 multiplexSummary: followMultiplex(runtime, self),
                 async registerSeat(input, ctx) {
                     const seat = await mux.register(input, ctx);
@@ -258,28 +243,32 @@ export function createSessionWorkerFacet(runtime, extensions = {}, onTrackConver
                 pendingQuestions: pending.pendingQuestions,
                 contextInventory: makeInventoryCell(self, root.id, view),
                 ping: async () => ({ pid: process.pid, id, conversationId: root.id }),
-                async submit({ text, conversationId, ...options }, ctx) {
+                async submit({ text, conversationId, runEpochId, ...options }, ctx) {
                     const id = conversationId ?? root.id;
                     await onTrackConversation?.(id, ctx, false);
                     const sub = await runtime.submitInput({ conversationId: id, ...options, content: text }, ctx);
+                    if (runEpochId) {
+                        await harness.commit(async (tx) => {
+                            await recordRunEpochSubmission(tx, runEpochId, id, sub.id);
+                            await bindRunEpoch(tx, id, sub.id, runEpochId);
+                        }, ctx);
+                    }
                     if (id === root.id && text.trim()) {
                         void syncCatalogMetadata(pgSql, start.id, {
-                            autoTitleText: text,
-                            preview: text.replace(/\s+/g, " ").trim().slice(0, 120),
-                            conversationId: root.id,
+                            autoTitleText: text, preview: text.replace(/\s+/g, " ").trim().slice(0, 120), conversationId: root.id,
                         });
                     }
                     return { id: sub.id, conversationId: id };
                 },
-                editQueuedSubmission: async () => { throw new Error("session_controls_unwired"); },
-                withdrawQueuedSubmission: async () => { throw new Error("session_controls_unwired"); },
-                wakeActorNow: async () => { throw new Error("session_controls_unwired"); },
-                wakeActors: async () => { throw new Error("standing_actors_unwired"); },
-                joinActors: async () => { throw new Error("standing_actors_unwired"); },
-                abortEpoch: async () => { throw new Error("abort_epoch_unwired"); },
-                holdScope: async () => { throw new Error("holds_unwired"); },
-                hotSwapModel: async () => { throw new Error("hotswap_unwired"); },
-                readEvents: async () => ({ events: [], headEventSeq: 0, gapDetected: false }),
+                editQueuedSubmission: controls.editQueuedSubmission,
+                withdrawQueuedSubmission: controls.withdrawQueuedSubmission,
+                wakeActorNow: controls.wakeActorNow,
+                wakeActors: (input, ctx) => wakeStandingActors(harness, actors, input, ctx),
+                joinActors: (input, ctx) => joinStandingActors(harness, actors, input, ctx, { waiterConversationId: root.id }),
+                abortEpoch: (input, ctx) => abortRunEpoch(harness, input, ctx),
+                holdScope: controls.holdScope,
+                hotSwapModel: controls.hotSwapModel,
+                readEvents: async (input) => eventStream.readEvents(input),
                 async continueRun({ conversationId, requestId }, ctx) {
                     const conversation = await target(conversationId, ctx);
                     await onTrackConversation?.(conversation.id, ctx, false);
@@ -409,15 +398,8 @@ export function createSessionWorkerFacet(runtime, extensions = {}, onTrackConver
                     const all = (await harness.snapshot(Rooms, ctx))?.byId ?? {};
                     return Object.values(all).filter(room => visibleRoom(room, seatId(actorId)));
                 },
-                async answerApproval({ taskId, key, digest, decision }, ctx) {
-                    const approved = decision === "approve" || decision === "approve_spend_limit";
-                    const delivered = await harness.signal(taskId, ApprovalSignal, key, { digest, approved }, ctx) === "delivered";
-                    return delivered ? { status: "resolved" } : { status: "expired" };
-                },
-                async answerQuestion({ taskId, key, action, answer }, ctx) {
-                    const delivered = await harness.signal(taskId, QuestionSignal, key, { answer: action === "pass_empty" ? "" : (answer ?? "") }, ctx) === "delivered";
-                    return delivered ? { status: "resolved" } : { status: "expired" };
-                },
+                answerApproval: controls.answerApproval,
+                answerQuestion: controls.answerQuestion,
                 ...extensions.session?.(runtime, self),
             };
         });
@@ -472,12 +454,13 @@ export async function openSessionWorker(start, ctx, extensions = {}) {
         : undefined;
     const fileRoots = fileRootsFor(layers);
     const guidance = deps?.guidance ?? createGuidanceResolver(layers, hostOverlay ? { overlay: hostOverlay } : undefined);
-    const initial = hostOverlay ? { compaction: {}, retry: {}, attachments: {} } : await workerSettings(guidance);
+    const initial = hostOverlay ? { compaction: {}, retry: {}, attachments: {}, spendLimitUsd: undefined } : await workerSettings(guidance);
     const loaded = {
         compaction: { ...initial.compaction, ...deps?.settings?.compaction },
         retry: { ...initial.retry, ...deps?.retry },
         attachments: { ...initial.attachments, ...deps?.attachments },
     };
+    let spendLimitUsd = initial.spendLimitUsd;
     const codemodeWorker = resolveBundledAsset("RPH_CODEMODE_WORKER", "codemode-worker.js");
     const codemodeWasm = resolveBundledAsset("RPH_CODEMODE_WASM", "quickjs.wasm");
     const codemodeSandbox = (codemodeWorker || codemodeWasm)
@@ -545,6 +528,8 @@ export async function openSessionWorker(start, ctx, extensions = {}) {
             return isActorToolMap(tools) ? tools : undefined;
         }),
         createActorRuntimeExtension(start.id, models),
+        createSpendLimitGate(getHarness, (api, callCtx) => readConversationSpend(api, callCtx, spendLimitUsd)),
+        createHoldGateExtension(getHarness),
     ];
     const core = createCoreSessionExtensions({
         ...deps,
@@ -597,6 +582,7 @@ export async function openSessionWorker(start, ctx, extensions = {}) {
     let detachRootPreview;
     let detachActorProv;
     let provenanceTracker;
+    let eventStream;
     let resumed = false;
     try {
         harness = await Harness.open(storage, extensions.options?.(start, defaults) ?? defaults, ctx);
@@ -615,6 +601,7 @@ export async function openSessionWorker(start, ctx, extensions = {}) {
                 Object.assign(loaded.compaction, next.compaction, deps?.settings?.compaction);
                 Object.assign(loaded.retry, next.retry, deps?.retry);
                 Object.assign(loaded.attachments, next.attachments, deps?.attachments);
+                spendLimitUsd = next.spendLimitUsd;
             });
             latest = refresh;
             return refresh;
@@ -665,6 +652,12 @@ export async function openSessionWorker(start, ctx, extensions = {}) {
         const session = await core.bind(harness, root, ctx, { id: start.id, storage, sql: pgSql });
         boundSession = session;
         const submitInput = workerInput(session, images, hostModelBridge);
+        eventStream = createSessionEventStream(harness, root.id);
+        await eventStream.ready;
+        const controls = createSessionControls({
+            harness, root, models, actors: session.actors, hostModels: hostModelBridge,
+            sessionId: start.id, getHost: extensions.getHost, mux: session.mux,
+        });
         // Headless provenance tracking across root, all actors, and delegated/background conversations
         // regardless of UI contextInventory subscribers or storage backend.
         await provenanceTracker.track(root.id, false);
@@ -704,7 +697,7 @@ export async function openSessionWorker(start, ctx, extensions = {}) {
             }, ctx);
             detachRootPreview = () => obs.detach();
         }
-        const facet = createSessionWorkerFacet({ start, hostModels: hostModelBridge, pgSql, publicGraph, submitInput, refreshSettings, ...session }, extensions, (convId, _ctx, isFresh) => provenanceTracker.track(convId, isFresh));
+        const facet = createSessionWorkerFacet({ start, hostModels: hostModelBridge, pgSql, publicGraph, eventStream, controls, submitInput, refreshSettings, ...session }, extensions, (convId, _ctx, isFresh) => provenanceTracker.track(convId, isFresh));
         const readyGuidance = async (callCtx = ctx) => {
             await warmSessionModels(session, root.id, initialAgent, deps?.actors, callCtx, hostModelBridge);
             if (!hostOverlay)
@@ -729,6 +722,7 @@ export async function openSessionWorker(start, ctx, extensions = {}) {
             readyGuidance,
             resume,
             async close(context) {
+                eventStream?.close();
                 detachRootPreview?.();
                 detachActorProv?.();
                 graph.detach();
@@ -745,6 +739,7 @@ export async function openSessionWorker(start, ctx, extensions = {}) {
         };
     }
     catch (error) {
+        eventStream?.close();
         detachRootPreview?.();
         detachActorProv?.();
         provenanceTracker?.close();

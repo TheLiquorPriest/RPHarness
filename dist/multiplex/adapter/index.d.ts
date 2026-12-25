@@ -78,6 +78,7 @@ export declare function openMultiplex(harness: Harness, actors: ActorRegistry, r
         ensure: (actor: import("../../index.ts").Actor, ctx: Context) => Promise<import("@earendil-works/pi-durable").Conversation>;
         ensureRoot: (actor: import("../../index.ts").Actor, ctx: Context) => Promise<string>;
         find: (id: string, ctx: Context) => Promise<import("@earendil-works/pi-durable").Conversation | undefined>;
+        standing(tx: Tx, actorId: string): Promise<ConversationId>;
         stretch(actorId: string, ctx: Context): Promise<import("@earendil-works/pi-durable").EntryRecord>;
         fork(parent: import("@earendil-works/pi-durable").Conversation, at: import("@earendil-works/pi-durable").EntryId, ctx: Context, actor?: import("../../index.ts").Actor, rebind?: boolean): Promise<import("@earendil-works/pi-durable").Conversation>;
     };

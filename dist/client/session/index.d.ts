@@ -6,6 +6,9 @@ type Status = SessionSnapshot["status"];
 type SessionRef = Reference<typeof SessionContract>;
 type RoomArgs<M extends keyof Reference<typeof RoomContract>> = Reference<typeof RoomContract>[M] extends (args: infer A, ctx: Context) => unknown ? A : never;
 export interface SessionClient extends RphSessionClient {
+    getSnapshot(): SessionSnapshot & {
+        lastEventSeq: number;
+    };
     openRoom(roomId: string): Promise<RoomClient>;
     openChild(conversationId: number, transcript?: SessionTranscript): Promise<SessionClient>;
 }

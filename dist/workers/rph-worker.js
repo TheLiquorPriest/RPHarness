@@ -57863,7 +57863,7 @@ function is4xx(e) {
 function isFatal4xx(e) {
   return is4xx(e) && !isStatus(e, 408) && !isStatus(e, 409) && !isStatus(e, 429);
 }
-function backoff(attempt, baseMs, capMs) {
+function backoff2(attempt, baseMs, capMs) {
   return Math.min(baseMs * 2 ** attempt, capMs);
 }
 function jitter(lowMs, highMs) {
@@ -57908,8 +57908,8 @@ var init_helper_client = __esm(() => {
 });
 
 // node_modules/@anthropic-ai/sdk/lib/environments/poller.mjs
-function backoff2(attempt) {
-  return backoff(attempt, POLL_BACKOFF_BASE_MS, POLL_BACKOFF_CAP_MS);
+function backoff3(attempt) {
+  return backoff2(attempt, POLL_BACKOFF_BASE_MS, POLL_BACKOFF_CAP_MS);
 }
 function defaultWorkerId() {
   const env = globalThis.process?.env;
@@ -57987,7 +57987,7 @@ var init_poller = __esm(() => {
                 log.error("poll failed permanently, stopping poller", { error: String(e) });
                 throw e;
               }
-              const wait = applyJitter(backoff2(attempt));
+              const wait = applyJitter(backoff3(attempt));
               log.warn("poll failed, backing off", { error: String(e), backoff_ms: wait });
               attempt++;
               await sleep5(wait, __classPrivateFieldGet2(this, _WorkPoller_controller, "f").signal);
@@ -58614,7 +58614,7 @@ var init_SessionToolRunner = __esm(() => {
           const remainingMs = __classPrivateFieldGet2(this, _SessionToolRunner_sendRetryWindowMs, "f") - (Date.now() - start);
           if (remainingMs <= 0)
             break;
-          const waitMs = Math.min(applyJitter(backoff(attempt - 1, SEND_BACKOFF_START_MS, SEND_BACKOFF_CAP_MS)), remainingMs);
+          const waitMs = Math.min(applyJitter(backoff2(attempt - 1, SEND_BACKOFF_START_MS, SEND_BACKOFF_CAP_MS)), remainingMs);
           __classPrivateFieldGet2(this, _SessionToolRunner_logger, "f").warn("tool result send failed; retrying", {
             tool_use_id: toolUseId,
             attempt,
@@ -156444,7 +156444,8 @@ var windowOperation = obj2({
   action: oneOf2("let_go", "bring_back", "handoff"),
   entryIds: opt(entryIds),
   text: opt(str2()),
-  housekeepingCheckpoint: opt(bool2())
+  housekeepingCheckpoint: opt(bool2()),
+  expectedHeadEntryId: opt(int2({ min: 0 }))
 });
 var sendInput = obj2({
   ...target2,
@@ -156525,6 +156526,7 @@ var SessionContract = remote("rph.session", {
         id: str2(),
         kind: str2(),
         mustLock: opt(bool2()),
+        requiresFreshLock: opt(str2()),
         before: opt(arr2(str2())),
         when: opt(obj2({ field: str2(), op: oneOf2("gt", "gte", "eq", "lt", "lte"), value: union2([num2(), str2(), bool2()]) }))
       }))),
@@ -158280,6 +158282,21 @@ function materializeDocumentValue(definition, record, version, value) {
     return value;
   return copyJson(definition.migrate(value, version));
 }
+// node_modules/@earendil-works/pi-durable/dist/entries.js
+function defineEntry(kind) {
+  if (typeof kind !== "string" || kind.length === 0)
+    throw new TypeError("Entry kind must be a non-empty string");
+  return {
+    kind,
+    is: (entry) => entry !== undefined && entry.kind === kind
+  };
+}
+var UserEntry = defineEntry("pi.user");
+var AssistantEntry = defineEntry("pi.assistant");
+var SystemEntry = defineEntry("pi.system");
+var ToolResultEntry = defineEntry("pi.tool-result");
+var ResetEntry = defineEntry("pi.reset");
+var CompactionEntry = defineEntry("pi.compaction");
 // node_modules/@earendil-works/pi-durable/dist/errors.js
 function errorMessage2(error) {
   if (error instanceof Error)
@@ -161926,22 +161943,6 @@ function isRetryableAssistantError(message) {
 function isProviderLimitError(errorMessage) {
   return NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(errorMessage);
 }
-
-// node_modules/@earendil-works/pi-durable/dist/entries.js
-function defineEntry(kind) {
-  if (typeof kind !== "string" || kind.length === 0)
-    throw new TypeError("Entry kind must be a non-empty string");
-  return {
-    kind,
-    is: (entry) => entry !== undefined && entry.kind === kind
-  };
-}
-var UserEntry = defineEntry("pi.user");
-var AssistantEntry = defineEntry("pi.assistant");
-var SystemEntry = defineEntry("pi.system");
-var ToolResultEntry = defineEntry("pi.tool-result");
-var ResetEntry = defineEntry("pi.reset");
-var CompactionEntry = defineEntry("pi.compaction");
 
 // node_modules/@earendil-works/pi-durable/dist/tasks.js
 function defineTask(definition) {
@@ -169729,223 +169730,6 @@ function scanStart(requested, cursor, fallback) {
 function nextCursor(id, order) {
   return { after: id, order };
 }
-// src/core/actors/state.ts
-init_models();
-var Actors = defineDoc({
-  kind: "rph.actors",
-  version: 1,
-  scope: "session",
-  initial: () => ({ byId: {} }),
-  checkpointWhen: () => true
-});
-var ActorState = defineDoc({
-  version: 1,
-  scope: "conversation",
-  history: "latest",
-  fork: "initial",
-  checkpointWhen: () => true,
-  kind: "rph.actor.state",
-  initial: () => ({ id: "", name: "", standing: false, stretch: 0 })
-});
-function isActorToolMap(tools) {
-  return !!tools && !Array.isArray(tools) && !Array.isArray(tools.remove);
-}
-function actorSummary(state, conversationId) {
-  const { id, role, name, standing, model, thinkingLevel, sampling, limits } = state;
-  return {
-    id,
-    name,
-    conversationId,
-    standing,
-    ...role && { role },
-    ...model && { model },
-    ...thinkingLevel && { thinkingLevel },
-    ...sampling && { sampling },
-    ...limits && { limits }
-  };
-}
-async function configureSeat(models, tx, id, change, listed) {
-  if (change)
-    await configure(tx, id, change);
-  const agent = await tx.doc(AgentDoc, id);
-  const model = agent.model && models?.getModel(agent.model.provider, agent.model.modelId);
-  if (model && agent.thinkingLevel !== undefined) {
-    const level = clampThinkingLevel(model, agent.thinkingLevel);
-    if (level !== agent.thinkingLevel)
-      await configure(tx, id, { thinkingLevel: level });
-  }
-  const state = await tx.doc(ActorState, id);
-  if (!state.id)
-    return model;
-  if (agent.model)
-    state.model = { ...agent.model };
-  else
-    delete state.model;
-  if (agent.thinkingLevel)
-    state.thinkingLevel = agent.thinkingLevel;
-  else
-    delete state.thinkingLevel;
-  if (listed !== false) {
-    const { byId } = await tx.doc(Actors);
-    const key = "actor:" + state.id;
-    if (listed || byId[key]?.conversationId === id)
-      byId[key] = actorSummary(state, id);
-  }
-  return model;
-}
-
-// src/core/actors/registry.ts
-var rewind = {
-  version: 1,
-  scope: "conversation",
-  history: "rewindable",
-  fork: "asOf",
-  checkpointWhen: () => true
-};
-var Todo = defineDoc({
-  ...rewind,
-  kind: "rph.todo",
-  initial: () => ({ work: null, items: [] })
-});
-var Workflow = defineDoc({
-  ...rewind,
-  kind: "rph.workflow",
-  initial: () => ({ work: null, chosen: null, loaded: [], skills: [] })
-});
-var CORE_EXT_NAMES = ["rph.context", "rph.retry", "rph.core", "rph.seat.tools", "rph.actor.runtime"];
-async function ensureConversationDocs(tx, conversationId) {
-  const agent = await tx.doc(AgentDoc, conversationId);
-  if (Array.isArray(agent.extensions)) {
-    for (const name of CORE_EXT_NAMES)
-      if (!agent.extensions.includes(name))
-        agent.extensions.push(name);
-  } else if (agent.extensions?.remove?.some((name) => CORE_EXT_NAMES.includes(name))) {
-    agent.extensions.remove = agent.extensions.remove.filter((name) => !CORE_EXT_NAMES.includes(name));
-  }
-  await tx.doc(Todo, conversationId);
-  await tx.doc(Workflow, conversationId);
-}
-async function ensureRootActor(tx, conversationId, actor, models) {
-  const actors = await tx.doc(Actors);
-  const state = await tx.doc(ActorState, conversationId);
-  if (state.id) {
-    const existingKey = "actor:" + state.id;
-    const listed = actors.byId[existingKey];
-    await registerActor(tx, conversationId, { ...actor, id: state.id }, !listed || listed.conversationId === conversationId, false, models);
-    return state.id;
-  }
-  const primaryKey = "actor:" + actor.id;
-  const primary = actors.byId[primaryKey];
-  if (!primary || primary.conversationId === conversationId) {
-    await registerActor(tx, conversationId, actor, true, false, models);
-    return actor.id;
-  }
-  const scopedId = `${actor.id}:${conversationId}`;
-  await registerActor(tx, conversationId, {
-    ...actor,
-    id: scopedId,
-    name: actor.name ?? actor.id
-  }, true, false, models);
-  return scopedId;
-}
-async function registerActor(tx, conversationId, actor, listed = true, rebind = false, models) {
-  if (!actor.id || actor.id.includes("/") || actor.id.includes("+"))
-    throw new Error("actor_id");
-  const actors = listed ? await tx.doc(Actors) : undefined;
-  const key = "actor:" + actor.id;
-  const existing = actors?.byId[key];
-  if (existing && existing.conversationId !== conversationId && !rebind)
-    throw new Error("actor_exists");
-  const state = await tx.doc(ActorState, conversationId);
-  if (state.id && state.id !== actor.id && !rebind)
-    throw new Error("actor_mismatch");
-  state.name = actor.name ?? (state.id ? state.name : actor.id);
-  state.id = actor.id;
-  state.standing = actor.standing ?? state.standing ?? false;
-  if (actor.role === null)
-    delete state.role;
-  else if (actor.role !== undefined)
-    state.role = actor.role;
-  if (actor.sampling === null)
-    delete state.sampling;
-  else if (actor.sampling !== undefined)
-    state.sampling = actor.sampling;
-  const hadTurnLimit = state.limits?.maxTurns !== undefined;
-  if (actor.limits === null)
-    delete state.limits;
-  else if (actor.limits !== undefined)
-    state.limits = actor.limits;
-  const replaceTurns = actor.limits === null || actor.limits?.maxTurns !== undefined || actor.limits !== undefined && hadTurnLimit;
-  await configureSeat(models, tx, conversationId, {
-    ...actor.agent,
-    ...actor.thinkingLevel !== undefined && { thinkingLevel: actor.thinkingLevel },
-    ...replaceTurns && { maxTurns: actor.limits?.maxTurns ?? null }
-  }, listed);
-  if (actor.tools !== undefined) {
-    const agent = await tx.doc(AgentDoc, conversationId);
-    if (actor.tools === null) {
-      delete state.tools;
-      delete agent.tools;
-    } else {
-      state.tools = actor.tools;
-      const tools = actor.tools;
-      if (isActorToolMap(tools))
-        agent.tools = { remove: Object.keys(tools).filter((name) => tools[name] === "off") };
-      else
-        agent.tools = Array.isArray(tools) ? [...tools] : { remove: [...tools.remove] };
-    }
-  }
-  await ensureConversationDocs(tx, conversationId);
-}
-function createActorRegistry(harness, root, models) {
-  async function ensure(actor, ctx) {
-    const id = await harness.commit(async (tx) => {
-      const existing = (await tx.doc(Actors)).byId["actor:" + actor.id];
-      if (existing) {
-        await registerActor(tx, existing.conversationId, actor, true, false, models);
-        return existing.conversationId;
-      }
-      const id = actor.id === "lead" ? root.id : (await tx.createConversation({ ownership: { kind: "ownerless" } })).id;
-      if (id !== root.id) {
-        const model = (await tx.doc(AgentDoc, root.id)).model;
-        if (model)
-          await configure(tx, id, { model });
-      }
-      await registerActor(tx, id, actor, true, false, models);
-      return id;
-    }, ctx);
-    return await harness.conversation(id, ctx);
-  }
-  async function find(id, ctx) {
-    const actor = (await harness.snapshot(Actors, ctx))?.byId["actor:" + id];
-    return actor && harness.conversation(actor.conversationId, ctx);
-  }
-  async function ensureRoot(actor, ctx) {
-    return harness.commit((tx) => ensureRootActor(tx, root.id, actor, models), ctx);
-  }
-  return {
-    ensure,
-    ensureRoot,
-    find,
-    async stretch(actorId, ctx) {
-      const actor = await find(actorId, ctx);
-      if (!actor)
-        throw new Error("actor_missing");
-      return actor.commit(async (tx) => {
-        const state = await tx.doc(ActorState, actor.id);
-        if (!state.standing)
-          throw new Error("actor_not_standing");
-        return tx.appendEntry(actor.id, { kind: "rph.stretch", data: { actorId, stretch: ++state.stretch } });
-      }, ctx);
-    },
-    async fork(parent, at, ctx, actor, rebind = false) {
-      return parent.fork(at, {
-        ownership: { kind: "ownerless" },
-        init: (tx, id) => registerActor(tx, id, actor ?? { id: "branch:" + id }, !!actor, rebind, models)
-      }, ctx);
-    }
-  };
-}
 // node_modules/pi-multiplex/dist/docs.js
 function muxFamily(kind, schema) {
   const validator = compile(schema);
@@ -170941,6 +170725,722 @@ async function readMultiplexView(source, options) {
   const view = { seats, visibleChannels, messages, artifacts, activeBarriers };
   return { ...view, coordinationSummary: summarize(view) };
 }
+// src/core/actors/state.ts
+init_models();
+var Actors = defineDoc({
+  kind: "rph.actors",
+  version: 1,
+  scope: "session",
+  initial: () => ({ byId: {} }),
+  checkpointWhen: () => true
+});
+var ActorState = defineDoc({
+  version: 1,
+  scope: "conversation",
+  history: "latest",
+  fork: "initial",
+  checkpointWhen: () => true,
+  kind: "rph.actor.state",
+  initial: () => ({ id: "", name: "", standing: false, stretch: 0, configGeneration: 0 })
+});
+function isActorToolMap(tools) {
+  return !!tools && !Array.isArray(tools) && !Array.isArray(tools.remove);
+}
+function actorSummary(state, conversationId) {
+  const { id, role, name, standing, model, thinkingLevel, sampling, limits } = state;
+  return {
+    id,
+    name,
+    conversationId,
+    standing,
+    configGeneration: state.configGeneration ?? 0,
+    ...state.standingPaused !== undefined && { standingPaused: state.standingPaused },
+    ...role && { role },
+    ...model && { model },
+    ...thinkingLevel && { thinkingLevel },
+    ...sampling && { sampling },
+    ...limits && { limits }
+  };
+}
+async function configureSeat(models, tx, id, change, listed, forceGeneration = false) {
+  const agent = await tx.doc(AgentDoc, id);
+  const provider = agent.model?.provider, modelId = agent.model?.modelId, effort = agent.thinkingLevel;
+  if (change)
+    await configure(tx, id, change);
+  const model = agent.model && models?.getModel(agent.model.provider, agent.model.modelId);
+  if (model && agent.thinkingLevel !== undefined) {
+    const level = clampThinkingLevel(model, agent.thinkingLevel);
+    if (level !== agent.thinkingLevel)
+      await configure(tx, id, { thinkingLevel: level });
+  }
+  const state = await tx.doc(ActorState, id);
+  state.configGeneration ??= 0;
+  if (forceGeneration || provider !== agent.model?.provider || modelId !== agent.model?.modelId || effort !== agent.thinkingLevel)
+    state.configGeneration++;
+  if (!state.id)
+    return model;
+  if (agent.model)
+    state.model = { ...agent.model };
+  else
+    delete state.model;
+  if (agent.thinkingLevel)
+    state.thinkingLevel = agent.thinkingLevel;
+  else
+    delete state.thinkingLevel;
+  if (listed !== false) {
+    const { byId } = await tx.doc(Actors);
+    const key = "actor:" + state.id;
+    if (listed || byId[key]?.conversationId === id)
+      byId[key] = actorSummary(state, id);
+  }
+  return model;
+}
+async function restoreSeatDefault(tx, id, failedInputs) {
+  const state = await tx.doc(ActorState, id);
+  const saved = state.restoreDefault;
+  if (!saved || failedInputs && saved.submissionId !== undefined && !failedInputs.has(saved.submissionId))
+    return;
+  if (saved.generation === state.configGeneration) {
+    if (saved.sampling)
+      state.sampling = { ...saved.sampling };
+    else
+      delete state.sampling;
+    await configureSeat(undefined, tx, id, {
+      model: saved.model ? { ...saved.model } : null,
+      thinkingLevel: saved.thinkingLevel ?? null
+    }, undefined, true);
+    (await tx.doc(ProviderDoc, id)).sessionId = ProviderDoc.definition.initial().sessionId;
+  }
+  delete state.restoreDefault;
+}
+
+// src/core/rooms/wait-graph.ts
+var session = { scope: "session", version: 1, checkpointWhen: () => true };
+var WaitGraph = defineDoc({
+  ...session,
+  kind: "rph.wait-graph",
+  initial: () => ({ edges: {}, revision: 0 })
+});
+var cycle = obj({
+  kind: lit("cycle_detected"),
+  cyclePath: arr(str()),
+  brokenEdge: obj({ fromNodeId: str(), toNodeId: str() })
+});
+var wake = union([
+  cycle,
+  obj({
+    kind: lit("room_idle"),
+    channelId: opt(str()),
+    idleSeats: arr(str()),
+    parkedOnHumanSeats: arr(str()),
+    faultedSeats: arr(SeatFaultRecordSchema)
+  }),
+  obj({ kind: lit("preempted"), reason: oneOf(["urgent_steer", "priority_escalation"]), message: RoomMessageSchema })
+]);
+var WaitGraphWakeSignal = defineSignal({ name: "rph.wait.wake", version: 1, schema: wake });
+var Waiters3 = defineDoc({
+  ...session,
+  kind: "rph.waiters",
+  initial: () => ({ byNode: {} })
+});
+var Interrupted = defineDocFamily({
+  ...session,
+  kind: "rph.wait.interrupted",
+  family: true,
+  initial: (seed) => seed
+});
+function waitPriority(id, standing) {
+  return id === ROOT_CONVERSATION_ID ? 100 : standing ? 50 : 10;
+}
+async function assertNotHelperAncestorWait(tx, conversationId, targetConversationIds) {
+  if (!targetConversationIds.length || (await tx.doc(ActorState, conversationId)).standing)
+    return;
+  const first = await tx.conversation(conversationId);
+  if (!first?.owner)
+    return;
+  const seen = new Set([conversationId]);
+  const targets = new Set(targetConversationIds);
+  const pending = [first];
+  while (pending.length) {
+    const { owner, parent } = pending.pop();
+    const task = owner && await tx.task(owner.taskId);
+    for (const id of [owner?.conversationId, task?.conversationId, parent?.conversationId]) {
+      if (!id || seen.has(id))
+        continue;
+      if (targets.has(id))
+        throw new PluginError("helper_ancestor_wait_forbidden", "helper_ancestor_wait_forbidden");
+      seen.add(id);
+      const next = await tx.conversation(id);
+      if (next)
+        pending.push(next);
+    }
+  }
+}
+function findCycle(edges, incoming, removed) {
+  const start = incoming.waiterNodeId;
+  const parent = new Map;
+  const stack = [start];
+  while (stack.length) {
+    const node = stack.pop();
+    const edge = node === start ? incoming : edges[node];
+    if (!edge || removed.has(node))
+      continue;
+    for (const target of edge.targetNodeIds) {
+      if (target === start) {
+        const path = [start, node];
+        while (path.at(-1) !== start)
+          path.push(parent.get(path.at(-1)));
+        return path.reverse();
+      }
+      if (!parent.has(target)) {
+        parent.set(target, node);
+        stack.push(target);
+      }
+    }
+  }
+}
+async function cancelBarrier(tx, id) {
+  const barrier = await tx.doc(MuxBarrierDocFamily, id, null);
+  if (barrier.status === "waiting")
+    barrier.status = "cancelled";
+  const seat = (await tx.doc(MuxSeatsDocToken, "roster", null)).seats[barrier.waitingSeatId];
+  if (seat?.status === "parked" || seat?.status === "idle") {
+    const run = seat.conversationId && (await tx.doc(LiveDoc, seat.conversationId)).run;
+    seat.status = run ? "running" : "idle";
+  }
+}
+async function clearWaitEdge(tx, waiterNodeId, signalKey) {
+  const graph = await tx.doc(WaitGraph);
+  const edge = graph.edges[waiterNodeId];
+  if (!edge || signalKey !== undefined && edge.signalKey !== signalKey)
+    return false;
+  const { byNode } = await tx.doc(Waiters3);
+  const room = byNode[waiterNodeId]?.room;
+  if (room)
+    await cancelBarrier(tx, room.barrierId);
+  delete byNode[waiterNodeId];
+  delete graph.edges[waiterNodeId];
+  graph.revision++;
+  return true;
+}
+async function signalWaiters(tx, deliveries) {
+  const results = await Promise.all(deliveries.map(({ taskId, signalKey, payload }) => tx.signal(taskId, WaitGraphWakeSignal, signalKey, payload)));
+  for (const result of results) {
+    if (result === "invalid" || result === "not_found")
+      throw new Error("wait_signal_" + result);
+  }
+}
+async function registerWaitEdge(tx, edge, opts = {}) {
+  const graph = await tx.doc(WaitGraph);
+  const { byNode } = await tx.doc(Waiters3);
+  const id = edge.waiterNodeId;
+  const previous = graph.edges[id];
+  if (previous && previous.signalKey !== edge.signalKey)
+    throw new Error("wait_already_active");
+  const victims = new Map;
+  const removed = new Set;
+  for (;; ) {
+    const cyclePath = findCycle(graph.edges, edge, removed);
+    if (!cyclePath)
+      break;
+    let index = 0, victim = edge;
+    for (let i = 1;i < cyclePath.length - 1; i++) {
+      const candidate = graph.edges[cyclePath[i]];
+      if (candidate.priority < victim.priority || candidate.priority === victim.priority && candidate.createdAt > victim.createdAt) {
+        victim = candidate;
+        index = i;
+      }
+    }
+    const brokenEdge = { fromNodeId: victim.waiterNodeId, toNodeId: cyclePath[index + 1] };
+    if (!index)
+      return { ok: false, status: "cycle_detected", cyclePath, brokenEdge };
+    removed.add(victim.waiterNodeId);
+    victims.set(victim.waiterNodeId, {
+      edge: { ...victim, targetNodeIds: [...victim.targetNodeIds] },
+      payload: { kind: "cycle_detected", cyclePath, brokenEdge }
+    });
+  }
+  const deliveries = [];
+  const callbacks = [];
+  for (const [node, { edge: victim, payload }] of victims) {
+    const taskId = byNode[node]?.taskId;
+    const room = byNode[node]?.room;
+    if (room)
+      await cancelBarrier(tx, room.barrierId);
+    delete graph.edges[node];
+    delete byNode[node];
+    if (opts.onVictim)
+      callbacks.push(() => opts.onVictim(victim, payload.cyclePath, payload.brokenEdge));
+    else if (taskId)
+      deliveries.push({ taskId, signalKey: victim.signalKey, payload });
+    else
+      await tx.doc(Interrupted, victim.signalKey, payload);
+  }
+  graph.edges[id] = edge;
+  byNode[id] = { ...opts.taskId && { taskId: opts.taskId }, ...opts.room && { room: opts.room } };
+  graph.revision++;
+  if (callbacks.length)
+    await Promise.all(callbacks.map((fn) => fn()));
+  else
+    await signalWaiters(tx, deliveries);
+  return { ok: true };
+}
+async function hostWait(harness, ctx, prepare, run) {
+  const signalKey = "join:" + crypto.randomUUID();
+  const interrupted = Promise.withResolvers();
+  let closed = false;
+  const changes = harness.observeCommits({
+    advance({ changes }) {
+      for (const c of changes) {
+        if (c.type === "document" && c.kind === "change" && c.record.kind === Interrupted.definition.kind && c.record.key === signalKey)
+          interrupted.resolve(c.value);
+      }
+    },
+    end() {
+      closed = true;
+    }
+  });
+  let node;
+  try {
+    const registered = await harness.commit(async (tx) => {
+      const edge = await prepare(tx, signalKey);
+      if (!edge.targetNodeIds.length)
+        return { ok: true };
+      node = edge.waiterNodeId;
+      return registerWaitEdge(tx, edge);
+    }, ctx);
+    if (!registered.ok)
+      return {
+        kind: "cycle_detected",
+        cyclePath: registered.cyclePath,
+        brokenEdge: registered.brokenEdge
+      };
+    return await run(interrupted.promise, async (target) => {
+      if (!node)
+        return;
+      await harness.commit(async (tx) => {
+        const graph = await tx.doc(WaitGraph);
+        const edge = graph.edges[node];
+        if (edge?.signalKey !== signalKey || !edge.targetNodeIds.includes(target))
+          return;
+        edge.targetNodeIds = edge.targetNodeIds.filter((id) => id !== target);
+        graph.revision++;
+      }, ctx);
+    });
+  } finally {
+    changes.detach();
+    if (node && !closed)
+      await harness.commit(async (tx) => {
+        await clearWaitEdge(tx, node, signalKey);
+        await tx.retireDoc(Interrupted, signalKey);
+      }, BACKGROUND_CONTEXT);
+  }
+}
+
+// src/core/actors/registry.ts
+var rewind = {
+  version: 1,
+  scope: "conversation",
+  history: "rewindable",
+  fork: "asOf",
+  checkpointWhen: () => true
+};
+var Todo = defineDoc({
+  ...rewind,
+  kind: "rph.todo",
+  initial: () => ({ work: null, items: [] })
+});
+var Workflow = defineDoc({
+  ...rewind,
+  kind: "rph.workflow",
+  initial: () => ({ work: null, chosen: null, loaded: [], skills: [] })
+});
+var CORE_EXT_NAMES = ["rph.context", "rph.retry", "rph.core", "rph.seat.tools", "rph.actor.runtime", "rph.holds", "rph.spend"];
+async function ensureConversationDocs(tx, conversationId) {
+  const agent = await tx.doc(AgentDoc, conversationId);
+  if (Array.isArray(agent.extensions)) {
+    for (const name of CORE_EXT_NAMES)
+      if (!agent.extensions.includes(name))
+        agent.extensions.push(name);
+  } else if (agent.extensions?.remove?.some((name) => CORE_EXT_NAMES.includes(name))) {
+    agent.extensions.remove = agent.extensions.remove.filter((name) => !CORE_EXT_NAMES.includes(name));
+  }
+  await tx.doc(Todo, conversationId);
+  await tx.doc(Workflow, conversationId);
+}
+async function ensureRootActor(tx, conversationId, actor, models) {
+  const actors = await tx.doc(Actors);
+  const state = await tx.doc(ActorState, conversationId);
+  if (state.id) {
+    const existingKey = "actor:" + state.id;
+    const listed = actors.byId[existingKey];
+    await registerActor(tx, conversationId, { ...actor, id: state.id }, !listed || listed.conversationId === conversationId, false, models);
+    return state.id;
+  }
+  const primaryKey = "actor:" + actor.id;
+  const primary = actors.byId[primaryKey];
+  if (!primary || primary.conversationId === conversationId) {
+    await registerActor(tx, conversationId, actor, true, false, models);
+    return actor.id;
+  }
+  const scopedId = `${actor.id}:${conversationId}`;
+  await registerActor(tx, conversationId, {
+    ...actor,
+    id: scopedId,
+    name: actor.name ?? actor.id
+  }, true, false, models);
+  return scopedId;
+}
+async function registerActor(tx, conversationId, actor, listed = true, rebind = false, models) {
+  if (!actor.id || actor.id.includes("/") || actor.id.includes("+"))
+    throw new Error("actor_id");
+  const actors = listed ? await tx.doc(Actors) : undefined;
+  const key = "actor:" + actor.id;
+  const existing = actors?.byId[key];
+  if (existing && existing.conversationId !== conversationId && !rebind)
+    throw new Error("actor_exists");
+  const state = await tx.doc(ActorState, conversationId);
+  if (state.id && state.id !== actor.id && !rebind)
+    throw new Error("actor_mismatch");
+  state.name = actor.name ?? (state.id ? state.name : actor.id);
+  state.id = actor.id;
+  state.standing = actor.standing ?? state.standing ?? false;
+  if (actor.role === null)
+    delete state.role;
+  else if (actor.role !== undefined)
+    state.role = actor.role;
+  if (actor.sampling === null)
+    delete state.sampling;
+  else if (actor.sampling !== undefined)
+    state.sampling = actor.sampling;
+  const hadTurnLimit = state.limits?.maxTurns !== undefined;
+  if (actor.limits === null)
+    delete state.limits;
+  else if (actor.limits !== undefined)
+    state.limits = actor.limits;
+  const replaceTurns = actor.limits === null || actor.limits?.maxTurns !== undefined || actor.limits !== undefined && hadTurnLimit;
+  await configureSeat(models, tx, conversationId, {
+    ...actor.agent,
+    ...actor.thinkingLevel !== undefined && { thinkingLevel: actor.thinkingLevel },
+    ...replaceTurns && { maxTurns: actor.limits?.maxTurns ?? null }
+  }, listed);
+  if (actor.tools !== undefined) {
+    const agent = await tx.doc(AgentDoc, conversationId);
+    if (actor.tools === null) {
+      delete state.tools;
+      delete agent.tools;
+    } else {
+      state.tools = actor.tools;
+      const tools = actor.tools;
+      if (isActorToolMap(tools))
+        agent.tools = { remove: Object.keys(tools).filter((name) => tools[name] === "off") };
+      else
+        agent.tools = Array.isArray(tools) ? [...tools] : { remove: [...tools.remove] };
+    }
+  }
+  await ensureConversationDocs(tx, conversationId);
+}
+function createActorRegistry(harness, root, models) {
+  async function ensure(actor, ctx) {
+    const id = await harness.commit(async (tx) => {
+      const existing = (await tx.doc(Actors)).byId["actor:" + actor.id];
+      if (existing) {
+        await registerActor(tx, existing.conversationId, actor, true, false, models);
+        return existing.conversationId;
+      }
+      const id = actor.id === "lead" ? root.id : (await tx.createConversation({ ownership: { kind: "ownerless" } })).id;
+      if (id !== root.id) {
+        const model = (await tx.doc(AgentDoc, root.id)).model;
+        if (model)
+          await configure(tx, id, { model });
+      }
+      await registerActor(tx, id, actor, true, false, models);
+      return id;
+    }, ctx);
+    return await harness.conversation(id, ctx);
+  }
+  async function find(id, ctx) {
+    const actor = (await harness.snapshot(Actors, ctx))?.byId["actor:" + id];
+    return actor && harness.conversation(actor.conversationId, ctx);
+  }
+  async function ensureRoot(actor, ctx) {
+    return harness.commit((tx) => ensureRootActor(tx, root.id, actor, models), ctx);
+  }
+  return {
+    ensure,
+    ensureRoot,
+    find,
+    async standing(tx, actorId) {
+      const actor = (await tx.doc(Actors)).byId["actor:" + actorId];
+      if (!actor)
+        throw new Error("actor_missing");
+      const id = actor.conversationId;
+      const state = await tx.doc(ActorState, id);
+      if (state.id !== actorId || !state.standing)
+        throw new Error("actor_not_standing");
+      return id;
+    },
+    async stretch(actorId, ctx) {
+      const actor = await find(actorId, ctx);
+      if (!actor)
+        throw new Error("actor_missing");
+      return actor.commit(async (tx) => {
+        const state = await tx.doc(ActorState, actor.id);
+        if (!state.standing)
+          throw new Error("actor_not_standing");
+        return tx.appendEntry(actor.id, { kind: "rph.stretch", data: { actorId, stretch: ++state.stretch } });
+      }, ctx);
+    },
+    async fork(parent, at, ctx, actor, rebind = false) {
+      return parent.fork(at, {
+        ownership: { kind: "ownerless" },
+        init: (tx, id) => registerActor(tx, id, actor ?? { id: "branch:" + id }, !!actor, rebind, models)
+      }, ctx);
+    }
+  };
+}
+var RunEpochRegistry = defineDoc({
+  kind: "rph.run-epochs",
+  version: 1,
+  scope: "session",
+  initial: () => ({ epochs: {} }),
+  checkpointWhen: () => true
+});
+var Holds = defineDoc({
+  kind: "rph.holds",
+  version: 1,
+  scope: "session",
+  checkpointWhen: () => true,
+  initial: () => ({ runEpochId: "", actorHolds: {}, roomHolds: {}, revision: 0 })
+});
+var InputEpochs = defineDoc({
+  kind: "rph.input-epochs",
+  version: 1,
+  scope: "conversation",
+  history: "latest",
+  fork: "initial",
+  initial: () => ({ byInput: {} }),
+  checkpointWhen: () => true
+});
+async function epochFor(tx, id, abort = false) {
+  if (!id || Object.hasOwn(Object.prototype, id))
+    throw new Error("invalid_run_epoch");
+  const { epochs } = await tx.doc(RunEpochRegistry);
+  if (!epochs[id])
+    epochs[id] = { tasks: [], submissions: [], updatedAt: Date.now() };
+  const epoch = epochs[id];
+  if (!abort && epoch.silentAborted !== undefined)
+    throw new Error("epoch_aborted");
+  epoch.updatedAt = Date.now();
+  return epoch;
+}
+async function recordRunEpochTask(tx, runEpochId, taskId) {
+  const epoch = await epochFor(tx, runEpochId);
+  if (!epoch.tasks.includes(taskId))
+    epoch.tasks.push(taskId);
+}
+async function recordRunEpochSubmission(tx, runEpochId, conversationId, submissionId) {
+  const conv = conversationId;
+  const epoch = await epochFor(tx, runEpochId);
+  const { byInput } = await tx.doc(InputEpochs, conv);
+  if (byInput[submissionId] && byInput[submissionId] !== runEpochId)
+    throw new Error("submission_epoch_mismatch");
+  const run = (await tx.doc(LiveDoc, conv)).run;
+  const pending = new Set([...run?.inputs ?? [], ...(await tx.doc(InboxDoc, conv)).items.map((i) => i.id)]);
+  for (const key of Object.keys(byInput))
+    if (!pending.has(Number(key)))
+      delete byInput[key];
+  if (pending.has(submissionId))
+    byInput[submissionId] = runEpochId;
+  if (!epoch.submissions.some((s) => s.submissionId === submissionId))
+    epoch.submissions.push({ conversationId, submissionId });
+  if (run?.inputs.includes(submissionId))
+    await recordRunEpochTask(tx, runEpochId, run.taskId);
+}
+async function activeRunEpoch(tx, conversationId) {
+  const run = (await tx.doc(LiveDoc, conversationId)).run;
+  if (!run)
+    return;
+  const { byInput } = await tx.doc(InputEpochs, conversationId);
+  for (const id of run.inputs)
+    if (byInput[id])
+      return byInput[id];
+}
+async function wakeStandingActors(harness, actors, input, ctx) {
+  const { runEpochId } = input;
+  const woken = await Promise.all(input.targets.map(async ({ actorId, text, purpose, sliceTag, requestId }) => {
+    for (;; ) {
+      ctx.abortSignal?.throwIfAborted();
+      const conversation = await actors.find(actorId, ctx);
+      if (!conversation)
+        throw new Error("actor_missing");
+      const receipt = await harness.commit(async (tx) => {
+        const conversationId = await actors.standing(tx, actorId);
+        if (conversation.id !== conversationId)
+          return;
+        const data = {
+          actorId,
+          ...runEpochId !== undefined && { runEpochId },
+          ...purpose !== undefined && { purpose },
+          ...sliceTag !== undefined && { sliceTag }
+        };
+        const submissionId = await conversation.admit(tx, {
+          type: "input",
+          content: text,
+          requestId,
+          whenBusy: "followUp",
+          entry: { kind: "rph.actor.wake", data }
+        });
+        if (runEpochId !== undefined)
+          await recordRunEpochSubmission(tx, runEpochId, conversationId, submissionId);
+        return { actorId, conversationId, submissionId, ...requestId !== undefined && { requestId } };
+      }, ctx);
+      if (receipt)
+        return receipt;
+    }
+  }));
+  return { woken };
+}
+function joined(actorId, conversationId, record) {
+  if (!record)
+    return { actorId, conversationId, status: "done" };
+  if (record.conversationId !== conversationId)
+    throw new Error("submission_mismatch");
+  const status = record.status === "done" ? "done" : record.reason === "aborted" ? "aborted" : record.reason === "faulted" || record.reason === "orphaned" ? "faulted" : "unanswered";
+  return { actorId, conversationId, submissionId: record.id, status, ...record.answer && { answer: record.answer } };
+}
+async function joinStandingActors(harness, actors, input, ctx, options = {}) {
+  const settled = [];
+  const pending = [];
+  const ids = new Set(input.actorIds);
+  const deadline = input.timeoutMs === undefined ? undefined : Date.now() + input.timeoutMs;
+  const waiter = options.waiterConversationId;
+  const result = await hostWait(harness, ctx, async (tx, signalKey) => {
+    const state = waiter && await tx.doc(ActorState, waiter);
+    const waiterNodeId = options.waiterNodeId ?? (state?.id ? "actor:" + state.id : "task:" + signalKey);
+    const targets = [];
+    for (const actorId of ids) {
+      const conversationId = await actors.standing(tx, actorId);
+      targets.push(conversationId);
+      const explicit = input.submissionIds?.[actorId];
+      const submissionId = explicit ?? (await tx.doc(LiveDoc, conversationId)).run?.inputs.at(-1);
+      const record = submissionId && await tx.submission(submissionId);
+      if (submissionId && (!record || record.conversationId !== conversationId))
+        throw new Error("submission_mismatch");
+      if (record && (record.status === "placed" || record.status === "queued"))
+        pending.push({ actorId, conversationId, submissionId: record.id });
+      else
+        settled.push(joined(actorId, conversationId, record || undefined));
+    }
+    if (waiter)
+      await assertNotHelperAncestorWait(tx, waiter, targets);
+    return {
+      waiterNodeId,
+      signalKey,
+      kind: "actor_join",
+      priority: waiter ? waitPriority(waiter, !!state?.standing) : 100,
+      targetNodeIds: input.mode === "any" && settled.length ? [] : pending.map((p) => "actor:" + p.actorId),
+      createdAt: Date.now()
+    };
+  }, async (cycle, release) => {
+    const stop = new AbortController;
+    const waitCtx = withAbortSignal(ctx.abortSignal ? AbortSignal.any([ctx.abortSignal, stop.signal]) : stop.signal, ctx);
+    let timer;
+    try {
+      if (!pending.length || input.mode === "any" && settled.length)
+        return "settled";
+      const waits = pending.map(async ({ actorId, conversationId, submissionId }) => {
+        const submission = await harness.submission(submissionId, waitCtx);
+        if (!submission)
+          throw new Error("submission_missing");
+        const record = await submission.wait(waitCtx);
+        if (!stop.signal.aborted) {
+          settled.push(joined(actorId, conversationId, record));
+          if (input.mode === "all" && settled.length < ids.size)
+            await release("actor:" + actorId);
+        }
+        return "settled";
+      });
+      const complete = input.mode === "any" ? Promise.race(waits) : Promise.all(waits).then(() => "settled");
+      const timeout = new Promise((resolve) => {
+        if (deadline !== undefined)
+          timer = setTimeout(() => resolve("timed_out"), Math.max(0, deadline - Date.now()));
+      });
+      return await Promise.race([cycle, complete, timeout]);
+    } finally {
+      clearTimeout(timer);
+      stop.abort();
+    }
+  });
+  if (typeof result !== "string")
+    return {
+      status: "cycle_detected",
+      cyclePath: result.cyclePath,
+      brokenEdge: result.brokenEdge,
+      settled
+    };
+  return { status: result === "settled" && settled.some((s) => s.status === "faulted") ? "faulted" : result, settled };
+}
+async function abortRunEpoch(harness, input, ctx) {
+  const { runEpochId } = input;
+  const { tasks, submissionsAborted } = await harness.commit(async (tx) => {
+    const epoch = await epochFor(tx, runEpochId, true);
+    epoch.silentAborted = input.silent !== false;
+    const holds = await tx.doc(Holds);
+    const matches = (hold) => (hold.runEpochId ?? holds.runEpochId) === runEpochId;
+    let changed = holds.runEpochId === runEpochId;
+    if (holds.sessionHold && matches(holds.sessionHold)) {
+      delete holds.sessionHold;
+      changed = true;
+    }
+    for (const group of [holds.roomHolds, holds.actorHolds]) {
+      for (const key of Object.keys(group))
+        if (matches(group[key])) {
+          delete group[key];
+          changed = true;
+        }
+    }
+    if (holds.runEpochId === runEpochId)
+      holds.runEpochId = "";
+    if (changed)
+      holds.revision++;
+    const ids = new Set(epoch.tasks);
+    const queued = [];
+    for (const { conversationId, submissionId } of epoch.submissions) {
+      const conv = conversationId, id = submissionId;
+      const record = await tx.submission(id);
+      if (!record || record.conversationId !== conv)
+        throw new Error("submission_mismatch");
+      if (record.status === "queued")
+        queued.push({ conv, id });
+      if (record.status === "placed") {
+        const run = (await tx.doc(LiveDoc, conv)).run;
+        if (run?.inputs.includes(id))
+          ids.add(run.taskId);
+      }
+    }
+    const tasks = [];
+    for (const id of ids) {
+      const task = await tx.task(id);
+      if (task && !task.abortRequested && task.state.status !== "terminal" && task.state.status !== "completing")
+        tasks.push(task.id);
+    }
+    for (const { conv, id } of queued) {
+      const { items } = await tx.doc(InboxDoc, conv);
+      const index = items.findIndex((item) => item.id === id);
+      if (index < 0)
+        throw new Error("submission_queue_mismatch");
+      items.splice(index, 1);
+      tx.settleSubmission(id, { status: "unanswered", reason: "aborted" });
+    }
+    return { tasks, submissionsAborted: queued.length };
+  }, ctx);
+  const aborted = await Promise.all(tasks.map((id) => harness.abortTask(id, ctx)));
+  return { ok: true, runEpochId, tasksAborted: aborted.filter((status) => status === "marked").length, submissionsAborted };
+}
+// src/core/actors/holds.ts
+import { createHash } from "node:crypto";
+
 // src/multiplex/adapter/views.ts
 function summaryOf2(view, lineage) {
   return {
@@ -170977,6 +171477,1864 @@ async function project(source, { id: sessionId, ...opts }, ctx) {
       return null;
     throw error;
   }
+}
+// src/models/estimate/calibration.ts
+var PI_CHARS_PER_TOKEN = 3.5;
+function estimateMessageChars(message, options = {}) {
+  if (message.role === "system")
+    return getSystemMessageText(message).length + (message.toolsAdded ? JSON.stringify(message.toolsAdded).length : 0) + (message.toolsRemoved ? JSON.stringify(message.toolsRemoved).length : 0);
+  if (typeof message.content === "string")
+    return message.content.length;
+  let chars = 0;
+  for (const block of message.content) {
+    switch (block.type) {
+      case "text":
+        chars += block.text.length;
+        break;
+      case "thinking":
+        chars += block.thinking.length;
+        break;
+      case "toolCall":
+        chars += block.name.length + JSON.stringify(block.arguments).length;
+        break;
+      case "image":
+        chars += options.imageTokens === undefined ? options.imageChars ?? 4800 : options.imageTokens * (options.charsPerToken ?? PI_CHARS_PER_TOKEN);
+        break;
+    }
+  }
+  return chars;
+}
+function tokens(chars, estimate) {
+  return Math.ceil(chars / (estimate?.charsPerToken ?? PI_CHARS_PER_TOKEN));
+}
+function createCalibration(initial = {}, weight = 0.2) {
+  if (!(weight > 0 && weight <= 1) || !(Number.isFinite(initial.charsPerToken ?? 1) && (initial.charsPerToken ?? 1) > 0))
+    throw new Error("estimate_options");
+  const learned = new Map;
+  function estimate(key) {
+    return { ...initial, charsPerToken: learned.get(key) ?? initial.charsPerToken ?? PI_CHARS_PER_TOKEN };
+  }
+  return {
+    estimate,
+    observe(key, messages, usage) {
+      const options = estimate(key);
+      const input = usage.input + usage.cacheRead + usage.cacheWrite;
+      if (input <= 0)
+        return;
+      let chars = 0, images = 0;
+      for (const message of messages) {
+        chars += estimateMessageChars(message, { ...options, imageTokens: 0 });
+        if (typeof message.content !== "string") {
+          for (const block of message.content)
+            if (block.type === "image")
+              images++;
+        }
+      }
+      const sample = chars / (input - images * (options.imageTokens ?? tokens(options.imageChars ?? 4800, options)));
+      if (sample > 0 && Number.isFinite(sample)) {
+        const previous = learned.get(key);
+        learned.set(key, previous === undefined ? sample : previous + weight * (sample - previous));
+      }
+    },
+    policy(settings = {}) {
+      const modelOverrides = { ...settings.modelOverrides };
+      for (const [key, ratio] of learned) {
+        const keep = modelOverrides[key]?.keepRecentTokens ?? settings.keepRecentTokens ?? DEFAULT_COMPACTION_POLICY.keepRecentTokens;
+        modelOverrides[key] = { ...modelOverrides[key], keepRecentTokens: Math.ceil(keep * ratio / PI_CHARS_PER_TOKEN) };
+      }
+      return { ...settings, modelOverrides, enabled: true };
+    }
+  };
+}
+
+// src/context/attachments/fidelity.ts
+var Evidence = defineDocFamily({
+  kind: "rph.evidence",
+  family: true,
+  version: 1,
+  scope: "session",
+  initial: (receipt) => receipt,
+  checkpointWhen: () => true
+});
+async function resolveAttachments(guidance, attachments, { doorTokens, ceilingTokens, estimate } = {}) {
+  let room = ceilingTokens ?? Infinity;
+  const items = attachments.map(({ name, text, required, unreached, outline }) => {
+    if (unreached || text === undefined)
+      return { name, required, tokens: 0 };
+    return { name, required, text, tokens: tokens(text.length, estimate), outline };
+  });
+  const whole = new Set;
+  for (const priority of [true, false])
+    items.forEach((item, i) => {
+      if (!!item.required !== priority || item.text === undefined || item.tokens > room)
+        return;
+      if (!priority && doorTokens !== undefined && item.tokens > doorTokens)
+        return;
+      room -= item.tokens;
+      whole.add(i);
+    });
+  return Promise.all(items.map(async (item, i) => {
+    const { name, text, required, tokens } = item;
+    const state = text === undefined ? "missing" : !required ? "reference" : whole.has(i) ? "required_read" : "required_outlined";
+    const evidence = { name, state, tokens };
+    if (text !== undefined && whole.has(i))
+      return { evidence, name, text };
+    const door = required ? ceilingTokens : Math.min(doorTokens ?? Infinity, ceilingTokens ?? Infinity);
+    const label = text === undefined ? await guidance.prompt("tool-notices", { path: name }, "missing") : await guidance.prompt("tool-notices", { name, tokens, door }, "door_attached");
+    const outline = item.outline?.replace(/\s+/g, " ").trim() || (text === undefined ? undefined : JSON.stringify({ chars: text.length, lines: text.split(`
+`).length }));
+    const notice = [state, label, outline].filter(Boolean).join(" ");
+    return { evidence, name, text: notice };
+  }));
+}
+async function recordEvidence(tx, conversationId, key, items) {
+  if (items.length)
+    await tx.doc(Evidence, conversationId + ":" + key, { conversationId, items });
+}
+// src/context/window/zoom.ts
+import { isDeepStrictEqual } from "node:util";
+var Zoom = defineDoc({
+  kind: "rph.zoom",
+  version: 1,
+  scope: "conversation",
+  history: "rewindable",
+  fork: "asOf",
+  initial: () => ({ removed: {}, restored: {} }),
+  checkpointWhen: (_, __, info) => info.deltasSinceBase >= 64
+});
+function promptMapSection(guidance, fields) {
+  return section("rph.map", async ({ conversationId }) => {
+    const vars = typeof fields === "function" ? fields(conversationId) : fields;
+    const lines = Array.isArray(vars.items) ? await Promise.all(vars.items.map((item) => guidance.prompt("prompt-map", item, "map_slice"))) : [];
+    return lines.filter(Boolean).join(`
+`) || undefined;
+  }, { tag: false });
+}
+function autoTitleFromText(text, fallbackAt = Date.now(), fallbackPrefix = "Assistant Thread") {
+  const cleaned = text.replace(/```[\s\S]*?```/g, " ").replace(/^#+\s*/gm, "").replace(/[*_`~>[\]()]/g, "").replace(/\s+/g, " ").trim();
+  if (!cleaned)
+    return `${fallbackPrefix} · ${formatShortDate(fallbackAt)}`;
+  const firstSentence = cleaned.split(/(?<=[.!?])\s+/)[0] ?? cleaned;
+  const candidate = firstSentence.length <= 64 ? firstSentence : cleaned.slice(0, 63).replace(/\s+\S*$/, "") + "…";
+  return candidate.trim() || `${fallbackPrefix} · ${formatShortDate(fallbackAt)}`;
+}
+function messageText(messages) {
+  if (!messages?.length)
+    return "";
+  const parts = [];
+  for (const m of messages) {
+    if (typeof m.content === "string") {
+      if (m.content.trim())
+        parts.push(m.content.trim());
+    } else if (Array.isArray(m.content)) {
+      for (const block of m.content) {
+        if (block && typeof block === "object" && block.type === "text" && typeof block.text === "string" && block.text.trim()) {
+          parts.push(block.text.trim());
+        }
+      }
+    }
+  }
+  return parts.join(" ");
+}
+function previewFromEntry(entry, maxLen = 120) {
+  const data = entry.data;
+  let raw = typeof data?.text === "string" && data.text.trim() ? data.text : messageText(entry.model);
+  if (!raw && typeof data?.summary === "string")
+    raw = data.summary;
+  if (!raw && entry.model?.length) {
+    const first = entry.model[0];
+    if (first.role === "assistant" && Array.isArray(first.content)) {
+      const calls = first.content.filter((b) => b && typeof b === "object" && b.type === "toolCall" && ("name" in b) && typeof b.name === "string").map((b) => b.name);
+      if (calls.length)
+        raw = `Called ${calls.join(", ")}`;
+    } else if (first.role === "toolResult" && "toolName" in first && typeof first.toolName === "string") {
+      raw = `${first.toolName} result`;
+    }
+  }
+  const normalized = raw.replace(/\s+/g, " ").trim();
+  if (normalized.length <= maxLen)
+    return normalized;
+  return normalized.slice(0, Math.max(1, maxLen - 1)).trimEnd() + "…";
+}
+function describeContextEntry(entry, effectiveMessages) {
+  const messages = effectiveMessages ?? entry.model;
+  const first = messages?.[0];
+  const role = first?.role;
+  let tool;
+  let kind = entry.kind;
+  if (entry.kind === "pi.compaction") {
+    kind = "compaction";
+  } else if (entry.kind === "pi.reset" || entry.kind === "rph.window" && entry.head === entry.id) {
+    kind = "reset";
+  } else if (entry.kind === "rph.room.speech") {
+    kind = "speech";
+  } else if (first && role === "toolResult") {
+    kind = "tool_result";
+    if ("toolName" in first && typeof first.toolName === "string")
+      tool = first.toolName;
+  } else if (first && role === "assistant") {
+    const calls = Array.isArray(first.content) ? first.content.filter((b) => b && typeof b === "object" && b.type === "toolCall" && ("name" in b) && typeof b.name === "string") : [];
+    const hasText = Array.isArray(first.content) && first.content.some((b) => b && typeof b === "object" && b.type === "text" && typeof b.text === "string" && b.text.trim());
+    if (calls.length > 0 && !hasText) {
+      kind = "tool_call";
+      tool = calls[0].name;
+    } else {
+      kind = "assistant";
+      if (calls.length > 0)
+        tool = calls[0].name;
+    }
+  } else if (role === "user") {
+    kind = "user";
+  } else {
+    kind = entry.kind.replace(/^(pi|rph)\./, "");
+  }
+  const preview = effectiveMessages ? previewFromEntry({ ...entry, model: effectiveMessages }) : previewFromEntry(entry);
+  return { kind, ...role ? { role } : {}, ...tool ? { tool } : {}, preview };
+}
+function size(messages, estimate) {
+  return (messages ?? []).reduce((n, m) => n + tokens(estimateMessageChars(m, estimate), estimate), 0);
+}
+async function walkEntries(read, visit, ctx) {
+  let cursor;
+  do {
+    ctx.abortSignal?.throwIfAborted();
+    const page = await read(64, cursor);
+    for (const entry of page.items)
+      visit(entry);
+    cursor = page.next;
+  } while (cursor !== undefined);
+}
+var excluded = new Set(["aborted", "error", "deferred"]);
+function contributes(message) {
+  return message.role !== "assistant" || !excluded.has(message.stopReason) && !(("status" in message) && typeof message.status === "string" && excluded.has(message.status));
+}
+function projection(options, selected) {
+  let head;
+  const changes = new Map;
+  const groups = new Map;
+  const targets = new Map;
+  const items = [];
+  let total = 0;
+  function visit(entry) {
+    if (entry.head !== undefined)
+      head ??= entry;
+    const beforeHead = entry.id < (head?.head ?? 0);
+    if (!beforeHead && entry.edits) {
+      for (let i = entry.edits.length - 1;i >= 0; i--) {
+        const edit = entry.edits[i];
+        if (!changes.has(edit.target))
+          changes.set(edit.target, edit);
+      }
+    }
+    const edit = changes.get(entry.id);
+    changes.delete(entry.id);
+    if (entry.kind === "pi.system")
+      return;
+    const marker = entry.kind === "rph.window" || entry.kind === "rph.excise";
+    const data = entry.data;
+    if (marker && !beforeHead && Array.isArray(data?.released)) {
+      for (const id of data.released) {
+        if ((!selected || selected.has(id)) && !groups.has(id))
+          groups.set(id, false);
+      }
+    }
+    if (marker && !entry.model?.length)
+      return;
+    if (selected && !selected.has(entry.id) && !marker)
+      return;
+    const messages = edit?.action === "replace" ? edit.messages : entry.model;
+    const effective = messages?.filter(contributes);
+    if (messages?.length && !effective?.length)
+      return;
+    const inactive = beforeHead || entry.head !== undefined && entry !== head || edit?.action === "omit";
+    if (!inactive && marker && effective && Array.isArray(data?.sources)) {
+      for (const id of data.sources) {
+        if ((!selected || selected.has(id)) && !groups.has(id))
+          groups.set(id, data.restored === true || effective);
+      }
+    }
+    const group = groups.get(entry.id);
+    const carried = beforeHead && group && (group === true || entry.model?.length && entry.model.every((message) => group.some((candidate) => isDeepStrictEqual(candidate, message))));
+    const pointer = !marker && edit?.action === "replace" && !isDeepStrictEqual(edit.messages, entry.model);
+    const inContext = !!carried || !inactive && !pointer;
+    if (selected) {
+      if (selected.has(entry.id))
+        targets.set(entry.id, { entry, inContext });
+      return;
+    }
+    const count = inactive ? 0 : size(effective, options.estimate);
+    total += count;
+    const attachment = data?.attachment;
+    items.push({
+      entryId: entry.id,
+      ...describeContextEntry(entry, effective),
+      inContext,
+      omitted: !inContext,
+      tokens: count,
+      ...attachment ? { attachment } : {}
+    });
+  }
+  function inventory() {
+    const exact = options.completeWindow || options.before === undefined || (head?.head ?? 0) > options.before;
+    return {
+      items: items.reverse(),
+      ...exact ? { tokens: total } : {},
+      ...options.capacity !== undefined ? { capacity: options.capacity } : {}
+    };
+  }
+  return { visit, inventory, targets };
+}
+function buildContextInventory(entries, options = {}) {
+  const view = projection(options);
+  for (let i = entries.length - 1;i >= 0; i--)
+    view.visit(entries[i]);
+  return view.inventory();
+}
+async function buildFullContextInventory(conversation, models, ctx = BACKGROUND_CONTEXT) {
+  const ref = (await conversation.agent(ctx)).model;
+  const model = ref && models.getModel(ref.provider, ref.modelId);
+  const view = projection({ estimate: model?.estimate, capacity: model?.contextWindow });
+  await walkEntries((limit, cursor) => conversation.entries({}, limit, cursor, ctx), view.visit, ctx);
+  return view.inventory();
+}
+async function selection(read, ids, ctx) {
+  const view = projection({}, ids);
+  let tip;
+  await walkEntries(read, (entry) => {
+    tip ??= entry.id;
+    view.visit(entry);
+  }, ctx);
+  return { tip, targets: view.targets };
+}
+async function restoreSelection(conversation, ids, ctx) {
+  const unique = new Set(ids);
+  const alreadyCarried = [], toRestore = [];
+  if (!unique.size)
+    return { alreadyCarried, toRestore };
+  const { targets } = await selection((limit, cursor) => conversation.entries({}, limit, cursor, ctx), unique, ctx);
+  for (const id of unique) {
+    const target = targets.get(id);
+    if (!target)
+      continue;
+    if (target.inContext)
+      alreadyCarried.push(id);
+    else if (target.entry.model?.length)
+      toRestore.push(id);
+  }
+  return { alreadyCarried, toRestore };
+}
+function contextInventory(view, models, options = {}) {
+  const ref = view.docs["pi.agent"]?.model;
+  const model = ref && models.getModel(ref.provider, ref.modelId);
+  const capacity = model?.contextWindow ?? options.capacityOverride;
+  return buildContextInventory(view.entries, {
+    estimate: model?.estimate,
+    capacity,
+    before: view.before,
+    completeWindow: options.completeWindow
+  });
+}
+async function windowOp(conversation, op, ctx = BACKGROUND_CONTEXT, excise = false) {
+  if (op.conversationId !== undefined && op.conversationId !== conversation.id)
+    return false;
+  if (op.action === "handoff" && !op.entryIds?.length) {
+    if (op.expectedHeadEntryId !== undefined) {
+      const tip = await conversation.commit(async (tx) => {
+        const current = await tx.latestEntryId(conversation.id) ?? 0;
+        if (current !== op.expectedHeadEntryId)
+          return false;
+        const note = op.text === undefined ? undefined : [{ role: "user", content: op.text, timestamp: Date.now() }];
+        await conversation.admit(tx, { type: "write", entry: {
+          kind: "rph.window",
+          edits: [],
+          head: "self",
+          ...note && { model: note },
+          data: { handoff: true, ...note && { handoffNote: true } }
+        } });
+        return true;
+      }, ctx);
+      return tip;
+    }
+    await conversation.reset(op.text, ctx);
+    return true;
+  }
+  const ids = [...new Set(op.entryIds ?? [])];
+  if (!ids.length)
+    return false;
+  const requested = new Set(ids);
+  const snapshot = await selection((limit, cursor) => conversation.entries({}, limit, cursor, ctx), requested, ctx);
+  return conversation.commit(async (tx) => {
+    const id = conversation.id;
+    const latestId = await tx.latestEntryId(id) ?? 0;
+    if (op.expectedHeadEntryId !== undefined && latestId !== op.expectedHeadEntryId)
+      return false;
+    if (excise) {
+      const live = await tx.doc(LiveDoc, id);
+      if (live.run || live.compactions?.length)
+        throw new Error("actor_busy");
+    }
+    const { targets } = latestId === snapshot.tip ? snapshot : await selection((limit, cursor) => tx.scanEntries({ conversationId: id }, limit, cursor), requested, ctx);
+    if (targets.size !== requested.size)
+      throw new Error("entry_missing");
+    const checkpoint = op.action === "handoff" || op.housekeepingCheckpoint === true;
+    const selected = new Set(ids.filter((target) => op.action !== "bring_back" || !targets.get(target).inContext || checkpoint));
+    if (!selected.size)
+      return true;
+    const head = await tx.latestHeadMarker(id);
+    const edits = [];
+    const zoom = await tx.doc(Zoom, id);
+    const restored = [];
+    const restoring = [];
+    const released = [];
+    let replacement = op.text === undefined ? undefined : [{ role: "user", content: op.text, timestamp: Date.now() }];
+    const handoff = op.action === "handoff";
+    if (handoff && replacement)
+      restored.push(...replacement);
+    const seen = new Set;
+    for (const target of selected) {
+      const { entry } = targets.get(target);
+      const receipt = zoom.restored[String(target)];
+      const previous = receipt && await tx.submission(receipt);
+      if (previous && previous.status === "queued")
+        throw new Error("window_pending");
+      const key = String(target);
+      if (op.action !== "let_go" && (zoom.removed[key] || entry.kind === "rph.window" || entry.kind === "rph.excise"))
+        throw new Error("entry_retracted");
+      if (op.action !== "let_go" && !entry.model?.length)
+        throw new Error("entry_missing");
+      if (handoff) {
+        restoring.push(target);
+        restored.push(...entry.model);
+        continue;
+      }
+      if (excise)
+        zoom.removed[key] = true;
+      const messages = op.action === "bring_back" ? entry.model : replacement;
+      if (head && target < head.head) {
+        if (op.action === "let_go")
+          released.push(target);
+        if (previous?.entry && previous.entry >= head.head && !seen.has(previous.entry)) {
+          seen.add(previous.entry);
+          const group = await tx.entry(previous.entry);
+          const sources = group?.data?.sources;
+          const remaining = sources?.filter((source) => !selected.has(source) && zoom.restored[String(source)] === previous.id) ?? [];
+          const kept = (await Promise.all(remaining.map((source) => tx.entry(source)))).flatMap((e) => e?.model ?? []);
+          if (group?.data?.handoffNote && group?.model?.[0])
+            kept.unshift(group.model[0]);
+          edits.push(kept.length ? { target: previous.entry, action: "replace", messages: kept } : { target: previous.entry, action: "omit" });
+          if (excise)
+            zoom.removed[String(previous.entry)] = true;
+        }
+        delete zoom.restored[key];
+        if (messages) {
+          restored.push(...messages);
+          restoring.push(target);
+        }
+        if (excise && head.kind === "pi.compaction" && !seen.has(head.id)) {
+          seen.add(head.id);
+          zoom.removed[String(head.id)] = true;
+          edits.push({ target: head.id, action: "omit" });
+        }
+      } else
+        edits.push(messages ? { target, action: "replace", messages } : { target, action: "omit" });
+      replacement = undefined;
+    }
+    const draft = {
+      kind: excise ? "rph.excise" : "rph.window",
+      edits,
+      ...checkpoint ? { head: "self" } : {},
+      ...restored.length ? { model: restored } : {},
+      ...checkpoint || restored.length || released.length ? { data: {
+        ...checkpoint ? { handoff: true } : {},
+        ...released.length ? { released } : restored.length ? { restored: true } : {},
+        ...restoring.length ? { sources: restoring } : {},
+        ...handoff && replacement ? { handoffNote: true } : {}
+      } } : {}
+    };
+    if (excise)
+      await tx.appendEntry(id, draft);
+    else {
+      const submission = await conversation.admit(tx, { type: "write", entry: draft });
+      for (const target of restoring)
+        zoom.restored[String(target)] = submission;
+    }
+    return true;
+  }, ctx);
+}
+async function exciseActorEntries(harness, convId, entryIds, replacement, ctx = BACKGROUND_CONTEXT) {
+  const conversation = await harness.conversation(convId, ctx);
+  if (!conversation)
+    throw new Error("conversation_missing");
+  return windowOp(conversation, { action: "let_go", entryIds, text: replacement }, ctx, true);
+}
+// src/guidance/loader/resolver.ts
+import { existsSync, watch } from "node:fs";
+import { readFile as readFile2, realpath, stat } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve as resolve2, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+
+// src/guidance/templates/render.ts
+function mapping(value) {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+function field(scope, name) {
+  if (name === ".")
+    return scope[0];
+  const keys = name.split(".");
+  let value = scope.find((item) => mapping(item) && Object.hasOwn(item, keys[0]));
+  for (const key of keys) {
+    if (!mapping(value) || !Object.hasOwn(value, key))
+      return;
+    value = value[key];
+  }
+  return value;
+}
+function renderTemplate(template, vars = {}) {
+  const root = [];
+  const stack = [{ name: "", children: root }];
+  const text = template.replace(/^[ \t]*(\{\{[#^/!][^{}\n]*\}\})[ \t]*\r?(?:\n|$)/gm, "$1");
+  let last = 0;
+  for (const match of text.matchAll(/\{\{\s*([#^/!]?)\s*([^{}]*?)\s*\}\}/g)) {
+    const [, op, name] = match;
+    const children = stack.at(-1).children;
+    children.push(text.slice(last, match.index));
+    last = match.index + match[0].length;
+    if (op === "!")
+      continue;
+    if (op === "/") {
+      if (stack.length === 1 || stack.pop().name !== name)
+        throw new Error("template_close");
+    } else if (op) {
+      const block = { name, children: [], inverted: op === "^" };
+      children.push(block);
+      stack.push(block);
+    } else
+      children.push({ name });
+  }
+  if (stack.length !== 1)
+    throw new Error("template_open");
+  root.push(text.slice(last));
+  function render(parts, scope) {
+    return parts.map((part) => {
+      if (typeof part === "string")
+        return part;
+      const value = field(scope, part.name);
+      if (!part.children)
+        return value == null ? "" : String(value);
+      const present = Array.isArray(value) ? value.length > 0 : !!value;
+      if (part.inverted)
+        return present ? "" : render(part.children, scope);
+      if (!present)
+        return "";
+      return (Array.isArray(value) ? value : [value]).map((item) => render(part.children, [item, ...scope])).join("");
+    }).join("");
+  }
+  return render(root, [vars]);
+}
+function split(text, separator) {
+  let quote = "", depth = 0, at = 0;
+  const parts = [];
+  for (let i = 0;i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      if (quote === '"' && ch === "\\")
+        i++;
+      else if (ch === quote)
+        quote = "";
+    } else if ((ch === "'" || ch === '"') && (!i || /[\s[:,{]/.test(text[i - 1])))
+      quote = ch;
+    else if ("[{".includes(ch))
+      depth++;
+    else if ("]}".includes(ch))
+      depth--;
+    else if (!depth && ch === separator) {
+      if (separator === "#" && i && !/\s/.test(text[i - 1]))
+        continue;
+      if (separator === ":" && text[i + 1] && !/\s/.test(text[i + 1]))
+        continue;
+      parts.push(text.slice(at, i).trim());
+      at = i + 1;
+      if (separator !== ",")
+        break;
+    }
+  }
+  parts.push(text.slice(at).trim());
+  return parts;
+}
+function scalar(text) {
+  if (text[0] === '"')
+    return JSON.parse(text);
+  if (text[0] === "'" && text.endsWith("'"))
+    return text.slice(1, -1).replaceAll("''", "'");
+  if (/^(?:null|~|)$/i.test(text))
+    return null;
+  if (/^(true|false)$/i.test(text))
+    return text.toLowerCase() === "true";
+  if (/^[-+]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(text))
+    return Number(text);
+  if (/^[!&*]/.test(text))
+    throw new Error("yaml_tag");
+  if (text.startsWith("[") || text.startsWith("{")) {
+    const list = text[0] === "[";
+    if (!text.endsWith(list ? "]" : "}"))
+      throw new Error("yaml_flow");
+    const parts = split(text.slice(1, -1), ",").filter(Boolean);
+    if (list)
+      return parts.map(scalar);
+    return Object.fromEntries(parts.map((item) => {
+      const [key, value] = split(item, ":");
+      if (value === undefined)
+        throw new Error("yaml_flow_pair");
+      return [String(scalar(key)), scalar(value)];
+    }));
+  }
+  return text;
+}
+function parseYaml(source) {
+  const lines = source.replace(/\r\n?/g, `
+`).split(`
+`);
+  let cursor = 0;
+  function next() {
+    while (cursor < lines.length) {
+      const raw = lines[cursor];
+      const content = split(raw.trim(), "#")[0];
+      if (content && content !== "---" && content !== "...") {
+        if (/^ *\t/.test(raw))
+          throw new Error("yaml_tab");
+        return { indent: raw.length - raw.trimStart().length, content };
+      }
+      cursor++;
+    }
+  }
+  function block(indent) {
+    const sequence = /^-(?:\s|$)/.test(next().content);
+    const list = [];
+    const fields = new Map;
+    for (let row = next();row && row.indent >= indent; row = next()) {
+      if (row.indent !== indent || sequence !== /^-(?:\s|$)/.test(row.content))
+        throw new Error("yaml_indent");
+      const line = row.content;
+      const [key, value] = sequence ? ["", line.slice(1).trim()] : split(line, ":");
+      if (value === undefined)
+        throw new Error("yaml_pair");
+      let item;
+      if (sequence && split(value, ":").length > 1) {
+        const offset = indent + line.indexOf(value, 1);
+        lines[cursor] = " ".repeat(offset) + line.slice(offset - indent);
+        item = block(offset);
+      } else {
+        cursor++;
+        if (/^[|>][-+]?$/.test(value)) {
+          const body = [];
+          while (cursor < lines.length && (!lines[cursor].trim() || lines[cursor].search(/\S/) > indent))
+            body.push(lines[cursor++]);
+          const width = body.find((s) => s.trim())?.search(/\S/) ?? 0;
+          let text = body.map((s) => s.slice(width)).join(`
+`);
+          if (value[0] === ">")
+            text = text.replace(/(\S)\n(?=\S)/g, "$1 ");
+          item = value[1] === "+" ? text : text.trimEnd() + (value[1] === "-" ? "" : `
+`);
+        } else if (value)
+          item = scalar(value);
+        else {
+          const child = next();
+          item = child && child.indent > indent ? block(child.indent) : null;
+        }
+      }
+      if (sequence)
+        list.push(item);
+      else {
+        const name = /^['"]/.test(key) ? String(scalar(key)) : key;
+        if (!name || fields.has(name))
+          throw new Error("yaml_key");
+        fields.set(name, item);
+      }
+    }
+    return sequence ? list : Object.fromEntries(fields);
+  }
+  const first = next();
+  if (!first)
+    return {};
+  const result = first.content.startsWith("{") ? scalar(lines.slice(cursor).join(`
+`).trim()) : block(first.indent);
+  if (!mapping(result))
+    throw new Error("yaml_mapping");
+  return result;
+}
+function parseFrontmatter(source) {
+  const text = source.replace(/^\uFEFF/, "").replace(/\r\n?/g, `
+`);
+  const match = /^---[ \t]*\n([\s\S]*?)^---[ \t]*(?:\n|$)/m.exec(text);
+  if (text.startsWith(`---
+`) && !match)
+    throw new Error("frontmatter_open");
+  const header = match?.index === 0 ? parseYaml(match[1]) : {};
+  const body = match?.index === 0 ? text.slice(match[0].length) : text;
+  return { header, body, disabled: header.off === true || header.disabled === true || header.enabled === false || /^<!--\s*disabled\s*-->$/i.test(body.trim()) };
+}
+
+// src/guidance/loader/composition.ts
+function spellings(path) {
+  if (!/^\.?(agents|rules|tools|skills|workflows)\//.test(path))
+    return [path];
+  const plain = path.replace(/^\./, "");
+  return [plain, "." + plain];
+}
+var indexes = new WeakMap;
+function indexOverlay(files) {
+  const cached = indexes.get(files);
+  if (cached)
+    return cached;
+  const index = new Map;
+  for (const path of Object.keys(files))
+    index.set(path.replace(/^(?:\.?\/)+/, ""), files[path]);
+  indexes.set(files, index);
+  return index;
+}
+function merge3(base, overlay) {
+  const merged = { ...base };
+  for (const [name, value] of Object.entries(overlay)) {
+    if (value === null)
+      delete merged[name];
+    else
+      Object.defineProperty(merged, name, {
+        enumerable: true,
+        configurable: true,
+        writable: true,
+        value: mapping(value) ? merge3(mapping(base[name]) ? base[name] : {}, value) : value
+      });
+  }
+  return merged;
+}
+var suppressed = Object.freeze({ disabled: true, body: "", header: Object.freeze({}) });
+function parseEntry(path, entry, disk = false) {
+  const yaml = /\.ya?ml$/.test(path);
+  const parsed = entry.off ? suppressed : yaml ? { header: parseYaml(entry.content), body: "", disabled: false } : parseFrontmatter(entry.content);
+  const { header, body } = parsed;
+  const disabled = parsed.disabled || header.off === true || header.disabled === true || header.enabled === false;
+  const enable = entry.off === false || header.off === false || header.disabled === false || header.enabled === true;
+  const mode = entry.mode ?? header.mode;
+  const append = mode === "append" || mode === undefined && disk && /(^|\/)config\.ya?ml$/.test(path);
+  if (header.mode === "append" || header.mode === "replace")
+    delete header.mode;
+  for (const key of ["off", "enabled", "disabled"])
+    if (typeof header[key] === "boolean")
+      delete header[key];
+  return { header, body, disabled, enable, append, yaml };
+}
+function compose(base, next) {
+  if (next.disabled || base?.disabled && !next.enable)
+    return base ? { ...base, disabled: true } : suppressed;
+  const inherited = next.append ? base : undefined;
+  const previous = inherited?.body ?? "";
+  const body = previous && next.body ? previous.replace(/\n+$/, "") + `
+
+` + next.body.replace(/^\n+/, "") : previous || next.body;
+  const header = next.yaml || inherited ? merge3(inherited?.header ?? {}, next.header) : next.header;
+  return { header, body, disabled: false };
+}
+function serialize(file, yaml) {
+  if (!yaml && !Object.keys(file.header).length)
+    return file.body;
+  const mapping = JSON.stringify(file.header, null, 2);
+  return yaml ? mapping : `---
+` + mapping + `
+---
+` + file.body;
+}
+
+// src/guidance/loader/roots.ts
+var layers = ["session", "workspace", "global", "shipped"];
+var builtins = new Set(layers);
+function fileRootsFor(guidance) {
+  const roots = new Map;
+  for (const name of layers) {
+    const path = guidance[name];
+    if (path)
+      roots.set(name, path);
+  }
+  for (const [name, path] of Object.entries(guidance.roots ?? {})) {
+    if (!name || builtins.has(name) || !path)
+      throw new Error("invalid_guidance_root");
+    roots.set(name, path);
+  }
+  return Object.fromEntries(roots);
+}
+function layerOrder(roots) {
+  const extra = Object.keys(roots).filter((name) => !builtins.has(name)).reverse();
+  return [...extra, ...layers].filter((name) => Object.hasOwn(roots, name) && roots[name]);
+}
+
+// src/guidance/loader/resolver.ts
+function resolveShippedGuidanceDir() {
+  const env = process.env.RPH_GUIDANCE_DIR;
+  if (env) {
+    if (env.startsWith("file:"))
+      return fileURLToPath(env);
+    if (isAbsolute(env))
+      return env;
+    if (import.meta.url?.startsWith("file:")) {
+      const beside = fileURLToPath(new URL(env, import.meta.url));
+      if (existsSync(beside))
+        return beside;
+    }
+    return resolve2(env);
+  }
+  const here = dirname(fileURLToPath(import.meta.url));
+  for (let dir = here, depth = 0;depth < 10; depth++) {
+    for (const folder of ["guidance-harness", "guidance"]) {
+      const candidate = join(dir, folder);
+      if (existsSync(join(candidate, ".prompts", "inbox.md")))
+        return candidate;
+    }
+    const parent = dirname(dir);
+    if (parent === dir)
+      break;
+    dir = parent;
+  }
+  return resolve2(here, "../../../guidance");
+}
+function candidates(file, selector) {
+  for (const name of [file, ...Object.values(selector)]) {
+    if (name && (name.includes("\\") || name.split("/").some((part) => !part || part === ".." || part === ".")))
+      throw new Error("guidance_path");
+  }
+  const { agent, tier, lane, profile } = selector;
+  if (Object.values(selector).some((value) => value?.includes("/")))
+    throw new Error("guidance_selector");
+  if (!agent)
+    return [[file]];
+  const rows = new Set(["_all", tier && "_tier." + tier, lane && "_lane." + lane, agent].filter(Boolean));
+  return [...rows].map((row) => {
+    const suffix = "/" + row + "/" + file;
+    return [".agents" + suffix, ...profile ? [".profiles/" + profile + suffix] : []];
+  });
+}
+function missing(error) {
+  return ["ENOENT", "ENOTDIR"].includes(error.code ?? "");
+}
+async function read2(root, file) {
+  try {
+    const path = await realpath(join(root, file));
+    const rel = relative(await realpath(root), path);
+    if (rel === ".." || rel.startsWith(".." + sep))
+      throw new Error("guidance_path");
+    return await readFile2(path, "utf8");
+  } catch (error) {
+    if (!missing(error))
+      throw error;
+  }
+}
+var disabled = { content: "", off: true };
+async function readCandidate(readEntry, path) {
+  const versions = await Promise.all(spellings(path).map(async (name) => {
+    const [entry, marker] = await Promise.all([readEntry(name), readEntry(name + ".disabled")]);
+    return marker && !marker.off ? disabled : entry;
+  }));
+  return { path, entry: versions.at(-1) ?? versions[0] };
+}
+function createGuidanceResolver(layers = {}, options = {}) {
+  const paths = fileRootsFor({ ...layers, shipped: layers.shipped ?? resolveShippedGuidanceDir() });
+  const roots = layerOrder(paths).reverse().map((name) => ({ name, path: resolve2(paths[name]) }));
+  const shipped = roots.filter((root) => root.name === "shipped");
+  const overlays = new Map;
+  const pending = new Map;
+  let generation = 0;
+  let watchDisk = !options.overlay;
+  const listeners = new Set;
+  const cache = new Map;
+  const stamps = new Map;
+  const stamp = (path) => stat(path).then((s) => [s.dev, s.ino, s.mtimeMs, s.ctimeMs, s.size].join(":"), () => {
+    return;
+  });
+  const watchers = new Map;
+  let timer;
+  let interval;
+  let checking = false;
+  function clearFiles() {
+    cache.clear();
+    for (const overlay of overlays.values())
+      overlay.resolved.clear();
+  }
+  function settle() {
+    clearFiles();
+    stamps.clear();
+    clearTimeout(timer);
+    if (!listeners.size)
+      return;
+    timer = setTimeout(() => {
+      clearFiles();
+      timer = setTimeout(() => {
+        clearFiles();
+        for (const listener of listeners)
+          listener();
+      }, 80);
+    }, 40);
+  }
+  async function checkRoots() {
+    if (checking)
+      return;
+    checking = true;
+    try {
+      await Promise.all([...stamps].map(async ([path, prior]) => {
+        const latest = await stamp(path);
+        if (stamps.get(path) === prior && await prior !== latest)
+          settle();
+      }));
+      await Promise.all((watchDisk ? roots : shipped).map(async ({ name, path: root }) => {
+        const token = await stat(root).then((s) => s.dev + ":" + s.ino, () => {
+          return;
+        });
+        const prior = watchers.get(root);
+        if (!listeners.size || !watchDisk && name !== "shipped" || prior?.token === token)
+          return;
+        prior?.watcher.close();
+        watchers.delete(root);
+        if (token) {
+          try {
+            const watcher = watch(root, { recursive: true, persistent: false }, settle);
+            watchers.set(root, { token, watcher });
+            watcher.on("error", () => {
+              watcher.close();
+              if (watchers.get(root)?.watcher === watcher)
+                watchers.delete(root);
+              settle();
+            });
+          } catch {}
+        }
+        settle();
+      }));
+    } finally {
+      checking = false;
+    }
+  }
+  function setDiskWatch(enabled) {
+    if (watchDisk === enabled)
+      return;
+    watchDisk = enabled;
+    clearFiles();
+    stamps.clear();
+    if (!enabled)
+      for (const [path, { watcher }] of watchers) {
+        if (path === shipped[0]?.path)
+          continue;
+        watcher.close();
+        watchers.delete(path);
+      }
+    if (enabled && listeners.size)
+      checkRoots();
+  }
+  function reset() {
+    generation++;
+    pending.clear();
+    overlays.clear();
+    clearFiles();
+    stamps.clear();
+    clearTimeout(timer);
+    setDiskWatch(!options.overlay);
+  }
+  function close() {
+    listeners.clear();
+    clearInterval(interval);
+    interval = undefined;
+    reset();
+    for (const { watcher } of watchers.values())
+      watcher.close();
+    watchers.clear();
+  }
+  function load(root, file) {
+    if (!listeners.size || !watchDisk && root !== shipped[0]?.path)
+      return read2(root, file);
+    const key = join(root, file);
+    let item = cache.get(key);
+    if (!item) {
+      stamps.set(key, stamp(key));
+      item = read2(root, file).catch((error) => {
+        cache.delete(key);
+        throw error;
+      });
+      cache.set(key, item);
+    }
+    return item;
+  }
+  function overlayFor(actorRole, ctx) {
+    const key = actorRole ?? "*";
+    const inFlight = pending.get(key);
+    if (inFlight)
+      return inFlight;
+    const prior = overlays.get(key);
+    const version = generation;
+    const request = options.overlay.fetch({ actorRole, knownRevision: prior?.revision }, ctx).then((reply) => {
+      if (version !== generation)
+        return;
+      if (!reply) {
+        overlays.delete(key);
+        setDiskWatch(!overlays.size);
+        return;
+      }
+      setDiskWatch(false);
+      if (reply.unchanged) {
+        if (!prior || reply.revision !== prior.revision)
+          throw new Error("guidance_overlay_revision");
+        return prior;
+      }
+      const current = { revision: reply.revision, files: indexOverlay(reply.files), resolved: new Map };
+      overlays.set(key, current);
+      return current;
+    }).finally(() => {
+      if (pending.get(key) === request)
+        pending.delete(key);
+    });
+    pending.set(key, request);
+    return request;
+  }
+  async function resolveLayers(ranks, overlay) {
+    const readers = (overlay ? shipped : roots).map(({ path: root }) => async (path) => {
+      const content = await load(root, path);
+      return content === undefined ? undefined : { content };
+    });
+    if (overlay)
+      readers.push(async (path) => overlay.files.get(path));
+    const layers = await Promise.all(readers.map(async (readEntry, index) => {
+      const disk = !overlay || index < shipped.length;
+      const [config, entries] = await Promise.all([
+        ranks[0][0] === "config.yml" ? undefined : readCandidate(readEntry, "config.yml"),
+        Promise.all(ranks.map((rank) => Promise.all(rank.map((path) => readCandidate(readEntry, path)))))
+      ]);
+      const settings = config?.entry && parseEntry("config.yml", config.entry);
+      const stack = settings && !settings.disabled && settings.header.stack;
+      const off = new Set(mapping(stack) && Array.isArray(stack.off) ? stack.off.filter((name) => typeof name === "string").map((name) => name.replace(/^\./, "")) : []);
+      return { disk, off, entries };
+    }));
+    let result;
+    for (let rank = 0;rank < ranks.length; rank++) {
+      for (const { disk, off, entries } of layers) {
+        for (const { path, entry } of entries[rank]) {
+          const key = path.replace(/^\./, "");
+          const source = off.has(key) || off.has(key.replace(/\.(md|ya?ml)$/, "")) ? disabled : entry;
+          if (source)
+            result = compose(result, parseEntry(path, source, disk));
+        }
+      }
+    }
+    return result?.disabled ? suppressed : result;
+  }
+  async function resolveFile(file, selector = {}) {
+    const ranks = candidates(file, selector);
+    if (!options.overlay)
+      return resolveLayers(ranks);
+    const version = generation;
+    const overlay = await overlayFor(selector.agent);
+    if (version !== generation)
+      return resolveFile(file, selector);
+    if (!overlay) {
+      const value = await resolveLayers(ranks);
+      return version === generation ? value : resolveFile(file, selector);
+    }
+    const key = JSON.stringify([file, selector.tier, selector.lane, selector.profile]);
+    let result = overlay.resolved.get(key);
+    if (!result) {
+      result = resolveLayers(ranks, overlay).catch((error) => {
+        if (overlay.resolved.get(key) === result)
+          overlay.resolved.delete(key);
+        throw error;
+      });
+      overlay.resolved.set(key, result);
+    }
+    const value = await result;
+    return version === generation ? value : resolveFile(file, selector);
+  }
+  async function prompt(name, vars = {}, line) {
+    const file = await resolveFile(".prompts/" + name + ".md");
+    if (!file || file.disabled)
+      return;
+    const source = line === undefined ? file.body : file.body.split(`
+`).find((row) => row.startsWith(line + ":"))?.slice(line.length + 1).trimStart();
+    return source === undefined ? undefined : renderTemplate(source, vars).trim();
+  }
+  return {
+    resolve: resolveFile,
+    prompt,
+    close,
+    hasActiveOverlay: () => overlays.size > 0,
+    async refreshOverlay(actorRole, ctx) {
+      return !!options.overlay && !!await overlayFor(actorRole, ctx);
+    },
+    invalidateOverlay(revision) {
+      reset();
+      options.overlay?.invalidate?.(revision);
+      for (const listener of listeners)
+        listener();
+      return true;
+    },
+    watch(listener) {
+      listeners.add(listener);
+      if (!interval) {
+        checkRoots();
+        interval = setInterval(checkRoots, 250);
+        interval.unref();
+      }
+      return () => {
+        listeners.delete(listener);
+        if (!listeners.size)
+          close();
+      };
+    }
+  };
+}
+// src/context/compaction/extension.ts
+function transcript(messages) {
+  return messages.flatMap((message) => {
+    if (message.role === "system")
+      return [];
+    const content = typeof message.content === "string" ? message.content : message.content.map((block) => {
+      switch (block.type) {
+        case "text":
+          return block.text;
+        case "image":
+          return { mimeType: block.mimeType };
+        case "toolCall":
+          return { name: block.name, arguments: block.arguments };
+      }
+    }).filter((block) => block !== undefined);
+    return [JSON.stringify({ role: message.role, content })];
+  }).join(`
+`);
+}
+function createContextExtension({ guidance, compactionModel, getHarness, promptMap = {} }) {
+  return defineExtension({
+    name: "rph.context",
+    sections: [promptMapSection(guidance, promptMap)],
+    hooks: [hook(CompactionTask, {
+      async beforeCompact(request, api, ctx) {
+        const decline = { kind: "decline" };
+        try {
+          const ref = compactionModel ?? (await api.snapshot(AgentDoc, api.conversationId, ctx))?.model;
+          const model = ref && api.models.getModel(ref.provider, ref.modelId);
+          if (!model)
+            return decline;
+          const [instructions, carried] = await Promise.all([
+            guidance.prompt("compaction", { instructions: request.instructions }),
+            guidance.resolve(".prompts/carried.md")
+          ]);
+          if (!instructions || !carried?.body || carried.disabled)
+            return decline;
+          const systemPrompt = [instructions, request.instructions].filter(Boolean).join(`
+
+`);
+          const source = transcript(request.messages);
+          let offset = 0, summary = "";
+          while (offset < source.length) {
+            const frame = (text) => renderTemplate(carried.body, {
+              compacting: true,
+              run: true,
+              summary,
+              turns: [{ text }]
+            }).trim();
+            const capacity = model.contextWindow > 0 ? Math.floor(model.contextWindow * (model.estimate?.charsPerToken ?? PI_CHARS_PER_TOKEN)) : Infinity;
+            let end = Math.min(source.length, offset + capacity - systemPrompt.length - frame(" ").length);
+            if (end < source.length && /[\uD800-\uDBFF]/.test(source[end - 1]))
+              end--;
+            if (end <= offset)
+              return decline;
+            const content = frame(source.slice(offset, end));
+            if (!content)
+              return decline;
+            const message = await api.models.completeSimple(model, {
+              systemPrompt,
+              messages: [{ role: "user", content, timestamp: api.now() }]
+            }, { signal: ctx.abortSignal });
+            if (getHarness)
+              await getHarness().commit((tx) => recordUsage(tx, api.conversationId, "models", model.provider + "/" + model.id, message.usage), ctx);
+            if (message.stopReason !== "stop" || message.content.some((block) => block.type === "toolCall"))
+              return decline;
+            summary = message.content.flatMap((block) => block.type === "text" ? [block.text] : []).join(`
+`).trim();
+            if (!summary)
+              return decline;
+            offset = end;
+          }
+          const content = renderTemplate(carried.body, { run: true, summary }).trim();
+          if (!summary || !content)
+            return decline;
+          return {
+            kind: "summary",
+            summary,
+            model: [{ role: "user", content, timestamp: api.now() }],
+            data: { model: model.id, provider: model.provider, firstKept: request.firstKept }
+          };
+        } catch {
+          return decline;
+        }
+      }
+    })]
+  });
+}
+// src/core/rooms/engine.ts
+var session2 = { version: 1, scope: "session", checkpointWhen: () => true };
+var family = { ...session2, family: true };
+var MuxLeaseDocFamily = defineDocFamily({
+  ...family,
+  kind: "mux.lease",
+  initial: (seed) => seed
+});
+function filterMessagesByLease(messages, lease) {
+  return messages.filter((m) => !lease || lease.intervals.some((iv) => m.id >= iv.joinedAtSeq && (iv.partedAtSeq == null || m.id <= iv.partedAtSeq)));
+}
+function leaseOf(tx, channelId, seatId) {
+  return tx.doc(MuxLeaseDocFamily, channelId + ":" + seatId, {
+    channelId,
+    seatId,
+    intervals: [{ joinedAtSeq: 1 }],
+    active: true,
+    updatedAt: Date.now()
+  });
+}
+function gate(kind) {
+  return defineDoc({
+    ...session2,
+    kind,
+    initial: () => ({ byTask: {} })
+  });
+}
+var approvals = gate("rph.pending-approvals");
+var questions = gate("rph.pending-questions");
+async function quiescence(tx) {
+  const { seats } = await tx.doc(MuxSeatsDocToken, "roster", null);
+  const human = new Set([
+    ...Object.values((await tx.doc(approvals)).byTask),
+    ...Object.values((await tx.doc(questions)).byTask)
+  ].map((g) => g.conversationId).filter(Boolean));
+  const live = new Map;
+  return async (channelId, targets) => {
+    const idleSeats = [], parkedOnHumanSeats = [], faultedSeats = [];
+    for (const id of targets) {
+      const seat = seats[id];
+      if (!seat)
+        throw new Error("seat_missing");
+      if (seat.status === "faulted") {
+        if (!seat.lastFault)
+          throw new Error("seat_fault_missing");
+        faultedSeats.push({ ...seat.lastFault });
+      } else if (seat.conversationId && human.has(seat.conversationId))
+        parkedOnHumanSeats.push(id);
+      else {
+        const conv = seat.conversationId;
+        if (conv && !live.has(conv))
+          live.set(conv, !!(await tx.doc(LiveDoc, conv)).run);
+        if (conv && seat.kind === "pi_agent" ? live.get(conv) : seat.status !== "idle")
+          return;
+        idleSeats.push(id);
+      }
+    }
+    return { channelId, idleSeats, parkedOnHumanSeats, faultedSeats };
+  };
+}
+async function notifyQuiescence(tx) {
+  const graph = await tx.doc(WaitGraph);
+  const nodes = Object.values(graph.edges).filter((edge) => edge.kind === "room_listen");
+  if (!nodes.length)
+    return;
+  const { byNode } = await tx.doc(Waiters3);
+  const check = await quiescence(tx);
+  const { byId } = await tx.doc(Rooms);
+  const deliveries = [];
+  for (const { waiterNodeId, signalKey } of nodes) {
+    const waiter = byNode[waiterNodeId];
+    if (!waiter?.taskId || !waiter.room)
+      continue;
+    const { taskId, room } = waiter;
+    const barrier = await tx.doc(MuxBarrierDocFamily, room.barrierId, null);
+    if (barrier.status !== "waiting") {
+      await clearWaitEdge(tx, waiterNodeId, signalKey);
+      continue;
+    }
+    const channel = byId["room:" + room.channelId];
+    const member = channel && visibleRoom(channel, barrier.waitingSeatId);
+    if (member && !room.wakeOnQuiescence)
+      continue;
+    const peers = member ? room.seatIds.filter((id) => visibleRoom(channel, id)) : [];
+    const status = await check(room.channelId, peers);
+    if (!status)
+      continue;
+    deliveries.push({ taskId, signalKey, payload: { kind: "room_idle", ...status } });
+    await clearWaitEdge(tx, waiterNodeId);
+  }
+  await signalWaiters(tx, deliveries);
+}
+async function clearDeliveredWaits(tx, recipients) {
+  const { byNode } = await tx.doc(Waiters3);
+  for (const recipient of recipients) {
+    const node = "actor:" + actorIdOf(recipient);
+    const room = byNode[node]?.room;
+    if (room && (await tx.doc(MuxBarrierDocFamily, room.barrierId, null)).status !== "waiting")
+      await clearWaitEdge(tx, node);
+  }
+}
+var Rooms = defineDoc({
+  ...session2,
+  kind: "rph.rooms",
+  initial: () => ({ byId: {} })
+});
+var Speech = defineDocFamily({ ...family, kind: "rph.room.message", initial: (seed) => seed });
+var Part = defineDocFamily({ ...family, kind: "rph.room.part", initial: (text) => ({ text }) });
+var RoomInbox = defineDocFamily({
+  ...family,
+  kind: "rph.room.inbox",
+  initial: () => ({ received: 0 })
+});
+var inboxKey = (id) => "actor:" + id;
+var complete2 = { status: "terminal", outcome: { status: "completed", result: null } };
+var RoomDelivery = defineTask({
+  name: "rph.room.delivery",
+  version: 1,
+  initial: () => ({ phase: "deliver" }),
+  phases: {
+    async deliver({ input, state }, runtime, ctx) {
+      const { recipientSeatId, runEpochId, message, content, evidence, wake, urgent } = input;
+      const recipient = state.checkpoint.recipient ?? input.recipient;
+      const conversation = await runtime.conversation(recipient, ctx);
+      if (!conversation)
+        throw new Error("actor_missing");
+      await runtime.commit(async (tx) => {
+        if (runEpochId && (await tx.doc(RunEpochRegistry)).epochs[runEpochId]?.silentAborted)
+          return { status: "terminal", outcome: { status: "aborted" } };
+        if (recipientSeatId) {
+          const current = (await tx.doc(Actors)).byId["actor:" + actorIdOf(recipientSeatId)];
+          if (!current)
+            throw new Error("actor_missing");
+          if (current.conversationId !== recipient)
+            return { status: "running", checkpoint: { phase: "deliver", recipient: current.conversationId } };
+          const lease = await leaseOf(tx, message.roomId, recipientSeatId);
+          if (!filterMessagesByLease([message], lease).length)
+            throw new Error("room_member_required");
+        }
+        const inbox = await tx.doc(RoomInbox, inboxKey(recipient), null);
+        const { id, actorId, roomId } = message;
+        const data = {
+          roomId,
+          id,
+          actorId,
+          ...runEpochId && { runEpochId },
+          text: message.text,
+          urgent,
+          evidence,
+          ...evidence.length ? { attachment: evidence[0].state } : {}
+        };
+        const entry = { kind: "rph.room.speech", data };
+        const receipt = await conversation.admit(tx, wake ? {
+          type: "input",
+          entry,
+          content,
+          whenBusy: urgent ? "steer" : "followUp",
+          onAbort: "keep",
+          ...message.delivery === "steer" && { whenIdle: "reject" }
+        } : { type: "write", entry: { ...entry, model: [{ role: "user", content, timestamp: message.at }] } });
+        if (runEpochId)
+          await recordRunEpochSubmission(tx, runEpochId, recipient, receipt);
+        inbox.received++;
+        await recordEvidence(tx, recipient, String(receipt), evidence);
+        return complete2;
+      }, ctx);
+    }
+  },
+  async abort(_, runtime, ctx) {
+    await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), ctx);
+  }
+});
+function knot(id) {
+  const match = /^play\/([^/]+)\/([^/]+)$/.exec(id);
+  if (!match)
+    return;
+  return match[2].includes("+") ? match[2].split("+") : [match[1], match[2]];
+}
+function visibleRoom(room, actor) {
+  return (room.observers ?? room.members).includes(actor);
+}
+function emptyRoom(id) {
+  return { id, members: [], parts: {}, revision: 0, messageCount: 0 };
+}
+function requireMember(doc, actor) {
+  if (!visibleRoom(doc, actor))
+    throw new Error("room_member_required");
+}
+function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
+  async function change(ctx, fn) {
+    return harness.commit(async (tx) => {
+      await mux.bind(tx, ctx);
+      return fn(tx, (await tx.doc(Rooms)).byId, (await tx.doc(MuxSeatsDocToken, "roster", null)).seats);
+    }, ctx);
+  }
+  function index(byId, seats, channel) {
+    const key = "room:" + channel.id;
+    const doc = asRoom(channel, byId[key]);
+    doc.revision = (byId[key]?.revision ?? 0) + 1;
+    doc.observers = channel.members.filter((id) => canSeatObserveChannel(seats[id], channel));
+    byId[key] = doc;
+  }
+  async function initialize(ctx) {
+    const existing = Object.values((await harness.snapshot(Rooms, ctx)).byId);
+    const inherited = mux.lineage.ancestry.length && mux.source && !existing.length ? await resolveLineageDocumentsByKind(mux.source, mux.lineage, "mux.channel", ctx) : [];
+    if (inherited.length)
+      await change(ctx, async (_, byId, seats) => {
+        for (const channel of inherited)
+          index(byId, seats, channel);
+      });
+    for (const room of existing) {
+      if (room.archetype)
+        continue;
+      const { id, messageCount } = room;
+      const saved = await harness.snapshot(MuxChannelDocFamily, id, ctx);
+      const members = room.members.map(seatId);
+      const channel = saved ?? await change(ctx, (tx) => createChannel(tx, {
+        id,
+        members,
+        archetype: knot(id) ? "private" : "public"
+      }));
+      for (let start = channel.headMsgSeq + 1;start <= messageCount; start += 32) {
+        const page = await Promise.all(Array.from({ length: Math.min(32, messageCount - start + 1) }, (_, i) => harness.snapshot(Speech, "room:" + id + ":" + (start + i), ctx)));
+        await change(ctx, async (tx) => {
+          for (const old of page) {
+            if (!old)
+              throw new Error("room_message_missing");
+            const fromSeatId = seatId(old.actorId);
+            const former = !members.includes(fromSeatId);
+            if (former)
+              await addChannelMember(tx, id, fromSeatId);
+            await postChannelMessage(tx, { channelId: id, fromSeatId, delivery: "passive", payload: old.text, now: old.at });
+            if (former)
+              await removeChannelMember(tx, id, fromSeatId);
+          }
+        });
+      }
+      await change(ctx, async (_, byId, seats) => {
+        index(byId, seats, { ...channel, headMsgSeq: messageCount });
+        byId["room:" + id].revision = room.revision;
+      });
+    }
+  }
+  async function create(input, ctx) {
+    return change(ctx, async (tx, byId, seats) => {
+      const channel = await createChannel(tx, input);
+      for (const key of channel.members)
+        await leaseOf(tx, channel.id, key);
+      index(byId, seats, channel);
+      return channel;
+    });
+  }
+  async function view(id, actor, ctx) {
+    const room = (await harness.snapshot(Rooms, ctx))?.byId["room:" + id];
+    if (!room)
+      throw new Error("room_missing");
+    requireMember(room, seatId(actor));
+    return room;
+  }
+  async function messages(id, actor, ctx, before, limit = 50) {
+    const room = await view(id, actor, ctx);
+    const viewerSeatId = seatId(actor);
+    const lease = await harness.snapshot(MuxLeaseDocFamily, id + ":" + viewerSeatId, ctx);
+    if (!lease && mux.source) {
+      const result = await project(mux.source, {
+        id: mux.id,
+        viewerSeatId,
+        channelId: id,
+        limit,
+        ...before !== undefined && { beforeSeq: before }
+      }, ctx);
+      if (!result?.visibleChannels.length)
+        throw new Error("room_member_required");
+      return result.messages.map(asMessage);
+    }
+    const seat = (await harness.snapshot(MuxSeatsDocToken, "roster", ctx)).seats[viewerSeatId];
+    const page = [];
+    const queues = new Map;
+    const intervals = lease?.intervals ?? [{ joinedAtSeq: 1 }];
+    for (let i = intervals.length - 1;i >= 0 && page.length < limit; i--) {
+      const interval = intervals[i];
+      let end = Math.min(room.messageCount, (before ?? Infinity) - 1, interval.partedAtSeq ?? Infinity);
+      while (end >= interval.joinedAtSeq && page.length < limit) {
+        const count = Math.min(32, end - interval.joinedAtSeq + 1, limit - page.length);
+        const rows = await Promise.all(Array.from({ length: count }, (_, offset) => {
+          const key = id + ":" + (end - offset);
+          return mux.source ? resolveLineageDocument(mux.source, mux.lineage, { kind: "mux.message", key }, ctx) : harness.snapshot(MuxMessageDocFamily, key, ctx);
+        }));
+        for (const m of rows) {
+          if (!m || !canSeatObserveMessage(seat, m))
+            continue;
+          if (m.delivery === "staged" && m.stage && m.fromSeatId !== viewerSeatId) {
+            const key = m.stage + ":" + viewerSeatId;
+            if (!queues.has(key)) {
+              const queue = mux.source ? await resolveLineageDocument(mux.source, mux.lineage, { kind: "mux.stage", key }, ctx) : await harness.snapshot(MuxStageDocFamily, key, ctx);
+              queues.set(key, new Set(queue?.pendingMessageKeys));
+            }
+            if (queues.get(key).has(id + ":" + m.seq))
+              continue;
+          }
+          page.push(asMessage(m));
+        }
+        end -= count;
+      }
+    }
+    return filterMessagesByLease(mux.source ? page : page.reverse(), lease);
+  }
+  async function addMember(id, actorId, ctx, options) {
+    const allowed = knot(id);
+    if (allowed && !allowed.includes(actorId))
+      throw new Error("room_member_required");
+    const key = seatId(actorId);
+    const roster = await harness.snapshot(MuxSeatsDocToken, "roster", ctx);
+    if (!roster?.seats[key])
+      await actors.ensure({ id: actorId }, ctx);
+    return change(ctx, async (tx, byId, seats) => {
+      const current = byId["room:" + id];
+      if (current?.members.includes(key)) {
+        const lease = await leaseOf(tx, id, key);
+        if (options?.partitionKey !== undefined && lease.partitionKey !== options.partitionKey) {
+          lease.partitionKey = options.partitionKey;
+          lease.updatedAt = Date.now();
+        }
+        return false;
+      }
+      const channel = current ? await addChannelMember(tx, id, key) : await createChannel(tx, { id, archetype: allowed ? "private" : "public", members: [key] });
+      const lease = await tx.doc(MuxLeaseDocFamily, id + ":" + key, {
+        channelId: id,
+        seatId: key,
+        intervals: [],
+        active: false,
+        updatedAt: Date.now()
+      });
+      if (!lease.intervals.length)
+        await tx.doc(MuxCursorDocFamily, key + ":" + id, {
+          channelId: id,
+          seatId: key,
+          lastReadSeq: channel.headMsgSeq,
+          updatedAt: Date.now()
+        });
+      lease.intervals.push({ joinedAtSeq: channel.headMsgSeq + 1 });
+      lease.active = true;
+      lease.updatedAt = Date.now();
+      if (options?.partitionKey !== undefined)
+        lease.partitionKey = options.partitionKey;
+      else
+        delete lease.partitionKey;
+      index(byId, seats, channel);
+      return true;
+    });
+  }
+  async function deliver(tx, seats, message, recipients, content, evidence, urgent = false, runEpochId) {
+    const tasks = [];
+    const roster = (await tx.doc(Actors)).byId;
+    for (const key of recipients) {
+      const seat = seats[key];
+      if (seat.status === "faulted" || key === message.fromSeatId)
+        continue;
+      if (seat.kind !== "pi_agent") {
+        if (message.delivery === "staged") {
+          const turn = await parkSeatTurn(tx, {
+            targetSeatId: key,
+            kind: "turn_input",
+            prompt: message.payload,
+            metadata: { channelId: message.channelId, seq: message.seq }
+          });
+          await mux.turns.park(tx, message.channelId, turn);
+        }
+        continue;
+      }
+      const recipient = roster["actor:" + actorIdOf(key)]?.conversationId;
+      if (!recipient)
+        throw new Error("actor_missing");
+      const task = await tx.createTask(RoomDelivery, {
+        recipient,
+        recipientSeatId: key,
+        ...runEpochId && { runEpochId },
+        message: asMessage(message),
+        content,
+        wake: message.delivery !== "passive",
+        urgent: urgent || message.delivery === "steer",
+        evidence
+      }, { conversationId: recipient, ownership: { kind: "conversation" }, background: true });
+      if (runEpochId)
+        await recordRunEpochTask(tx, runEpochId, task);
+      tasks.push(task);
+    }
+    return tasks;
+  }
+  async function wait(tasks, ctx) {
+    for (const task of await Promise.all(tasks.map((task) => harness.waitForTask(task, ctx)))) {
+      if (task.state.outcome.status !== "completed")
+        throw new Error("room_delivery_failed");
+    }
+  }
+  async function ensureLocal(recipients, ctx) {
+    if (!mux.lineage.ancestry.length)
+      return;
+    const roster = (await harness.snapshot(MuxSeatsDocToken, "roster", ctx)).seats;
+    for (const key of recipients) {
+      const id = actorIdOf(key);
+      if (roster[key]?.kind === "pi_agent" && !await actors.find(id, ctx))
+        await actors.ensure({ id, name: roster[key].name }, ctx);
+    }
+  }
+  async function say(actorId, speech, ctx) {
+    const direct = [...new Set(Array.isArray(speech.to) ? speech.to : [speech.to])];
+    const members = [...new Set([actorId, ...direct])].sort();
+    const id = speech.room ?? (speech.to === "*" ? "play/default" : "play/default/" + members.join("+"));
+    if (!speech.room && speech.to !== "*") {
+      await change(ctx, async (tx, byId, seats) => {
+        if (byId["room:" + id])
+          return;
+        if (members.some((member) => !seats[seatId(member)]))
+          throw new Error("actor_missing");
+        index(byId, seats, await createChannel(tx, { id, members: members.map(seatId), archetype: "private" }));
+      });
+    }
+    const before = await view(id, actorId, ctx);
+    const sender = seatId(actorId);
+    const recipients = speech.to === "*" ? (before.observers ?? before.members).filter((m) => m !== sender) : direct.map(seatId);
+    for (const to of recipients)
+      requireMember(before, to);
+    const delivery = speech.delivery ?? (speech.wake === false ? "passive" : "wake");
+    if (delivery !== "staged")
+      await ensureLocal(recipients, ctx);
+    const attached = await resolveAttachments(guidance, speech.attach ?? [], limits);
+    const at = Date.now();
+    const content = await guidance.prompt("inbox", { words: { items: [{
+      from: actorId,
+      text: speech.text,
+      window: id,
+      urgent: speech.urgent || delivery === "steer",
+      at,
+      attached
+    }] } });
+    const { message, tasks } = await change(ctx, async (tx, byId, seats) => {
+      const room = byId["room:" + id];
+      const senderConv = seats[sender]?.conversationId;
+      const runEpochId = senderConv && await activeRunEpoch(tx, senderConv);
+      if (runEpochId && (await tx.doc(RunEpochRegistry)).epochs[runEpochId]?.silentAborted)
+        throw new Error("epoch_aborted");
+      const preempt = [];
+      if (delivery === "steer" || speech.urgent) {
+        const graph = await tx.doc(WaitGraph);
+        const { byNode } = await tx.doc(Waiters3);
+        for (const to of recipients) {
+          if (to === sender)
+            continue;
+          const node = "actor:" + actorIdOf(to);
+          const edge = graph.edges[node], taskId = byNode[node]?.taskId;
+          if (edge?.kind !== "room_listen" || !taskId)
+            continue;
+          preempt.push({ signalKey: edge.signalKey, taskId });
+          await clearWaitEdge(tx, node);
+        }
+      }
+      if (delivery === "steer") {
+        for (const to of recipients) {
+          const seat = seats[to];
+          if (seat.kind !== "pi_agent" || !seat.conversationId || seat.status === "faulted")
+            continue;
+          const running = (await tx.doc(LiveDoc, seat.conversationId)).run;
+          if (running && seat.status === "idle")
+            await updateSeatStatus(tx, to, "running");
+          if (!running && seat.status === "running")
+            await updateSeatStatus(tx, to, "idle");
+        }
+      }
+      const result = await postChannelMessage(tx, {
+        channelId: id,
+        fromSeatId: sender,
+        toSeatIds: recipients,
+        delivery,
+        ...speech.stage !== undefined && { stage: speech.stage },
+        payload: speech.text,
+        now: at
+      });
+      await signalWaiters(tx, preempt.map((waiter) => ({ ...waiter, payload: {
+        kind: "preempted",
+        reason: delivery === "steer" ? "urgent_steer" : "priority_escalation",
+        message: asMessage(result.message)
+      } })));
+      await clearDeliveredWaits(tx, recipients);
+      if (seats[sender].kind !== "pi_agent" && seats[sender].status === "parked") {
+        await mux.turns.finish(tx, sender, id, speech.text);
+      }
+      for (const turn of result.turns)
+        await mux.turns.park(tx, id, turn);
+      room.messageCount = result.message.seq;
+      room.revision++;
+      if (content === undefined)
+        throw new Error("room_guidance_missing");
+      const admitted = delivery === "passive" ? recipients : result.admissions.map((a) => a.seatId);
+      const tasks = await deliver(tx, seats, result.message, admitted, content, attached.map((item) => item.evidence), speech.urgent, runEpochId);
+      return { message: asMessage(result.message), tasks };
+    });
+    await wait(tasks, ctx);
+    return message;
+  }
+  async function drain(input, ctx) {
+    if (mux.lineage.ancestry.length)
+      await ensureLocal(input.seatIds ?? Object.keys((await harness.snapshot(MuxSeatsDocToken, "roster", ctx)).seats), ctx);
+    const { batch, tasks } = await change(ctx, async (tx, _, seats) => {
+      const batch = await drainStage(tx, input);
+      const tasks = [];
+      await clearDeliveredWaits(tx, [...new Set(batch.flatMap((m) => m.toSeatIds ?? []))]);
+      for (const message of batch) {
+        const content = await guidance.prompt("inbox", { words: { items: [{
+          from: message.fromSeatId,
+          text: asMessage(message).text,
+          window: message.channelId,
+          at: message.createdAt,
+          attached: []
+        }] } });
+        if (content === undefined)
+          throw new Error("room_guidance_missing");
+        tasks.push(...await deliver(tx, seats, message, message.toSeatIds, content, []));
+      }
+      return { batch, tasks };
+    });
+    await wait(tasks, ctx);
+    return batch;
+  }
+  async function listen(args, api, ctx) {
+    const state = await api.snapshot(ActorState, api.conversationId, ctx);
+    if (!state?.id)
+      throw new Error("actor_missing");
+    const key = seatId(state.id), waiterNodeId = "actor:" + state.id, signalKey = "wait:" + api.taskId;
+    const from = typeof args.from === "string" ? [args.from] : args.from;
+    const requested = from && [...new Set(from.map(seatId))];
+    const wake = await api.readSignal(WaitGraphWakeSignal, signalKey, ctx);
+    return api.commit(async (tx) => {
+      await mux.bind(tx, ctx);
+      await clearWaitEdge(tx, waiterNodeId, signalKey);
+      if (wake?.kind === "value") {
+        const value = wake.value;
+        switch (value.kind) {
+          case "room_idle":
+            return {
+              status: value.kind,
+              channelId: value.channelId,
+              idleSeats: value.idleSeats,
+              parkedOnHumanSeats: value.parkedOnHumanSeats,
+              faultedSeats: value.faultedSeats
+            };
+          case "preempted":
+            return { status: value.kind, reason: value.reason, message: value.message };
+          case "cycle_detected":
+            return { status: value.kind, cyclePath: value.cyclePath, brokenEdge: value.brokenEdge };
+        }
+      }
+      if (args.until !== undefined && args.until <= api.now())
+        return;
+      const rooms = (await tx.doc(Rooms)).byId;
+      const id = args.room ?? Object.values(rooms).find((r) => visibleRoom(r, key) && (!requested || requested.every((peer) => visibleRoom(r, peer))))?.id;
+      if (!id || !rooms["room:" + id])
+        throw new Error("room_missing");
+      const room = rooms["room:" + id];
+      requireMember(room, key);
+      const { seats } = await tx.doc(MuxSeatsDocToken, "roster", null);
+      const targets = requested ?? (room.observers ?? room.members).filter((peer) => peer !== key && (seats[peer]?.kind === "pi_agent" || seats[peer]?.kind === "external"));
+      for (const peer of targets)
+        requireMember(room, peer);
+      const conversations = targets.flatMap((peer) => seats[peer]?.conversationId ? [seats[peer].conversationId] : []);
+      await assertNotHelperAncestorWait(tx, api.conversationId, conversations);
+      const lease = await leaseOf(tx, id, key);
+      if (!lease.active)
+        throw new Error("room_member_required");
+      const sources = requested ?? (room.observers ?? room.members).filter((peer) => peer !== key);
+      const read = () => waitForMessages(tx, {
+        seatId: key,
+        channelId: id,
+        mode: { kind: "any" },
+        fromSeats: sources,
+        taskId: api.taskId,
+        now: api.now(),
+        ...args.until !== undefined && { timeoutMs: Math.max(0, args.until - api.now()) }
+      });
+      let result = sources.length ? await read() : undefined;
+      if (result?.status === "ready") {
+        const messages = filterMessagesByLease(result.messages.map(asMessage), lease);
+        if (messages.length)
+          return { status: "message", messages };
+        result = await read();
+      }
+      const check = args.wakeOnQuiescence !== false ? await quiescence(tx) : undefined;
+      const idle = await check?.(id, targets);
+      if (idle) {
+        if (result?.status === "parked")
+          await cancelBarrier(tx, result.barrier.id);
+        return { status: "room_idle", ...idle };
+      }
+      if (!result)
+        throw new Error("room_no_peers");
+      if (result.status === "faulted")
+        throw new Error("seat_fault");
+      if (result.status !== "parked")
+        throw new Error("room_cursor_not_advanced");
+      const registered = await registerWaitEdge(tx, {
+        kind: "room_listen",
+        waiterNodeId,
+        signalKey,
+        targetNodeIds: targets.map((peer) => "actor:" + actorIdOf(peer)),
+        createdAt: api.now(),
+        priority: waitPriority(api.conversationId, state.standing)
+      }, {
+        taskId: api.taskId,
+        room: { barrierId: result.barrier.id, channelId: id, seatIds: [...targets], wakeOnQuiescence: args.wakeOnQuiescence !== false }
+      });
+      if (!registered.ok) {
+        await cancelBarrier(tx, result.barrier.id);
+        return { status: registered.status, cyclePath: registered.cyclePath, brokenEdge: registered.brokenEdge };
+      }
+      return { ...result.park, signals: [WaitGraphWakeSignal.key(signalKey), ...result.park.signals ?? []] };
+    }, ctx).catch(async (error) => {
+      if (api.wake)
+        await api.commit((tx) => clearWaitEdge(tx, waiterNodeId, signalKey), ctx);
+      throw error;
+    });
+  }
+  return {
+    addMember,
+    create,
+    initialize,
+    view,
+    messages,
+    say,
+    listen,
+    drain,
+    removeMember: (id, actor, ctx) => change(ctx, async (tx, byId, seats) => {
+      const key = seatId(actor);
+      if (!byId["room:" + id]?.members.includes(key))
+        return false;
+      const channel = await removeChannelMember(tx, id, key);
+      const lease = await leaseOf(tx, id, key);
+      const interval = lease.intervals.at(-1);
+      if (!lease.active || !interval || interval.partedAtSeq !== undefined)
+        throw new Error("lease_not_open");
+      interval.partedAtSeq = channel.headMsgSeq;
+      lease.active = false;
+      lease.updatedAt = Date.now();
+      index(byId, seats, channel);
+      await notifyQuiescence(tx);
+      if (seats[key].kind !== "pi_agent")
+        await mux.turns.finish(tx, key, id);
+      return true;
+    }),
+    updatePart: (id, actor, part, text, revision, ctx) => change(ctx, async (tx, byId) => {
+      const doc = byId["room:" + id];
+      requireMember(doc, seatId(actor));
+      if (doc.revision !== revision || !part || Object.hasOwn(Object.prototype, part))
+        return false;
+      doc.parts[part] = text;
+      doc.revision++;
+      await tx.doc(Part, JSON.stringify([id, part, revision + 1]), text);
+      return true;
+    }),
+    async partAt(id, actor, part, revision, ctx) {
+      await view(id, actor, ctx);
+      return (await harness.snapshot(Part, JSON.stringify([id, part, revision]), ctx))?.text;
+    }
+  };
 }
 
 // src/storage/postgres/schema.ts
@@ -172145,7 +174503,7 @@ var Turns = defineDocFamily({
   initial: () => ({ pending: [] }),
   checkpointWhen: () => true
 });
-var complete2 = { status: "terminal", outcome: { status: "completed", result: null } };
+var complete3 = { status: "terminal", outcome: { status: "completed", result: null } };
 var seatTurnKind = "rph.seat.turn";
 var SeatTurnTask = defineTask({
   name: seatTurnKind,
@@ -172159,14 +174517,14 @@ var SeatTurnTask = defineTask({
         const sent = await tx.signal(answer.taskId, SeatTurnSignal, key, { seatId, value: answer.value });
         if (sent !== "delivered" && sent !== "closed")
           throw new Error("seat_turn_" + sent);
-        return complete2;
+        return complete3;
       }, ctx);
     },
     async receive({ input }, runtime, ctx) {
       const reply = await runtime.readSignal(SeatTurnSignal, input.key, ctx);
       if (reply?.kind !== "value" || reply.value.seatId !== input.seatId)
         throw new Error("seat_turn_mismatch");
-      await runtime.commit(() => reply.value.value === null ? { status: "terminal", outcome: { status: "aborted" } } : complete2, ctx);
+      await runtime.commit(() => reply.value.value === null ? { status: "terminal", outcome: { status: "aborted" } } : complete3, ctx);
     }
   },
   async abort(_, runtime, ctx) {
@@ -172239,7 +174597,7 @@ async function openMultiplex(harness, actors, rootId, rootActor, ctx, options) {
           continue;
         const key = seatId(actor.id);
         const current = roster.seats[key];
-        if (!only && current?.status === "running")
+        if (!only && (current?.status === "running" || current?.status === "parked"))
           active.add(actor.conversationId);
         if (!current) {
           await registerSeat(tx, { id: key, name: actor.name, kind: "pi_agent", conversationId: actor.conversationId });
@@ -172253,11 +174611,36 @@ async function openMultiplex(harness, actors, rootId, rootActor, ctx, options) {
       }
     }, callCtx);
   }
-  if (lineage.disposition !== "discarded")
+  if (lineage.disposition !== "discarded") {
     await sync(ctx);
+    await harness.commit(async (tx) => {
+      await bind(tx, ctx);
+      const { edges } = await tx.doc(WaitGraph);
+      const { byNode } = await tx.doc(Waiters3);
+      for (const node of Object.keys(edges)) {
+        const id = byNode[node]?.taskId;
+        const task = id && await tx.task(id);
+        if (!task || task.state.status === "terminal" || task.state.status === "completing")
+          await clearWaitEdge(tx, node);
+      }
+      await notifyQuiescence(tx);
+    }, ctx);
+  }
   let closed = false;
+  let checkingGates = false;
   const changes = harness.observeCommits({
     advance({ changes }) {
+      if (!checkingGates && changes.some((c) => c.type === "document" && c.kind === "change" && (c.record.kind === "rph.pending-questions" || c.record.kind === "rph.pending-approvals"))) {
+        checkingGates = true;
+        queueMicrotask(() => {
+          checkingGates = false;
+          if (!closed)
+            harness.commit(notifyQuiescence, BACKGROUND_CONTEXT).catch((error) => {
+              if (!closed)
+                console.error(error);
+            });
+        });
+      }
       for (const change of changes) {
         if (change.type !== "document" || change.kind !== "change" || change.record.kind !== "pi.live")
           continue;
@@ -172277,12 +174660,15 @@ async function openMultiplex(harness, actors, rootId, rootActor, ctx, options) {
               return;
             const key = seatId((await tx.doc(ActorState, conv)).id);
             const record = (await tx.doc(MuxSeatsDocToken, "roster", null)).seats[key];
-            if (record?.conversationId !== conv || record.status !== (running ? "idle" : "running"))
+            if (record?.conversationId !== conv || record.status === "faulted")
               return;
             if (Boolean((await tx.doc(LiveDoc, conv)).run) !== running)
               return;
             await bind(tx, BACKGROUND_CONTEXT);
-            await updateSeatStatus(tx, key, running ? "running" : "idle");
+            if (record.status === (running ? "idle" : "running"))
+              await updateSeatStatus(tx, key, running ? "running" : "idle");
+            if (!running)
+              await notifyQuiescence(tx);
           }, BACKGROUND_CONTEXT).catch((error) => {
             if (!closed)
               console.error(error);
@@ -172341,12 +174727,17 @@ async function openMultiplex(harness, actors, rootId, rootActor, ctx, options) {
     }, context);
   }
   async function fault(input, context) {
-    return harness.commit(async (tx) => {
+    const count = await harness.commit(async (tx) => {
       await bind(tx, context);
-      const count = (await reportSeatFault(tx, input)).length;
+      const finished = await reportSeatFault(tx, input);
+      if (!finished.length)
+        await notifyQuiescence(tx);
       await turns.finish(tx, input.seatId);
-      return count;
+      return finished.length;
     }, context);
+    if (count)
+      await harness.commit(notifyQuiescence, context);
+    return count;
   }
   async function retrySeat(key, context) {
     return harness.commit(async (tx) => {
@@ -172355,6 +174746,7 @@ async function openMultiplex(harness, actors, rootId, rootActor, ctx, options) {
       if (!Object.hasOwn(seats, key))
         throw new Error("seat_missing");
       const seat = await updateSeatStatus(tx, key, "idle");
+      await notifyQuiescence(tx);
       return { ...seat, capabilities: [...seat.capabilities] };
     }, context);
   }
@@ -172388,1565 +174780,383 @@ async function openMultiplex(harness, actors, rootId, rootActor, ctx, options) {
     }
   };
 }
-// src/models/estimate/calibration.ts
-var PI_CHARS_PER_TOKEN = 3.5;
-function estimateMessageChars(message, options = {}) {
-  if (message.role === "system")
-    return getSystemMessageText(message).length + (message.toolsAdded ? JSON.stringify(message.toolsAdded).length : 0) + (message.toolsRemoved ? JSON.stringify(message.toolsRemoved).length : 0);
-  if (typeof message.content === "string")
-    return message.content.length;
-  let chars = 0;
-  for (const block of message.content) {
-    switch (block.type) {
-      case "text":
-        chars += block.text.length;
-        break;
-      case "thinking":
-        chars += block.thinking.length;
-        break;
-      case "toolCall":
-        chars += block.name.length + JSON.stringify(block.arguments).length;
-        break;
-      case "image":
-        chars += options.imageTokens === undefined ? options.imageChars ?? 4800 : options.imageTokens * (options.charsPerToken ?? PI_CHARS_PER_TOKEN);
-        break;
-    }
-  }
-  return chars;
-}
-function tokens(chars, estimate) {
-  return Math.ceil(chars / (estimate?.charsPerToken ?? PI_CHARS_PER_TOKEN));
-}
-function createCalibration(initial = {}, weight = 0.2) {
-  if (!(weight > 0 && weight <= 1) || !(Number.isFinite(initial.charsPerToken ?? 1) && (initial.charsPerToken ?? 1) > 0))
-    throw new Error("estimate_options");
-  const learned = new Map;
-  function estimate(key) {
-    return { ...initial, charsPerToken: learned.get(key) ?? initial.charsPerToken ?? PI_CHARS_PER_TOKEN };
-  }
-  return {
-    estimate,
-    observe(key, messages, usage) {
-      const options = estimate(key);
-      const input = usage.input + usage.cacheRead + usage.cacheWrite;
-      if (input <= 0)
-        return;
-      let chars = 0, images = 0;
-      for (const message of messages) {
-        chars += estimateMessageChars(message, { ...options, imageTokens: 0 });
-        if (typeof message.content !== "string") {
-          for (const block of message.content)
-            if (block.type === "image")
-              images++;
-        }
-      }
-      const sample = chars / (input - images * (options.imageTokens ?? tokens(options.imageChars ?? 4800, options)));
-      if (sample > 0 && Number.isFinite(sample)) {
-        const previous = learned.get(key);
-        learned.set(key, previous === undefined ? sample : previous + weight * (sample - previous));
-      }
-    },
-    policy(settings = {}) {
-      const modelOverrides = { ...settings.modelOverrides };
-      for (const [key, ratio] of learned) {
-        const keep = modelOverrides[key]?.keepRecentTokens ?? settings.keepRecentTokens ?? DEFAULT_COMPACTION_POLICY.keepRecentTokens;
-        modelOverrides[key] = { ...modelOverrides[key], keepRecentTokens: Math.ceil(keep * ratio / PI_CHARS_PER_TOKEN) };
-      }
-      return { ...settings, modelOverrides, enabled: true };
-    }
-  };
-}
 
-// src/context/attachments/fidelity.ts
-var Evidence = defineDocFamily({
-  kind: "rph.evidence",
-  family: true,
+// src/core/actors/holds.ts
+var Holds2 = defineDoc({
+  kind: "rph.holds",
   version: 1,
   scope: "session",
-  initial: (receipt) => receipt,
+  initial: () => ({ runEpochId: "", roomHolds: {}, actorHolds: {}, revision: 0 }),
   checkpointWhen: () => true
 });
-async function resolveAttachments(guidance, attachments, { doorTokens, ceilingTokens, estimate } = {}) {
-  let room = ceilingTokens ?? Infinity;
-  const items = attachments.map(({ name, text, required, unreached, outline }) => {
-    if (unreached || text === undefined)
-      return { name, required, tokens: 0 };
-    return { name, required, text, tokens: tokens(text.length, estimate), outline };
-  });
-  const whole = new Set;
-  for (const priority of [true, false])
-    items.forEach((item, i) => {
-      if (!!item.required !== priority || item.text === undefined || item.tokens > room)
-        return;
-      if (!priority && doorTokens !== undefined && item.tokens > doorTokens)
-        return;
-      room -= item.tokens;
-      whole.add(i);
-    });
-  return Promise.all(items.map(async (item, i) => {
-    const { name, text, required, tokens } = item;
-    const state = text === undefined ? "missing" : !required ? "reference" : whole.has(i) ? "required_read" : "required_outlined";
-    const evidence = { name, state, tokens };
-    if (text !== undefined && whole.has(i))
-      return { evidence, name, text };
-    const door = required ? ceilingTokens : Math.min(doorTokens ?? Infinity, ceilingTokens ?? Infinity);
-    const label = text === undefined ? await guidance.prompt("tool-notices", { path: name }, "missing") : await guidance.prompt("tool-notices", { name, tokens, door }, "door_attached");
-    const outline = item.outline?.replace(/\s+/g, " ").trim() || (text === undefined ? undefined : JSON.stringify({ chars: text.length, lines: text.split(`
-`).length }));
-    const notice = [state, label, outline].filter(Boolean).join(" ");
-    return { evidence, name, text: notice };
-  }));
-}
-async function recordEvidence(tx, conversationId, key, items) {
-  if (items.length)
-    await tx.doc(Evidence, conversationId + ":" + key, { conversationId, items });
-}
-// src/context/window/zoom.ts
-import { isDeepStrictEqual } from "node:util";
-var Zoom = defineDoc({
-  kind: "rph.zoom",
+var HoldResumeSignal = defineSignal({
+  name: "rph.hold.resume",
   version: 1,
-  scope: "conversation",
-  history: "rewindable",
-  fork: "asOf",
-  initial: () => ({ removed: {}, restored: {} }),
-  checkpointWhen: (_, __, info) => info.deltasSinceBase >= 64
+  schema: obj({ scope: str(), revision: int() })
 });
-function promptMapSection(guidance, fields) {
-  return section("rph.map", async ({ conversationId }) => {
-    const vars = typeof fields === "function" ? fields(conversationId) : fields;
-    const lines = Array.isArray(vars.items) ? await Promise.all(vars.items.map((item) => guidance.prompt("prompt-map", item, "map_slice"))) : [];
-    return lines.filter(Boolean).join(`
-`) || undefined;
-  }, { tag: false });
+function computeExecutionRev(targetKey, conversationId, activeSubmissionId, configGen) {
+  return `${targetKey}:${conversationId}:${activeSubmissionId}:${configGen}`;
 }
-function autoTitleFromText(text, fallbackAt = Date.now(), fallbackPrefix = "Assistant Thread") {
-  const cleaned = text.replace(/```[\s\S]*?```/g, " ").replace(/^#+\s*/gm, "").replace(/[*_`~>[\]()]/g, "").replace(/\s+/g, " ").trim();
-  if (!cleaned)
-    return `${fallbackPrefix} · ${formatShortDate(fallbackAt)}`;
-  const firstSentence = cleaned.split(/(?<=[.!?])\s+/)[0] ?? cleaned;
-  const candidate = firstSentence.length <= 64 ? firstSentence : cleaned.slice(0, 63).replace(/\s+\S*$/, "") + "…";
-  return candidate.trim() || `${fallbackPrefix} · ${formatShortDate(fallbackAt)}`;
+async function actorExecution(tx, actorId, id) {
+  const state = await tx.doc(ActorState, id);
+  const live = await tx.doc(LiveDoc, id);
+  const configGeneration = state.configGeneration ?? 0;
+  const executionRev = computeExecutionRev("actor:" + actorId, id, live.run?.inputs[0] ?? 0, configGeneration);
+  return { executionRev, configGeneration, running: !!live.run, first: live.run?.inputs[0] };
 }
-function messageText(messages) {
-  if (!messages?.length)
-    return "";
-  const parts = [];
-  for (const m of messages) {
-    if (typeof m.content === "string") {
-      if (m.content.trim())
-        parts.push(m.content.trim());
-    } else if (Array.isArray(m.content)) {
-      for (const block of m.content) {
-        if (block && typeof block === "object" && block.type === "text" && typeof block.text === "string" && block.text.trim()) {
-          parts.push(block.text.trim());
-        }
-      }
-    }
-  }
-  return parts.join(" ");
+var RunEpochs = defineDoc({
+  kind: "rph.hold.epochs",
+  version: 1,
+  scope: "session",
+  initial: () => ({ inputs: {} }),
+  checkpointWhen: () => true
+});
+async function bindRunEpoch(tx, conversationId, submissionId, runEpochId) {
+  const { inputs } = await tx.doc(RunEpochs);
+  const prior = inputs[submissionId];
+  if (prior && (prior.conversationId !== conversationId || prior.runEpochId !== runEpochId))
+    throw new Error("submission_epoch_mismatch");
+  inputs[submissionId] = { conversationId, runEpochId };
 }
-function previewFromEntry(entry, maxLen = 120) {
-  const data = entry.data;
-  let raw = typeof data?.text === "string" && data.text.trim() ? data.text : messageText(entry.model);
-  if (!raw && typeof data?.summary === "string")
-    raw = data.summary;
-  if (!raw && entry.model?.length) {
-    const first = entry.model[0];
-    if (first.role === "assistant" && Array.isArray(first.content)) {
-      const calls = first.content.filter((b) => b && typeof b === "object" && b.type === "toolCall" && ("name" in b) && typeof b.name === "string").map((b) => b.name);
-      if (calls.length)
-        raw = `Called ${calls.join(", ")}`;
-    } else if (first.role === "toolResult" && "toolName" in first && typeof first.toolName === "string") {
-      raw = `${first.toolName} result`;
-    }
-  }
-  const normalized = raw.replace(/\s+/g, " ").trim();
-  if (normalized.length <= maxLen)
-    return normalized;
-  return normalized.slice(0, Math.max(1, maxLen - 1)).trimEnd() + "…";
-}
-function describeContextEntry(entry, effectiveMessages) {
-  const messages = effectiveMessages ?? entry.model;
-  const first = messages?.[0];
-  const role = first?.role;
-  let tool;
-  let kind = entry.kind;
-  if (entry.kind === "pi.compaction") {
-    kind = "compaction";
-  } else if (entry.kind === "pi.reset" || entry.kind === "rph.window" && entry.head === entry.id) {
-    kind = "reset";
-  } else if (entry.kind === "rph.room.speech") {
-    kind = "speech";
-  } else if (first && role === "toolResult") {
-    kind = "tool_result";
-    if ("toolName" in first && typeof first.toolName === "string")
-      tool = first.toolName;
-  } else if (first && role === "assistant") {
-    const calls = Array.isArray(first.content) ? first.content.filter((b) => b && typeof b === "object" && b.type === "toolCall" && ("name" in b) && typeof b.name === "string") : [];
-    const hasText = Array.isArray(first.content) && first.content.some((b) => b && typeof b === "object" && b.type === "text" && typeof b.text === "string" && b.text.trim());
-    if (calls.length > 0 && !hasText) {
-      kind = "tool_call";
-      tool = calls[0].name;
-    } else {
-      kind = "assistant";
-      if (calls.length > 0)
-        tool = calls[0].name;
-    }
-  } else if (role === "user") {
-    kind = "user";
-  } else {
-    kind = entry.kind.replace(/^(pi|rph)\./, "");
-  }
-  const preview = effectiveMessages ? previewFromEntry({ ...entry, model: effectiveMessages }) : previewFromEntry(entry);
-  return { kind, ...role ? { role } : {}, ...tool ? { tool } : {}, preview };
-}
-function size(messages, estimate) {
-  return (messages ?? []).reduce((n, m) => n + tokens(estimateMessageChars(m, estimate), estimate), 0);
-}
-async function walkEntries(read, visit, ctx) {
-  let cursor;
-  do {
-    ctx.abortSignal?.throwIfAborted();
-    const page = await read(64, cursor);
-    for (const entry of page.items)
-      visit(entry);
-    cursor = page.next;
-  } while (cursor !== undefined);
-}
-var excluded = new Set(["aborted", "error", "deferred"]);
-function contributes(message) {
-  return message.role !== "assistant" || !excluded.has(message.stopReason) && !(("status" in message) && typeof message.status === "string" && excluded.has(message.status));
-}
-function projection(options, selected) {
-  let head;
-  const changes = new Map;
-  const groups = new Map;
-  const targets = new Map;
-  const items = [];
-  let total = 0;
-  function visit(entry) {
-    if (entry.head !== undefined)
-      head ??= entry;
-    const beforeHead = entry.id < (head?.head ?? 0);
-    if (!beforeHead && entry.edits) {
-      for (let i = entry.edits.length - 1;i >= 0; i--) {
-        const edit = entry.edits[i];
-        if (!changes.has(edit.target))
-          changes.set(edit.target, edit);
-      }
-    }
-    const edit = changes.get(entry.id);
-    changes.delete(entry.id);
-    if (entry.kind === "pi.system")
-      return;
-    const marker = entry.kind === "rph.window" || entry.kind === "rph.excise";
-    const data = entry.data;
-    if (marker && !beforeHead && Array.isArray(data?.released)) {
-      for (const id of data.released) {
-        if ((!selected || selected.has(id)) && !groups.has(id))
-          groups.set(id, false);
-      }
-    }
-    if (marker && !entry.model?.length)
-      return;
-    if (selected && !selected.has(entry.id) && !marker)
-      return;
-    const messages = edit?.action === "replace" ? edit.messages : entry.model;
-    const effective = messages?.filter(contributes);
-    if (messages?.length && !effective?.length)
-      return;
-    const inactive = beforeHead || entry.head !== undefined && entry !== head || edit?.action === "omit";
-    if (!inactive && marker && effective && Array.isArray(data?.sources)) {
-      for (const id of data.sources) {
-        if ((!selected || selected.has(id)) && !groups.has(id))
-          groups.set(id, data.restored === true || effective);
-      }
-    }
-    const group = groups.get(entry.id);
-    const carried = beforeHead && group && (group === true || entry.model?.length && entry.model.every((message) => group.some((candidate) => isDeepStrictEqual(candidate, message))));
-    const pointer = !marker && edit?.action === "replace" && !isDeepStrictEqual(edit.messages, entry.model);
-    const inContext = !!carried || !inactive && !pointer;
-    if (selected) {
-      if (selected.has(entry.id))
-        targets.set(entry.id, { entry, inContext });
-      return;
-    }
-    const count = inactive ? 0 : size(effective, options.estimate);
-    total += count;
-    const attachment = data?.attachment;
-    items.push({
-      entryId: entry.id,
-      ...describeContextEntry(entry, effective),
-      inContext,
-      omitted: !inContext,
-      tokens: count,
-      ...attachment ? { attachment } : {}
-    });
-  }
-  function inventory() {
-    const exact = options.completeWindow || options.before === undefined || (head?.head ?? 0) > options.before;
-    return {
-      items: items.reverse(),
-      ...exact ? { tokens: total } : {},
-      ...options.capacity !== undefined ? { capacity: options.capacity } : {}
-    };
-  }
-  return { visit, inventory, targets };
-}
-function buildContextInventory(entries, options = {}) {
-  const view = projection(options);
-  for (let i = entries.length - 1;i >= 0; i--)
-    view.visit(entries[i]);
-  return view.inventory();
-}
-async function buildFullContextInventory(conversation, models, ctx = BACKGROUND_CONTEXT) {
-  const ref = (await conversation.agent(ctx)).model;
-  const model = ref && models.getModel(ref.provider, ref.modelId);
-  const view = projection({ estimate: model?.estimate, capacity: model?.contextWindow });
-  await walkEntries((limit, cursor) => conversation.entries({}, limit, cursor, ctx), view.visit, ctx);
-  return view.inventory();
-}
-async function selection(read, ids, ctx) {
-  const view = projection({}, ids);
-  let tip;
-  await walkEntries(read, (entry) => {
-    tip ??= entry.id;
-    view.visit(entry);
-  }, ctx);
-  return { tip, targets: view.targets };
-}
-async function restoreSelection(conversation, ids, ctx) {
-  const unique = new Set(ids);
-  const alreadyCarried = [], toRestore = [];
-  if (!unique.size)
-    return { alreadyCarried, toRestore };
-  const { targets } = await selection((limit, cursor) => conversation.entries({}, limit, cursor, ctx), unique, ctx);
-  for (const id of unique) {
-    const target = targets.get(id);
-    if (!target)
-      continue;
-    if (target.inContext)
-      alreadyCarried.push(id);
-    else if (target.entry.model?.length)
-      toRestore.push(id);
-  }
-  return { alreadyCarried, toRestore };
-}
-function contextInventory(view, models, options = {}) {
-  const ref = view.docs["pi.agent"]?.model;
-  const model = ref && models.getModel(ref.provider, ref.modelId);
-  const capacity = model?.contextWindow ?? options.capacityOverride;
-  return buildContextInventory(view.entries, {
-    estimate: model?.estimate,
-    capacity,
-    before: view.before,
-    completeWindow: options.completeWindow
-  });
-}
-async function windowOp(conversation, op, ctx = BACKGROUND_CONTEXT, excise = false) {
-  if (op.conversationId !== undefined && op.conversationId !== conversation.id)
-    return false;
-  if (op.action === "handoff" && !op.entryIds?.length) {
-    await conversation.reset(op.text, ctx);
-    return true;
-  }
-  const ids = [...new Set(op.entryIds ?? [])];
-  if (!ids.length)
-    return false;
-  const requested = new Set(ids);
-  const snapshot = await selection((limit, cursor) => conversation.entries({}, limit, cursor, ctx), requested, ctx);
-  return conversation.commit(async (tx) => {
-    const id = conversation.id;
-    if (excise) {
-      const live = await tx.doc(LiveDoc, id);
-      if (live.run || live.compactions?.length)
-        throw new Error("actor_busy");
-    }
-    const { targets } = await tx.latestEntryId(id) === snapshot.tip ? snapshot : await selection((limit, cursor) => tx.scanEntries({ conversationId: id }, limit, cursor), requested, ctx);
-    if (targets.size !== requested.size)
-      throw new Error("entry_missing");
-    const selected = new Set(ids.filter((target) => op.action !== "bring_back" || !targets.get(target).inContext));
-    if (!selected.size)
-      return true;
-    const head = await tx.latestHeadMarker(id);
-    const edits = [];
-    const zoom = await tx.doc(Zoom, id);
-    const restored = [];
-    const restoring = [];
-    const released = [];
-    let replacement = op.text === undefined ? undefined : [{ role: "user", content: op.text, timestamp: Date.now() }];
-    const handoff = op.action === "handoff";
-    if (handoff && replacement)
-      restored.push(...replacement);
-    const seen = new Set;
-    for (const target of selected) {
-      const { entry } = targets.get(target);
-      const receipt = zoom.restored[String(target)];
-      const previous = receipt && await tx.submission(receipt);
-      if (previous && previous.status === "queued")
-        throw new Error("window_pending");
-      const key = String(target);
-      if (op.action !== "let_go" && (zoom.removed[key] || entry.kind === "rph.window" || entry.kind === "rph.excise"))
-        throw new Error("entry_retracted");
-      if (op.action !== "let_go" && !entry.model?.length)
-        throw new Error("entry_missing");
-      if (handoff) {
-        restoring.push(target);
-        restored.push(...entry.model);
-        continue;
-      }
-      if (excise)
-        zoom.removed[key] = true;
-      const messages = op.action === "bring_back" ? entry.model : replacement;
-      if (head && target < head.head) {
-        if (op.action === "let_go")
-          released.push(target);
-        if (previous?.entry && previous.entry >= head.head && !seen.has(previous.entry)) {
-          seen.add(previous.entry);
-          const group = await tx.entry(previous.entry);
-          const sources = group?.data?.sources;
-          const remaining = sources?.filter((source) => !selected.has(source) && zoom.restored[String(source)] === previous.id) ?? [];
-          const kept = (await Promise.all(remaining.map((source) => tx.entry(source)))).flatMap((e) => e?.model ?? []);
-          if (group?.data?.handoffNote && group?.model?.[0])
-            kept.unshift(group.model[0]);
-          edits.push(kept.length ? { target: previous.entry, action: "replace", messages: kept } : { target: previous.entry, action: "omit" });
-          if (excise)
-            zoom.removed[String(previous.entry)] = true;
-        }
-        delete zoom.restored[key];
-        if (messages) {
-          restored.push(...messages);
-          restoring.push(target);
-        }
-        if (excise && head.kind === "pi.compaction" && !seen.has(head.id)) {
-          seen.add(head.id);
-          zoom.removed[String(head.id)] = true;
-          edits.push({ target: head.id, action: "omit" });
-        }
-      } else
-        edits.push(messages ? { target, action: "replace", messages } : { target, action: "omit" });
-      replacement = undefined;
-    }
-    const draft = {
-      kind: excise ? "rph.excise" : "rph.window",
-      edits,
-      ...handoff ? { head: "self" } : {},
-      ...restored.length ? { model: restored } : {},
-      ...restored.length || released.length ? { data: {
-        ...released.length ? { released } : { restored: true },
-        ...restoring.length ? { sources: restoring } : {},
-        ...handoff && replacement ? { handoffNote: true } : {}
-      } } : {}
-    };
-    if (excise)
-      await tx.appendEntry(id, draft);
-    else {
-      const submission = await conversation.admit(tx, { type: "write", entry: draft });
-      for (const target of restoring)
-        zoom.restored[String(target)] = submission;
-    }
-    return true;
-  }, ctx);
-}
-async function exciseActorEntries(harness, convId, entryIds, replacement, ctx = BACKGROUND_CONTEXT) {
-  const conversation = await harness.conversation(convId, ctx);
-  if (!conversation)
-    throw new Error("conversation_missing");
-  return windowOp(conversation, { action: "let_go", entryIds, text: replacement }, ctx, true);
-}
-// src/guidance/loader/resolver.ts
-import { existsSync, watch } from "node:fs";
-import { readFile as readFile2, realpath, stat } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve as resolve2, sep } from "node:path";
-import { fileURLToPath } from "node:url";
-
-// src/guidance/templates/render.ts
-function mapping(value) {
-  return !!value && typeof value === "object" && !Array.isArray(value);
-}
-function field(scope, name) {
-  if (name === ".")
-    return scope[0];
-  const keys = name.split(".");
-  let value = scope.find((item) => mapping(item) && Object.hasOwn(item, keys[0]));
-  for (const key of keys) {
-    if (!mapping(value) || !Object.hasOwn(value, key))
-      return;
-    value = value[key];
-  }
-  return value;
-}
-function renderTemplate(template, vars = {}) {
-  const root = [];
-  const stack = [{ name: "", children: root }];
-  const text = template.replace(/^[ \t]*(\{\{[#^/!][^{}\n]*\}\})[ \t]*\r?(?:\n|$)/gm, "$1");
-  let last = 0;
-  for (const match of text.matchAll(/\{\{\s*([#^/!]?)\s*([^{}]*?)\s*\}\}/g)) {
-    const [, op, name] = match;
-    const children = stack.at(-1).children;
-    children.push(text.slice(last, match.index));
-    last = match.index + match[0].length;
-    if (op === "!")
-      continue;
-    if (op === "/") {
-      if (stack.length === 1 || stack.pop().name !== name)
-        throw new Error("template_close");
-    } else if (op) {
-      const block = { name, children: [], inverted: op === "^" };
-      children.push(block);
-      stack.push(block);
-    } else
-      children.push({ name });
-  }
-  if (stack.length !== 1)
-    throw new Error("template_open");
-  root.push(text.slice(last));
-  function render(parts, scope) {
-    return parts.map((part) => {
-      if (typeof part === "string")
-        return part;
-      const value = field(scope, part.name);
-      if (!part.children)
-        return value == null ? "" : String(value);
-      const present = Array.isArray(value) ? value.length > 0 : !!value;
-      if (part.inverted)
-        return present ? "" : render(part.children, scope);
-      if (!present)
-        return "";
-      return (Array.isArray(value) ? value : [value]).map((item) => render(part.children, [item, ...scope])).join("");
-    }).join("");
-  }
-  return render(root, [vars]);
-}
-function split(text, separator) {
-  let quote = "", depth = 0, at = 0;
-  const parts = [];
-  for (let i = 0;i < text.length; i++) {
-    const ch = text[i];
-    if (quote) {
-      if (quote === '"' && ch === "\\")
-        i++;
-      else if (ch === quote)
-        quote = "";
-    } else if ((ch === "'" || ch === '"') && (!i || /[\s[:,{]/.test(text[i - 1])))
-      quote = ch;
-    else if ("[{".includes(ch))
-      depth++;
-    else if ("]}".includes(ch))
-      depth--;
-    else if (!depth && ch === separator) {
-      if (separator === "#" && i && !/\s/.test(text[i - 1]))
-        continue;
-      if (separator === ":" && text[i + 1] && !/\s/.test(text[i + 1]))
-        continue;
-      parts.push(text.slice(at, i).trim());
-      at = i + 1;
-      if (separator !== ",")
-        break;
-    }
-  }
-  parts.push(text.slice(at).trim());
-  return parts;
-}
-function scalar(text) {
-  if (text[0] === '"')
-    return JSON.parse(text);
-  if (text[0] === "'" && text.endsWith("'"))
-    return text.slice(1, -1).replaceAll("''", "'");
-  if (/^(?:null|~|)$/i.test(text))
-    return null;
-  if (/^(true|false)$/i.test(text))
-    return text.toLowerCase() === "true";
-  if (/^[-+]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(text))
-    return Number(text);
-  if (/^[!&*]/.test(text))
-    throw new Error("yaml_tag");
-  if (text.startsWith("[") || text.startsWith("{")) {
-    const list = text[0] === "[";
-    if (!text.endsWith(list ? "]" : "}"))
-      throw new Error("yaml_flow");
-    const parts = split(text.slice(1, -1), ",").filter(Boolean);
-    if (list)
-      return parts.map(scalar);
-    return Object.fromEntries(parts.map((item) => {
-      const [key, value] = split(item, ":");
-      if (value === undefined)
-        throw new Error("yaml_flow_pair");
-      return [String(scalar(key)), scalar(value)];
-    }));
-  }
-  return text;
-}
-function parseYaml(source) {
-  const lines = source.replace(/\r\n?/g, `
-`).split(`
-`);
-  let cursor = 0;
-  function next() {
-    while (cursor < lines.length) {
-      const raw = lines[cursor];
-      const content = split(raw.trim(), "#")[0];
-      if (content && content !== "---" && content !== "...") {
-        if (/^ *\t/.test(raw))
-          throw new Error("yaml_tab");
-        return { indent: raw.length - raw.trimStart().length, content };
-      }
-      cursor++;
-    }
-  }
-  function block(indent) {
-    const sequence = /^-(?:\s|$)/.test(next().content);
-    const list = [];
-    const fields = new Map;
-    for (let row = next();row && row.indent >= indent; row = next()) {
-      if (row.indent !== indent || sequence !== /^-(?:\s|$)/.test(row.content))
-        throw new Error("yaml_indent");
-      const line = row.content;
-      const [key, value] = sequence ? ["", line.slice(1).trim()] : split(line, ":");
-      if (value === undefined)
-        throw new Error("yaml_pair");
-      let item;
-      if (sequence && split(value, ":").length > 1) {
-        const offset = indent + line.indexOf(value, 1);
-        lines[cursor] = " ".repeat(offset) + line.slice(offset - indent);
-        item = block(offset);
-      } else {
-        cursor++;
-        if (/^[|>][-+]?$/.test(value)) {
-          const body = [];
-          while (cursor < lines.length && (!lines[cursor].trim() || lines[cursor].search(/\S/) > indent))
-            body.push(lines[cursor++]);
-          const width = body.find((s) => s.trim())?.search(/\S/) ?? 0;
-          let text = body.map((s) => s.slice(width)).join(`
-`);
-          if (value[0] === ">")
-            text = text.replace(/(\S)\n(?=\S)/g, "$1 ");
-          item = value[1] === "+" ? text : text.trimEnd() + (value[1] === "-" ? "" : `
-`);
-        } else if (value)
-          item = scalar(value);
-        else {
-          const child = next();
-          item = child && child.indent > indent ? block(child.indent) : null;
-        }
-      }
-      if (sequence)
-        list.push(item);
-      else {
-        const name = /^['"]/.test(key) ? String(scalar(key)) : key;
-        if (!name || fields.has(name))
-          throw new Error("yaml_key");
-        fields.set(name, item);
-      }
-    }
-    return sequence ? list : Object.fromEntries(fields);
-  }
-  const first = next();
-  if (!first)
-    return {};
-  const result = first.content.startsWith("{") ? scalar(lines.slice(cursor).join(`
-`).trim()) : block(first.indent);
-  if (!mapping(result))
-    throw new Error("yaml_mapping");
-  return result;
-}
-function parseFrontmatter(source) {
-  const text = source.replace(/^\uFEFF/, "").replace(/\r\n?/g, `
-`);
-  const match = /^---[ \t]*\n([\s\S]*?)^---[ \t]*(?:\n|$)/m.exec(text);
-  if (text.startsWith(`---
-`) && !match)
-    throw new Error("frontmatter_open");
-  const header = match?.index === 0 ? parseYaml(match[1]) : {};
-  const body = match?.index === 0 ? text.slice(match[0].length) : text;
-  return { header, body, disabled: header.off === true || header.disabled === true || header.enabled === false || /^<!--\s*disabled\s*-->$/i.test(body.trim()) };
-}
-
-// src/guidance/loader/composition.ts
-function spellings(path) {
-  if (!/^\.?(agents|rules|tools|skills|workflows)\//.test(path))
-    return [path];
-  const plain = path.replace(/^\./, "");
-  return [plain, "." + plain];
-}
-var indexes = new WeakMap;
-function indexOverlay(files) {
-  const cached = indexes.get(files);
-  if (cached)
-    return cached;
-  const index = new Map;
-  for (const path of Object.keys(files))
-    index.set(path.replace(/^(?:\.?\/)+/, ""), files[path]);
-  indexes.set(files, index);
-  return index;
-}
-function merge3(base, overlay) {
-  const merged = { ...base };
-  for (const [name, value] of Object.entries(overlay)) {
-    if (value === null)
-      delete merged[name];
-    else
-      Object.defineProperty(merged, name, {
-        enumerable: true,
-        configurable: true,
-        writable: true,
-        value: mapping(value) ? merge3(mapping(base[name]) ? base[name] : {}, value) : value
-      });
-  }
-  return merged;
-}
-var suppressed = Object.freeze({ disabled: true, body: "", header: Object.freeze({}) });
-function parseEntry(path, entry, disk = false) {
-  const yaml = /\.ya?ml$/.test(path);
-  const parsed = entry.off ? suppressed : yaml ? { header: parseYaml(entry.content), body: "", disabled: false } : parseFrontmatter(entry.content);
-  const { header, body } = parsed;
-  const disabled = parsed.disabled || header.off === true || header.disabled === true || header.enabled === false;
-  const enable = entry.off === false || header.off === false || header.disabled === false || header.enabled === true;
-  const mode = entry.mode ?? header.mode;
-  const append = mode === "append" || mode === undefined && disk && /(^|\/)config\.ya?ml$/.test(path);
-  if (header.mode === "append" || header.mode === "replace")
-    delete header.mode;
-  for (const key of ["off", "enabled", "disabled"])
-    if (typeof header[key] === "boolean")
-      delete header[key];
-  return { header, body, disabled, enable, append, yaml };
-}
-function compose(base, next) {
-  if (next.disabled || base?.disabled && !next.enable)
-    return base ? { ...base, disabled: true } : suppressed;
-  const inherited = next.append ? base : undefined;
-  const previous = inherited?.body ?? "";
-  const body = previous && next.body ? previous.replace(/\n+$/, "") + `
-
-` + next.body.replace(/^\n+/, "") : previous || next.body;
-  const header = next.yaml || inherited ? merge3(inherited?.header ?? {}, next.header) : next.header;
-  return { header, body, disabled: false };
-}
-function serialize(file, yaml) {
-  if (!yaml && !Object.keys(file.header).length)
-    return file.body;
-  const mapping = JSON.stringify(file.header, null, 2);
-  return yaml ? mapping : `---
-` + mapping + `
----
-` + file.body;
-}
-
-// src/guidance/loader/roots.ts
-var layers = ["session", "workspace", "global", "shipped"];
-var builtins = new Set(layers);
-function fileRootsFor(guidance) {
-  const roots = new Map;
-  for (const name of layers) {
-    const path = guidance[name];
-    if (path)
-      roots.set(name, path);
-  }
-  for (const [name, path] of Object.entries(guidance.roots ?? {})) {
-    if (!name || builtins.has(name) || !path)
-      throw new Error("invalid_guidance_root");
-    roots.set(name, path);
-  }
-  return Object.fromEntries(roots);
-}
-function layerOrder(roots) {
-  const extra = Object.keys(roots).filter((name) => !builtins.has(name)).reverse();
-  return [...extra, ...layers].filter((name) => Object.hasOwn(roots, name) && roots[name]);
-}
-
-// src/guidance/loader/resolver.ts
-function resolveShippedGuidanceDir() {
-  const env = process.env.RPH_GUIDANCE_DIR;
-  if (env) {
-    if (env.startsWith("file:"))
-      return fileURLToPath(env);
-    if (isAbsolute(env))
-      return env;
-    if (import.meta.url?.startsWith("file:")) {
-      const beside = fileURLToPath(new URL(env, import.meta.url));
-      if (existsSync(beside))
-        return beside;
-    }
-    return resolve2(env);
-  }
-  const here = dirname(fileURLToPath(import.meta.url));
-  for (let dir = here, depth = 0;depth < 10; depth++) {
-    for (const folder of ["guidance-harness", "guidance"]) {
-      const candidate = join(dir, folder);
-      if (existsSync(join(candidate, ".prompts", "inbox.md")))
-        return candidate;
-    }
-    const parent = dirname(dir);
-    if (parent === dir)
-      break;
-    dir = parent;
-  }
-  return resolve2(here, "../../../guidance");
-}
-function candidates(file, selector) {
-  for (const name of [file, ...Object.values(selector)]) {
-    if (name && (name.includes("\\") || name.split("/").some((part) => !part || part === ".." || part === ".")))
-      throw new Error("guidance_path");
-  }
-  const { agent, tier, lane, profile } = selector;
-  if (Object.values(selector).some((value) => value?.includes("/")))
-    throw new Error("guidance_selector");
-  if (!agent)
-    return [[file]];
-  const rows = new Set(["_all", tier && "_tier." + tier, lane && "_lane." + lane, agent].filter(Boolean));
-  return [...rows].map((row) => {
-    const suffix = "/" + row + "/" + file;
-    return [".agents" + suffix, ...profile ? [".profiles/" + profile + suffix] : []];
-  });
-}
-function missing(error) {
-  return ["ENOENT", "ENOTDIR"].includes(error.code ?? "");
-}
-async function read2(root, file) {
-  try {
-    const path = await realpath(join(root, file));
-    const rel = relative(await realpath(root), path);
-    if (rel === ".." || rel.startsWith(".." + sep))
-      throw new Error("guidance_path");
-    return await readFile2(path, "utf8");
-  } catch (error) {
-    if (!missing(error))
-      throw error;
-  }
-}
-var disabled = { content: "", off: true };
-async function readCandidate(readEntry, path) {
-  const versions = await Promise.all(spellings(path).map(async (name) => {
-    const [entry, marker] = await Promise.all([readEntry(name), readEntry(name + ".disabled")]);
-    return marker && !marker.off ? disabled : entry;
-  }));
-  return { path, entry: versions.at(-1) ?? versions[0] };
-}
-function createGuidanceResolver(layers = {}, options = {}) {
-  const paths = fileRootsFor({ ...layers, shipped: layers.shipped ?? resolveShippedGuidanceDir() });
-  const roots = layerOrder(paths).reverse().map((name) => ({ name, path: resolve2(paths[name]) }));
-  const shipped = roots.filter((root) => root.name === "shipped");
-  const overlays = new Map;
-  const pending = new Map;
-  let generation = 0;
-  let watchDisk = !options.overlay;
-  const listeners = new Set;
-  const cache = new Map;
-  const stamps = new Map;
-  const stamp = (path) => stat(path).then((s) => [s.dev, s.ino, s.mtimeMs, s.ctimeMs, s.size].join(":"), () => {
+async function currentRunEpoch(tx, conversationId) {
+  const { run } = await tx.doc(LiveDoc, conversationId);
+  if (!run)
     return;
-  });
-  const watchers = new Map;
-  let timer;
-  let interval;
-  let checking = false;
-  function clearFiles() {
-    cache.clear();
-    for (const overlay of overlays.values())
-      overlay.resolved.clear();
+  const { inputs } = await tx.doc(RunEpochs);
+  for (const id of run.inputs)
+    if (inputs[id])
+      return inputs[id].runEpochId;
+}
+async function releaseSubmissionEpoch(tx, ...submissionIds) {
+  const { inputs } = await tx.doc(RunEpochs);
+  const ended = new Set;
+  for (const id of submissionIds) {
+    if (!inputs[id])
+      continue;
+    ended.add(inputs[id].runEpochId);
+    delete inputs[id];
   }
-  function settle() {
-    clearFiles();
-    stamps.clear();
-    clearTimeout(timer);
-    if (!listeners.size)
-      return;
-    timer = setTimeout(() => {
-      clearFiles();
-      timer = setTimeout(() => {
-        clearFiles();
-        for (const listener of listeners)
-          listener();
-      }, 80);
-    }, 40);
-  }
-  async function checkRoots() {
-    if (checking)
-      return;
-    checking = true;
-    try {
-      await Promise.all([...stamps].map(async ([path, prior]) => {
-        const latest = await stamp(path);
-        if (stamps.get(path) === prior && await prior !== latest)
-          settle();
-      }));
-      await Promise.all((watchDisk ? roots : shipped).map(async ({ name, path: root }) => {
-        const token = await stat(root).then((s) => s.dev + ":" + s.ino, () => {
-          return;
-        });
-        const prior = watchers.get(root);
-        if (!listeners.size || !watchDisk && name !== "shipped" || prior?.token === token)
-          return;
-        prior?.watcher.close();
-        watchers.delete(root);
-        if (token) {
-          try {
-            const watcher = watch(root, { recursive: true, persistent: false }, settle);
-            watchers.set(root, { token, watcher });
-            watcher.on("error", () => {
-              watcher.close();
-              if (watchers.get(root)?.watcher === watcher)
-                watchers.delete(root);
-              settle();
-            });
-          } catch {}
-        }
-        settle();
-      }));
-    } finally {
-      checking = false;
-    }
-  }
-  function setDiskWatch(enabled) {
-    if (watchDisk === enabled)
-      return;
-    watchDisk = enabled;
-    clearFiles();
-    stamps.clear();
-    if (!enabled)
-      for (const [path, { watcher }] of watchers) {
-        if (path === shipped[0]?.path)
+  for (const input of Object.values(inputs))
+    ended.delete(input.runEpochId);
+  if (ended.size)
+    await clearEpochs(tx, ended);
+}
+var observing = new WeakSet;
+function observeFailedRuns(harness) {
+  if (observing.has(harness))
+    return;
+  observing.add(harness);
+  let closed = false;
+  const observation = harness.observeCommits({
+    advance({ changes }) {
+      const failed = [];
+      const seats = new Set;
+      for (const change of changes) {
+        if (change.type !== "submission" || change.value.status !== "unanswered")
           continue;
-        watcher.close();
-        watchers.delete(path);
+        const { id, conversationId, type, entry } = change.value;
+        failed.push(id);
+        if (type === "continue" || type === "input" && entry !== undefined)
+          seats.add(conversationId);
       }
-    if (enabled && listeners.size)
-      checkRoots();
-  }
-  function reset() {
-    generation++;
-    pending.clear();
-    overlays.clear();
-    clearFiles();
-    stamps.clear();
-    clearTimeout(timer);
-    setDiskWatch(!options.overlay);
-  }
-  function close() {
-    listeners.clear();
-    clearInterval(interval);
-    interval = undefined;
-    reset();
-    for (const { watcher } of watchers.values())
-      watcher.close();
-    watchers.clear();
-  }
-  function load(root, file) {
-    if (!listeners.size || !watchDisk && root !== shipped[0]?.path)
-      return read2(root, file);
-    const key = join(root, file);
-    let item = cache.get(key);
-    if (!item) {
-      stamps.set(key, stamp(key));
-      item = read2(root, file).catch((error) => {
-        cache.delete(key);
-        throw error;
-      });
-      cache.set(key, item);
-    }
-    return item;
-  }
-  function overlayFor(actorRole, ctx) {
-    const key = actorRole ?? "*";
-    const inFlight = pending.get(key);
-    if (inFlight)
-      return inFlight;
-    const prior = overlays.get(key);
-    const version = generation;
-    const request = options.overlay.fetch({ actorRole, knownRevision: prior?.revision }, ctx).then((reply) => {
-      if (version !== generation)
+      if (!failed.length)
         return;
-      if (!reply) {
-        overlays.delete(key);
-        setDiskWatch(!overlays.size);
-        return;
-      }
-      setDiskWatch(false);
-      if (reply.unchanged) {
-        if (!prior || reply.revision !== prior.revision)
-          throw new Error("guidance_overlay_revision");
-        return prior;
-      }
-      const current = { revision: reply.revision, files: indexOverlay(reply.files), resolved: new Map };
-      overlays.set(key, current);
-      return current;
-    }).finally(() => {
-      if (pending.get(key) === request)
-        pending.delete(key);
-    });
-    pending.set(key, request);
-    return request;
-  }
-  async function resolveLayers(ranks, overlay) {
-    const readers = (overlay ? shipped : roots).map(({ path: root }) => async (path) => {
-      const content = await load(root, path);
-      return content === undefined ? undefined : { content };
-    });
-    if (overlay)
-      readers.push(async (path) => overlay.files.get(path));
-    const layers = await Promise.all(readers.map(async (readEntry, index) => {
-      const disk = !overlay || index < shipped.length;
-      const [config, entries] = await Promise.all([
-        ranks[0][0] === "config.yml" ? undefined : readCandidate(readEntry, "config.yml"),
-        Promise.all(ranks.map((rank) => Promise.all(rank.map((path) => readCandidate(readEntry, path)))))
-      ]);
-      const settings = config?.entry && parseEntry("config.yml", config.entry);
-      const stack = settings && !settings.disabled && settings.header.stack;
-      const off = new Set(mapping(stack) && Array.isArray(stack.off) ? stack.off.filter((name) => typeof name === "string").map((name) => name.replace(/^\./, "")) : []);
-      return { disk, off, entries };
-    }));
-    let result;
-    for (let rank = 0;rank < ranks.length; rank++) {
-      for (const { disk, off, entries } of layers) {
-        for (const { path, entry } of entries[rank]) {
-          const key = path.replace(/^\./, "");
-          const source = off.has(key) || off.has(key.replace(/\.(md|ya?ml)$/, "")) ? disabled : entry;
-          if (source)
-            result = compose(result, parseEntry(path, source, disk));
-        }
-      }
-    }
-    return result?.disabled ? suppressed : result;
-  }
-  async function resolveFile(file, selector = {}) {
-    const ranks = candidates(file, selector);
-    if (!options.overlay)
-      return resolveLayers(ranks);
-    const version = generation;
-    const overlay = await overlayFor(selector.agent);
-    if (version !== generation)
-      return resolveFile(file, selector);
-    if (!overlay) {
-      const value = await resolveLayers(ranks);
-      return version === generation ? value : resolveFile(file, selector);
-    }
-    const key = JSON.stringify([file, selector.tier, selector.lane, selector.profile]);
-    let result = overlay.resolved.get(key);
-    if (!result) {
-      result = resolveLayers(ranks, overlay).catch((error) => {
-        if (overlay.resolved.get(key) === result)
-          overlay.resolved.delete(key);
-        throw error;
+      queueMicrotask(() => {
+        if (closed)
+          return;
+        harness.commit(async (tx) => {
+          const ids = new Set(failed);
+          await Promise.all([...seats].map((id) => restoreSeatDefault(tx, id, ids)));
+          await releaseSubmissionEpoch(tx, ...failed);
+        }, BACKGROUND_CONTEXT).catch((error) => {
+          if (!closed)
+            console.error("failed_run_cleanup", error instanceof Error ? error.name : "unknown");
+        });
       });
-      overlay.resolved.set(key, result);
-    }
-    const value = await result;
-    return version === generation ? value : resolveFile(file, selector);
-  }
-  async function prompt(name, vars = {}, line) {
-    const file = await resolveFile(".prompts/" + name + ".md");
-    if (!file || file.disabled)
-      return;
-    const source = line === undefined ? file.body : file.body.split(`
-`).find((row) => row.startsWith(line + ":"))?.slice(line.length + 1).trimStart();
-    return source === undefined ? undefined : renderTemplate(source, vars).trim();
-  }
-  return {
-    resolve: resolveFile,
-    prompt,
-    close,
-    hasActiveOverlay: () => overlays.size > 0,
-    async refreshOverlay(actorRole, ctx) {
-      return !!options.overlay && !!await overlayFor(actorRole, ctx);
     },
-    invalidateOverlay(revision) {
-      reset();
-      options.overlay?.invalidate?.(revision);
-      for (const listener of listeners)
-        listener();
-      return true;
-    },
-    watch(listener) {
-      listeners.add(listener);
-      if (!interval) {
-        checkRoots();
-        interval = setInterval(checkRoots, 250);
-        interval.unref();
-      }
-      return () => {
-        listeners.delete(listener);
-        if (!listeners.size)
-          close();
-      };
+    end() {
+      closed = true;
     }
-  };
-}
-// src/context/compaction/extension.ts
-function transcript(messages) {
-  return messages.flatMap((message) => {
-    if (message.role === "system")
-      return [];
-    const content = typeof message.content === "string" ? message.content : message.content.map((block) => {
-      switch (block.type) {
-        case "text":
-          return block.text;
-        case "image":
-          return { mimeType: block.mimeType };
-        case "toolCall":
-          return { name: block.name, arguments: block.arguments };
-      }
-    }).filter((block) => block !== undefined);
-    return [JSON.stringify({ role: message.role, content })];
-  }).join(`
-`);
-}
-function createContextExtension({ guidance, compactionModel, getHarness, promptMap = {} }) {
-  return defineExtension({
-    name: "rph.context",
-    sections: [promptMapSection(guidance, promptMap)],
-    hooks: [hook(CompactionTask, {
-      async beforeCompact(request, api, ctx) {
-        const decline = { kind: "decline" };
-        try {
-          const ref = compactionModel ?? (await api.snapshot(AgentDoc, api.conversationId, ctx))?.model;
-          const model = ref && api.models.getModel(ref.provider, ref.modelId);
-          if (!model)
-            return decline;
-          const [instructions, carried] = await Promise.all([
-            guidance.prompt("compaction", { instructions: request.instructions }),
-            guidance.resolve(".prompts/carried.md")
-          ]);
-          if (!instructions || !carried?.body || carried.disabled)
-            return decline;
-          const systemPrompt = [instructions, request.instructions].filter(Boolean).join(`
-
-`);
-          const source = transcript(request.messages);
-          let offset = 0, summary = "";
-          while (offset < source.length) {
-            const frame = (text) => renderTemplate(carried.body, {
-              compacting: true,
-              run: true,
-              summary,
-              turns: [{ text }]
-            }).trim();
-            const capacity = model.contextWindow > 0 ? Math.floor(model.contextWindow * (model.estimate?.charsPerToken ?? PI_CHARS_PER_TOKEN)) : Infinity;
-            let end = Math.min(source.length, offset + capacity - systemPrompt.length - frame(" ").length);
-            if (end < source.length && /[\uD800-\uDBFF]/.test(source[end - 1]))
-              end--;
-            if (end <= offset)
-              return decline;
-            const content = frame(source.slice(offset, end));
-            if (!content)
-              return decline;
-            const message = await api.models.completeSimple(model, {
-              systemPrompt,
-              messages: [{ role: "user", content, timestamp: api.now() }]
-            }, { signal: ctx.abortSignal });
-            if (getHarness)
-              await getHarness().commit((tx) => recordUsage(tx, api.conversationId, "models", model.provider + "/" + model.id, message.usage), ctx);
-            if (message.stopReason !== "stop" || message.content.some((block) => block.type === "toolCall"))
-              return decline;
-            summary = message.content.flatMap((block) => block.type === "text" ? [block.text] : []).join(`
-`).trim();
-            if (!summary)
-              return decline;
-            offset = end;
-          }
-          const content = renderTemplate(carried.body, { run: true, summary }).trim();
-          if (!summary || !content)
-            return decline;
-          return {
-            kind: "summary",
-            summary,
-            model: [{ role: "user", content, timestamp: api.now() }],
-            data: { model: model.id, provider: model.provider, firstKept: request.firstKept }
-          };
-        } catch {
-          return decline;
-        }
-      }
-    })]
+  });
+  harness.subscribeClose(() => {
+    closed = true;
+    observation.detach();
   });
 }
-// src/core/rooms/engine.ts
-var session = { version: 1, scope: "session", checkpointWhen: () => true };
-var family = { ...session, family: true };
-var Rooms = defineDoc({
-  ...session,
-  kind: "rph.rooms",
-  initial: () => ({ byId: {} })
-});
-var Speech = defineDocFamily({ ...family, kind: "rph.room.message", initial: (seed) => seed });
-var Part = defineDocFamily({ ...family, kind: "rph.room.part", initial: (text) => ({ text }) });
-var RoomInbox = defineDocFamily({
-  ...family,
-  kind: "rph.room.inbox",
-  initial: () => ({ received: 0 })
-});
-var inboxKey = (id) => "actor:" + id;
-var complete3 = { status: "terminal", outcome: { status: "completed", result: null } };
-var RoomDelivery = defineTask({
-  name: "rph.room.delivery",
+async function isActorHeldInTx(tx, conversationId) {
+  const { id: actorId, standingPaused } = await tx.doc(ActorState, conversationId);
+  const holds = await tx.doc(Holds2);
+  const epoch = await currentRunEpoch(tx, conversationId);
+  const active = (record) => record && (!epoch || !record.runEpochId || epoch === record.runEpochId);
+  if (active(holds.sessionHold))
+    return { held: true, scope: "session", actorId };
+  if (Object.hasOwn(holds.actorHolds, actorId) && active(holds.actorHolds[actorId]))
+    return { held: true, scope: "actor", actorId };
+  if (standingPaused)
+    return { held: true, scope: "standing_actor", actorId };
+  const rooms = Object.keys(holds.roomHolds);
+  if (rooms.length) {
+    const { byId } = await tx.doc(Rooms);
+    const member = seatId(actorId);
+    if (rooms.some((id) => active(holds.roomHolds[id]) && byId["room:" + id]?.members.includes(member)))
+      return { held: true, scope: "room", actorId };
+  }
+  return { held: false, actorId };
+}
+var Parked = defineDoc({
+  kind: "rph.hold.waiters",
   version: 1,
-  initial: () => ({ phase: "deliver" }),
+  scope: "session",
+  initial: () => ({ byTask: {} }),
+  checkpointWhen: () => true
+});
+var HoldWait = defineTask({
+  name: "rph.hold.wait",
+  version: 1,
+  initial: () => ({ phase: "gate", sequence: 0 }),
   phases: {
-    async deliver({ input }, runtime, ctx) {
-      const { recipient, message, content, evidence, wake, urgent } = input;
-      const conversation = await runtime.conversation(recipient, ctx);
-      if (!conversation)
-        throw new Error("actor_missing");
+    async gate({ state }, runtime, ctx) {
+      const { taskId, conversationId } = runtime;
       await runtime.commit(async (tx) => {
-        const inbox = await tx.doc(RoomInbox, inboxKey(recipient), null);
-        const { id, actorId, roomId } = message;
-        const data = {
-          roomId,
-          id,
-          actorId,
-          text: message.text,
-          urgent,
-          evidence,
-          ...evidence.length ? { attachment: evidence[0].state } : {}
-        };
-        const entry = { kind: "rph.room.speech", data };
-        const receipt = await conversation.admit(tx, wake ? {
-          type: "input",
-          entry,
-          content,
-          whenBusy: urgent ? "steer" : "followUp",
-          onAbort: "keep",
-          ...message.delivery === "steer" && { whenIdle: "reject" }
-        } : { type: "write", entry: { ...entry, model: [{ role: "user", content, timestamp: message.at }] } });
-        inbox.received++;
-        await recordEvidence(tx, recipient, String(receipt), evidence);
-        return complete3;
+        const { byTask } = await tx.doc(Parked);
+        if (!(await isActorHeldInTx(tx, conversationId)).held) {
+          delete byTask[taskId];
+          return { status: "terminal", outcome: { status: "completed", result: null } };
+        }
+        const sequence = state.checkpoint.sequence + 1;
+        const key = `hold-${taskId}-${sequence}`;
+        byTask[taskId] = { taskId, conversationId, key };
+        return { status: "sleeping", signals: [HoldResumeSignal.key(key)], checkpoint: { phase: "gate", sequence } };
       }, ctx);
     }
   },
   async abort(_, runtime, ctx) {
-    await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), ctx);
+    await runtime.commit(async (tx) => {
+      delete (await tx.doc(Parked)).byTask[runtime.taskId];
+      return { status: "terminal", outcome: { status: "aborted" } };
+    }, ctx);
   }
 });
-function knot(id) {
-  const match = /^play\/([^/]+)\/([^/]+)$/.exec(id);
-  if (!match)
-    return;
-  return match[2].includes("+") ? match[2].split("+") : [match[1], match[2]];
-}
-function visibleRoom(room, actor) {
-  return (room.observers ?? room.members).includes(actor);
-}
-function emptyRoom(id) {
-  return { id, members: [], parts: {}, revision: 0, messageCount: 0 };
-}
-function requireMember(doc, actor) {
-  if (!visibleRoom(doc, actor))
-    throw new Error("room_member_required");
-}
-function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
-  async function change(ctx, fn) {
-    return harness.commit(async (tx) => {
-      await mux.bind(tx, ctx);
-      return fn(tx, (await tx.doc(Rooms)).byId, (await tx.doc(MuxSeatsDocToken, "roster", null)).seats);
-    }, ctx);
+async function wakeEligible(tx, scope, revision) {
+  const { byTask } = await tx.doc(Parked);
+  const waits = Object.values(byTask);
+  const states = await Promise.all(waits.map((wait) => isActorHeldInTx(tx, wait.conversationId)));
+  const ready = waits.filter((_, i) => !states[i].held);
+  const results = await Promise.all(ready.map(({ taskId, key }) => tx.signal(taskId, HoldResumeSignal, key, { scope, revision })));
+  for (const [i, result] of results.entries()) {
+    if (result === "invalid")
+      throw new Error("invalid_hold_signal");
+    delete byTask[ready[i].taskId];
   }
-  function index(byId, seats, channel) {
-    const key = "room:" + channel.id;
-    const doc = asRoom(channel, byId[key]);
-    doc.revision = (byId[key]?.revision ?? 0) + 1;
-    doc.observers = channel.members.filter((id) => canSeatObserveChannel(seats[id], channel));
-    byId[key] = doc;
+}
+function remainingEpoch(doc) {
+  return doc.sessionHold?.runEpochId ?? Object.values(doc.actorHolds)[0]?.runEpochId ?? Object.values(doc.roomHolds)[0]?.runEpochId ?? "";
+}
+async function clearEpochs(tx, epochs) {
+  const doc = await tx.doc(Holds2);
+  const matches = (value) => !epochs || epochs.has(value.runEpochId ?? "");
+  const { inputs } = await tx.doc(RunEpochs);
+  for (const [id, value] of Object.entries(inputs))
+    if (matches(value))
+      delete inputs[id];
+  let changed = false;
+  if (doc.sessionHold && matches(doc.sessionHold)) {
+    delete doc.sessionHold;
+    changed = true;
   }
-  async function initialize(ctx) {
-    const existing = Object.values((await harness.snapshot(Rooms, ctx)).byId);
-    const inherited = mux.lineage.ancestry.length && mux.source && !existing.length ? await resolveLineageDocumentsByKind(mux.source, mux.lineage, "mux.channel", ctx) : [];
-    if (inherited.length)
-      await change(ctx, async (_, byId, seats) => {
-        for (const channel of inherited)
-          index(byId, seats, channel);
-      });
-    for (const room of existing) {
-      if (room.archetype)
-        continue;
-      const { id, messageCount } = room;
-      const saved = await harness.snapshot(MuxChannelDocFamily, id, ctx);
-      const members = room.members.map(seatId);
-      const channel = saved ?? await change(ctx, (tx) => createChannel(tx, {
-        id,
-        members,
-        archetype: knot(id) ? "private" : "public"
-      }));
-      for (let start = channel.headMsgSeq + 1;start <= messageCount; start += 32) {
-        const page = await Promise.all(Array.from({ length: Math.min(32, messageCount - start + 1) }, (_, i) => harness.snapshot(Speech, "room:" + id + ":" + (start + i), ctx)));
-        await change(ctx, async (tx) => {
-          for (const old of page) {
-            if (!old)
-              throw new Error("room_message_missing");
-            const fromSeatId = seatId(old.actorId);
-            const former = !members.includes(fromSeatId);
-            if (former)
-              await addChannelMember(tx, id, fromSeatId);
-            await postChannelMessage(tx, { channelId: id, fromSeatId, delivery: "passive", payload: old.text, now: old.at });
-            if (former)
-              await removeChannelMember(tx, id, fromSeatId);
+  for (const group of [doc.roomHolds, doc.actorHolds]) {
+    for (const [key, record] of Object.entries(group)) {
+      if (matches(record)) {
+        delete group[key];
+        changed = true;
+      }
+    }
+  }
+  if (changed) {
+    doc.runEpochId = remainingEpoch(doc);
+    await wakeEligible(tx, "session", ++doc.revision);
+  }
+  return changed;
+}
+async function applyScopedHold(harness, input, ctx, hooks) {
+  const { scope, action, targetId, runEpochId, reason, expectedExecutionRev } = input;
+  const engage = action === "hold";
+  const { result, affected } = await harness.commit(async (tx) => {
+    const doc = await tx.doc(Holds2);
+    const actors = (await tx.doc(Actors)).byId;
+    const target = targetId ?? "";
+    const seat = scope === "actor" || scope === "standing_actor";
+    const actor = seat && actors["actor:" + target];
+    const room = scope === "room" ? (await tx.doc(Rooms)).byId["room:" + target] : undefined;
+    const roster = Object.values(actors);
+    const members = new Set(room?.members);
+    const targets = actor ? [actor] : scope === "session" ? roster : roster.filter((item) => members.has(seatId(item.id)));
+    const executions = await Promise.all(targets.map(async (item) => {
+      const id = item.conversationId;
+      const execution = await actorExecution(tx, item.id, id);
+      const epoch = execution.running ? await currentRunEpoch(tx, id) : undefined;
+      return { ...execution, id, actorId: item.id, epoch };
+    }));
+    const currentExecutionRev = actor ? executions[0].executionRev : computeExecutionRev(room ? "room:" + target : scope, 0, createHash("sha256").update(JSON.stringify(executions.map((item) => item.executionRev).sort())).digest("hex"), 0);
+    const affected = executions.filter((item) => scope === "standing_actor" || !item.epoch || item.epoch === runEpochId);
+    function outcome(code) {
+      const result = {
+        ok: !code,
+        ...code && { code },
+        currentExecutionRev,
+        activeHolds: {
+          sessionHeld: !!doc.sessionHold,
+          roomHeldIds: Object.keys(doc.roomHolds),
+          actorHeldIds: Object.keys(doc.actorHolds),
+          standingPausedActorIds: Object.values(actors).filter((a) => a.standingPaused).map((a) => a.id)
+        }
+      };
+      return { result, affected: !code && engage ? affected.map((a) => a.actorId) : [] };
+    }
+    if (seat && !actor || scope === "room" && !room)
+      return outcome("not_found");
+    if (expectedExecutionRev !== undefined && expectedExecutionRev !== currentExecutionRev)
+      return outcome("target_changed");
+    if (scope === "standing_actor" && actor) {
+      const id = actor.conversationId;
+      const state = await tx.doc(ActorState, id);
+      if (state.id !== actor.id)
+        return outcome("target_changed");
+      state.standingPaused = engage;
+      actors["actor:" + actor.id] = actorSummary(state, id);
+    } else {
+      const group = scope === "actor" ? doc.actorHolds : doc.roomHolds;
+      const prior = scope === "session" ? doc.sessionHold : Object.hasOwn(group, target) ? group[target] : undefined;
+      if (!runEpochId)
+        return outcome("not_found");
+      if (prior && prior.runEpochId !== runEpochId || engage && actor && !affected.length)
+        return outcome("target_changed");
+      if (engage) {
+        const record = {
+          scope,
+          runEpochId,
+          heldAt: Date.now(),
+          ...scope !== "session" && { targetId: target },
+          ...reason !== undefined && { reason }
+        };
+        if (scope === "session")
+          doc.sessionHold = record;
+        else
+          group[target] = record;
+        doc.runEpochId = runEpochId;
+        await Promise.all(affected.map(({ first, id, epoch }) => first !== undefined && !epoch ? bindRunEpoch(tx, id, first, runEpochId) : undefined));
+      } else if (prior) {
+        if (scope === "session")
+          delete doc.sessionHold;
+        else
+          delete group[target];
+        doc.runEpochId = remainingEpoch(doc);
+      }
+      if (engage || prior)
+        doc.revision++;
+    }
+    if (!engage)
+      await wakeEligible(tx, scope, doc.revision);
+    return outcome();
+  }, ctx);
+  const held = hooks?.onActorHeld;
+  if (held && hooks) {
+    const results = await Promise.allSettled(affected.map(async (actorId) => held({ sessionId: hooks.sessionId, actorId, scope }, ctx)));
+    const errors = results.flatMap((item) => item.status === "rejected" ? [item.reason] : []);
+    if (errors.length)
+      throw new AggregateError(errors, "actor_hold_notification_failed");
+  }
+  return result;
+}
+async function stopGeneration(harness, taskId, ctx) {
+  const signal = ctx.abortSignal;
+  signal?.throwIfAborted();
+  const stopped = Promise.withResolvers();
+  const onAbort = () => stopped.resolve();
+  signal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    await Promise.race([harness.abortTask(taskId, BACKGROUND_CONTEXT), stopped.promise]);
+    signal?.throwIfAborted();
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+  }
+}
+async function runGenerationGate(harness, taskId, ctx, gate) {
+  try {
+    await gate();
+  } catch (error) {
+    ctx.abortSignal?.throwIfAborted();
+    console.error("generation_gate_failed", error instanceof Error ? error.name : "unknown");
+    await stopGeneration(harness, taskId, ctx);
+    throw error;
+  }
+}
+function createHoldGateExtension(getHarness) {
+  return defineExtension({ name: "rph.holds", tasks: [HoldWait], hooks: [hook(GenerationTask, {
+    async beforeRequest(_, api, ctx) {
+      const harness = getHarness();
+      observeFailedRuns(harness);
+      await runGenerationGate(harness, api.taskId, ctx, async () => {
+        for (;; ) {
+          const wait = await harness.commit(async (tx) => {
+            if (!(await isActorHeldInTx(tx, api.conversationId)).held)
+              return;
+            return tx.createTask(HoldWait, {}, { ownership: { kind: "task", taskId: api.taskId }, abandonOnRestart: true });
+          }, ctx);
+          if (wait === undefined)
+            return;
+          const terminal = await harness.waitForTask(wait, ctx);
+          ctx.abortSignal?.throwIfAborted();
+          if (terminal.state.outcome.status !== "completed") {
+            await stopGeneration(harness, api.taskId, ctx);
+            return;
           }
-        });
-      }
-      await change(ctx, async (_, byId, seats) => {
-        index(byId, seats, { ...channel, headMsgSeq: messageCount });
-        byId["room:" + id].revision = room.revision;
+        }
       });
-    }
-  }
-  async function create(input, ctx) {
-    return change(ctx, async (tx, byId, seats) => {
-      const channel = await createChannel(tx, input);
-      index(byId, seats, channel);
-      return channel;
-    });
-  }
-  async function view(id, actor, ctx) {
-    const room = (await harness.snapshot(Rooms, ctx))?.byId["room:" + id];
-    if (!room)
-      throw new Error("room_missing");
-    requireMember(room, seatId(actor));
-    return room;
-  }
-  async function messages(id, actor, ctx, before, limit = 50) {
-    const room = await view(id, actor, ctx);
-    const viewerSeatId = seatId(actor);
-    if (mux.source) {
-      const result = await project(mux.source, {
-        id: mux.id,
-        viewerSeatId,
-        channelId: id,
-        limit,
-        ...before !== undefined && { beforeSeq: before }
+    },
+    async afterRun(_, api, ctx) {
+      await getHarness().commit(async (tx) => {
+        const { inputs } = await tx.doc(RunEpochs);
+        await restoreSeatDefault(tx, api.conversationId);
+        const ids = Object.keys(inputs).filter((id) => inputs[id].conversationId === api.conversationId);
+        const settled = await Promise.all(ids.map((id) => tx.submission(Number(id))));
+        const done = settled.flatMap((record, i) => record?.status === "placed" || record?.status === "queued" ? [] : [Number(ids[i])]);
+        if (done.length)
+          await releaseSubmissionEpoch(tx, ...done);
       }, ctx);
-      if (!result?.visibleChannels.length)
-        throw new Error("room_member_required");
-      return result.messages.map(asMessage);
-    }
-    const seat = (await harness.snapshot(MuxSeatsDocToken, "roster", ctx)).seats[viewerSeatId];
-    const end = Math.min(room.messageCount + 1, before ?? Infinity);
-    const start = Math.max(1, end - limit);
-    const page = await Promise.all(Array.from({ length: end - start }, (_, i) => harness.snapshot(MuxMessageDocFamily, id + ":" + (start + i), ctx)));
-    return page.flatMap((m) => m && canSeatObserveMessage(seat, m) ? [asMessage(m)] : []);
-  }
-  async function addMember(id, actorId, ctx) {
-    const allowed = knot(id);
-    if (allowed && !allowed.includes(actorId))
-      throw new Error("room_member_required");
-    const key = seatId(actorId);
-    const roster = await harness.snapshot(MuxSeatsDocToken, "roster", ctx);
-    if (!roster?.seats[key])
-      await actors.ensure({ id: actorId }, ctx);
-    return change(ctx, async (tx, byId, seats) => {
-      const current = byId["room:" + id];
-      if (current?.members.includes(key))
-        return false;
-      const channel = current ? await addChannelMember(tx, id, key) : await createChannel(tx, { id, archetype: allowed ? "private" : "public", members: [key] });
-      index(byId, seats, channel);
-      return true;
-    });
-  }
-  async function deliver(tx, seats, message, recipients, content, evidence, urgent = false) {
-    const tasks = [];
-    const roster = (await tx.doc(Actors)).byId;
-    for (const key of recipients) {
-      const seat = seats[key];
-      if (seat.status === "faulted" || key === message.fromSeatId)
-        continue;
-      if (seat.kind !== "pi_agent") {
-        if (message.delivery === "staged") {
-          const turn = await parkSeatTurn(tx, {
-            targetSeatId: key,
-            kind: "turn_input",
-            prompt: message.payload,
-            metadata: { channelId: message.channelId, seq: message.seq }
-          });
-          await mux.turns.park(tx, message.channelId, turn);
-        }
-        continue;
-      }
-      const recipient = roster["actor:" + actorIdOf(key)]?.conversationId;
-      if (!recipient)
-        throw new Error("actor_missing");
-      tasks.push(await tx.createTask(RoomDelivery, {
-        recipient,
-        message: asMessage(message),
-        content,
-        wake: message.delivery !== "passive",
-        urgent: urgent || message.delivery === "steer",
-        evidence
-      }, { conversationId: recipient, ownership: { kind: "conversation" }, background: true }));
-    }
-    return tasks;
-  }
-  async function wait(tasks, ctx) {
-    for (const task of await Promise.all(tasks.map((task) => harness.waitForTask(task, ctx)))) {
-      if (task.state.outcome.status !== "completed")
-        throw new Error("room_delivery_failed");
-    }
-  }
-  async function ensureLocal(recipients, ctx) {
-    if (!mux.lineage.ancestry.length)
       return;
-    const roster = (await harness.snapshot(MuxSeatsDocToken, "roster", ctx)).seats;
-    for (const key of recipients) {
-      const id = actorIdOf(key);
-      if (roster[key]?.kind === "pi_agent" && !await actors.find(id, ctx))
-        await actors.ensure({ id, name: roster[key].name }, ctx);
     }
-  }
-  async function say(actorId, speech, ctx) {
-    const direct = [...new Set(Array.isArray(speech.to) ? speech.to : [speech.to])];
-    const members = [...new Set([actorId, ...direct])].sort();
-    const id = speech.room ?? (speech.to === "*" ? "play/default" : "play/default/" + members.join("+"));
-    if (!speech.room && speech.to !== "*") {
-      await change(ctx, async (tx, byId, seats) => {
-        if (byId["room:" + id])
-          return;
-        if (members.some((member) => !seats[seatId(member)]))
-          throw new Error("actor_missing");
-        index(byId, seats, await createChannel(tx, { id, members: members.map(seatId), archetype: "private" }));
-      });
-    }
-    const before = await view(id, actorId, ctx);
-    const sender = seatId(actorId);
-    const recipients = speech.to === "*" ? (before.observers ?? before.members).filter((m) => m !== sender) : direct.map(seatId);
-    for (const to of recipients)
-      requireMember(before, to);
-    const delivery = speech.delivery ?? (speech.wake === false ? "passive" : "wake");
-    if (delivery !== "staged")
-      await ensureLocal(recipients, ctx);
-    const attached = await resolveAttachments(guidance, speech.attach ?? [], limits);
-    const at = Date.now();
-    const content = await guidance.prompt("inbox", { words: { items: [{
-      from: actorId,
-      text: speech.text,
-      window: id,
-      urgent: speech.urgent || delivery === "steer",
-      at,
-      attached
-    }] } });
-    const { message, tasks } = await change(ctx, async (tx, byId, seats) => {
-      const room = byId["room:" + id];
-      if (delivery === "steer") {
-        for (const to of recipients) {
-          const seat = seats[to];
-          if (seat.kind !== "pi_agent" || !seat.conversationId || seat.status === "faulted")
-            continue;
-          const running = (await tx.doc(LiveDoc, seat.conversationId)).run;
-          if (running && seat.status === "idle")
-            await updateSeatStatus(tx, to, "running");
-          if (!running && seat.status === "running")
-            await updateSeatStatus(tx, to, "idle");
-        }
-      }
-      const result = await postChannelMessage(tx, {
-        channelId: id,
-        fromSeatId: sender,
-        toSeatIds: recipients,
-        delivery,
-        ...speech.stage !== undefined && { stage: speech.stage },
-        payload: speech.text,
-        now: at
-      });
-      if (seats[sender].kind !== "pi_agent" && seats[sender].status === "parked") {
-        await mux.turns.finish(tx, sender, id, speech.text);
-      }
-      for (const turn of result.turns)
-        await mux.turns.park(tx, id, turn);
-      room.messageCount = result.message.seq;
-      room.revision++;
-      if (content === undefined)
-        throw new Error("room_guidance_missing");
-      const admitted = delivery === "passive" ? recipients : result.admissions.map((a) => a.seatId);
-      const tasks = await deliver(tx, seats, result.message, admitted, content, attached.map((item) => item.evidence), speech.urgent);
-      return { message: asMessage(result.message), tasks };
-    });
-    await wait(tasks, ctx);
-    return message;
-  }
-  async function drain(input, ctx) {
-    if (mux.lineage.ancestry.length)
-      await ensureLocal(input.seatIds ?? Object.keys((await harness.snapshot(MuxSeatsDocToken, "roster", ctx)).seats), ctx);
-    const { batch, tasks } = await change(ctx, async (tx, _, seats) => {
-      const batch = await drainStage(tx, input);
-      const tasks = [];
-      for (const message of batch) {
-        const content = await guidance.prompt("inbox", { words: { items: [{
-          from: message.fromSeatId,
-          text: asMessage(message).text,
-          window: message.channelId,
-          at: message.createdAt,
-          attached: []
-        }] } });
-        if (content === undefined)
-          throw new Error("room_guidance_missing");
-        tasks.push(...await deliver(tx, seats, message, message.toSeatIds, content, []));
-      }
-      return { batch, tasks };
-    });
-    await wait(tasks, ctx);
-    return batch;
-  }
-  async function listen(args, api, ctx) {
-    const state = await api.snapshot(ActorState, api.conversationId, ctx);
-    if (!state?.id)
-      throw new Error("actor_missing");
-    if (args.until !== undefined && args.until <= api.now())
-      return;
-    if (api.wake?.reason === "signal" && api.wake.signal === SeatFaultSignal.name)
-      throw new Error("seat_fault");
-    const key = seatId(state.id);
-    return api.commit(async (tx) => {
-      await mux.bind(tx, ctx);
-      const rooms = (await tx.doc(Rooms)).byId;
-      const id = args.room ?? Object.values(rooms).find((r) => visibleRoom(r, key) && (!args.from || visibleRoom(r, seatId(args.from))))?.id;
-      if (!id || !rooms["room:" + id])
-        throw new Error("room_missing");
-      const result = await waitForMessages(tx, {
-        seatId: key,
-        channelId: id,
-        mode: { kind: "any" },
-        ...args.from && { fromSeats: [seatId(args.from)] },
-        taskId: api.taskId,
-        now: api.now(),
-        ...args.until !== undefined && { timeoutMs: Math.max(0, args.until - api.now()) }
-      });
-      if (result.status === "faulted")
-        throw new Error("seat_fault");
-      return result.status === "ready" ? asMessage(result.messages.at(-1)) : result.park;
-    }, ctx);
-  }
-  return {
-    addMember,
-    create,
-    initialize,
-    view,
-    messages,
-    say,
-    listen,
-    drain,
-    removeMember: (id, actor, ctx) => change(ctx, async (tx, byId, seats) => {
-      const key = seatId(actor);
-      if (!byId["room:" + id]?.members.includes(key))
-        return false;
-      index(byId, seats, await removeChannelMember(tx, id, key));
-      if (seats[key].kind !== "pi_agent")
-        await mux.turns.finish(tx, key, id);
-      return true;
-    }),
-    updatePart: (id, actor, part, text, revision, ctx) => change(ctx, async (tx, byId) => {
-      const doc = byId["room:" + id];
-      requireMember(doc, seatId(actor));
-      if (doc.revision !== revision || !part || Object.hasOwn(Object.prototype, part))
-        return false;
-      doc.parts[part] = text;
-      doc.revision++;
-      await tx.doc(Part, JSON.stringify([id, part, revision + 1]), text);
-      return true;
-    }),
-    async partAt(id, actor, part, revision, ctx) {
-      await view(id, actor, ctx);
-      return (await harness.snapshot(Part, JSON.stringify([id, part, revision]), ctx))?.text;
-    }
-  };
+  })] });
 }
 // src/core/delegation/manager.ts
+import { createHash as createHash2 } from "node:crypto";
+var DelegationScopeDoc = defineDoc({
+  kind: "rph.delegate.scope",
+  version: 1,
+  scope: "conversation",
+  history: "latest",
+  fork: "initial",
+  initial: () => ({}),
+  checkpointWhen: () => true
+});
+var callKey = (key) => createHash2("sha256").update(key).digest("hex");
+function normalizePrefix(path) {
+  if (path.startsWith("/") || /[\\:\0]/.test(path))
+    throw new Error("path_forbidden");
+  const parts = path.normalize("NFC").split("/").filter((p) => p && p !== ".");
+  if (!parts.length || parts.includes(".."))
+    throw new Error("path_forbidden");
+  return parts.join("/");
+}
+async function setDelegationScope(tx, source, child, requested) {
+  const parent = (await tx.doc(DelegationScopeDoc, source)).allowedPaths;
+  const paths = requested?.length ? [...new Set(requested.map(normalizePrefix))] : parent && [...parent];
+  if (!paths?.length)
+    return;
+  if (parent?.length && paths.some((path) => !parent.some((p) => path === p || path.startsWith(p + "/"))))
+    throw new Error("path_forbidden");
+  (await tx.doc(DelegationScopeDoc, child)).allowedPaths = paths;
+}
 var Targets = defineDocFamily({
   kind: "rph.delegate",
   version: 1,
@@ -173975,20 +175185,28 @@ var DelegationTask = defineTask({
       if (!child)
         throw new Error("delegate_missing");
       await runtime.commit(async (tx) => {
+        if (input.runEpochId && (await tx.doc(RunEpochRegistry)).epochs[input.runEpochId]?.silentAborted)
+          return { status: "terminal", outcome: { status: "aborted" } };
         const notify = { taskId: id, key: key2 };
         const submissionId = await child.admit(tx, input.text === undefined ? { type: "continue", notify } : { type: "input", content: input.text, notify });
+        if (input.runEpochId)
+          await recordRunEpochSubmission(tx, input.runEpochId, child.id, submissionId);
         return { status: "sleeping", signals: [SubmissionSettled.key(key2)], checkpoint: { phase: "settle", submissionId } };
       }, ctx);
     },
-    async settle({ state }, runtime, ctx) {
+    async settle({ input, state }, runtime, ctx) {
       const receipt = await runtime.readSignal(SubmissionSettled, key2, ctx);
       if (receipt?.kind !== "value" || receipt.value.id !== state.checkpoint.submissionId)
         throw new Error("delegate_receipt");
       const { conversationId, status, answer, id } = receipt.value;
-      await runtime.commit(() => ({ status: "terminal", outcome: {
-        status: "completed",
-        result: { conversationId, status, submissionId: id, ...answer ? { answer } : {} }
-      } }), ctx);
+      await runtime.commit(async (tx) => {
+        if (input.runEpochId && (await tx.doc(RunEpochRegistry)).epochs[input.runEpochId]?.silentAborted)
+          return { status: "terminal", outcome: { status: "aborted" } };
+        return { status: "terminal", outcome: {
+          status: "completed",
+          result: { conversationId, status, submissionId: id, ...answer ? { answer } : {} }
+        } };
+      }, ctx);
     }
   },
   async abort(_, runtime, ctx) {
@@ -173997,20 +175215,26 @@ var DelegationTask = defineTask({
 });
 function createDelegationManager(harness) {
   async function create(tx, parentId, args, owner, source = parentId) {
-    const call = owner && await tx.doc(Calls, owner, args.key ?? "delegate", null);
+    const call = owner && await tx.doc(Calls, owner, callKey(args.key ?? "delegate"), null);
     if (call && call.target)
       return { ...call.target };
     const { agent, role = agent, background = false } = args;
-    const input = { agent, role, ...args.text === undefined ? {} : { text: args.text } };
+    const runEpochId = await activeRunEpoch(tx, parentId);
+    const input = { agent, role, ...runEpochId && { runEpochId }, ...args.text === undefined ? {} : { text: args.text } };
     const taskId = await tx.createTask(DelegationTask, input, {
       conversationId: parentId,
       ...owner && !background ? { ownership: { kind: "task", taskId: owner } } : { ownership: { kind: "conversation" }, background }
     });
     const ownership = { kind: "task", taskId };
     const { id: conversationId } = args.forkAt === undefined ? await tx.createConversation({ ownership }) : await tx.forkConversation(source, args.forkAt, { ownership });
+    await setDelegationScope(tx, source, conversationId, args.allowedPaths);
+    if (runEpochId)
+      await recordRunEpochTask(tx, runEpochId, taskId);
     await registerActor(tx, conversationId, {
       id: "helper:" + taskId,
       name: agent,
+      role,
+      standing: false,
       ...args.model ? { agent: { model: args.model } } : {}
     }, false);
     const handle = { taskId, conversationId, parentId, agent, role, background };
@@ -174059,15 +175283,48 @@ function createDelegationManager(harness) {
     },
     async wait(handles, mode, ctx) {
       if (!handles.length)
-        return [];
-      const stop = new AbortController;
-      const waitCtx = withAbortSignal(ctx.abortSignal ? AbortSignal.any([stop.signal, ctx.abortSignal]) : stop.signal, ctx);
-      const waits = handles.map((handle) => harness.waitForTask(handle.taskId, waitCtx));
-      try {
-        return mode === "any" ? [await Promise.race(waits)] : await Promise.all(waits);
-      } finally {
-        stop.abort();
-      }
+        throw new Error("delegate_missing");
+      const parent = handles[0].parentId;
+      const joined = await hostWait(harness, ctx, async (tx, signalKey) => {
+        if (handles.some((h) => h.parentId !== parent))
+          throw new Error("delegate_mismatch");
+        await assertNotHelperAncestorWait(tx, parent, handles.map((h) => h.conversationId));
+        const state = await tx.doc(ActorState, parent);
+        const targets = [];
+        for (const handle of handles) {
+          const task = await tx.task(handle.taskId);
+          const child = await tx.conversation(handle.conversationId);
+          if (task?.kind !== DelegationTask.definition.name || task.conversationId !== parent || child?.owner?.taskId !== handle.taskId)
+            throw new Error("delegate_mismatch");
+          if (task.state.status !== "terminal")
+            targets.push("actor:helper:" + handle.taskId);
+        }
+        return {
+          waiterNodeId: "actor:" + state.id,
+          signalKey,
+          kind: "delegate_wait",
+          createdAt: Date.now(),
+          priority: waitPriority(parent, state.standing),
+          targetNodeIds: mode === "any" && targets.length < handles.length ? [] : targets
+        };
+      }, async (cycle, release) => {
+        const stop = new AbortController;
+        const waitCtx = withAbortSignal(ctx.abortSignal ? AbortSignal.any([stop.signal, ctx.abortSignal]) : stop.signal, ctx);
+        let remaining = handles.length;
+        const waits = handles.map(async (handle) => {
+          const task = await harness.waitForTask(handle.taskId, waitCtx);
+          if (mode === "allSettled" && --remaining)
+            await release("actor:helper:" + task.id);
+          return task;
+        });
+        try {
+          const done = mode === "any" ? Promise.race(waits).then((task) => [task]) : Promise.all(waits);
+          return await Promise.race([done, cycle]);
+        } finally {
+          stop.abort();
+        }
+      });
+      return Array.isArray(joined) ? joined : { status: joined.kind, cyclePath: joined.cyclePath, brokenEdge: joined.brokenEdge };
     }
   };
 }
@@ -182288,7 +183545,146 @@ function matchModel(models, provider, modelId) {
   if (!ambiguous)
     return fallback;
 }
+// src/models/hotswap.ts
+init_models();
+var configListeners = new Map;
+function onConfigGenerationChange(conversationId, listener, harness) {
+  const listeners = configListeners.get(conversationId) ?? new Set;
+  const subscription = { listener, harness };
+  listeners.add(subscription);
+  configListeners.set(conversationId, listeners);
+  return () => {
+    if (listeners.delete(subscription) && !listeners.size)
+      configListeners.delete(conversationId);
+  };
+}
+function notifyConfigGenerationChanged(conversationId, gen, harness) {
+  const listeners = configListeners.get(conversationId);
+  if (!listeners)
+    return;
+  for (const { listener, harness: owner } of [...listeners]) {
+    if (harness && owner && owner !== harness)
+      continue;
+    try {
+      listener(gen);
+    } catch (error) {
+      console.error("config_listener_failed", error instanceof Error ? error.name : "unknown");
+    }
+  }
+}
+async function measure(conversation, target, ctx) {
+  const entries = [];
+  let cursor, head;
+  do {
+    ctx.abortSignal?.throwIfAborted();
+    const page = await conversation.entries({ order: "descending" }, 64, cursor, ctx);
+    for (const entry of page.items) {
+      head ??= entry.head;
+      if (head !== undefined && entry.id < head)
+        break;
+      entries.push(entry);
+    }
+    cursor = head !== undefined && (page.items.at(-1)?.id ?? 0) <= head ? undefined : page.next;
+  } while (cursor !== undefined);
+  const inventory = buildContextInventory(entries.reverse(), { estimate: target.estimate, completeWindow: true });
+  const currentTokens = inventory.tokens;
+  const targetContextWindow = target.contextWindow;
+  const fitsContextWindow = currentTokens <= targetContextWindow;
+  let handleRescueTokensEstimated = 0;
+  if (!fitsContextWindow) {
+    for (const item of inventory.items) {
+      if (!item.inContext || item.omitted || item.attachment === "required_read" || item.attachment === "required_outlined")
+        continue;
+      if (item.role === "toolResult" || item.attachment === "reference")
+        handleRescueTokensEstimated += item.tokens ?? 0;
+    }
+  }
+  return { currentTokens, targetContextWindow, fitsContextWindow, handleRescueTokensEstimated };
+}
+async function executeHotSwapModel({ harness, models, actors, hostModels, sessionId }, input, ctx) {
+  const { actorId, expectedExecutionRev, thinkingLevel, sampling } = input;
+  const conversation = await actors.find(actorId, ctx);
+  let configGeneration = 0;
+  const failed = (status, targetContextWindow = 0) => ({
+    ok: false,
+    status,
+    configGeneration,
+    prefixCacheResetRequired: true,
+    targetContextWindow,
+    currentTokens: 0,
+    fitsContextWindow: false,
+    handleRescueTokensEstimated: 0
+  });
+  if (!conversation)
+    return failed("expired");
+  const id = conversation.id;
+  const [state, live] = await Promise.all([harness.snapshot(ActorState, id, ctx), harness.snapshot(LiveDoc, id, ctx)]);
+  if (state?.id !== actorId)
+    return failed("expired");
+  configGeneration = state.configGeneration ?? 0;
+  const rev = computeExecutionRev("actor:" + actorId, id, live?.run?.inputs[0] ?? 0, configGeneration);
+  if (expectedExecutionRev !== undefined && expectedExecutionRev !== rev)
+    return failed("target_changed");
+  const model = canonicalModel(input.model);
+  let target = models.getModel(model.provider, model.modelId);
+  if (!target && await hostModels?.hydrate(model, ctx, sessionId))
+    target = models.getModel(model.provider, model.modelId);
+  if (!target)
+    return failed("expired");
+  if (thinkingLevel !== undefined && !getSupportedThinkingLevels(target).includes(thinkingLevel))
+    return failed("invalid_effort", target.contextWindow);
+  const sizing = await measure(conversation, target, ctx);
+  const result = { ok: true, ...sizing, prefixCacheResetRequired: true };
+  if (input.previewOnly) {
+    const [roster, current] = await Promise.all([harness.snapshot(Actors, ctx), harness.snapshot(LiveDoc, id, ctx)]);
+    const seat = roster?.byId["actor:" + actorId];
+    if (!seat)
+      return failed("expired");
+    configGeneration = seat.configGeneration ?? 0;
+    if (seat.conversationId !== id || computeExecutionRev("actor:" + actorId, id, current?.run?.inputs[0] ?? 0, configGeneration) !== rev)
+      return failed("target_changed");
+    return { ...result, status: "preview", configGeneration };
+  }
+  const committed = await harness.commit(async (tx) => {
+    const seat = (await tx.doc(Actors)).byId["actor:" + actorId];
+    if (seat?.conversationId !== id)
+      return failed("target_changed");
+    const actor = await tx.doc(ActorState, id);
+    if (actor.id !== actorId)
+      return failed("expired");
+    const current = await actorExecution(tx, actorId, id);
+    configGeneration = current.configGeneration;
+    if (expectedExecutionRev !== undefined && expectedExecutionRev !== current.executionRev)
+      return failed("target_changed");
+    if (input.persistDefault === false) {
+      const agent = await tx.doc(AgentDoc, id);
+      if (actor.restoreDefault?.generation === configGeneration) {
+        actor.restoreDefault.generation++;
+      } else {
+        actor.restoreDefault = {
+          generation: configGeneration + 1,
+          ...current.first !== undefined && { submissionId: current.first },
+          ...agent.model && { model: { ...agent.model } },
+          ...agent.thinkingLevel && { thinkingLevel: agent.thinkingLevel },
+          ...actor.sampling && { sampling: { ...actor.sampling } }
+        };
+      }
+    } else
+      delete actor.restoreDefault;
+    if (sampling === null)
+      delete actor.sampling;
+    else if (sampling !== undefined)
+      actor.sampling = sampling;
+    await configureSeat(models, tx, id, { model, thinkingLevel }, true, true);
+    (await tx.doc(ProviderDoc, id)).sessionId = ProviderDoc.definition.initial().sessionId;
+    return { ...result, status: current.running ? "pending_next_call" : "applied", configGeneration: actor.configGeneration };
+  }, ctx);
+  if (committed.ok)
+    notifyConfigGenerationChanged(id, committed.configGeneration, harness);
+  return committed;
+}
 // src/models/retry/refusal.ts
+import { createHash as createHash3 } from "node:crypto";
 var RefusalReceiptDoc = defineDocFamily({
   kind: "rph.refusal.receipts",
   version: 1,
@@ -182301,6 +183697,7 @@ var RefusalReceiptDoc = defineDocFamily({
 });
 var refusal2 = /\brefusal\b|policy[_ -]refusal|request (?:was )?refused|refused to (?:complete|answer)|reverse engineering or duplicating model outputs|content[_ -]?(?:filter|policy)|safety[_ -]?(?:block|policy|filter)|blocked by (?:the )?(?:safety|policy)|\b(?:safety|sensitive|prohibited_content|blocklist)\b/i;
 var rate = /\b429\b|rate[ _-]?limit|too many requests|throttling(?:exception| error)|rate increased too quickly/i;
+var quota = /\b402\b|quota[_ -]exceeded|insufficient[_ -]quota|billing[_ -]hard[_ -]limit|credit balance (?:is )?too low/i;
 var expired = /\b(?:401|403|unauthorized|unauthenticated|invalid_grant|invalid_api_key|expired_token|token_expired)\b|(?:auth|oauth|token|credential|session)[ _-]?(?:has )?expired|expired (?:access )?token|invalid (?:api key|token)|oauth refresh failed/i;
 var network = /\b(?:408|500|502|503|504|520|524|525|EPIPE|ECONN\w+|ETIMEDOUT|ENOTFOUND|EAI_AGAIN)\b|network[_ -]?error|fetch failed|timed? out|timeout|socket hang up|connection (?:closed|lost|refused|reset)|service unavailable|overloaded/i;
 var overflowPatterns = getOverflowPatterns();
@@ -182321,6 +183718,10 @@ function classifyProviderFailure(errorOrMessage, message) {
     return "other";
   const cause = errorOrMessage instanceof Error ? errorOrMessage.cause : undefined;
   const error = [details(errorOrMessage), details(message), details(cause)].join(" ").trim();
+  if (quota.test(error))
+    return "quota_exceeded";
+  if (expired.test(error) || error.includes("auth_expired"))
+    return "auth_expired";
   if (isProviderLimitError(error))
     return "other";
   if (rate.test(error))
@@ -182329,8 +183730,6 @@ function classifyProviderFailure(errorOrMessage, message) {
     return "context_overflow";
   if (refusal2.test(error))
     return "policy_refusal";
-  if (expired.test(error))
-    return "auth_expired";
   if (reply && isRetryableAssistantError(reply) || network.test(error))
     return "transient_network";
   return "other";
@@ -182338,9 +183737,12 @@ function classifyProviderFailure(errorOrMessage, message) {
 function classifyFailure(message) {
   if (message.stopReason === "aborted")
     return "aborted";
+  const code = classifyProviderFailure(message);
+  if (code === "auth_expired" || code === "quota_exceeded")
+    return code;
   if (isProviderLimitError(message.errorMessage ?? ""))
     return "limit";
-  switch (classifyProviderFailure(message)) {
+  switch (code) {
     case "context_overflow":
       return "overflow";
     case "policy_refusal":
@@ -182369,35 +183771,207 @@ function preserve(payload, ancestors = new Set) {
   ancestors.delete(payload);
   return copy;
 }
+function credentialFingerprint(raw) {
+  const value = typeof raw === "string" ? raw : JSON.stringify(raw ?? null, (_, field) => field && typeof field === "object" && !Array.isArray(field) ? Object.fromEntries(Object.keys(field).sort().map((key) => [key, field[key]])) : field);
+  return createHash3("sha256").update(value).digest("hex").slice(0, 24);
+}
+
+class ProviderCircuitBreaker {
+  windowMs;
+  providers = new Map;
+  constructor(windowMs = 15000) {
+    this.windowMs = windowMs;
+  }
+  check(provider, fingerprint) {
+    const entry = this.providers.get(provider)?.get(fingerprint);
+    if (!entry || entry.until > Date.now())
+      return entry;
+    this.reset(provider, fingerprint);
+  }
+  trip(provider, fingerprint, code, message, windowMs = this.windowMs) {
+    const group = this.providers.get(provider) ?? new Map;
+    const now = Date.now();
+    for (const [key, entry] of group)
+      if (entry.until <= now)
+        group.delete(key);
+    const fault = { provider, credentialFingerprint: fingerprint, code, message: clean(message), until: now + windowMs };
+    group.set(fingerprint, fault);
+    this.providers.set(provider, group);
+    return fault;
+  }
+  reset(provider, fingerprint) {
+    const group = this.providers.get(provider);
+    if (fingerprint !== undefined)
+      group?.delete(fingerprint);
+    if (fingerprint === undefined || !group?.size)
+      this.providers.delete(provider);
+  }
+}
+var providerCircuitBreaker = new ProviderCircuitBreaker;
+function account(provider, auth, apiKey) {
+  const material = apiKey ?? auth?.auth.apiKey ?? (auth && { env: auth.env, headers: auth.auth.headers });
+  return { provider, credentialFingerprint: credentialFingerprint(material) };
+}
+var attempts = new WeakMap;
+var guarded = new WeakSet;
+var guardedSessions = new WeakSet;
+var multiplex = new WeakMap;
+function guardProviderAuth(models, harness, mux) {
+  if (harness)
+    guardedSessions.add(harness);
+  if (mux && harness)
+    multiplex.set(harness, mux);
+  if (guarded.has(models))
+    return;
+  guarded.add(models);
+  const resolve = models.getAuth.bind(models);
+  models.getAuth = async (input, options) => {
+    if (typeof input === "string")
+      return resolve(input, options);
+    let auth;
+    try {
+      auth = await resolve(input, options);
+    } catch (error) {
+      if (options?.signal)
+        attempts.set(options.signal, account(input.provider, undefined, options.apiKey));
+      throw error;
+    }
+    const key = account(input.provider, auth, options?.apiKey);
+    const refused = providerCircuitBreaker.check(key.provider, key.credentialFingerprint);
+    if (options?.signal)
+      attempts.set(options.signal, { ...key, refused });
+    if (refused)
+      throw new Error(refused.code);
+    return auth;
+  };
+}
+async function publishFault(harness, policy, api, ctx, fault) {
+  const { provider, credentialFingerprint, code, message } = fault;
+  const notify = async () => {
+    const [actor, roster] = await Promise.all([
+      api.snapshot(ActorState, api.conversationId, ctx),
+      api.snapshot(MuxSeatsDocToken, "roster", ctx)
+    ]);
+    const key = actor?.id && seatId(actor.id);
+    if (!key)
+      return;
+    if (roster?.seats[key]?.conversationId !== api.conversationId)
+      return;
+    const record = { seatId: key, code, message, retryable: true, at: api.now() };
+    const mux = multiplex.get(harness);
+    if (mux)
+      await mux.fault(record, ctx);
+    else
+      await harness.commit((tx) => reportSeatFault(tx, record), ctx);
+  };
+  await Promise.all([notify(), Promise.resolve().then(() => policy.onCircuitTripped?.({ provider, credentialFingerprint, code, message }))]);
+}
+async function backoff(harness, api, ctx, gen, delayMs, error) {
+  if (delayMs > 0 && Number.isFinite(delayMs)) {
+    const { promise, resolve } = Promise.withResolvers();
+    const wake = () => resolve();
+    const off = onConfigGenerationChange(api.conversationId, (next) => {
+      if (next !== gen)
+        wake();
+    }, harness);
+    const from = api.now();
+    const timer = setTimeout(wake, delayMs);
+    ctx.abortSignal?.addEventListener("abort", wake, { once: true });
+    try {
+      ctx.abortSignal?.throwIfAborted();
+      const waiting = await harness.commit(async (tx) => {
+        const live = await tx.doc(LiveDoc, api.conversationId);
+        const actor = await tx.doc(ActorState, api.conversationId);
+        if ((actor.configGeneration ?? 0) !== gen || live.run?.taskId !== api.taskId || !live.generation)
+          return false;
+        live.generation.retry = { from, at: from + delayMs, error };
+        return true;
+      }, ctx);
+      if (waiting)
+        await promise;
+      ctx.abortSignal?.throwIfAborted();
+    } finally {
+      clearTimeout(timer);
+      off();
+      ctx.abortSignal?.removeEventListener("abort", wake);
+    }
+  }
+  return { retry: true, delayMs: 0 };
+}
 function createRetryExtension(getHarness, policy = {}) {
   const requests = new WeakMap;
   return defineExtension({ name: "rph.retry", hooks: [hook(GenerationTask, {
-    beforeRequest(request, api) {
-      if (policy.fallback)
-        requests.set(api, { payload: request });
+    async beforeRequest(request, api, ctx) {
+      const [actor, live] = await Promise.all([
+        api.snapshot(ActorState, api.conversationId, ctx),
+        api.snapshot(LiveDoc, api.conversationId, ctx)
+      ]);
+      const gen = actor?.configGeneration ?? 0;
+      const known = ctx.abortSignal && attempts.get(ctx.abortSignal);
+      const ref = live?.generation?.model ?? (await api.snapshot(AgentDoc, api.conversationId, ctx))?.model;
+      const model = ref && !known && !guardedSessions.has(getHarness()) && api.models.getModel(ref.provider, ref.modelId);
+      const key = known ?? (model ? account(model.provider, await api.models.getAuth(model, { signal: ctx.abortSignal })) : undefined);
+      requests.set(api, { gen, model: ref, account: key, ...policy.fallback && { payload: request } });
+      if (!known && key) {
+        const fault = providerCircuitBreaker.check(key.provider, key.credentialFingerprint);
+        if (fault) {
+          try {
+            await publishFault(getHarness(), policy, api, ctx, fault);
+          } finally {
+            await stopGeneration(getHarness(), api.taskId, ctx);
+          }
+        }
+      }
+      return;
     },
     beforeProviderRequest({ model, payload }, api) {
-      if (policy.fallback && payload !== undefined)
-        requests.set(api, { model: { provider: model.provider, modelId: model.id }, payload });
+      const request = requests.get(api);
+      if (request && policy.fallback && payload !== undefined) {
+        request.model ??= { provider: model.provider, modelId: model.id };
+        request.payload = payload;
+      }
     },
     async onFailedAttempt({ attempt, message, overflow }, api, ctx) {
-      if (overflow)
-        return;
       if (!message)
         return { retry: false };
+      const request = requests.get(api);
+      const observed = ctx.abortSignal && attempts.get(ctx.abortSignal);
+      const auth = observed ?? request?.account ?? account(message.provider, undefined);
+      const open = observed?.refused ?? providerCircuitBreaker.check(auth.provider, auth.credentialFingerprint);
       const kind = classifyFailure(message);
+      const fault = open ?? (kind === "auth_expired" || kind === "quota_exceeded" ? providerCircuitBreaker.trip(auth.provider, auth.credentialFingerprint, kind, kind, policy.circuitWindowMs) : undefined);
+      if (fault) {
+        try {
+          await publishFault(getHarness(), policy, api, ctx, fault);
+        } catch (error) {
+          console.error("circuit_notification_failed", error instanceof Error ? error.name : "unknown");
+        }
+        return { retry: false };
+      }
+      if (overflow)
+        return;
+      const actor = await api.snapshot(ActorState, api.conversationId, ctx);
+      const gen = request?.gen ?? actor?.configGeneration ?? 0;
+      const pinned = request?.model ?? (await api.snapshot(LiveDoc, api.conversationId, ctx))?.generation?.model;
+      if ((actor?.configGeneration ?? 0) !== gen || pinned && actor?.model && (actor.model.provider !== pinned.provider || actor.model.modelId !== pinned.modelId)) {
+        return { retry: true, delayMs: 0 };
+      }
       const delayMs = typeof policy.delayMs === "function" ? policy.delayMs(attempt) : policy.delayMs ?? 0;
+      const retry = (ms = delayMs, generation = gen) => backoff(getHarness(), api, ctx, generation, ms, kind);
+      const nativeRetry = () => {
+        const settings = "settings" in api ? api.settings.retry : DEFAULT_RETRY_POLICY;
+        return settings.enabled && attempt <= settings.maxRetries && isRetryableAssistantError(message) ? retry(retryDelayMs(settings, attempt)) : { retry: false };
+      };
       if (kind === "refusal" || kind === "rate_limit") {
         const retries = kind === "refusal" ? policy.refusalRetries : policy.retries;
         if (retries !== undefined && attempt <= retries)
-          return { retry: true, delayMs };
+          return retry();
         const fallback = policy.fallback;
         if (!fallback && kind === "rate_limit" && retries === undefined)
-          return;
+          return nativeRetry();
         if (!fallback || !api.models.getModel(fallback.provider, fallback.modelId))
           return { retry: false };
-        const request = requests.get(api);
-        const { provider, modelId } = request?.model ?? { provider: message.provider, modelId: message.model };
+        const { provider, modelId } = pinned ?? { provider: message.provider, modelId: message.model };
         if (provider === fallback.provider && modelId === fallback.modelId)
           return { retry: false };
         const key = api.taskId + ":" + attempt;
@@ -182410,26 +183984,27 @@ function createRetryExtension(getHarness, policy = {}) {
           fallbackProvider: fallback.provider,
           fallbackModelId: fallback.modelId,
           errorMessage: clean(message.errorMessage ?? message.rawStopReason ?? ""),
-          ...request && { preservedRequest: preserve(request.payload) }
+          ...request?.payload !== undefined && { preservedRequest: preserve(request.payload) }
         };
         const switched = await getHarness().commit(async (tx) => {
           const current = (await tx.doc(AgentDoc, api.conversationId)).model;
-          if (current?.provider !== provider || current.modelId !== modelId)
-            return false;
+          const state = await tx.doc(ActorState, api.conversationId);
+          if (current?.provider !== provider || current.modelId !== modelId || (state.configGeneration ?? 0) !== gen)
+            return;
           await tx.doc(RefusalReceiptDoc, api.conversationId, key, receipt);
-          await configure(tx, api.conversationId, { model: fallback });
-          return true;
+          await configureSeat(api.models, tx, api.conversationId, { model: fallback });
+          return state.configGeneration;
         }, ctx);
-        if (!switched)
+        if (switched === undefined)
           return { retry: false };
         await policy.onReceipt?.(receipt, key);
-        return { retry: true, delayMs };
+        return retry(delayMs, switched);
       }
       if (kind === "retryable" && isRetryableAssistantError(message)) {
         if (policy.retries === undefined)
-          return;
+          return nativeRetry();
         if (attempt <= policy.retries)
-          return { retry: true, delayMs };
+          return retry();
       }
       return { retry: false };
     }
@@ -183912,7 +185487,174 @@ async function openNodeSqliteStorage(path, options = {}) {
 }
 
 // src/tools/room/gates.ts
-import { createHash } from "node:crypto";
+import { createHash as createHash4 } from "node:crypto";
+
+// src/daemon/workers/supervisor.ts
+var ApprovalSignal = defineSignal({
+  name: "rph.approval",
+  version: 1,
+  schema: obj({
+    digest: str(),
+    approved: bool(),
+    callId: opt(str()),
+    expectedRevision: opt(int()),
+    decision: opt(oneOf(["approve", "deny", "approve_spend_limit", "end_job"])),
+    nextSpendLimitUsd: opt(num())
+  })
+});
+var QuestionSignal = defineSignal({
+  name: "rph.question",
+  version: 1,
+  schema: obj({
+    answer: str(),
+    callId: opt(str()),
+    expectedRevision: opt(int()),
+    action: opt(oneOf(["pass_empty", "answer"]))
+  })
+});
+function formatChordError(error, depth = 0) {
+  if (error instanceof Error) {
+    const code = error.code;
+    const prefix = typeof code === "string" && code ? `${error.name}[${code}]` : error.name;
+    const msg = error.message ? `${prefix}: ${error.message}` : prefix;
+    const cause = error.cause;
+    return cause !== undefined && depth < 3 ? `${msg} (${formatChordError(cause, depth + 1)})` : msg;
+  }
+  if (error && typeof error === "object" && !Array.isArray(error)) {
+    const rec = error;
+    const parts = [];
+    if (typeof rec.kind === "string" && rec.kind)
+      parts.push(`kind=${rec.kind}`);
+    if (typeof rec.reason === "string" && rec.reason)
+      parts.push(`reason=${rec.reason}`);
+    if (typeof rec.role === "string" && rec.role)
+      parts.push(`role=${rec.role}`);
+    if (typeof rec.address === "string" && rec.address)
+      parts.push(`address=${rec.address}`);
+    if (typeof rec.code === "string" && rec.code)
+      parts.push(`code=${rec.code}`);
+    if (typeof rec.message === "string" && rec.message)
+      parts.push(rec.message);
+    if ("error" in rec && rec.error !== undefined && depth < 3) {
+      parts.push(formatChordError(rec.error, depth + 1));
+    }
+    if (parts.length)
+      return parts.join(" ");
+    try {
+      return JSON.stringify(error);
+    } catch {
+      return Object.prototype.toString.call(error);
+    }
+  }
+  return String(error);
+}
+function createMuxLink(sendFrame, notifyClose) {
+  const messageListeners = new Set;
+  const closeListeners = new Set;
+  const queued = [];
+  let closed = false;
+  const fireClose = () => {
+    if (closed)
+      return;
+    closed = true;
+    queued.length = 0;
+    for (const fn of [...closeListeners])
+      fn();
+    closeListeners.clear();
+    messageListeners.clear();
+  };
+  const link = {
+    send(bytes) {
+      if (closed)
+        return;
+      try {
+        sendFrame(bytes);
+      } catch {
+        fireClose();
+      }
+    },
+    onMessage(listener) {
+      if (closed)
+        return () => {};
+      messageListeners.add(listener);
+      if (queued.length) {
+        const pending = queued.splice(0, queued.length);
+        for (const frame of pending) {
+          if (closed)
+            break;
+          listener(frame);
+        }
+      }
+      return () => {
+        messageListeners.delete(listener);
+      };
+    },
+    close() {
+      if (closed)
+        return;
+      fireClose();
+      notifyClose();
+    },
+    onClose(listener) {
+      if (closed) {
+        listener();
+        return () => {};
+      }
+      closeListeners.add(listener);
+      return () => {
+        closeListeners.delete(listener);
+      };
+    }
+  };
+  return {
+    link,
+    deliver(bytes) {
+      if (closed)
+        return;
+      if (!messageListeners.size) {
+        queued.push(bytes);
+        return;
+      }
+      for (const fn of [...messageListeners])
+        fn(bytes);
+    },
+    end: fireClose
+  };
+}
+
+class Cell {
+  watches = new Set;
+  observers = new Set;
+  value;
+  constructor(initial) {
+    this.value = initial;
+  }
+  set(value) {
+    this.value = value;
+    for (const send of this.observers)
+      send(value);
+    for (const watch of this.watches) {
+      watch.advance({ kind: "value", value, retired: false, ops: [["r", value]] }, BACKGROUND_CONTEXT);
+    }
+  }
+  async watch(ctx) {
+    const watch = new Watch(this.value, () => this.watches.delete(watch), () => {});
+    this.watches.add(watch);
+    if (ctx.abortSignal)
+      watch.observeAbort(ctx.abortSignal);
+    return watch;
+  }
+  follow = async (observer) => {
+    const send = (value) => observer.advance({
+      kind: "value",
+      value,
+      ops: [["r", value]],
+      retired: false
+    }, BACKGROUND_CONTEXT);
+    this.observers.add(send);
+    return { value: this.value, detach: () => this.observers.delete(send) };
+  };
+}
 
 // src/tools/files/guidance-text.ts
 import { readFileSync } from "node:fs";
@@ -183969,6 +185711,361 @@ function failure(code) {
   return result({ code }, true);
 }
 
+// src/multiplex/adapter/artifacts.ts
+var ArtifactAmendments = defineDocFamily({
+  kind: "rph.artifact.amendment",
+  version: 1,
+  scope: "session",
+  family: true,
+  initial: (seed) => seed,
+  checkpointWhen: () => true
+});
+var Revision = defineDocFamily({
+  scope: "conversation",
+  history: "rewindable",
+  fork: "asOf",
+  version: 1,
+  checkpointWhen: () => true,
+  kind: "rph.artifact.revision",
+  family: true,
+  initial: (text) => ({ text })
+});
+function actionOf(input, actor) {
+  if ("artifactId" in input)
+    return input;
+  const { id: artifactId, action, revision, expectedRevision = revision } = input;
+  if (revision !== undefined && expectedRevision !== revision)
+    throw new Error("ambiguous_revision");
+  const base = { artifactId, ...expectedRevision !== undefined && { expectedRevision } };
+  switch (action) {
+    case "create":
+      return { ...base, action, kind: input.kind, ...input.membrane && { membrane: input.membrane } };
+    case "revise":
+      return {
+        ...base,
+        action: "upsertPart",
+        partId: "body",
+        authorSeatId: input.authorSeatId ?? actor,
+        content: input.text,
+        ...input.expectedPartRevision !== undefined && { expectedPartRevision: input.expectedPartRevision }
+      };
+    case "upsertPart":
+    case "editPart": {
+      const part = {
+        ...base,
+        partId: input.partId,
+        content: "text" in input ? input.text : input.content,
+        ...input.metadata && { metadata: input.metadata }
+      };
+      return input.action === "editPart" ? {
+        ...part,
+        action: input.action,
+        expectedPartRevision: input.expectedPartRevision,
+        ...input.authorSeatId && { authorSeatId: input.authorSeatId }
+      } : {
+        ...part,
+        action: input.action,
+        authorSeatId: input.authorSeatId,
+        ...input.afterPartId && { afterPartId: input.afterPartId },
+        ...input.expectedPartRevision !== undefined && { expectedPartRevision: input.expectedPartRevision }
+      };
+    }
+    case "releaseThrough":
+      return { ...base, action, partId: input.partId };
+    case "signOff":
+    case "lock":
+      return { ...base, action, seatId: input.seatId ?? actor };
+    case "amend":
+      if (!expectedRevision)
+        throw new Error("revision_required");
+      return { ...base, action, reason: input.reason, expectedRevision, seatId: input.seatId ?? actor };
+  }
+}
+async function publish2(tx, conversationId, artifact, parts, state) {
+  const { id, revision, kind, locked } = artifact;
+  const item = { id, kind, revision, locked, ...state && lockInfo(state) };
+  const key = "artifact:" + id;
+  (await tx.doc(Artifacts2, conversationId)).items[key] = item;
+  await tx.doc(Revision, conversationId, key + ":" + revision, parts.map((p) => p.content).join(`
+`));
+  return item;
+}
+async function branchArtifacts(harness, mux, conv, ctx) {
+  if (!mux.source || !mux.lineage.ancestry.length)
+    return [];
+  const actor = (await harness.snapshot(ActorState, conv, ctx))?.id;
+  if (!actor)
+    return [];
+  return (await project(mux.source, { id: mux.id, viewerSeatId: seatId(actor), limit: 0 }, ctx))?.artifacts ?? [];
+}
+async function listArtifacts(harness, mux, conv, ctx, limit = 100) {
+  const [list, inherited] = await Promise.all([
+    listSessionArtifacts(harness, conv, ctx, limit),
+    branchArtifacts(harness, mux, conv, ctx)
+  ]);
+  if (!inherited.length)
+    return list;
+  const items = new Map(list.items.map((item) => [item.id, item]));
+  const local = await harness.snapshot(Artifacts2, conv, ctx);
+  for (const { id, kind, revision, locked } of inherited) {
+    if (local?.items["artifact:" + id])
+      continue;
+    items.set(id, { id, kind, revision, locked });
+    list.total++;
+  }
+  list.items = [...items.values()].sort((a, b) => a.id.localeCompare(b.id)).slice(0, Math.max(1, Math.min(limit, 500)));
+  return list;
+}
+async function readArtifact(harness, mux, conv, id, ctx, options) {
+  const local = await readSessionArtifact(harness, conv, id, ctx, options);
+  if (local)
+    return local;
+  const inherited = (await branchArtifacts(harness, mux, conv, ctx)).find((a) => a.id === id);
+  if (!inherited || options.revision !== undefined && options.revision !== inherited.revision)
+    return null;
+  const { kind, revision, locked } = inherited;
+  const text = inherited.parts.map((p) => p.content).join(`
+`);
+  return { id, kind, revision, locked, text, ...options.includeHistory && { history: [{ revision, text }] } };
+}
+function lockInfo({ lockState, lockedRevision, draftRevision }) {
+  return { lockState, lockedRevision, draftRevision };
+}
+function readiness(state) {
+  return Object.fromEntries(Object.entries(state.parts).map(([id, part]) => [id, part.readiness]));
+}
+function initialState(id, artifact) {
+  const released = artifact?.releasedThroughPart ? artifact.partOrder.indexOf(artifact.releasedThroughPart) : -1;
+  return {
+    id,
+    lockState: artifact?.locked ? "locked" : "drafting",
+    lockedRevision: artifact?.locked ? artifact.revision : 0,
+    draftRevision: artifact?.revision ?? 1,
+    parts: Object.fromEntries((artifact?.partOrder ?? []).map((key, i) => [key, { readiness: i <= released ? "released" : artifact?.locked ? "anchored" : "drafting" }]))
+  };
+}
+
+class MutationRejected extends Error {
+  result;
+  constructor(result) {
+    super(result.error);
+    this.result = result;
+  }
+}
+async function apply2(tx, action) {
+  const result = await mutateMuxArtifact(tx, action);
+  if (!result.ok)
+    throw new MutationRejected(result);
+  return result;
+}
+function conflict2(currentRevision) {
+  throw new MutationRejected({ ok: false, error: "conflict_revision", currentRevision });
+}
+async function amend(tx, input, artifact, state) {
+  const artifactId = artifact.id;
+  if (input.action === "beginAmend") {
+    if (state.lockState !== "locked" || !artifact.locked)
+      throw new MutationRejected({ ok: false, error: "not_locked" });
+    if (input.expectedLockedRevision !== state.lockedRevision)
+      conflict2(state.lockedRevision);
+    state.lockState = "amending";
+    state.amendingBy = input.actorSeatId;
+    state.draftRevision = state.lockedRevision + 1;
+    return { artifact };
+  }
+  if (state.lockState !== "amending" || !state.amendingBy)
+    throw new MutationRejected({ ok: false, error: "not_amending" });
+  if (input.expectedDraftRevision !== state.draftRevision)
+    conflict2(state.draftRevision);
+  const seatId = state.amendingBy;
+  delete state.amendingBy;
+  state.lockState = "locked";
+  if (input.action === "cancelAmend") {
+    state.draftRevision = state.lockedRevision;
+    return { artifact };
+  }
+  const content = input.content ?? input.text;
+  if (input.content !== undefined && input.text !== undefined && input.content !== input.text)
+    throw new MutationRejected({ ok: false, error: "ambiguous_content" });
+  let current = await apply2(tx, {
+    action: "amend",
+    artifactId,
+    expectedRevision: artifact.revision,
+    seatId,
+    reason: "relockAmend"
+  });
+  if (content !== undefined) {
+    current = await apply2(tx, {
+      action: "upsertPart",
+      artifactId,
+      partId: "body",
+      authorSeatId: seatId,
+      content,
+      expectedRevision: current.artifact.revision
+    });
+  }
+  const locked = await apply2(tx, { action: "lock", artifactId, seatId, expectedRevision: current.artifact.revision });
+  state.lockedRevision = state.draftRevision;
+  const changed = new Set(input.amendedSectionIds);
+  for (const [id, part] of Object.entries(state.parts)) {
+    if (id === "body" && content !== undefined)
+      continue;
+    const overlaps = part.feedsFromSectionIds?.some((section) => changed.has(section)) ?? (changed.size > 0 && part.basedOnArtifactRevision !== undefined && part.basedOnArtifactRevision < state.lockedRevision);
+    if (overlaps)
+      part.readiness = "superseded";
+    else if (part.readiness !== "superseded" && part.readiness !== "released")
+      part.readiness = "anchored";
+  }
+  if (content !== undefined)
+    state.parts.body = { readiness: "anchored", basedOnArtifactRevision: state.lockedRevision };
+  return { artifact: locked.artifact, part: current.part };
+}
+async function mutate(tx, input, actor, author, existing, state) {
+  const action = actionOf(input, actor);
+  const { artifactId, expectedRevision } = action;
+  if (state.lockState === "amending")
+    throw new MutationRejected({ ok: false, error: "amending" });
+  if (expectedRevision !== undefined && expectedRevision !== (existing?.revision ?? 0))
+    conflict2(existing?.revision ?? 0);
+  let releasing = [];
+  if (action.action === "releaseThrough" && existing) {
+    releasing = existing.partOrder.slice(0, existing.partOrder.indexOf(action.partId) + 1);
+    if (releasing.some((id) => state.parts[id]?.readiness === "superseded"))
+      throw new MutationRejected({ ok: false, error: "part_superseded", partReadiness: readiness(state) });
+  }
+  const locked = existing?.locked && (action.action === "releaseThrough" || input.action === "upsertPart" || input.action === "editPart");
+  let current;
+  if (locked) {
+    const open = await apply2(tx, {
+      action: "amend",
+      artifactId,
+      expectedRevision: existing.revision,
+      seatId: author,
+      reason: action.action
+    });
+    current = await apply2(tx, { ...action, expectedRevision: open.artifact.revision });
+  } else
+    current = await apply2(tx, action);
+  if ("text" in input && input.text !== undefined && (action.action === "create" || action.action === "amend"))
+    current = await apply2(tx, {
+      action: "upsertPart",
+      artifactId,
+      partId: "body",
+      content: input.text,
+      authorSeatId: author,
+      expectedRevision: current.artifact.revision
+    });
+  const part = current.part;
+  if (locked) {
+    if (action.action === "releaseThrough")
+      for (const seatId of existing.signOffs)
+        current = await apply2(tx, { action: "signOff", artifactId, seatId, expectedRevision: current.artifact.revision });
+    current = await apply2(tx, {
+      action: "lock",
+      artifactId,
+      seatId: existing.lockedBy ?? author,
+      expectedRevision: current.artifact.revision
+    });
+  }
+  const { artifact } = current;
+  if (action.action === "lock") {
+    state.lockState = "locked";
+    state.lockedRevision = state.draftRevision = artifact.revision;
+    for (const part of Object.values(state.parts))
+      if (part.readiness === "drafting")
+        part.readiness = "anchored";
+  } else if (action.action === "amend")
+    state.lockState = "drafting";
+  if (state.lockState === "drafting" && action.action !== "create")
+    state.draftRevision = artifact.revision;
+  if (part) {
+    const old = state.parts[part.partId];
+    const basedOnArtifactRevision = "basedOnArtifactRevision" in input ? input.basedOnArtifactRevision : undefined;
+    const feeds = ("feedsFromSectionIds" in input ? input.feedsFromSectionIds : undefined) ?? old?.feedsFromSectionIds;
+    const anchored = state.lockState === "locked" && basedOnArtifactRevision === state.lockedRevision;
+    state.parts[part.partId] = {
+      ...basedOnArtifactRevision !== undefined && { basedOnArtifactRevision },
+      ...feeds && { feedsFromSectionIds: [...feeds] },
+      readiness: anchored ? "anchored" : old?.readiness === "superseded" ? "superseded" : "drafting"
+    };
+  }
+  for (const id of releasing)
+    state.parts[id].readiness = "released";
+  return { artifact, part };
+}
+async function changeArtifact(harness, mux, conversationId, input, ctx) {
+  const id = "artifactId" in input ? input.artifactId : input.id;
+  const local = !mux.source && await harness.snapshot(MuxArtifactDocFamily, id, ctx);
+  try {
+    return await harness.commit(async (tx) => {
+      await mux.bind(tx, ctx);
+      const actor = seatId((await tx.doc(ActorState, conversationId)).id);
+      const { seats } = await tx.doc(MuxSeatsDocToken, "roster", null);
+      const author = ("actorSeatId" in input ? input.actorSeatId : ("seatId" in input) ? input.seatId : ("authorSeatId" in input) ? input.authorSeatId : undefined) ?? actor;
+      if (!Object.hasOwn(seats, author))
+        throw new Error("seat_missing");
+      const existing = mux.source ? await resolveLineageDocument(mux.source, mux.lineage, { kind: "mux.artifact", key: id }, ctx) : local ? MuxArtifactDocFamily.parse(copyJson(await tx.doc(MuxArtifactDocFamily, id, null))) : undefined;
+      if (!existing && input.action !== "create")
+        return { ok: false, error: "not_found" };
+      if (existing && !canSeatObserve(seats[author], existing.membrane))
+        return { ok: false, error: "not_found" };
+      if (existing && "kind" in input && input.kind !== undefined && existing.kind !== input.kind)
+        return { ok: false, error: "kind_mismatch" };
+      const obligations = await tx.doc(WorkflowObligations, conversationId);
+      if (input.action === "create" && obligations.required.some((r) => r.id === id && r.kind !== input.kind))
+        return { ok: false, error: "kind_mismatch" };
+      const state = await tx.doc(ArtifactAmendments, id, initialState(id, existing));
+      const { artifact, part } = input.action === "beginAmend" || input.action === "relockAmend" || input.action === "cancelAmend" ? await amend(tx, input, existing, state) : await mutate(tx, input, actor, author, existing, state);
+      if (!canSeatObserve(seats[author], artifact.membrane))
+        throw new Error("artifact_forbidden");
+      const parts = await Promise.all(artifact.partOrder.map(async (partId) => {
+        if (part?.partId === partId)
+          return part;
+        const key = id + ":" + partId;
+        const saved = mux.source ? await resolveLineageDocument(mux.source, mux.lineage, { kind: "mux.artifact.part", key }, ctx) : await tx.doc(MuxArtifactPartDocFamily, key, null);
+        if (!saved)
+          throw new Error("artifact_part_missing");
+        return saved;
+      }));
+      const item = seats[actor] && canSeatObserve(seats[actor], artifact.membrane) ? await publish2(tx, conversationId, artifact, parts, state) : undefined;
+      return { ok: true, artifact, ...part && { part }, ...item && { item }, ...lockInfo(state), partReadiness: readiness(state) };
+    }, ctx);
+  } catch (error) {
+    if (error instanceof MutationRejected)
+      return error.result;
+    throw error;
+  }
+}
+async function promote(harness, mux, sql, conversationId, args, ctx) {
+  if (!sql)
+    throw new Error("postgres_required");
+  const resolver = createPostgresStorageResolver(sql);
+  try {
+    const [source] = await sql`SELECT id FROM rph_catalog_sessions WHERE id = ${args.fromSessionId}`;
+    if (!source)
+      throw new Error("session_missing");
+    const from = await lineageOf(await resolver.open(args.fromSessionId), ctx);
+    if (!from || from.parentSessionId !== mux.id)
+      throw new Error("invalid_parent");
+    await resolver.bind(from);
+    await resolver.bind(mux.lineage);
+    return await harness.commit(async (tx) => {
+      await mux.bind(tx, ctx);
+      const result = await promoteArtifacts(resolver.handles, tx, { ...args, toSessionId: mux.id, ctx });
+      const actor = seatId((await tx.doc(ActorState, conversationId)).id);
+      const { seats } = await tx.doc(MuxSeatsDocToken, "roster", null);
+      for (const artifact of result) {
+        if (!seats[actor] || !canSeatObserve(seats[actor], artifact.membrane))
+          throw new Error("artifact_forbidden");
+        await publish2(tx, conversationId, artifact, artifact.parts);
+      }
+      return result;
+    }, ctx);
+  } finally {
+    await resolver.close();
+  }
+}
+
 // src/tools/room/workflow.ts
 var semantics = {
   scope: "conversation",
@@ -183987,7 +186084,7 @@ var WorkflowObligations = defineDoc({
   kind: "rph.workflow.obligations",
   initial: () => ({ workflow: null, turnId: null, required: [], facts: {} })
 });
-var Revision = defineDocFamily({
+var Revision2 = defineDocFamily({
   ...semantics,
   kind: "rph.artifact.revision",
   family: true,
@@ -184029,8 +186126,20 @@ function parseRequirements(source) {
   const rows = list.startsWith("[") && list.endsWith("]") ? list.slice(1, -1).trim().split(/(?<=})\s*,\s*(?=\{)/) : list.split(/^\s*-\s+/m);
   return { requiredArtifacts: rows.filter(Boolean).map((row) => {
     const fields = Object.create(null);
-    for (const pair of row.trim().replace(/^\{(.*)\}$/, "$1").split(/[,\n]/)) {
-      const match = pair.trim().match(/^(id|kind|mustLock):\s*(["']?)([\w.\/:-]+)\2$/);
+    for (const pair of row.trim().replace(/^\{(.*)\}$/, "$1").split(/[,\n](?=\s*[\w]+\s*:)/)) {
+      const before = pair.trim().match(/^before:\s*\[([^\]]*)\]$/);
+      if (before) {
+        if ("before" in fields)
+          throw new Error("invalid_obligation");
+        fields.before = before[1].trim() ? before[1].split(",").map((entry) => {
+          const name = entry.trim().match(/^(["']?)([\w.\/:-]+)\1$/);
+          if (!name)
+            throw new Error("invalid_obligation");
+          return name[2];
+        }) : [];
+        continue;
+      }
+      const match = pair.trim().match(/^(id|kind|mustLock|requiresFreshLock):\s*(["']?)([\w.\/:-]+)\2$/);
       if (!match || match[1] in fields)
         throw new Error("invalid_obligation");
       const [, key, , value] = match;
@@ -184047,7 +186156,7 @@ function createWorkflowObligationsExtension(options = {}) {
     if (!Array.isArray(contract?.requiredArtifacts))
       throw new Error("invalid_obligations");
     staticRequired = contract.requiredArtifacts;
-    if (staticRequired.some((r) => !r || typeof r.id !== "string" || !r.id || typeof r.kind !== "string" || !r.kind || r.mustLock !== undefined && typeof r.mustLock !== "boolean") || new Set(staticRequired.map((r) => r.id)).size !== staticRequired.length)
+    if (staticRequired.some((r) => !r || typeof r.id !== "string" || !r.id || typeof r.kind !== "string" || !r.kind || r.before !== undefined && (!Array.isArray(r.before) || r.before.some((name) => typeof name !== "string" || !name)) || r.requiresFreshLock !== undefined && (typeof r.requiresFreshLock !== "string" || !r.requiresFreshLock) || r.mustLock !== undefined && typeof r.mustLock !== "boolean") || new Set(staticRequired.map((r) => r.id)).size !== staticRequired.length)
       throw new Error("invalid_obligations");
   }
   const key = (id) => "artifact:" + id;
@@ -184077,7 +186186,7 @@ function createWorkflowObligationsExtension(options = {}) {
         if (required.some((rule) => rule.id === id && rule.kind !== kind))
           return failure("kind_mismatch");
         const meta = { id, kind, revision: 1, locked: false };
-        await tx.doc(Revision, api.conversationId, revisionKey(id, 1), text);
+        await tx.doc(Revision2, api.conversationId, revisionKey(id, 1), text);
         index.items[key(id)] = meta;
         return result(meta);
       }, ctx);
@@ -184112,7 +186221,7 @@ function createWorkflowObligationsExtension(options = {}) {
             if (text === undefined)
               return failure("text_missing");
             meta.revision++;
-            await tx.doc(Revision, api.conversationId, revisionKey(id, meta.revision), text);
+            await tx.doc(Revision2, api.conversationId, revisionKey(id, meta.revision), text);
           }
           return result({ ...meta });
         }, ctx);
@@ -184134,7 +186243,7 @@ function createWorkflowObligationsExtension(options = {}) {
       if (!meta)
         return failure("missing");
       const rev = revision ?? meta.revision;
-      const record = await api.snapshot(Revision, api.conversationId, revisionKey(id, rev), ctx);
+      const record = await api.snapshot(Revision2, api.conversationId, revisionKey(id, rev), ctx);
       return record ? result({ ...meta, revision: rev, locked: meta.locked && rev === meta.revision, ...record }) : failure("missing");
     }
   });
@@ -184157,7 +186266,17 @@ function createWorkflowObligationsExtension(options = {}) {
     if (!active.length)
       return;
     const index = await api.snapshot(Artifacts2, api.conversationId, ctx);
+    const amending = new Set;
+    if (beforeTool !== undefined) {
+      const locks = new Set(active.flatMap((rule) => rule.requiresFreshLock ? [rule.requiresFreshLock] : []));
+      await Promise.all([...locks].map(async (id) => {
+        if ((await api.snapshot(ArtifactAmendments, id, ctx))?.lockState === "amending")
+          amending.add(id);
+      }));
+    }
     const missing = active.filter((r) => {
+      if (r.requiresFreshLock && amending.has(r.requiresFreshLock))
+        return true;
       const item = index?.items[key(r.id)];
       return !item || item.kind !== r.kind || r.mustLock && !item.locked;
     });
@@ -184196,10 +186315,17 @@ async function listSessionArtifacts(harness, conversationId, ctx, limit = 100) {
   const dynamic = await harness.snapshot(WorkflowObligations, conversationId, ctx);
   const all = Object.values(index?.items ?? {}).sort((a, b) => a.id.localeCompare(b.id));
   const facts = dynamic?.facts ?? {};
-  const obligations = (dynamic?.required ?? []).map((req) => {
+  const locks = new Set(dynamic?.required.flatMap((r) => r.requiresFreshLock ? [r.requiresFreshLock] : []));
+  const amending = new Set;
+  await Promise.all([...locks].map(async (id) => {
+    if ((await harness.snapshot(ArtifactAmendments, id, ctx))?.lockState === "amending")
+      amending.add(id);
+  }));
+  const obligations = (dynamic?.required ?? []).map(({ requiresFreshLock, ...req }) => {
     const active = whenMatches(req.when, facts);
     const item = index?.items[artifactKey(req.id)];
-    const satisfied = !active || !!item && item.kind === req.kind && (!req.mustLock || item.locked);
+    const fresh = !requiresFreshLock || !amending.has(requiresFreshLock);
+    const satisfied = !active || fresh && !!item && item.kind === req.kind && (!req.mustLock || item.locked);
     return {
       ...req,
       active,
@@ -184221,7 +186347,7 @@ async function readSessionArtifact(harness, conversationId, id, ctx, options = {
   if (!meta)
     return null;
   const rev = options.revision ?? meta.revision;
-  const record = await harness.snapshot(Revision, conversationId, artifactRevKey(id, rev), ctx);
+  const record = await harness.snapshot(Revision2, conversationId, artifactRevKey(id, rev), ctx);
   if (!record)
     return null;
   let history;
@@ -184230,7 +186356,7 @@ async function readSessionArtifact(harness, conversationId, id, ctx, options = {
     const start = Math.max(1, meta.revision - cap + 1);
     const rows = await Promise.all(Array.from({ length: meta.revision - start + 1 }, async (_, idx) => {
       const r = start + idx;
-      const doc = await harness.snapshot(Revision, conversationId, artifactRevKey(id, r), ctx);
+      const doc = await harness.snapshot(Revision2, conversationId, artifactRevKey(id, r), ctx);
       return doc ? { revision: r, text: doc.text } : undefined;
     }));
     history = rows.filter((row) => row !== undefined);
@@ -184285,8 +186411,129 @@ function canonical2(value) {
     return "[" + value.map(canonical2).join(",") + "]";
   return "{" + Object.keys(value).sort().map((k) => JSON.stringify(k) + ":" + canonical2(value[k])).join(",") + "}";
 }
-function approvalDigest(tool, args) {
-  return createHash("sha256").update(canonical2({ tool, args: copyJson(args) })).digest("hex");
+function approvalDigest(tool, args, kind = "tool_approval", baseStateRevision) {
+  return createHash4("sha256").update(canonical2({
+    kind,
+    tool,
+    args: copyJson(args),
+    ...baseStateRevision !== undefined && { baseStateRevision }
+  })).digest("hex");
+}
+var ResolvedGates = defineDoc({
+  kind: "rph.resolved-gates",
+  version: 1,
+  scope: "session",
+  checkpointWhen: () => true,
+  initial: () => ({ recent: [], revision: 0 })
+});
+var SpendLimit3 = defineDoc({
+  kind: "rph.spend-limit",
+  version: 1,
+  scope: "conversation",
+  history: "latest",
+  fork: "initial",
+  checkpointWhen: () => true,
+  initial: () => ({})
+});
+async function gateBase(tx, api, key, callId) {
+  const { conversationId, taskId } = api;
+  const resolved = await tx.doc(ResolvedGates);
+  if (resolved.recent.some((item) => item.taskId === taskId && item.key === key))
+    return;
+  const actorId = (await tx.doc(ActorState, conversationId)).id;
+  if (!actorId)
+    throw new Error("actor_missing");
+  const runEpochId = await currentRunEpoch(tx, conversationId);
+  return {
+    id: key,
+    actorId,
+    callId,
+    taskId,
+    revision: ++resolved.revision,
+    createdAt: api.now(),
+    ...runEpochId && { runEpochId }
+  };
+}
+function changed(record) {
+  return { status: "target_changed", currentRevision: String(record.revision) };
+}
+async function resolveGate(harness, input, ctx) {
+  const { key, taskId, callId, expectedRevision } = input;
+  const approval = "decision" in input;
+  let abort;
+  const outcome = await harness.commit(async (tx) => {
+    const pending = approval ? await tx.doc(PendingApprovals) : await tx.doc(PendingQuestions);
+    const { recent } = await tx.doc(ResolvedGates);
+    const record = pending.byTask[taskId];
+    if (!record || record.key !== key || record.taskId !== taskId) {
+      if (recent.some((item) => item.taskId === taskId && item.key === key && item.callId === callId && item.revision === expectedRevision && item.digest === (approval ? input.digest : undefined)))
+        return { status: "already_answered" };
+      return { status: "expired" };
+    }
+    if (record.callId !== callId || record.revision !== expectedRevision)
+      return changed(record);
+    if (approval) {
+      if (!("digest" in record) || record.digest !== input.digest)
+        return changed(record);
+      const spend = record.kind === "spend_limit";
+      if (input.decision !== "end_job" && spend !== (input.decision === "approve_spend_limit"))
+        return changed(record);
+      if (input.nextSpendLimitUsd !== undefined && (input.decision !== "approve_spend_limit" || !Number.isFinite(input.nextSpendLimitUsd) || input.nextSpendLimitUsd < 0))
+        return changed(record);
+    }
+    const task = await tx.task(taskId);
+    const token = approval ? ApprovalSignal : QuestionSignal;
+    if (!task || task.abortRequested || task.state.status === "terminal" || task.state.status === "completing" || task.conversationId !== record.conversationId || task.state.status === "sleeping" && !task.state.signals?.some((s) => s.signal === token.name && s.key === key)) {
+      delete pending.byTask[taskId];
+      return { status: "expired" };
+    }
+    const live = await tx.doc(LiveDoc, task.conversationId);
+    const spend = record.kind === "spend_limit";
+    const matches = spend ? task.kind === SpendWait.definition.name && task.owner === live.run?.taskId : record.kind === "artifact_hold" || task.kind === ToolTask.definition.name && (live.tools?.some((slot) => slot.taskId === taskId && slot.callId === callId && slot.status !== "done") || live.nestedTools?.some((slot) => slot.taskId === taskId && slot.callId === callId && slot.status !== "done"));
+    if (!matches) {
+      delete pending.byTask[taskId];
+      return { status: "expired" };
+    }
+    const { id, runEpochId } = record;
+    const sent = approval ? await tx.signal(task.id, ApprovalSignal, key, {
+      digest: input.digest,
+      callId,
+      expectedRevision,
+      approved: input.decision === "approve" || input.decision === "approve_spend_limit",
+      decision: input.decision,
+      ...input.nextSpendLimitUsd !== undefined && { nextSpendLimitUsd: input.nextSpendLimitUsd }
+    }) : await tx.signal(task.id, QuestionSignal, key, {
+      action: input.action,
+      callId,
+      expectedRevision,
+      answer: input.action === "pass_empty" ? "" : input.answer ?? ""
+    });
+    if (sent === "invalid")
+      throw new Error("invalid_gate_signal");
+    delete pending.byTask[taskId];
+    if (sent !== "delivered")
+      return { status: "expired" };
+    if (approval && input.nextSpendLimitUsd !== undefined) {
+      const limit = await tx.doc(SpendLimit3, task.conversationId);
+      limit.run = runEpochId ?? "submission:" + live.run?.inputs[0];
+      limit.nextSpendLimitUsd = input.nextSpendLimitUsd;
+    }
+    if (approval && input.decision === "end_job")
+      abort = live.run?.taskId;
+    recent.push({ id, key, taskId, callId, revision: expectedRevision, ...approval && { digest: input.digest } });
+    if (recent.length > 500)
+      recent.splice(0, recent.length - 500);
+    return { status: "resolved" };
+  }, ctx);
+  if (abort !== undefined)
+    await harness.abortTask(abort, BACKGROUND_CONTEXT);
+  return outcome;
+}
+function resolvePendingApproval(harness, input, ctx) {
+  return resolveGate(harness, input, ctx);
+}
+function resolvePendingQuestion(harness, input, ctx) {
+  return resolveGate(harness, input, ctx);
 }
 function createApprovalGateExtension({ harness, requiresApproval, preview, text = guidanceText() }) {
   return defineExtension({ name: "rph.approvals", hooks: [hook(ToolTask, {
@@ -184295,37 +186542,38 @@ function createApprovalGateExtension({ harness, requiresApproval, preview, text 
       if (previous === undefined && !await requiresApproval(call, api))
         return;
       const args = copyJson(call.arguments, { omitUndefinedProperties: true });
-      const digest = approvalDigest(call.name, args);
+      const previewData = await preview?.(call, api);
+      const baseStateRevision = typeof previewData?.baseStateRevision === "string" ? previewData.baseStateRevision : undefined;
+      const digest = approvalDigest(call.name, args, "tool_approval", baseStateRevision);
       const expected = previous ?? await api.memo("rph.approval.digest", digest, ctx);
       const key = "approval-" + api.taskId;
       const signal = await api.readSignal(ApprovalSignal, key, ctx);
       const waiting = digest === expected && !signal;
-      const previewData = waiting && preview ? await preview(call, api) : undefined;
       await harness().commit(async (tx) => {
         const doc = await tx.doc(PendingApprovals);
-        if (waiting) {
-          doc.byTask[api.taskId] = {
-            id: key,
-            kind: "tool_approval",
-            actorId: String(api.conversationId),
-            taskId: api.taskId,
-            callId: String(api.taskId),
-            revision: 1,
-            createdAt: api.now(),
-            key,
-            tool: call.name,
-            digest,
-            args,
-            conversationId: api.conversationId,
-            ...previewData ? { preview: previewData } : {}
-          };
-        } else {
+        if (!waiting) {
           delete doc.byTask[api.taskId];
+          return;
         }
+        if (doc.byTask[api.taskId])
+          return;
+        const base = await gateBase(tx, api, key, call.id);
+        if (base)
+          doc.byTask[api.taskId] = {
+            ...base,
+            key,
+            kind: "tool_approval",
+            tool: call.name,
+            args,
+            digest,
+            conversationId: api.conversationId,
+            ...previewData && { preview: previewData },
+            ...baseStateRevision !== undefined && { baseStateRevision }
+          };
       }, ctx);
       if (waiting)
         return { sleep: { signals: [ApprovalSignal.key(key)] } };
-      const block = digest !== expected || signal?.kind !== "value" || signal.value.digest !== expected ? "digest_mismatch" : !signal.value.approved ? "approval_denied" : undefined;
+      const block = digest !== expected || signal?.kind !== "value" || signal.value.digest !== expected || signal.value.callId !== undefined && signal.value.callId !== call.id ? "digest_mismatch" : !signal.value.approved || signal.value.decision === "end_job" ? "approval_denied" : undefined;
       if (block)
         return { block: await api.memo("rph.approval.block", block, ctx) };
     },
@@ -184360,24 +186608,24 @@ function createAskUserTool(text = guidanceText()) {
         const doc = await tx.doc(PendingQuestions);
         if (signal)
           delete doc.byTask[api.taskId];
-        else
-          doc.byTask[api.taskId] = {
-            id: key,
-            kind: "question",
-            actorId: String(api.conversationId),
-            taskId: api.taskId,
-            callId: String(api.taskId),
-            revision: 1,
-            createdAt: api.now(),
-            key,
-            question,
-            conversationId: api.conversationId,
-            ...choices ? { choices } : {}
-          };
+        else if (!doc.byTask[api.taskId]) {
+          const base = await gateBase(tx, api, key, api.callId);
+          if (base)
+            doc.byTask[api.taskId] = {
+              ...base,
+              key,
+              kind: "question",
+              question,
+              conversationId: api.conversationId,
+              ...choices && { choices }
+            };
+        }
       }, ctx);
       if (!signal)
         return { kind: "sleep", signals: [QuestionSignal.key(key)] };
-      return signal.kind === "value" ? result(signal.value) : failure("question_expired");
+      if (signal.kind !== "value" || signal.value.callId !== undefined && signal.value.callId !== api.callId)
+        return failure("question_expired");
+      return result({ answer: signal.value.action === "pass_empty" ? "" : signal.value.answer });
     },
     async cancel(_args, api, ctx) {
       await api.commit(async (tx) => {
@@ -184385,6 +186633,74 @@ function createAskUserTool(text = guidanceText()) {
       }, ctx);
     }
   });
+}
+var SpendWait = defineTask({
+  name: "rph.spend.wait",
+  version: 1,
+  initial: () => ({ phase: "check" }),
+  phases: {
+    async check({ input }, runtime, ctx) {
+      const { taskId, conversationId } = runtime;
+      const { spendSnapshot, callId } = input;
+      const key = "spend-" + taskId;
+      const digest = approvalDigest("spend_limit", spendSnapshot, "spend_limit");
+      const signal = await runtime.readSignal(ApprovalSignal, key, ctx);
+      await runtime.commit(async (tx) => {
+        const { byTask } = await tx.doc(PendingApprovals);
+        if (signal) {
+          delete byTask[taskId];
+          const approved = signal.kind === "value" && signal.value.callId === callId && signal.value.digest === digest && signal.value.approved && signal.value.decision === "approve_spend_limit";
+          return { status: "terminal", outcome: { status: "completed", result: approved } };
+        }
+        const base = byTask[taskId] ?? await gateBase(tx, runtime, key, callId);
+        if (base)
+          byTask[taskId] = {
+            ...base,
+            key,
+            kind: "spend_limit",
+            tool: "spend_limit",
+            args: spendSnapshot,
+            digest,
+            spendSnapshot,
+            conversationId
+          };
+        return { status: "sleeping", signals: [ApprovalSignal.key(key)], checkpoint: { phase: "check" } };
+      }, ctx);
+    }
+  },
+  async abort(_, runtime, ctx) {
+    await runtime.commit(async (tx) => {
+      delete (await tx.doc(PendingApprovals)).byTask[runtime.taskId];
+      return { status: "terminal", outcome: { status: "aborted" } };
+    }, ctx);
+  }
+});
+function createSpendLimitGate(getHarness, readSpend) {
+  return defineExtension({ name: "rph.spend", tasks: [SpendWait], hooks: [hook(GenerationTask, {
+    async beforeRequest(_, api, ctx) {
+      const harness = getHarness();
+      await runGenerationGate(harness, api.taskId, ctx, async () => {
+        const snapshot = await readSpend(api, ctx);
+        if (!snapshot)
+          return;
+        const wait = await harness.commit(async (tx) => {
+          const limit = await tx.doc(SpendLimit3, api.conversationId);
+          const live = await tx.doc(LiveDoc, api.conversationId);
+          const run = await currentRunEpoch(tx, api.conversationId) ?? "submission:" + live.run?.inputs[0];
+          const limitUsd = limit.run === run ? limit.nextSpendLimitUsd ?? snapshot.limitUsd : snapshot.limitUsd;
+          if (snapshot.currentUsd < limitUsd)
+            return;
+          const callId = `spend:${api.taskId}:${live.generation?.attempt ?? 1}`;
+          return tx.createTask(SpendWait, { callId, spendSnapshot: { ...snapshot, limitUsd } }, { ownership: { kind: "task", taskId: api.taskId }, abandonOnRestart: true });
+        }, ctx);
+        if (wait === undefined)
+          return;
+        const { outcome } = (await harness.waitForTask(wait, ctx)).state;
+        if (outcome.status !== "completed" || !outcome.result)
+          await stopGeneration(harness, api.taskId, ctx);
+      });
+    }
+  })] });
 }
 
 // node_modules/@earendil-works/pi-codemode/dist/ranking.js
@@ -187165,347 +189481,6 @@ function createRphFitImagesExtension(options = {}) {
   })] };
 }
 
-// src/multiplex/adapter/artifacts.ts
-var Revision2 = defineDocFamily({
-  scope: "conversation",
-  history: "rewindable",
-  fork: "asOf",
-  version: 1,
-  checkpointWhen: () => true,
-  kind: "rph.artifact.revision",
-  family: true,
-  initial: (text) => ({ text })
-});
-function actionOf(input, actor) {
-  if (input.action === "beginAmend" || input.action === "relockAmend" || input.action === "cancelAmend") {
-    throw new Error("amend_workflow_unwired");
-  }
-  if ("artifactId" in input)
-    return input;
-  const { id: artifactId, action, revision, expectedRevision = revision } = input;
-  if (revision !== undefined && expectedRevision !== revision)
-    throw new Error("ambiguous_revision");
-  const base = { artifactId, ...expectedRevision !== undefined && { expectedRevision } };
-  switch (action) {
-    case "create":
-      return { ...base, action, kind: input.kind, ...input.membrane && { membrane: input.membrane } };
-    case "revise":
-      return {
-        ...base,
-        action: "upsertPart",
-        partId: "body",
-        authorSeatId: input.authorSeatId ?? actor,
-        content: input.text,
-        ...input.expectedPartRevision !== undefined && { expectedPartRevision: input.expectedPartRevision }
-      };
-    case "upsertPart":
-    case "editPart": {
-      const part = {
-        ...base,
-        partId: input.partId,
-        content: "text" in input ? input.text : input.content,
-        ...input.metadata && { metadata: input.metadata }
-      };
-      return input.action === "editPart" ? {
-        ...part,
-        action: input.action,
-        expectedPartRevision: input.expectedPartRevision,
-        ...input.authorSeatId && { authorSeatId: input.authorSeatId }
-      } : {
-        ...part,
-        action: input.action,
-        authorSeatId: input.authorSeatId,
-        ...input.afterPartId && { afterPartId: input.afterPartId },
-        ...input.expectedPartRevision !== undefined && { expectedPartRevision: input.expectedPartRevision }
-      };
-    }
-    case "releaseThrough":
-      return { ...base, action, partId: input.partId };
-    case "signOff":
-    case "lock":
-      return { ...base, action, seatId: input.seatId ?? actor };
-    case "amend":
-      if (!expectedRevision)
-        throw new Error("revision_required");
-      return { ...base, action, reason: input.reason, expectedRevision, seatId: input.seatId ?? actor };
-  }
-}
-async function publish2(tx, conversationId, artifact, parts) {
-  const { id, revision, kind, locked } = artifact;
-  const item = { id, kind, revision, locked };
-  const key = "artifact:" + id;
-  (await tx.doc(Artifacts2, conversationId)).items[key] = item;
-  await tx.doc(Revision2, conversationId, key + ":" + revision, parts.map((p) => p.content).join(`
-`));
-  return item;
-}
-async function branchArtifacts(harness, mux, conv, ctx) {
-  if (!mux.source || !mux.lineage.ancestry.length)
-    return [];
-  const actor = (await harness.snapshot(ActorState, conv, ctx))?.id;
-  if (!actor)
-    return [];
-  return (await project(mux.source, { id: mux.id, viewerSeatId: seatId(actor), limit: 0 }, ctx))?.artifacts ?? [];
-}
-async function listArtifacts(harness, mux, conv, ctx, limit = 100) {
-  const [list, inherited] = await Promise.all([
-    listSessionArtifacts(harness, conv, ctx, limit),
-    branchArtifacts(harness, mux, conv, ctx)
-  ]);
-  if (!inherited.length)
-    return list;
-  const items = new Map(list.items.map((item) => [item.id, item]));
-  const local = await harness.snapshot(Artifacts2, conv, ctx);
-  for (const { id, kind, revision, locked } of inherited) {
-    if (local?.items["artifact:" + id])
-      continue;
-    items.set(id, { id, kind, revision, locked });
-    list.total++;
-  }
-  list.items = [...items.values()].sort((a, b) => a.id.localeCompare(b.id)).slice(0, Math.max(1, Math.min(limit, 500)));
-  return list;
-}
-async function readArtifact(harness, mux, conv, id, ctx, options) {
-  const local = await readSessionArtifact(harness, conv, id, ctx, options);
-  if (local)
-    return local;
-  const inherited = (await branchArtifacts(harness, mux, conv, ctx)).find((a) => a.id === id);
-  if (!inherited || options.revision !== undefined && options.revision !== inherited.revision)
-    return null;
-  const { kind, revision, locked } = inherited;
-  const text = inherited.parts.map((p) => p.content).join(`
-`);
-  return { id, kind, revision, locked, text, ...options.includeHistory && { history: [{ revision, text }] } };
-}
-async function changeArtifact(harness, mux, conversationId, input, ctx) {
-  const actor = seatId((await harness.snapshot(ActorState, conversationId, ctx))?.id ?? "lead");
-  const action = actionOf(input, actor);
-  const id = action.artifactId;
-  return harness.commit(async (tx) => {
-    await mux.bind(tx, ctx);
-    const { seats } = await tx.doc(MuxSeatsDocToken, "roster", null);
-    const author = ("seatId" in action ? action.seatId : ("authorSeatId" in input) ? input.authorSeatId : undefined) ?? actor;
-    if (!Object.hasOwn(seats, author))
-      throw new Error("seat_missing");
-    const existing = mux.source && await resolveLineageDocument(mux.source, mux.lineage, { kind: "mux.artifact", key: id }, ctx);
-    if (existing && !canSeatObserve(seats[author], existing.membrane))
-      return { ok: false, error: "not_found" };
-    if (existing && "kind" in input && input.kind !== undefined && existing.kind !== input.kind)
-      return { ok: false, error: "kind_mismatch" };
-    const obligations = await tx.doc(WorkflowObligations, conversationId);
-    if (action.action === "create" && obligations.required.some((r) => r.id === id && r.kind !== action.kind))
-      return { ok: false, error: "kind_mismatch" };
-    let result = await mutateMuxArtifact(tx, action);
-    if (!result.ok)
-      return result;
-    if (!canSeatObserve(seats[author], result.artifact.membrane))
-      throw new Error("artifact_forbidden");
-    if ("text" in input && input.text !== undefined && (action.action === "create" || action.action === "amend")) {
-      result = await mutateMuxArtifact(tx, {
-        action: "upsertPart",
-        artifactId: id,
-        partId: "body",
-        content: input.text,
-        authorSeatId: author,
-        expectedRevision: result.artifact.revision
-      });
-      if (!result.ok)
-        throw new Error(result.error);
-    }
-    const { artifact, part } = result;
-    const parts = await Promise.all(artifact.partOrder.map(async (partId) => {
-      if (part?.partId === partId)
-        return part;
-      const saved = mux.source && await resolveLineageDocument(mux.source, mux.lineage, { kind: "mux.artifact.part", key: id + ":" + partId }, ctx);
-      if (!saved)
-        throw new Error("artifact_part_missing");
-      return saved;
-    }));
-    const item = canSeatObserve(seats[actor], artifact.membrane) ? await publish2(tx, conversationId, artifact, parts) : undefined;
-    return { ...result, ...item && { item } };
-  }, ctx);
-}
-async function promote(harness, mux, sql, conversationId, args, ctx) {
-  if (!sql)
-    throw new Error("postgres_required");
-  const resolver = createPostgresStorageResolver(sql);
-  try {
-    const [source] = await sql`SELECT id FROM rph_catalog_sessions WHERE id = ${args.fromSessionId}`;
-    if (!source)
-      throw new Error("session_missing");
-    const from = await lineageOf(await resolver.open(args.fromSessionId), ctx);
-    if (!from || from.parentSessionId !== mux.id)
-      throw new Error("invalid_parent");
-    await resolver.bind(from);
-    await resolver.bind(mux.lineage);
-    return await harness.commit(async (tx) => {
-      await mux.bind(tx, ctx);
-      const result = await promoteArtifacts(resolver.handles, tx, { ...args, toSessionId: mux.id, ctx });
-      const actor = seatId((await tx.doc(ActorState, conversationId)).id);
-      const { seats } = await tx.doc(MuxSeatsDocToken, "roster", null);
-      for (const artifact of result) {
-        if (!seats[actor] || !canSeatObserve(seats[actor], artifact.membrane))
-          throw new Error("artifact_forbidden");
-        await publish2(tx, conversationId, artifact, artifact.parts);
-      }
-      return result;
-    }, ctx);
-  } finally {
-    await resolver.close();
-  }
-}
-
-// src/daemon/workers/supervisor.ts
-var ApprovalSignal = defineSignal({
-  name: "rph.approval",
-  version: 1,
-  schema: obj({ digest: str(), approved: bool() })
-});
-var QuestionSignal = defineSignal({ name: "rph.question", version: 1, schema: obj({ answer: str() }) });
-function formatChordError(error, depth = 0) {
-  if (error instanceof Error) {
-    const code = error.code;
-    const prefix = typeof code === "string" && code ? `${error.name}[${code}]` : error.name;
-    const msg = error.message ? `${prefix}: ${error.message}` : prefix;
-    const cause = error.cause;
-    return cause !== undefined && depth < 3 ? `${msg} (${formatChordError(cause, depth + 1)})` : msg;
-  }
-  if (error && typeof error === "object" && !Array.isArray(error)) {
-    const rec = error;
-    const parts = [];
-    if (typeof rec.kind === "string" && rec.kind)
-      parts.push(`kind=${rec.kind}`);
-    if (typeof rec.reason === "string" && rec.reason)
-      parts.push(`reason=${rec.reason}`);
-    if (typeof rec.role === "string" && rec.role)
-      parts.push(`role=${rec.role}`);
-    if (typeof rec.address === "string" && rec.address)
-      parts.push(`address=${rec.address}`);
-    if (typeof rec.code === "string" && rec.code)
-      parts.push(`code=${rec.code}`);
-    if (typeof rec.message === "string" && rec.message)
-      parts.push(rec.message);
-    if ("error" in rec && rec.error !== undefined && depth < 3) {
-      parts.push(formatChordError(rec.error, depth + 1));
-    }
-    if (parts.length)
-      return parts.join(" ");
-    try {
-      return JSON.stringify(error);
-    } catch {
-      return Object.prototype.toString.call(error);
-    }
-  }
-  return String(error);
-}
-function createMuxLink(sendFrame, notifyClose) {
-  const messageListeners = new Set;
-  const closeListeners = new Set;
-  const queued = [];
-  let closed = false;
-  const fireClose = () => {
-    if (closed)
-      return;
-    closed = true;
-    queued.length = 0;
-    for (const fn of [...closeListeners])
-      fn();
-    closeListeners.clear();
-    messageListeners.clear();
-  };
-  const link = {
-    send(bytes) {
-      if (closed)
-        return;
-      try {
-        sendFrame(bytes);
-      } catch {
-        fireClose();
-      }
-    },
-    onMessage(listener) {
-      if (closed)
-        return () => {};
-      messageListeners.add(listener);
-      if (queued.length) {
-        const pending = queued.splice(0, queued.length);
-        for (const frame of pending) {
-          if (closed)
-            break;
-          listener(frame);
-        }
-      }
-      return () => {
-        messageListeners.delete(listener);
-      };
-    },
-    close() {
-      if (closed)
-        return;
-      fireClose();
-      notifyClose();
-    },
-    onClose(listener) {
-      if (closed) {
-        listener();
-        return () => {};
-      }
-      closeListeners.add(listener);
-      return () => {
-        closeListeners.delete(listener);
-      };
-    }
-  };
-  return {
-    link,
-    deliver(bytes) {
-      if (closed)
-        return;
-      if (!messageListeners.size) {
-        queued.push(bytes);
-        return;
-      }
-      for (const fn of [...messageListeners])
-        fn(bytes);
-    },
-    end: fireClose
-  };
-}
-
-class Cell {
-  watches = new Set;
-  observers = new Set;
-  value;
-  constructor(initial) {
-    this.value = initial;
-  }
-  set(value) {
-    this.value = value;
-    for (const send of this.observers)
-      send(value);
-    for (const watch of this.watches) {
-      watch.advance({ kind: "value", value, retired: false, ops: [["r", value]] }, BACKGROUND_CONTEXT);
-    }
-  }
-  async watch(ctx) {
-    const watch = new Watch(this.value, () => this.watches.delete(watch), () => {});
-    this.watches.add(watch);
-    if (ctx.abortSignal)
-      watch.observeAbort(ctx.abortSignal);
-    return watch;
-  }
-  follow = async (observer) => {
-    const send = (value) => observer.advance({
-      kind: "value",
-      value,
-      ops: [["r", value]],
-      retired: false
-    }, BACKGROUND_CONTEXT);
-    this.observers.add(send);
-    return { value: this.value, detach: () => this.observers.delete(send) };
-  };
-}
-
 // src/daemon/workers/rooms.ts
 function followMultiplex({ harness, mux }, self2) {
   return self2.follow(async (observer, ctx) => {
@@ -187568,7 +189543,7 @@ function createRoom({ harness, rooms, rootActorId }, id, self2) {
     postMessage: ({ actorId, text, to, wake = false, delivery, stage }, ctx) => rooms.say(actorId, { room: id, text, to: to ?? "*", wake, delivery, stage }, ctx),
     listMessages: ({ before, limit, actorId }, ctx) => rooms.messages(id, actorId ?? rootActorId, ctx, before, limit),
     updatePart: ({ part, text, revision, actorId }, ctx) => rooms.updatePart(id, actorId ?? rootActorId, part, text, revision, ctx),
-    addMember: ({ actorId }, ctx) => rooms.addMember(id, actorId, ctx),
+    addMember: ({ actorId, partitionKey }, ctx) => rooms.addMember(id, actorId, ctx, partitionKey !== undefined ? { partitionKey } : undefined),
     removeMember: ({ actorId }, ctx) => rooms.removeMember(id, actorId, ctx)
   };
 }
@@ -187577,7 +189552,7 @@ function createRoom({ harness, rooms, rootActorId }, id, self2) {
 init_transcript();
 
 // src/prompts/zones/compiler.ts
-import { createHash as createHash2 } from "node:crypto";
+import { createHash as createHash5 } from "node:crypto";
 class PromptZoneViolationError extends Error {
   code = "prompt_zone_violation";
   blockId;
@@ -187606,7 +189581,7 @@ function compileZonedPrompt(blocks, options = {}) {
     return { block, order };
   }).sort((a, b) => a.block.zone - b.block.zone || a.order - b.order || (a.block.id < b.block.id ? -1 : a.block.id > b.block.id ? 1 : 0)).map((item) => item.block);
   const ephemeral = options.supportsEphemeralBreakpoints ?? (options.provider === "anthropic" || options.api === "anthropic-messages" || options.cacheControlFormat === "anthropic");
-  const prefix = createHash2("sha256");
+  const prefix = createHash5("sha256");
   const systemBlocks = [];
   const workingSetBlocks = [];
   const volatileBlocks = [];
@@ -187653,7 +189628,7 @@ function sectionBlock(id, content) {
     return { ...base, zone: 0, volatility: "static" };
   if (id === "rph.actor" || id === "rph.faux.actor" || id.startsWith("z1."))
     return { ...base, zone: 1, volatility: "session_stable" };
-  if (id === "rph.map" || id.startsWith("z2.") || /(^|[.:-])(working[-_]set|at_hand)($|[.:-])/.test(id))
+  if (id === "rph.map" || id.startsWith("z2.") || /(^|[.:-])working[-_]set($|[.:-])/.test(id))
     return { ...base, zone: 2, volatility: "working_set" };
   return { ...base, zone: 3, volatility: "volatile" };
 }
@@ -187855,13 +189830,30 @@ function projectTranscript(messages, initial, statelessWindow) {
   }
   return { segments, messages: output };
 }
+function normalizeCrossProviderThinking(messages, targetProvider) {
+  return messages.map((message) => {
+    if (message.role !== "assistant" || message.provider === targetProvider)
+      return message;
+    const content = message.content.filter(({ type }) => type !== "thinking" && type !== "redacted_thinking");
+    return content.length === message.content.length ? message : { ...message, content };
+  });
+}
 function zonedPromptHook({ statelessWindow = false } = {}) {
   const prompts = new WeakMap;
   return hook(GenerationTask, {
-    beforeRequest({ messages }, api) {
+    async beforeRequest(request, api, ctx) {
+      const [agent, live] = await Promise.all([
+        api.snapshot(AgentDoc, api.conversationId, ctx),
+        api.snapshot(LiveDoc, api.conversationId, ctx)
+      ]);
+      const provider = agent?.model?.provider;
+      let messages = provider ? normalizeCrossProviderThinking(request.messages, provider) : request.messages;
+      const pinned = live?.generation?.model?.provider;
+      if (pinned && pinned !== provider)
+        messages = normalizeCrossProviderThinking(messages, pinned);
       const initial = getInitialSystemMessage(messages);
       if (!initial)
-        return;
+        return { messages };
       const next = projectTranscript(messages, initial, statelessWindow);
       prompts.set(api, next.segments);
       return { messages: next.messages };
@@ -187956,7 +189948,7 @@ var CodemodeStoreDoc = defineDoc({
 var codemodeSchema = obj({ code: str({ description: "Raw JavaScript source." }) }, { open: true });
 var OUTPUT_LIMITS = { maxBytes: 4 * 1024 * 1024, maxLines: 1e5 };
 // src/tools/codemode/replay.ts
-import { createHash as createHash3, randomBytes as randomBytes2 } from "node:crypto";
+import { createHash as createHash6, randomBytes as randomBytes2 } from "node:crypto";
 
 // src/tools/codemode/sandbox.ts
 import { Worker as Worker2 } from "node:worker_threads";
@@ -188048,7 +190040,7 @@ var previousStore = defineDoc({
   initial: () => ({ values: {} })
 });
 async function begin(api, ctx, code, catalog, timeout) {
-  const codeHash = createHash3("sha256").update(code).digest("hex");
+  const codeHash = createHash6("sha256").update(code).digest("hex");
   const { taskId, conversationId } = api;
   const previous = await api.snapshot(CodemodeStoreDoc, conversationId, ctx) ? undefined : await api.snapshot(previousStore, conversationId, ctx);
   const saved = await api.commit(async (tx) => {
@@ -188539,23 +190531,27 @@ var DelegateTask = defineTask({
       const key = state.pending[0];
       const signal = await runtime.readSignal(SubmissionSettled, key, ctx);
       if (!signal) {
-        if (key === "start") {
-          const child = await runtime.conversation(job.conversationId, ctx);
-          if (!child)
-            throw new Error("delegate_missing");
-          const options = { requestId: "delegate-" + task.id, notify: { taskId: task.id, key } };
-          await child.submit(task.input.prompt === undefined ? { type: "continue", ...options } : { type: "input", content: task.input.prompt, ...options }, ctx);
-        }
-        await runtime.commit(() => ({
-          status: "sleeping",
-          checkpoint: { phase: "run" },
-          signals: [SubmissionSettled.key(key)]
-        }), ctx);
+        const child = key === "start" ? await runtime.conversation(job.conversationId, ctx) : undefined;
+        if (key === "start" && !child)
+          throw new Error("delegate_missing");
+        await runtime.commit(async (tx) => {
+          if (job.runEpochId && (await tx.doc(RunEpochRegistry)).epochs[job.runEpochId]?.silentAborted)
+            return { status: "terminal", outcome: { status: "aborted" } };
+          if (child) {
+            const options = { requestId: "delegate-" + task.id, notify: { taskId: task.id, key } };
+            const id = await child.admit(tx, task.input.prompt === undefined ? { type: "continue", ...options } : { type: "input", content: task.input.prompt, ...options });
+            if (job.runEpochId)
+              await recordRunEpochSubmission(tx, job.runEpochId, child.id, id);
+          }
+          return { status: "sleeping", checkpoint: { phase: "run" }, signals: [SubmissionSettled.key(key)] };
+        }, ctx);
         return;
       }
       if (signal.kind !== "value" || signal.value.conversationId !== job.conversationId)
         throw new Error("delegate_signal");
       await runtime.commit(async (tx) => {
+        if (job.runEpochId && (await tx.doc(RunEpochRegistry)).epochs[job.runEpochId]?.silentAborted)
+          return { status: "terminal", outcome: { status: "aborted" } };
         const doc = await tx.doc(Jobs2, runtime.conversationId, String(task.id), job);
         doc.pending.shift();
         if (doc.pending.length)
@@ -188573,6 +190569,7 @@ var DelegateTask = defineTask({
     await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), ctx);
   }
 });
+var DelegateJoined = defineSignal({ name: "rph.delegate.joined", version: 1, schema: obj({ taskId: int() }) });
 var Join = defineTask({
   name: "rph.delegate.join",
   version: 1,
@@ -188581,8 +190578,15 @@ var Join = defineTask({
     async join(task, runtime, ctx) {
       await runtime.commit(() => ({ status: "waiting", ...task.input, checkpoint: { phase: "done" } }), ctx);
     },
-    async done(_, runtime, ctx) {
-      await runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result: null } }), ctx);
+    async done(task, runtime, ctx) {
+      await runtime.commit(async (tx) => {
+        if (!task.owner)
+          throw new Error("delegate_join_owner");
+        const outcome = await tx.signal(task.owner, DelegateJoined, "join", { taskId: task.id });
+        if (outcome === "invalid" || outcome === "not_found")
+          throw new Error("delegate_join_" + outcome);
+        return { status: "terminal", outcome: { status: "completed", result: null } };
+      }, ctx);
     }
   },
   async abort(_, runtime, ctx) {
@@ -188596,6 +190600,7 @@ async function create(api, ctx, input, background, options, parent = api.convers
     const receipt = await tx.doc(Receipt, api.taskId);
     if (receipt.job)
       return { ...receipt.job };
+    const runEpochId = await activeRunEpoch(tx, api.conversationId);
     const taskId = background ? await tx.createTask(DelegateTask, input, {
       ownership: { kind: "conversation" },
       conversationId: api.conversationId,
@@ -188603,10 +190608,19 @@ async function create(api, ctx, input, background, options, parent = api.convers
     }) : api.taskId;
     const ownership = { kind: "task", taskId };
     const child = at === undefined ? await tx.createConversation({ ownership }) : await tx.forkConversation(parent, at, { ownership });
-    await options.registerActor?.(tx, child.id, { id: "helper:" + taskId, name: agent });
+    if (options.registerActor)
+      await options.registerActor(tx, child.id, { id: "helper:" + taskId, name: agent });
+    const state = await tx.doc(ActorState, child.id);
+    state.id = "helper:" + taskId;
+    state.name = agent;
+    state.role = role;
+    state.standing = false;
+    await setDelegationScope(tx, parent, child.id, input.allowedPaths);
+    if (runEpochId)
+      await recordRunEpochTask(tx, runEpochId, taskId);
     if (config)
       await configure(tx, child.id, config);
-    const job = { taskId, conversationId: child.id, agent, role };
+    const job = { taskId, conversationId: child.id, agent, role, ...runEpochId && { runEpochId } };
     if (background)
       await tx.doc(Jobs2, api.conversationId, String(taskId), job);
     receipt.job = job;
@@ -188625,13 +190639,14 @@ function createDelegateExtension(options) {
       role: opt(str()),
       prompt: str(),
       forkAt: opt(int()),
+      allowedPaths: opt(arr(str())),
       wait: opt(bool()),
       background: opt(bool())
     }),
-    async execute({ agent, role = agent, prompt, forkAt, wait, background = false }, api, ctx) {
+    async execute({ agent, role = agent, prompt, forkAt, allowedPaths, wait, background = false }, api, ctx) {
       if (wait === background)
         return failure("delegate_mode");
-      const job = await create(api, ctx, { agent, role, prompt }, background, options, api.conversationId, forkAt);
+      const job = await create(api, ctx, { agent, role, prompt, ...allowedPaths && { allowedPaths } }, background, options, api.conversationId, forkAt);
       await api.details(job, ctx);
       if (background)
         return result(job);
@@ -188646,11 +190661,15 @@ function createDelegateExtension(options) {
       const child = await api.conversation(job.conversationId, ctx);
       if (!child)
         return failure("delegate_missing");
-      await child.submit({
-        type: "input",
-        content: prompt,
-        requestId: "delegate-" + api.taskId,
-        notify: { taskId: api.taskId, key }
+      await api.commit(async (tx) => {
+        const id = await child.admit(tx, {
+          type: "input",
+          content: prompt,
+          requestId: "delegate-" + api.taskId,
+          notify: { taskId: api.taskId, key }
+        });
+        if (job.runEpochId)
+          await recordRunEpochSubmission(tx, job.runEpochId, child.id, id);
       }, ctx);
       return { kind: "sleep", signals: [SubmissionSettled.key(key)] };
     }
@@ -188697,6 +190716,8 @@ function createDelegateExtension(options) {
           notify: { taskId: job.taskId, key },
           requestId: key
         });
+        if (job.runEpochId)
+          await recordRunEpochSubmission(tx, job.runEpochId, child.id, id);
         doc.pending.push(key);
         return id;
       }, ctx);
@@ -188713,31 +190734,84 @@ function createDelegateExtension(options) {
       const on = [...new Set(taskIds)];
       if (!on.length)
         return failure("delegate_missing");
+      const state = await api.snapshot(ActorState, api.conversationId, ctx);
+      const waiterNodeId = state?.id ? "actor:" + state.id : "task:" + api.taskId;
+      const signalKey = "wait:" + api.taskId;
+      const wake = await api.readSignal(WaitGraphWakeSignal, signalKey, ctx);
+      if (api.wake || wake)
+        await api.commit((tx) => clearWaitEdge(tx, waiterNodeId, signalKey), ctx);
+      if (wake?.kind === "value") {
+        if (typeof api.checkpoint === "number")
+          await options.harness().abortTask(api.checkpoint, ctx);
+        if (wake.value.kind !== "cycle_detected")
+          return failure("delegate_signal");
+        return result({ status: wake.value.kind, cyclePath: wake.value.cyclePath, brokenEdge: wake.value.brokenEdge });
+      }
       const tasks = await Promise.all(on.map((id) => api.getTask(id, ctx)));
       if (tasks.some((t) => !t || t.kind !== DelegateTask.definition.name || t.conversationId !== api.conversationId))
         return failure("delegate_missing");
       const settled = tasks.flatMap((t) => t?.state.status === "terminal" ? [{ taskId: t.id, status: t.state.outcome.status, result: t.state.outcome.result }] : []);
-      if (settled.length === on.length || policy === "any" && settled.length)
+      if (settled.length === on.length || policy === "any" && settled.length) {
+        if (!api.wake)
+          await api.commit((tx) => clearWaitEdge(tx, waiterNodeId, signalKey), ctx);
         return result({ settled });
+      }
       if (api.wake)
         return failure("join_failed");
-      const join = await api.createTask(Join, { on, policy }, {
-        ownership: { kind: "task", taskId: api.taskId },
-        key: "join"
+      const pending = on.filter((id) => !settled.some((s) => s.taskId === id));
+      const jobs = await Promise.all(pending.map((id) => api.snapshot(Jobs2, api.conversationId, String(id), ctx)));
+      const targets = jobs.map((record) => {
+        if (!record)
+          throw new Error("delegate_missing");
+        return record.job.conversationId;
+      });
+      const registered = await api.commit(async (tx) => {
+        await assertNotHelperAncestorWait(tx, api.conversationId, targets);
+        return registerWaitEdge(tx, {
+          kind: "delegate_wait",
+          waiterNodeId,
+          signalKey,
+          targetNodeIds: pending.map((id) => "actor:helper:" + id),
+          priority: waitPriority(api.conversationId, !!state?.standing),
+          createdAt: api.now()
+        }, { taskId: api.taskId });
       }, ctx);
-      return { kind: "wait", on: [join], policy: "allSettled" };
+      if (!registered.ok)
+        return result({ status: registered.status, cyclePath: registered.cyclePath, brokenEdge: registered.brokenEdge });
+      try {
+        const join = await api.createTask(Join, { on, policy }, {
+          ownership: { kind: "task", taskId: api.taskId },
+          key: "join"
+        }, ctx);
+        return { kind: "sleep", checkpoint: join, signals: [WaitGraphWakeSignal.key(signalKey), DelegateJoined.key("join")] };
+      } catch (error) {
+        await api.commit((tx) => clearWaitEdge(tx, waiterNodeId, signalKey), ctx);
+        throw error;
+      }
+    },
+    async cancel(_, api, ctx) {
+      const state = await api.snapshot(ActorState, api.conversationId, ctx);
+      const node = state?.id ? "actor:" + state.id : "task:" + api.taskId;
+      await api.commit((tx) => clearWaitEdge(tx, node, "wait:" + api.taskId), ctx);
     }
   });
   return defineExtension({ name: "rph.delegation", tasks: [DelegateTask, Join], tools: [delegate, wait, control] });
 }
 
 // src/tools/files/layered.ts
-import { createHash as createHash4 } from "node:crypto";
+import { createHash as createHash7 } from "node:crypto";
 import { lstat, mkdir as mkdir3, open as open2, opendir, realpath as realpath3, rename, unlink } from "node:fs/promises";
 import { constants as constants2 } from "node:fs";
 import { join as join4, matchesGlob, resolve as resolve4, sep as sep2 } from "node:path";
-var digest = (bytes) => createHash4("sha256").update(bytes).digest("hex");
+var digest = (bytes) => createHash7("sha256").update(bytes).digest("hex");
 var lockPrefix = ".rph-cas-";
+function permitted(path, paths) {
+  if (!paths?.length)
+    return true;
+  if (/[\\:\0]/.test(path) || path.split("/").some((p) => !p || p === "." || p === ".."))
+    return false;
+  return paths.some((prefix) => path === prefix || path.startsWith(prefix + "/"));
+}
 function missing2(error) {
   return error.code === "ENOENT";
 }
@@ -188881,20 +190955,22 @@ function createLayeredFileTools({ roots, overlay, unreached = [], allowedTopDirs
       }
     }
   }
-  function overlayEntry(files, path) {
+  function overlayEntry(files, path, paths) {
     for (const name of spellings(path).reverse()) {
       const marker = files.get(name + ".disabled");
       if (marker && !marker.off)
         return { name, disabled: true };
       const entry = files.get(name);
+      if (entry && !permitted(name, paths))
+        return { name, disabled: true };
       if (entry)
         return { name, disabled: entry.off === true, entry };
     }
   }
-  async function read(path, only, files) {
+  async function read(path, only, files, paths) {
     if (!files)
       return readDisk(path, only ? [only] : order, false);
-    const match = overlayEntry(files, path);
+    const match = overlayEntry(files, path, paths);
     if (match?.disabled || path.endsWith(".disabled"))
       return;
     if (match && (!only || only === "overlay") && visible(path, "overlay") && visible(match.name, "overlay")) {
@@ -188905,6 +190981,8 @@ function createLayeredFileTools({ roots, overlay, unreached = [], allowedTopDirs
       if (next.append) {
         let base;
         for (const name of spellings(path).reverse()) {
+          if (!permitted(name, paths))
+            continue;
           base = await readDisk(name, ["shipped"], true);
           if (base)
             break;
@@ -188925,14 +191003,19 @@ function createLayeredFileTools({ roots, overlay, unreached = [], allowedTopDirs
     name: "file_read",
     description: text.tool("file_read"),
     replay: "safe",
+    executionMode: "parallel",
     parameters: obj({ path: str(), layer: layerParam }),
     structuredOutputSchema: {},
-    async execute({ path, layer }, _api, ctx) {
+    async execute({ path, layer }, api, ctx) {
+      const paths = (await api.snapshot(DelegationScopeDoc, api.conversationId, ctx))?.allowedPaths;
+      if (!permitted(path, paths))
+        return failure("path_forbidden");
       if (layer ? !visible(path, layer) : ![...names].some((l) => visible(path, l)))
         return failure("missing");
       const files = await currentOverlay(ctx);
-      const found = await read(path, layer, files).catch(() => {
-        return;
+      const found = await read(path, layer, files, paths).catch((error) => {
+        if (!missing2(error) && error.message !== "missing")
+          throw error;
       });
       return found ? result(found) : failure("missing");
     }
@@ -188942,7 +191025,10 @@ function createLayeredFileTools({ roots, overlay, unreached = [], allowedTopDirs
     description: text.tool("file_write"),
     structuredOutputSchema: {},
     parameters: obj({ path: str(), text: str(), expectedDigest: opt(str()), layer: layerParam }),
-    async execute({ path, text: body, expectedDigest, layer }, _api, ctx) {
+    async execute({ path, text: body, expectedDigest, layer }, api, ctx) {
+      const paths = (await api.snapshot(DelegationScopeDoc, api.conversationId, ctx))?.allowedPaths;
+      if (!permitted(path, paths))
+        return failure("path_forbidden");
       const files = await currentOverlay(ctx);
       layer ??= files ? "overlay" : order[0];
       if (!layer || !visible(path, layer))
@@ -188962,7 +191048,7 @@ function createLayeredFileTools({ roots, overlay, unreached = [], allowedTopDirs
         let moved = false;
         try {
           if (expectedDigest !== undefined) {
-            const current = await read(path, layer, files) ?? await read(path, undefined, files);
+            const current = await read(path, layer, files, paths) ?? await read(path, undefined, files, paths);
             if (expectedDigest !== current?.digest)
               return failure("digest_mismatch");
           }
@@ -188980,7 +191066,7 @@ function createLayeredFileTools({ roots, overlay, unreached = [], allowedTopDirs
       }
     }
   });
-  async function* walk(layer, root, childPeers, parent = "") {
+  async function* walk(layer, root, childPeers, paths, parent = "") {
     const dirPath = parent ? join4(root, parent) : root;
     if (parent && insidePeer(dirPath, childPeers))
       return;
@@ -188995,9 +191081,10 @@ function createLayeredFileTools({ roots, overlay, unreached = [], allowedTopDirs
       const full = join4(root, path);
       if (insidePeer(full, childPeers) || !visible(path, layer))
         continue;
-      if (item.isDirectory())
-        yield* walk(layer, root, childPeers, path);
-      else if (item.isFile())
+      const allowed = permitted(path, paths);
+      if (item.isDirectory() && (allowed || paths?.some((prefix) => prefix.startsWith(path + "/"))))
+        yield* walk(layer, root, childPeers, paths, path);
+      else if (item.isFile() && allowed)
         yield path;
     }
   }
@@ -189005,17 +191092,26 @@ function createLayeredFileTools({ roots, overlay, unreached = [], allowedTopDirs
     name: "file_find",
     description: text.tool("file_find"),
     replay: "safe",
+    executionMode: "parallel",
     structuredOutputSchema: {},
     parameters: obj({ glob: opt(str()), limit: opt(int({ minimum: 1 })) }),
-    async execute({ glob = "**/*", limit = findLimit }, _api, ctx) {
+    async execute({ glob = "**/*", limit = findLimit }, api, ctx) {
+      const paths = (await api.snapshot(DelegationScopeDoc, api.conversationId, ctx))?.allowedPaths;
+      if (paths?.length) {
+        if (glob.startsWith("/") || glob.split("/").includes("..") || /[\\:\0]/.test(glob))
+          return failure("path_forbidden");
+        const prefix = glob.split(/[?*\[({!@+]/, 1)[0];
+        if (prefix && !permitted(prefix.replace(/\/$/, ""), paths) && !paths.some((path) => path.startsWith(prefix)))
+          return failure("path_forbidden");
+      }
       const found = new Map;
       const files = await currentOverlay(ctx);
       if (files)
         for (const path of files.keys()) {
           ctx.abortSignal?.throwIfAborted();
-          if (path.endsWith(".disabled") || !visible(path, "overlay") || !matches2(path, glob))
+          if (!permitted(path, paths) || path.endsWith(".disabled") || !visible(path, "overlay") || !matches2(path, glob))
             continue;
-          const match = overlayEntry(files, path);
+          const match = overlayEntry(files, path, paths);
           if (!match || match.name !== path || match.disabled || parseEntry(path, match.entry).disabled)
             continue;
           found.set(path, "overlay");
@@ -189029,19 +191125,20 @@ function createLayeredFileTools({ roots, overlay, unreached = [], allowedTopDirs
           const resolved = await resolveLayerRoot(layer, !!files);
           if (!resolved)
             continue;
-          for await (const path of walk(layer, resolved.root, resolved.childPeers)) {
+          for await (const path of walk(layer, resolved.root, resolved.childPeers, paths)) {
             ctx.abortSignal?.throwIfAborted();
             if (found.has(path) || !matches2(path, glob))
               continue;
             if (files) {
               if (path.endsWith(".disabled"))
                 continue;
-              const match = overlayEntry(files, path);
+              const match = overlayEntry(files, path, paths);
               if (match && (match.disabled || visible(match.name, "overlay")))
                 continue;
             }
-            if (!await locate(layer, path, !!files).catch(() => {
-              return;
+            if (!await locate(layer, path, !!files).catch((error) => {
+              if (!missing2(error) && error.message !== "missing")
+                throw error;
             }))
               continue;
             found.set(path, layer);
@@ -189065,7 +191162,7 @@ var say = obj({
   wake: opt(bool()),
   urgent: opt(bool())
 });
-var listen = obj({ room: opt(str()), from: opt(str()), until: opt(int()) });
+var listen = obj({ room: opt(str()), from: opt(union([str(), arr(str())])), until: opt(int()), wakeOnQuiescence: opt(bool()) });
 var windowWrite = obj({
   window: str(),
   part: str(),
@@ -189102,10 +191199,10 @@ function createRoomTools(router, text = guidanceText()) {
       return "kind" in received ? received : result(received);
     },
     async cancel(args, api, ctx) {
-      if (router.cancel)
-        await router.cancel(args, api, ctx);
-      else
-        await router.listen({ ...args, until: api.now() }, api, ctx);
+      const actor = await router.actorId(api, ctx);
+      if (actor)
+        await api.commit((tx) => clearWaitEdge(tx, "actor:" + actor, "wait:" + api.taskId), ctx);
+      await router.cancel?.(args, api, ctx);
     }
   });
   const writeTool = router.writePart ? [defineTool({
@@ -189319,7 +191416,7 @@ function createRphToolsExtensions(options) {
 
 // src/daemon/postgres/binaries.ts
 import { execFile as execFile2 } from "node:child_process";
-import { createHash as createHash6, randomBytes as randomBytes3 } from "node:crypto";
+import { createHash as createHash9, randomBytes as randomBytes3 } from "node:crypto";
 import { createWriteStream as createWriteStream3, existsSync as existsSync4 } from "node:fs";
 import { chmod, mkdir as mkdir5, readdir as readdir3, rename as rename3, rm as rm2 } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -189363,7 +191460,7 @@ async function withFileLock(lockPath, fn, waitMs = 180000) {
 
 // src/daemon/postgres/pgvector-bundle.ts
 import { execFile } from "node:child_process";
-import { createHash as createHash5 } from "node:crypto";
+import { createHash as createHash8 } from "node:crypto";
 import { createReadStream as createReadStream3, createWriteStream as createWriteStream2, existsSync as existsSync3 } from "node:fs";
 import { copyFile, link, lstat as lstat2, mkdir as mkdir4, mkdtemp, readFile as readFile4, readdir as readdir2, realpath as realpath4, rename as rename2, rm, writeFile as writeFile2 } from "node:fs/promises";
 import { basename as basename3, dirname as dirname4, join as join5 } from "node:path";
@@ -189502,7 +191599,7 @@ async function unpack(spec, stage, expected) {
     return realpath4(spec.directory);
   const source = "archive" in spec ? createReadStream3(spec.archive) : await download(spec.url);
   const archive = join5(stage, "bundle");
-  const hash = createHash5("sha256");
+  const hash = createHash8("sha256");
   await pipeline2(source, async function* (chunks) {
     for await (const bytes of chunks) {
       hash.update(bytes);
@@ -189576,13 +191673,13 @@ async function filesFor(layout, library, scripts) {
 async function manifest(files) {
   const lines = [];
   for (const file of files) {
-    const hash = createHash5("sha256");
+    const hash = createHash8("sha256");
     for await (const chunk of createReadStream3(file))
       hash.update(chunk);
     lines.push(hash.digest("hex") + "  " + basename3(file) + `
 `);
   }
-  return createHash5("sha256").update(lines.sort().join("")).digest("hex");
+  return createHash8("sha256").update(lines.sort().join("")).digest("hex");
 }
 async function versionOf(controlFile) {
   const text = await readFile4(controlFile, "utf8");
@@ -189809,7 +191906,7 @@ async function resolvePortablePostgres(cacheDir, onProgress) {
         throw new Error(`Failed to download portable PostgreSQL (${response.status} ${response.statusText})`);
       }
       const total = Number(response.headers.get("content-length") ?? 0);
-      const hash = createHash6("sha256");
+      const hash = createHash9("sha256");
       let received = 0;
       let lastPercent = -1;
       const out = createWriteStream3(archivePath, { mode: 384 });
@@ -190522,9 +192619,9 @@ function stringify3(q, o) {
 function part4(before, x, o, after = "") {
   if (x instanceof Builder || x instanceof Identifier || isFragment(x) || Array.isArray(x) && isFragment(x[0]))
     o.dynamic = true;
-  return isFragment(x) && x.strings === joinStrings ? joined(x.args[0], o, before, after) : x instanceof Join2 ? joined(x, o, "", "") : x instanceof Builder ? helper(before, x, o) : isFragment(x) ? fragment(x, o) : x instanceof Identifier ? x.value : Array.isArray(x) && isFragment(x[0]) ? x.reduce((acc, x) => acc + " " + fragment(x, o), "") : value2(x, o);
+  return isFragment(x) && x.strings === joinStrings ? joined2(x.args[0], o, before, after) : x instanceof Join2 ? joined2(x, o, "", "") : x instanceof Builder ? helper(before, x, o) : isFragment(x) ? fragment(x, o) : x instanceof Identifier ? x.value : Array.isArray(x) && isFragment(x[0]) ? x.reduce((acc, x) => acc + " " + fragment(x, o), "") : value2(x, o);
 }
-function joined(join, o, before, after) {
+function joined2(join, o, before, after) {
   let text = "";
   join.items.forEach((item, i) => {
     i > 0 && (text = spaced(text, fragment(join.separator, o)));
@@ -195034,7 +197131,7 @@ function parseOptions2(a, b) {
     max_lifetime,
     max_pipeline: 100,
     scheduler: true,
-    backoff: backoff3,
+    backoff: backoff4,
     keep_alive: 60,
     prepare: true,
     debug: false,
@@ -195137,7 +197234,7 @@ function requireAuth(o, url, env) {
     return x;
   throw new Error("require_auth " + x + " is not supported");
 }
-function backoff3(retries) {
+function backoff4(retries) {
   return (0.5 + Math.random() / 2) * Math.min(3 ** retries / 100, 20);
 }
 function max_lifetime() {
@@ -195559,7 +197656,7 @@ async function ensurePostgresConnection(options = {}) {
     throw error;
   }
 }
-// src/daemon/read-plane/index.ts
+// src/daemon/read-plane/windows.ts
 var parse4 = (raw) => JSON.parse(raw);
 async function loadConversationChain(sql, sessionId, conversationId) {
   const [firstRow] = await sql`
@@ -195619,7 +197716,6 @@ async function queryFullWindowEntries(sql, sessionId, segments) {
   }
   return collected;
 }
-
 // src/daemon/workers/host-bridge.ts
 import { randomUUID as randomUUID2 } from "node:crypto";
 import { linkSync, mkdirSync, readFileSync as readFileSync2, unlinkSync, writeFileSync } from "node:fs";
@@ -195835,7 +197931,7 @@ function createHostToolsExtension(startOrBridge, specs, getHost, extensionName =
           sessionId,
           conversationId: api.conversationId,
           actorId,
-          callId: String(api.taskId),
+          callId: api.callId ?? String(api.taskId),
           tool: spec.name,
           args: args ?? {},
           ...approved ? { approved: true } : {}
@@ -196091,6 +198187,441 @@ function bindHostModels(models, startOrBridge, getHost) {
   };
 }
 
+// src/daemon/workers/event-stream.ts
+var structural = new Set([
+  "rph.wait-graph",
+  "rph.holds",
+  "rph.actors",
+  "rph.rooms",
+  "rph.pending-approvals",
+  "rph.pending-questions",
+  "mux.artifact",
+  "rph.artifact.amendment"
+]);
+function safeUtf16Chunk(pendingHighSurrogate, nextChunk) {
+  const text = pendingHighSurrogate + nextChunk;
+  const last = text.charCodeAt(text.length - 1);
+  return last >= 55296 && last <= 56319 ? { emit: text.slice(0, -1), carry: text.slice(-1) } : { emit: text, carry: "" };
+}
+var taskCall = (id) => `task:${id}`;
+var outcome2 = (status) => status === "completed" || status === "aborted" ? status : "failed";
+function createSessionEventStream(harness, rootId, options) {
+  const capacity = options?.ringCapacity ?? 1024;
+  if (!Number.isSafeInteger(capacity) || capacity < 1)
+    throw new RangeError("invalid_ring_capacity");
+  const ring = [];
+  const headEventSeq = new Cell(0);
+  const sourceSeq = new Map;
+  const calls = new Map;
+  let droppedBeforeSeq = 0;
+  let closed = false;
+  function emit({ at = Date.now(), reuseSourceSeq, ...event }) {
+    if (closed)
+      throw new Error("event_stream_closed");
+    const eventSeq = headEventSeq.value + 1;
+    const previous = sourceSeq.get(event.sourceId) ?? 0;
+    const seq = reuseSourceSeq && previous ? previous : previous + 1;
+    sourceSeq.set(event.sourceId, seq);
+    const item = { ...event, eventSeq, sourceSeq: seq, at };
+    ring[(eventSeq - 1) % capacity] = item;
+    droppedBeforeSeq = Math.max(0, eventSeq - capacity);
+    headEventSeq.set(eventSeq);
+    return item;
+  }
+  function readEvents(input) {
+    const limit = Math.min(Math.max(1, input.limit ?? 200), 200);
+    const gapDetected = Boolean(droppedBeforeSeq > 0 && input.afterEventSeq < droppedBeforeSeq);
+    const head = headEventSeq.value;
+    const events = [];
+    for (let seq = Math.max(droppedBeforeSeq, input.afterEventSeq) + 1;seq <= head && events.length < limit; seq++) {
+      events.push(ring[(seq - 1) % capacity]);
+    }
+    return { events, headEventSeq: head, gapDetected };
+  }
+  function transition(sourceId, callId, state) {
+    const key = sourceId + ":" + callId;
+    const call = calls.get(key);
+    if (call?.state === state)
+      return;
+    emit({ sourceId, callId, kind: "call_state", state, reuseSourceSeq: !!call });
+    if (state === "completed" || state === "failed" || state === "aborted")
+      calls.delete(key);
+    else
+      calls.set(key, { ...call, state });
+  }
+  function text(sourceId, callId, blocks, attempt, dropped) {
+    const key = sourceId + ":" + callId;
+    const call = calls.get(key);
+    const cursor = call?.cursor ?? { block: 0, offset: 0, carry: "" };
+    if (attempt !== undefined && cursor.attempt !== attempt) {
+      cursor.attempt = attempt;
+      cursor.block = cursor.offset = 0;
+      cursor.carry = "";
+    }
+    if (dropped !== undefined) {
+      let bytes = dropped - (cursor.dropped ?? 0);
+      const old = cursor.output ?? "";
+      let removed = 0;
+      while (bytes > 0 && removed < old.length) {
+        const cp = old.codePointAt(removed);
+        bytes -= cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4;
+        removed += cp < 65536 ? 1 : 2;
+      }
+      cursor.offset = bytes === 0 ? Math.max(0, cursor.offset - removed) : 0;
+      if (bytes !== 0)
+        cursor.carry = "";
+      cursor.output = blocks[0]?.text;
+      cursor.dropped = dropped;
+    }
+    const parts = [];
+    for (let i = cursor.block;i < blocks.length; i++) {
+      const block = blocks[i];
+      const value = block.type === "text" ? block.text ?? "" : "";
+      if (i !== cursor.block || value.length < cursor.offset)
+        cursor.offset = 0;
+      if (value.length > cursor.offset)
+        parts.push(ownedSlice(value, cursor.offset));
+      cursor.block = i;
+      cursor.offset = value.length;
+    }
+    const chunk = safeUtf16Chunk(cursor.carry, parts.join(""));
+    cursor.carry = chunk.carry;
+    if (chunk.emit)
+      emit({ sourceId, callId, kind: "delta", text: chunk.emit, reuseSourceSeq: !!call });
+    calls.set(key, { ...call, cursor });
+  }
+  const unassigned = new Map;
+  function progress(id, live, ops) {
+    const source = String(id);
+    const full = !ops?.length || ops.some((op) => op[0] === "r");
+    if (full || ops.some((op) => op[0] !== "r" && op[1][0] === "generation")) {
+      const message = live.generation?.message;
+      if (message && live.run)
+        text(source, taskCall(live.run.taskId), message.content, live.generation?.attempt);
+    }
+    if (!live.tools && unassigned.has(id)) {
+      for (const callId of unassigned.get(id))
+        transition(source, callId, "aborted");
+      unassigned.delete(id);
+    }
+    for (const field of ["tools", "nestedTools"]) {
+      const list = live[field];
+      if (!list)
+        continue;
+      const changed = new Set;
+      let all = full;
+      if (!all)
+        for (const op of ops) {
+          if (op[0] === "r" || op[1][0] !== field)
+            continue;
+          if (typeof op[1][1] !== "number") {
+            all = true;
+            break;
+          }
+          changed.add(op[1][1]);
+        }
+      for (const index of all ? list.keys() : changed) {
+        const slot = list[index];
+        if (!slot)
+          continue;
+        if (slot.taskId === undefined && slot.status === "pending") {
+          const pending = unassigned.get(id) ?? new Set;
+          pending.add(slot.callId);
+          unassigned.set(id, pending);
+        } else
+          unassigned.get(id)?.delete(slot.callId);
+        if (slot.status === "done")
+          continue;
+        if (slot.taskId === undefined || !calls.has(source + ":" + slot.callId))
+          transition(source, slot.callId, slot.status);
+        if (slot.output !== undefined) {
+          text(source, slot.callId, [{ type: "text", text: slot.output }], undefined, slot.droppedBytes ?? 0);
+        }
+      }
+    }
+  }
+  const mounts = new Map;
+  function unmount(id) {
+    const mount = mounts.get(id);
+    mounts.delete(id);
+    mount?.detach?.();
+  }
+  function followLive(id) {
+    if (closed || mounts.has(id))
+      return;
+    const mount = { advanced: false };
+    mounts.set(id, mount);
+    queueMicrotask(async () => {
+      if (mounts.get(id) !== mount)
+        return;
+      try {
+        const observation = await harness.observeDoc(LiveDoc, id, {
+          advance(call) {
+            if (call.kind === "value" && mounts.get(id) === mount) {
+              mount.advanced = true;
+              progress(id, call.value, call.ops);
+            }
+          },
+          end() {
+            if (mounts.get(id) === mount)
+              mounts.delete(id);
+          }
+        }, BACKGROUND_CONTEXT);
+        if (mounts.get(id) !== mount)
+          observation?.detach();
+        else if (!observation)
+          mounts.delete(id);
+        else {
+          mount.detach = observation.detach;
+          if (!mount.advanced)
+            progress(id, observation.value);
+        }
+      } catch (error) {
+        if (mounts.get(id) !== mount)
+          return;
+        unmount(id);
+        emit({
+          kind: "structural",
+          sourceId: String(id),
+          callId: LiveDoc.definition.kind,
+          data: { kind: LiveDoc.definition.kind, error: error instanceof Error ? error.name : "observe_failed" }
+        });
+      }
+    });
+  }
+  function graphTask(task) {
+    if (task.kind === GenerationTask.definition.name)
+      followLive(task.conversationId);
+    if (task.kind !== ToolTask.definition.name && task.state.status !== "completing") {
+      transition(String(task.conversationId), taskCall(task.id), task.state.status);
+    }
+  }
+  function graphChanged(call) {
+    if (closed || call.kind !== "value")
+      return;
+    if (!advanced || !call.ops.length || call.ops.some((op) => op[0] === "r" || op[1].length < 2)) {
+      advanced = true;
+      for (const task of Object.values(call.value.tasks))
+        graphTask(task);
+      return;
+    }
+    for (const op of call.ops) {
+      if (op[0] === "r")
+        continue;
+      const task = call.value.tasks[String(op[1][1])];
+      if (task)
+        graphTask(task);
+    }
+  }
+  function committed({ changes, seq }) {
+    if (closed)
+      return;
+    const failedTools = new Set;
+    for (const change of changes) {
+      if (change.type === "entry") {
+        const entry = change.value;
+        const message = entry.model?.[0];
+        if (AssistantEntry.is(entry) && message?.role === "assistant") {
+          const source = String(entry.conversationId);
+          const callId = entry.byTaskId !== undefined ? taskCall(entry.byTaskId) : `entry:${entry.id}`;
+          text(source, callId, message.content);
+          const key = source + ":" + callId;
+          const call = calls.get(key);
+          if (call?.state)
+            delete call.cursor;
+          else
+            calls.delete(key);
+        } else if (ToolResultEntry.is(entry) && message?.role === "toolResult" && message.isError && entry.byTaskId) {
+          failedTools.add(entry.byTaskId);
+        }
+      } else if (change.type === "document" || change.type === "document.copy") {
+        const { record } = change;
+        const id = change.conversationId ?? rootId;
+        if (record.kind === LiveDoc.definition.kind && change.type === "document" && change.kind === "change") {
+          const live = change.value;
+          if (!mounts.get(id)?.detach)
+            progress(id, live);
+          if (live.run)
+            followLive(id);
+          else
+            unmount(id);
+        } else if (structural.has(record.kind)) {
+          const value = change.type === "document" && change.kind === "change" ? change.value : undefined;
+          emit({
+            sourceId: String(id),
+            callId: `document:${record.id}`,
+            kind: "structural",
+            data: {
+              kind: record.kind,
+              documentId: record.id,
+              seq,
+              operation: change.type === "document" ? change.kind : "copy",
+              ...record.key !== undefined && { key: record.key },
+              ...typeof value?.revision === "number" && { revision: value.revision }
+            }
+          });
+        }
+      }
+    }
+    for (const change of changes) {
+      if (change.type !== "task")
+        continue;
+      const task = change.value;
+      const state = task.state;
+      const input = task.kind === ToolTask.definition.name ? task.input : undefined;
+      const callId = input ? input.kind === "nested" ? input.call.id : input.callId : taskCall(task.id);
+      if (state.status === "completing")
+        continue;
+      const status = state.status !== "terminal" ? state.status : state.outcome.status === "completed" && failedTools.has(task.id) ? "failed" : outcome2(state.outcome.status);
+      transition(String(task.conversationId), callId, status);
+    }
+  }
+  let detachGraph;
+  const commits = harness.observeCommits({ advance: committed, end: close });
+  function close() {
+    if (closed)
+      return;
+    closed = true;
+    commits.detach();
+    detachGraph?.();
+    for (const id of mounts.keys())
+      unmount(id);
+    unassigned.clear();
+    calls.clear();
+    sourceSeq.clear();
+  }
+  let advanced = false;
+  const ready = harness.observeTaskGraph({
+    advance: graphChanged,
+    end: close
+  }, BACKGROUND_CONTEXT).then((graph) => {
+    if (closed)
+      return graph.detach();
+    detachGraph = graph.detach;
+    if (!advanced) {
+      advanced = true;
+      for (const task of Object.values(graph.value.tasks))
+        graphTask(task);
+    }
+  }).catch((error) => {
+    close();
+    throw error;
+  });
+  return { headEventSeq, emit, readEvents, close, ready };
+}
+
+// src/daemon/workers/session-controls.ts
+async function queued(tx, root, input) {
+  const { actorId, conversationId, requestId } = input;
+  const named = actorId === undefined ? undefined : (await tx.doc(Actors)).byId["actor:" + actorId];
+  if (actorId !== undefined && (!named || conversationId !== undefined && named.conversationId !== conversationId))
+    return "not_found";
+  const id = conversationId ?? named?.conversationId ?? root.id;
+  const record = await tx.submissionByRequest(id, requestId);
+  if (!record || record.type !== "input")
+    return "not_found";
+  if (record.status !== "queued")
+    return record.entry === undefined ? "not_found" : "already_delivered";
+  const { items } = await tx.doc(InboxDoc, id);
+  const index = items.findIndex((item) => item.id === record.id);
+  const item = items[index];
+  if (!item || item.mode === "write") {
+    const { run } = await tx.doc(LiveDoc, id);
+    return run?.inputs.includes(record.id) ? "already_delivered" : "not_found";
+  }
+  return { id, items, item, index };
+}
+async function hostTools(host, ctx) {
+  try {
+    return await host.get(HostToolsContract, {}, ctx);
+  } catch (error) {
+    if (isChordError(error, "unavailable") && (error.reason === "undeclared" || error.message.includes("not served")))
+      return;
+    throw error;
+  }
+}
+function createSessionControls(deps) {
+  const { harness, root, actors, sessionId } = deps;
+  observeFailedRuns(harness);
+  guardProviderAuth(deps.models, harness, deps.mux);
+  return {
+    editQueuedSubmission(input, ctx) {
+      return harness.commit(async (tx) => {
+        const target = await queued(tx, root, input);
+        if (target === "not_found")
+          return { ok: false, code: target };
+        if (target === "already_delivered")
+          return { ok: false, code: target, phase: "delivered_to_model" };
+        const { held } = await isActorHeldInTx(tx, target.id);
+        target.item.content = input.text;
+        return { ok: true, phase: held ? "held_at_seat" : "waiting_to_send" };
+      }, ctx);
+    },
+    withdrawQueuedSubmission(input, ctx) {
+      return harness.commit(async (tx) => {
+        const target = await queued(tx, root, input);
+        if (typeof target === "string")
+          return { ok: false, code: target };
+        const submissionId = target.item.id;
+        await releaseSubmissionEpoch(tx, submissionId);
+        target.items.splice(target.index, 1);
+        tx.settleSubmission(submissionId, { status: "unanswered", reason: "aborted" });
+        return { ok: true };
+      }, ctx);
+    },
+    async wakeActorNow({ actorId, requestId }, ctx) {
+      const conversation = await actors.find(actorId, ctx);
+      if (!conversation)
+        return { ok: false };
+      return harness.commit(async (tx) => {
+        const { id } = conversation;
+        if ((await tx.doc(Actors)).byId["actor:" + actorId]?.conversationId !== id || (await isActorHeldInTx(tx, id)).held || (await tx.doc(LiveDoc, id)).run)
+          return { ok: false };
+        if (requestId !== undefined) {
+          const existing = await tx.submissionByRequest(id, requestId);
+          if (existing && existing.type !== "continue")
+            return { ok: false };
+        } else if (!(await tx.doc(InboxDoc, id)).items.length) {
+          const latest = await tx.latestEntryId(id);
+          const tail = latest && await tx.entry(latest);
+          const message = tail && tail.model?.at(-1);
+          if (!message || message.role !== "user" && message.role !== "toolResult")
+            return { ok: false };
+        }
+        const submissionId = await conversation.admit(tx, { type: "continue", requestId });
+        return { ok: true, submissionId };
+      }, ctx);
+    },
+    async holdScope(input, ctx) {
+      let tools;
+      try {
+        return await applyScopedHold(harness, input, ctx, {
+          sessionId,
+          async onActorHeld(event, callCtx) {
+            const host = deps.getHost?.();
+            if (!host)
+              return;
+            const ref = await (tools ??= hostTools(host, callCtx));
+            if (ref && !await ref.onActorHeld(event, callCtx))
+              throw new Error("actor_hold_not_accepted");
+          }
+        });
+      } finally {
+        (await tools)?.release();
+      }
+    },
+    hotSwapModel(input, ctx) {
+      return executeHotSwapModel(deps, input, ctx);
+    },
+    answerApproval(input, ctx) {
+      return resolvePendingApproval(harness, input, ctx);
+    },
+    answerQuestion(input, ctx) {
+      return resolvePendingQuestion(harness, input, ctx);
+    }
+  };
+}
+
 // src/daemon/workers/session-helpers.ts
 init_dist();
 
@@ -196319,6 +198850,11 @@ function createSessionRoomRouter(getSession) {
     actorId: async (api, callCtx) => (await api.snapshot(ActorState, api.conversationId, callCtx))?.id,
     say: (actor, args, callCtx) => requireSession().rooms.say(actor, args, callCtx),
     listen: (args, api, callCtx) => requireSession().rooms.listen(args, api, callCtx),
+    cancel: async (_args, api, callCtx) => {
+      const state = await api.snapshot(ActorState, api.conversationId, callCtx);
+      if (state?.id)
+        await api.commit((tx) => clearWaitEdge(tx, "actor:" + state.id, "wait:" + api.taskId), callCtx);
+    },
     makeRoom: async (actor, args, callCtx) => {
       const bound = requireSession();
       const existing = (await bound.harness.snapshot(Rooms, callCtx))?.byId["room:" + args.name];
@@ -196467,6 +199003,44 @@ function installFauxProvider(models, fauxSpec) {
   }
   return model;
 }
+async function syncCatalogMetadata(sql, sessionId, patch) {
+  if (!sql)
+    return;
+  try {
+    const [row] = await sql`
+      SELECT title, kind, created_at FROM rph_catalog_sessions WHERE id = ${sessionId}
+    `;
+    if (!row)
+      return;
+    const nextTitle = patch.autoTitleText && isRawMachineTitle(row.title) ? autoTitleFromText(patch.autoTitleText, Number(row.created_at), sessionKindLabel(row.kind)) : row.title;
+    const preview = patch.preview ?? null;
+    const now = Date.now();
+    await sql`
+      UPDATE rph_catalog_sessions
+      SET title = ${nextTitle},
+          preview = COALESCE(${preview}, preview),
+          updated_at = GREATEST(updated_at, ${now}),
+          conversation_id = COALESCE(${patch.conversationId ?? null}, conversation_id)
+      WHERE id = ${sessionId}
+    `;
+  } catch {}
+}
+async function readConversationSpend(api, ctx, limitUsd) {
+  if (!limitUsd || !Number.isFinite(limitUsd) || limitUsd <= 0)
+    return;
+  const usage = await api.snapshot(UsageDoc, api.conversationId, ctx);
+  let currentUsd = 0;
+  let tokensUsed = 0;
+  for (const bucket of [usage?.models, usage?.tools]) {
+    if (!bucket)
+      continue;
+    for (const item of Object.values(bucket)) {
+      currentUsd += item.cost?.total ?? 0;
+      tokensUsed += item.totalTokens ?? 0;
+    }
+  }
+  return { currentUsd, limitUsd, tokensUsed };
+}
 async function workerSettings(guidance) {
   const config = (await guidance.resolve("config.yml"))?.header;
   const compaction = mapping(config?.compaction) ? config.compaction : {};
@@ -196477,6 +199051,7 @@ async function workerSettings(guidance) {
   return {
     compaction: Object.fromEntries(["reserveTokens", "keepRecentTokens", "backgroundTokens"].filter((key) => natural(compaction[key])).map((key) => [key, compaction[key]])),
     attachments: natural(results.doorTokens) ? { doorTokens: results.doorTokens } : {},
+    spendLimitUsd: typeof calls.spendLimitUsd === "number" && Number.isFinite(calls.spendLimitUsd) && calls.spendLimitUsd > 0 ? calls.spendLimitUsd : undefined,
     retry: {
       ...natural(calls.retries) ? { retries: calls.retries } : {},
       ...natural(calls.refusalRetries) ? { refusalRetries: calls.refusalRetries } : {},
@@ -196503,28 +199078,6 @@ var ProvenanceDoc = defineDoc({
   initial: () => ({ byEntryId: {} }),
   checkpointWhen: (_, __, info) => info.deltasSinceBase >= 64
 });
-async function syncCatalogMetadata(sql, sessionId, patch) {
-  if (!sql)
-    return;
-  try {
-    const [row] = await sql`
-      SELECT title, kind, created_at FROM rph_catalog_sessions WHERE id = ${sessionId}
-    `;
-    if (!row)
-      return;
-    const nextTitle = patch.autoTitleText && isRawMachineTitle(row.title) ? autoTitleFromText(patch.autoTitleText, Number(row.created_at), sessionKindLabel(row.kind)) : row.title;
-    const preview = patch.preview ?? null;
-    const now = Date.now();
-    await sql`
-      UPDATE rph_catalog_sessions
-      SET title = ${nextTitle},
-          preview = COALESCE(${preview}, preview),
-          updated_at = GREATEST(updated_at, ${now}),
-          conversation_id = COALESCE(${patch.conversationId ?? null}, conversation_id)
-      WHERE id = ${sessionId}
-    `;
-  } catch {}
-}
 function createProvenanceTracker(harness, start) {
   const watchers = new Map;
   const chains = new Map;
@@ -196612,7 +199165,7 @@ function createProvenanceTracker(harness, start) {
   return { track, flush, close };
 }
 function createSessionWorkerFacet(runtime, extensions = {}, onTrackConversation) {
-  const { harness, root, rootActorId, models, actors, hostModels, start, pgSql, mux, rooms } = runtime;
+  const { harness, root, rootActorId, models, actors, hostModels, start, pgSql, mux, rooms, eventStream, controls } = runtime;
   async function target(id, ctx) {
     if (id === undefined || id === root.id)
       return root;
@@ -196677,12 +199230,24 @@ function createSessionWorkerFacet(runtime, extensions = {}, onTrackConversation)
       const taskGraph = self2.follow(runtime.publicGraph.follow);
       const roster = self2.follow((observer, ctx) => harness.observeDoc(Actors, observer, ctx));
       const index = self2.follow((observer, ctx) => harness.observeDoc(Rooms, observer, ctx));
+      const waitGraph = self2.follow(async (observer, ctx) => {
+        await harness.commit(async (tx) => {
+          await tx.doc(WaitGraph);
+        }, ctx);
+        return harness.observeDoc(WaitGraph, observer, ctx);
+      });
+      const holds = self2.follow(async (observer, ctx) => {
+        await harness.commit(async (tx) => {
+          await tx.doc(Holds2);
+        }, ctx);
+        return harness.observeDoc(Holds2, observer, ctx);
+      });
       const pending = pendingViews(harness, self2);
       return {
         pid: constant(process.pid),
-        headEventSeq: constant(0),
-        waitGraph: constant({ edges: {}, revision: 0 }),
-        holds: constant({ runEpochId: "", roomHolds: {}, actorHolds: {}, revision: 0 }),
+        headEventSeq: self2.follow(eventStream.headEventSeq.follow),
+        waitGraph,
+        holds,
         multiplexSummary: followMultiplex(runtime, self2),
         async registerSeat(input, ctx) {
           const seat = await mux.register(input, ctx);
@@ -196704,10 +199269,16 @@ function createSessionWorkerFacet(runtime, extensions = {}, onTrackConversation)
         pendingQuestions: pending.pendingQuestions,
         contextInventory: makeInventoryCell(self2, root.id, view),
         ping: async () => ({ pid: process.pid, id, conversationId: root.id }),
-        async submit({ text, conversationId, ...options }, ctx) {
+        async submit({ text, conversationId, runEpochId, ...options }, ctx) {
           const id = conversationId ?? root.id;
           await onTrackConversation?.(id, ctx, false);
           const sub = await runtime.submitInput({ conversationId: id, ...options, content: text }, ctx);
+          if (runEpochId) {
+            await harness.commit(async (tx) => {
+              await recordRunEpochSubmission(tx, runEpochId, id, sub.id);
+              await bindRunEpoch(tx, id, sub.id, runEpochId);
+            }, ctx);
+          }
           if (id === root.id && text.trim()) {
             syncCatalogMetadata(pgSql, start.id, {
               autoTitleText: text,
@@ -196717,31 +199288,15 @@ function createSessionWorkerFacet(runtime, extensions = {}, onTrackConversation)
           }
           return { id: sub.id, conversationId: id };
         },
-        editQueuedSubmission: async () => {
-          throw new Error("session_controls_unwired");
-        },
-        withdrawQueuedSubmission: async () => {
-          throw new Error("session_controls_unwired");
-        },
-        wakeActorNow: async () => {
-          throw new Error("session_controls_unwired");
-        },
-        wakeActors: async () => {
-          throw new Error("standing_actors_unwired");
-        },
-        joinActors: async () => {
-          throw new Error("standing_actors_unwired");
-        },
-        abortEpoch: async () => {
-          throw new Error("abort_epoch_unwired");
-        },
-        holdScope: async () => {
-          throw new Error("holds_unwired");
-        },
-        hotSwapModel: async () => {
-          throw new Error("hotswap_unwired");
-        },
-        readEvents: async () => ({ events: [], headEventSeq: 0, gapDetected: false }),
+        editQueuedSubmission: controls.editQueuedSubmission,
+        withdrawQueuedSubmission: controls.withdrawQueuedSubmission,
+        wakeActorNow: controls.wakeActorNow,
+        wakeActors: (input, ctx) => wakeStandingActors(harness, actors, input, ctx),
+        joinActors: (input, ctx) => joinStandingActors(harness, actors, input, ctx, { waiterConversationId: root.id }),
+        abortEpoch: (input, ctx) => abortRunEpoch(harness, input, ctx),
+        holdScope: controls.holdScope,
+        hotSwapModel: controls.hotSwapModel,
+        readEvents: async (input) => eventStream.readEvents(input),
         async continueRun({ conversationId, requestId }, ctx) {
           const conversation = await target(conversationId, ctx);
           await onTrackConversation?.(conversation.id, ctx, false);
@@ -196873,15 +199428,8 @@ function createSessionWorkerFacet(runtime, extensions = {}, onTrackConversation)
           const all = (await harness.snapshot(Rooms, ctx))?.byId ?? {};
           return Object.values(all).filter((room) => visibleRoom(room, seatId(actorId)));
         },
-        async answerApproval({ taskId, key, digest, decision }, ctx) {
-          const approved = decision === "approve" || decision === "approve_spend_limit";
-          const delivered = await harness.signal(taskId, ApprovalSignal, key, { digest, approved }, ctx) === "delivered";
-          return delivered ? { status: "resolved" } : { status: "expired" };
-        },
-        async answerQuestion({ taskId, key, action, answer }, ctx) {
-          const delivered = await harness.signal(taskId, QuestionSignal, key, { answer: action === "pass_empty" ? "" : answer ?? "" }, ctx) === "delivered";
-          return delivered ? { status: "resolved" } : { status: "expired" };
-        },
+        answerApproval: controls.answerApproval,
+        answerQuestion: controls.answerQuestion,
         ...extensions.session?.(runtime, self2)
       };
     });
@@ -196932,12 +199480,13 @@ async function openSessionWorker(start, ctx, extensions = {}) {
   const hostOverlay = start.hasHostGuidanceOverlay && extensions.getHost ? createHostGuidanceOverlay(bridgeCtx) : undefined;
   const fileRoots = fileRootsFor(layers);
   const guidance = deps?.guidance ?? createGuidanceResolver(layers, hostOverlay ? { overlay: hostOverlay } : undefined);
-  const initial = hostOverlay ? { compaction: {}, retry: {}, attachments: {} } : await workerSettings(guidance);
+  const initial = hostOverlay ? { compaction: {}, retry: {}, attachments: {}, spendLimitUsd: undefined } : await workerSettings(guidance);
   const loaded = {
     compaction: { ...initial.compaction, ...deps?.settings?.compaction },
     retry: { ...initial.retry, ...deps?.retry },
     attachments: { ...initial.attachments, ...deps?.attachments }
   };
+  let spendLimitUsd = initial.spendLimitUsd;
   const codemodeWorker = resolveBundledAsset("RPH_CODEMODE_WORKER", "codemode-worker.js");
   const codemodeWasm = resolveBundledAsset("RPH_CODEMODE_WASM", "quickjs.wasm");
   const codemodeSandbox = codemodeWorker || codemodeWasm ? {
@@ -197000,7 +199549,9 @@ async function openSessionWorker(start, ctx, extensions = {}) {
       const tools = (await getHarness().snapshot(ActorState, id, ctx))?.tools;
       return isActorToolMap(tools) ? tools : undefined;
     }),
-    createActorRuntimeExtension(start.id, models)
+    createActorRuntimeExtension(start.id, models),
+    createSpendLimitGate(getHarness, (api, callCtx) => readConversationSpend(api, callCtx, spendLimitUsd)),
+    createHoldGateExtension(getHarness)
   ];
   const core = createCoreSessionExtensions({
     ...deps,
@@ -197049,6 +199600,7 @@ async function openSessionWorker(start, ctx, extensions = {}) {
   let detachRootPreview;
   let detachActorProv;
   let provenanceTracker;
+  let eventStream;
   let resumed = false;
   try {
     let refreshSettings = function() {
@@ -197062,6 +199614,7 @@ async function openSessionWorker(start, ctx, extensions = {}) {
         Object.assign(loaded.compaction, next.compaction, deps?.settings?.compaction);
         Object.assign(loaded.retry, next.retry, deps?.retry);
         Object.assign(loaded.attachments, next.attachments, deps?.attachments);
+        spendLimitUsd = next.spendLimitUsd;
       });
       latest = refresh;
       return refresh;
@@ -197117,6 +199670,18 @@ async function openSessionWorker(start, ctx, extensions = {}) {
     const session = await core.bind(harness, root, ctx, { id: start.id, storage, sql: pgSql });
     boundSession = session;
     const submitInput = workerInput(session, images, hostModelBridge);
+    eventStream = createSessionEventStream(harness, root.id);
+    await eventStream.ready;
+    const controls = createSessionControls({
+      harness,
+      root,
+      models,
+      actors: session.actors,
+      hostModels: hostModelBridge,
+      sessionId: start.id,
+      getHost: extensions.getHost,
+      mux: session.mux
+    });
     await provenanceTracker.track(root.id, false);
     const actorObs = await harness.observeDoc(Actors, {
       advance(call) {
@@ -197153,7 +199718,7 @@ async function openSessionWorker(start, ctx, extensions = {}) {
       }, ctx);
       detachRootPreview = () => obs.detach();
     }
-    const facet = createSessionWorkerFacet({ start, hostModels: hostModelBridge, pgSql, publicGraph, submitInput, refreshSettings, ...session }, extensions, (convId, _ctx, isFresh) => provenanceTracker.track(convId, isFresh));
+    const facet = createSessionWorkerFacet({ start, hostModels: hostModelBridge, pgSql, publicGraph, eventStream, controls, submitInput, refreshSettings, ...session }, extensions, (convId, _ctx, isFresh) => provenanceTracker.track(convId, isFresh));
     const readyGuidance = async (callCtx = ctx) => {
       await warmSessionModels(session, root.id, initialAgent, deps?.actors, callCtx, hostModelBridge);
       if (!hostOverlay)
@@ -197178,6 +199743,7 @@ async function openSessionWorker(start, ctx, extensions = {}) {
       readyGuidance,
       resume,
       async close(context) {
+        eventStream?.close();
         detachRootPreview?.();
         detachActorProv?.();
         graph.detach();
@@ -197192,6 +199758,7 @@ async function openSessionWorker(start, ctx, extensions = {}) {
       }
     };
   } catch (error) {
+    eventStream?.close();
     detachRootPreview?.();
     detachActorProv?.();
     provenanceTracker?.close();

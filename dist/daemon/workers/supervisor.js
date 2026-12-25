@@ -1,10 +1,13 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { Watch } from "@earendil-works/chord/watch";
 import { defineSignal } from "@earendil-works/pi-durable";
-import { bool, obj, str } from "@earendil-works/pi-schema";
+import { bool, int, num, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 export const ApprovalSignal = defineSignal({ name: "rph.approval", version: 1,
-    schema: obj({ digest: str(), approved: bool() }) });
-export const QuestionSignal = defineSignal({ name: "rph.question", version: 1, schema: obj({ answer: str() }) });
+    schema: obj({ digest: str(), approved: bool(), callId: opt(str()), expectedRevision: opt(int()),
+        decision: opt(oneOf(["approve", "deny", "approve_spend_limit", "end_job"])), nextSpendLimitUsd: opt(num()) }) });
+export const QuestionSignal = defineSignal({ name: "rph.question", version: 1,
+    schema: obj({ answer: str(), callId: opt(str()), expectedRevision: opt(int()),
+        action: opt(oneOf(["pass_empty", "answer"])) }) });
 /** Serialize an Error or structured Chord Host.report() object without "[object Object]". */
 export function formatChordError(error, depth = 0) {
     if (error instanceof Error) {

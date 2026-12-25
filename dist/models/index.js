@@ -12,6 +12,7 @@ export { MODEL_FIELD_EXHAUSTIVENESS } from "./provider.js";
 export { resolveModelInfo } from "./multimodal/index.js";
 export * from "./credentials/store.js";
 export * from "./estimate/calibration.js";
+export * from "./hotswap.js";
 export * from "./retry/refusal.js";
 export { clampThinkingLevel, getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
 export { personalizeOpenRouterCatalog } from "@earendil-works/pi-ai/providers/openrouter";

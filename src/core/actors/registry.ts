@@ -25,7 +25,7 @@ export type Actor = {
   sampling?: ActorSampling | null; limits?: ActorLimits | null; tools?: ActorToolsSpec | null;
 };
 
-const CORE_EXT_NAMES = ["rph.context", "rph.retry", "rph.core", "rph.seat.tools", "rph.actor.runtime"] as const;
+const CORE_EXT_NAMES = ["rph.context", "rph.retry", "rph.core", "rph.seat.tools", "rph.actor.runtime", "rph.holds", "rph.spend"] as const;
 
 async function ensureConversationDocs(tx: Tx, conversationId: ConversationId) {
   // A saved Pi allowlist predating the core would otherwise select Pi's

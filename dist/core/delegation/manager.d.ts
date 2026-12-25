@@ -1,9 +1,14 @@
 import { type Context } from "@earendil-works/chord/context";
-import { type Conversation, type ConversationId, type EntryId, type Harness, type ModelRef, type SubmissionId, type TaskId, type ToolExecutionApi } from "@earendil-works/pi-durable";
+import { type Conversation, type ConversationId, type EntryId, type Harness, type ModelRef, type SubmissionId, type TaskId, type ToolExecutionApi, type Tx } from "@earendil-works/pi-durable";
+export declare const DelegationScopeDoc: import("@earendil-works/pi-durable").ConversationDocToken<{
+    allowedPaths?: string[];
+}>;
+export declare function setDelegationScope(tx: Tx, source: ConversationId, child: ConversationId, requested?: readonly string[]): Promise<void>;
 type Input = {
     text?: string;
     agent: string;
     role: string;
+    runEpochId?: string;
 };
 type Result = {
     submissionId: SubmissionId;
@@ -33,6 +38,7 @@ export type DelegateRequest = {
     model?: ModelRef;
     forkAt?: EntryId;
     key?: string;
+    allowedPaths?: readonly string[];
 };
 export declare const DelegationTask: import("@earendil-works/pi-durable").Task<Input, Phase, Result, object>;
 export declare function createDelegationManager(harness: Harness): {
@@ -100,7 +106,17 @@ export declare function createDelegationManager(harness: Harness): {
         agent: string;
         role: string;
     }>;
-    wait(handles: DelegateHandle[], mode: "any" | "allSettled", ctx: Context): Promise<import("@earendil-works/pi-durable").SettledTask<Result>[]>;
+    wait(handles: DelegateHandle[], mode: "any" | "allSettled", ctx: Context): Promise<import("@earendil-works/pi-durable").SettledTask<Result>[] | {
+        status: "cycle_detected";
+        cyclePath: string[];
+        brokenEdge: {
+            fromNodeId: string;
+            toNodeId: string;
+        } | {
+            fromNodeId: string;
+            toNodeId: string;
+        };
+    }>;
 };
 export {};
 //# sourceMappingURL=manager.d.ts.map

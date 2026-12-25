@@ -80,8 +80,11 @@ export function Roster({ view, viewer, choose, client, catalog, refresh }: Pick<
   </section>;
 }
 
-export function Coordination({ view, viewer, choose }: { view: View; viewer: string; choose(id: string): void }) {
-  const lines = coordination(view);
+export function Coordination({ view, viewer, choose, holds, waitGraph }: {
+  view: View; viewer: string; choose(id: string): void;
+  holds?: SessionSnapshot["holds"]; waitGraph?: SessionSnapshot["waitGraph"];
+}) {
+  const lines = coordination(view, { holds, waitGraph });
   return <div class="coordination" data-rph="coordination">
     <label class="perspective">
       <span>Viewing as: {seatName(view.seats.find(s => s.id === viewer))} ⌄</span>

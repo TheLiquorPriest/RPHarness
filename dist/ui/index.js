@@ -6,5 +6,6 @@ export { useCatalogSnapshot, useChildSession, useConversationRead, useMediaQuery
 export { VirtualTranscript, TaskGraph, TaskGraphCard } from "./components/VirtualTranscript.js";
 export { EntryRow } from "./components/EntryRow.js";
 export { Composer, GateCards } from "./components/Composer.js";
+export { DocumentSliceViewer } from "./components/DocumentSliceViewer.js";
 export { ContextDrawer, ContextMeter } from "./mobile/MobileDrawerLayout.js";
 //# sourceMappingURL=index.js.map

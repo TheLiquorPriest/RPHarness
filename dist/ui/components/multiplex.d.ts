@@ -1,4 +1,4 @@
-import type { ContextInventory, MultiplexSummary, RphCatalogClient, RphSessionClient, RoomSummary, SessionSnapshot } from "rp-harness/client";
+import type { ContextInventory, HoldsDoc, MultiplexSummary, RphCatalogClient, RphSessionClient, RoomSummary, SessionSnapshot, WaitGraphDoc } from "rp-harness/client";
 export type View = NonNullable<Awaited<ReturnType<RphCatalogClient["readMultiplexView"]>>>;
 export type Seat = View["seats"][number];
 export type Channel = View["visibleChannels"][number];
@@ -54,7 +54,10 @@ export declare function seatHealth(view: View): {
     status: "faulted" | "idle" | "parked" | "running";
 }[];
 export declare function seatStatus(seat: Seat): string;
-export declare function coordination(view: View): string[];
+export declare function coordination(view: View, live?: {
+    holds?: HoldsDoc;
+    waitGraph?: WaitGraphDoc;
+}): string[];
 type Zone = {
     zone: 0 | 1 | 2 | 3;
     name: string;

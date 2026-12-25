@@ -1,5 +1,6 @@
 import { defineDoc, defineDocFamily, defineExtension, defineTool, GenerationTask, hook, ToolTask, } from "@earendil-works/pi-durable";
 import { int, obj, opt, str } from "@earendil-works/pi-schema";
+import { ArtifactAmendments } from "../../multiplex/adapter/artifacts.js";
 import { failure, guidanceText, result } from "../files/guidance-text.js";
 const semantics = { scope: "conversation", history: "rewindable", fork: "asOf",
     version: 1, checkpointWhen: () => true };
@@ -48,8 +49,20 @@ function parseRequirements(source) {
         : list.split(/^\s*-\s+/m);
     return { requiredArtifacts: rows.filter(Boolean).map(row => {
             const fields = Object.create(null);
-            for (const pair of row.trim().replace(/^\{(.*)\}$/, "$1").split(/[,\n]/)) {
-                const match = pair.trim().match(/^(id|kind|mustLock):\s*(["']?)([\w.\/:-]+)\2$/);
+            for (const pair of row.trim().replace(/^\{(.*)\}$/, "$1").split(/[,\n](?=\s*[\w]+\s*:)/)) {
+                const before = pair.trim().match(/^before:\s*\[([^\]]*)\]$/);
+                if (before) {
+                    if ("before" in fields)
+                        throw new Error("invalid_obligation");
+                    fields.before = before[1].trim() ? before[1].split(",").map(entry => {
+                        const name = entry.trim().match(/^(["']?)([\w.\/:-]+)\1$/);
+                        if (!name)
+                            throw new Error("invalid_obligation");
+                        return name[2];
+                    }) : [];
+                    continue;
+                }
+                const match = pair.trim().match(/^(id|kind|mustLock|requiresFreshLock):\s*(["']?)([\w.\/:-]+)\2$/);
                 if (!match || match[1] in fields)
                     throw new Error("invalid_obligation");
                 const [, key, , value] = match;
@@ -67,7 +80,10 @@ export function createWorkflowObligationsExtension(options = {}) {
             throw new Error("invalid_obligations");
         staticRequired = contract.requiredArtifacts;
         if (staticRequired.some(r => !r || typeof r.id !== "string" || !r.id ||
-            typeof r.kind !== "string" || !r.kind || (r.mustLock !== undefined && typeof r.mustLock !== "boolean")) ||
+            typeof r.kind !== "string" || !r.kind ||
+            (r.before !== undefined && (!Array.isArray(r.before) || r.before.some(name => typeof name !== "string" || !name))) ||
+            (r.requiresFreshLock !== undefined && (typeof r.requiresFreshLock !== "string" || !r.requiresFreshLock)) ||
+            (r.mustLock !== undefined && typeof r.mustLock !== "boolean")) ||
             new Set(staticRequired.map(r => r.id)).size !== staticRequired.length)
             throw new Error("invalid_obligations");
     }
@@ -169,7 +185,17 @@ export function createWorkflowObligationsExtension(options = {}) {
         if (!active.length)
             return;
         const index = await api.snapshot(Artifacts, api.conversationId, ctx);
+        const amending = new Set();
+        if (beforeTool !== undefined) {
+            const locks = new Set(active.flatMap(rule => rule.requiresFreshLock ? [rule.requiresFreshLock] : []));
+            await Promise.all([...locks].map(async (id) => {
+                if ((await api.snapshot(ArtifactAmendments, id, ctx))?.lockState === "amending")
+                    amending.add(id);
+            }));
+        }
         const missing = active.filter(r => {
+            if (r.requiresFreshLock && amending.has(r.requiresFreshLock))
+                return true;
             const item = index?.items[key(r.id)];
             return !item || item.kind !== r.kind || (r.mustLock && !item.locked);
         });
@@ -208,10 +234,17 @@ export async function listSessionArtifacts(harness, conversationId, ctx, limit =
     const dynamic = await harness.snapshot(WorkflowObligations, conversationId, ctx);
     const all = Object.values(index?.items ?? {}).sort((a, b) => a.id.localeCompare(b.id));
     const facts = dynamic?.facts ?? {};
-    const obligations = (dynamic?.required ?? []).map(req => {
+    const locks = new Set(dynamic?.required.flatMap(r => r.requiresFreshLock ? [r.requiresFreshLock] : []));
+    const amending = new Set();
+    await Promise.all([...locks].map(async (id) => {
+        if ((await harness.snapshot(ArtifactAmendments, id, ctx))?.lockState === "amending")
+            amending.add(id);
+    }));
+    const obligations = (dynamic?.required ?? []).map(({ requiresFreshLock, ...req }) => {
         const active = whenMatches(req.when, facts);
         const item = index?.items[artifactKey(req.id)];
-        const satisfied = !active || (!!item && item.kind === req.kind && (!req.mustLock || item.locked));
+        const fresh = !requiresFreshLock || !amending.has(requiresFreshLock);
+        const satisfied = !active || (fresh && !!item && item.kind === req.kind && (!req.mustLock || item.locked));
         return {
             ...req,
             active,

@@ -19,6 +19,7 @@ export { resolveModelInfo, type Classification, type ClassificationRequest, type
   type EmbeddingModel, type EmbeddingOptions, type EmbeddingProvider, type EmbeddingResult } from "./multimodal/index.ts";
 export * from "./credentials/store.ts";
 export * from "./estimate/calibration.ts";
+export * from "./hotswap.ts";
 export * from "./retry/refusal.ts";
 export { clampThinkingLevel, getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
 export { personalizeOpenRouterCatalog } from "@earendil-works/pi-ai/providers/openrouter";

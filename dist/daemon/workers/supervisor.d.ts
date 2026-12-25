@@ -7,9 +7,16 @@ import type { SessionCatalog } from "../catalog/index.ts";
 export declare const ApprovalSignal: import("@earendil-works/pi-durable").SignalToken<{
     digest: string;
     approved: boolean;
+    callId?: string | undefined;
+    expectedRevision?: number | undefined;
+    decision?: "approve" | "approve_spend_limit" | "deny" | "end_job" | undefined;
+    nextSpendLimitUsd?: number | undefined;
 }>;
 export declare const QuestionSignal: import("@earendil-works/pi-durable").SignalToken<{
     answer: string;
+    callId?: string | undefined;
+    expectedRevision?: number | undefined;
+    action?: "answer" | "pass_empty" | undefined;
 }>;
 export type WorkerMap = Record<string, WorkerStatusRecord>;
 export type FauxStep = string | {

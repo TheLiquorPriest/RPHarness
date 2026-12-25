@@ -5,12 +5,14 @@ import type { Context } from "@earendil-works/chord/context";
 import type { StreamOptions } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 import { NOOP_TELEMETRY_CONTEXT } from "@earendil-works/pi-telemetry";
-import { AgentDoc, defineExtension, GenerationTask, hook, section, ToolTask,
+import { AgentDoc, defineExtension, GenerationTask, hook, section, ToolTask, UsageDoc,
   type AgentState, type ConversationId, type Extension, type GenerationHooks, type Harness, type HookApi, type ModelRef,
   type SubmissionDraft } from "@earendil-works/pi-durable";
 import type { ActorLimits, ActorSampling, EnsureActorInputSchema } from "rp-harness/contracts";
-import { contextInventory } from "../../context/index.ts";
-import { ActorState, Rooms, visibleRoom, type Actor, type CoreDependencies, type CoreSession } from "../../core/index.ts";
+import type { Sql } from "postgres";
+import { autoTitleFromText, contextInventory, isRawMachineTitle } from "../../context/index.ts";
+import { sessionKindLabel } from "rp-harness/contracts";
+import { ActorState, clearWaitEdge, Rooms, visibleRoom, type Actor, type CoreDependencies, type CoreSession } from "../../core/index.ts";
 import { configureSeat } from "../../core/actors/state.ts";
 import { mapping, type GuidanceResolver } from "../../guidance/index.ts";
 import { clampThinkingLevel, classifyFailure, createRetryExtension, type RetryPolicy, type RphModels } from "../../models/index.ts";
@@ -242,6 +244,10 @@ export function createSessionRoomRouter(getSession: () => CoreSession | undefine
     actorId: async (api, callCtx) => (await api.snapshot(ActorState, api.conversationId, callCtx))?.id,
     say: (actor, args, callCtx) => requireSession().rooms.say(actor, args, callCtx),
     listen: (args, api, callCtx) => requireSession().rooms.listen(args, api, callCtx),
+    cancel: async (_args, api, callCtx) => {
+      const state = await api.snapshot(ActorState, api.conversationId, callCtx);
+      if (state?.id) await api.commit(tx => clearWaitEdge(tx, "actor:" + state.id, "wait:" + api.taskId), callCtx);
+    },
     makeRoom: async (actor, args, callCtx) => {
       const bound = requireSession();
       const existing = (await bound.harness.snapshot(Rooms, callCtx))?.byId["room:" + args.name];
@@ -379,6 +385,52 @@ export function installFauxProvider(models: RphModels, fauxSpec: true | FauxStep
   return model;
 }
 
+export async function syncCatalogMetadata(
+  sql: Sql | undefined,
+  sessionId: string,
+  patch: { autoTitleText?: string; preview?: string; conversationId?: number },
+): Promise<void> {
+  if (!sql) return;
+  try {
+    const [row] = await sql<{ title: string; kind: string; created_at: string }[]>`
+      SELECT title, kind, created_at FROM rph_catalog_sessions WHERE id = ${sessionId}
+    `;
+    if (!row) return;
+    const nextTitle = patch.autoTitleText && isRawMachineTitle(row.title)
+      ? autoTitleFromText(patch.autoTitleText, Number(row.created_at), sessionKindLabel(row.kind))
+      : row.title;
+    const preview = patch.preview ?? null;
+    const now = Date.now();
+    await sql`
+      UPDATE rph_catalog_sessions
+      SET title = ${nextTitle},
+          preview = COALESCE(${preview}, preview),
+          updated_at = GREATEST(updated_at, ${now}),
+          conversation_id = COALESCE(${patch.conversationId ?? null}, conversation_id)
+      WHERE id = ${sessionId}
+    `;
+  } catch { /* catalog sync is best-effort */ }
+}
+
+export async function readConversationSpend(
+  api: HookApi,
+  ctx: Context,
+  limitUsd?: number,
+): Promise<{ currentUsd: number; limitUsd: number; tokensUsed: number } | undefined> {
+  if (!limitUsd || !Number.isFinite(limitUsd) || limitUsd <= 0) return undefined;
+  const usage = await api.snapshot(UsageDoc, api.conversationId, ctx);
+  let currentUsd = 0;
+  let tokensUsed = 0;
+  for (const bucket of [usage?.models, usage?.tools]) {
+    if (!bucket) continue;
+    for (const item of Object.values(bucket)) {
+      currentUsd += item.cost?.total ?? 0;
+      tokensUsed += item.totalTokens ?? 0;
+    }
+  }
+  return { currentUsd, limitUsd, tokensUsed };
+}
+
 export async function workerSettings(guidance: GuidanceResolver) {
   const config = (await guidance.resolve("config.yml"))?.header;
   const compaction = mapping(config?.compaction) ? config.compaction : {};
@@ -390,6 +442,8 @@ export async function workerSettings(guidance: GuidanceResolver) {
     compaction: Object.fromEntries(["reserveTokens", "keepRecentTokens", "backgroundTokens"]
       .filter(key => natural(compaction[key])).map(key => [key, compaction[key] as number])),
     attachments: natural(results.doorTokens) ? { doorTokens: results.doorTokens } : {},
+    spendLimitUsd: typeof calls.spendLimitUsd === "number" && Number.isFinite(calls.spendLimitUsd) && calls.spendLimitUsd > 0
+      ? calls.spendLimitUsd : undefined,
     retry: {
       ...(natural(calls.retries) ? { retries: calls.retries } : {}),
       ...(natural(calls.refusalRetries) ? { refusalRetries: calls.refusalRetries } : {}),

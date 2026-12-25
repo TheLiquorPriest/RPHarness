@@ -2,8 +2,15 @@
 // projection. Cache keys include the viewer, channel and exact page bounds.
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import type { Sql } from "postgres";
+import type { MuxLeaseDoc } from "rp-harness/contracts";
 import { createPostgresStorageResolver, lineageOf } from "../../multiplex/adapter/postgres.ts";
 import { project, summaryOf, type ViewQuery } from "../../multiplex/adapter/views.ts";
+import { materializeDoc } from "./windows.ts";
+
+function messageAllowedByLease(seq: number, lease: MuxLeaseDoc | undefined): boolean {
+  if (!lease) return true;
+  return lease.intervals.some(iv => seq >= iv.joinedAtSeq && (iv.partedAtSeq == null || seq <= iv.partedAtSeq));
+}
 
 export function multiplexReads(sql: Sql) {
   async function load(args: ViewQuery) {
@@ -12,7 +19,17 @@ export function multiplexReads(sql: Sql) {
       const lineage = await lineageOf(await resolver.open(args.id), ctx);
       if (!lineage || lineage.sessionId !== args.id) return null;
       const view = await project(await resolver.bind(lineage), args, ctx);
-      return view && { view, summary: summaryOf(view, lineage) };
+      if (!view) return null;
+      if (view.messages.length) {
+        const channelIds = [...new Set(view.messages.map(m => m.channelId))];
+        const leases = new Map<string, MuxLeaseDoc | undefined>();
+        await Promise.all(channelIds.map(async chId => {
+          const doc = await materializeDoc(sql, args.id, "mux.lease", "session", 0, `${chId}:${args.viewerSeatId}`);
+          leases.set(chId, doc as unknown as MuxLeaseDoc | undefined);
+        }));
+        view.messages = view.messages.filter(m => messageAllowedByLease(m.seq, leases.get(m.channelId)));
+      }
+      return { view, summary: summaryOf(view, lineage) };
     } finally { await resolver.close(); }
   }
   type Result = Awaited<ReturnType<typeof load>>;

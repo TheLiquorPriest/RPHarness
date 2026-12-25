@@ -1,7 +1,8 @@
 import type { Static } from "@earendil-works/chord";
 import type { Context } from "@earendil-works/chord/context";
-import { type AgentState, type ConversationId, type Extension, type Harness, type SubmissionDraft } from "@earendil-works/pi-durable";
+import { type AgentState, type ConversationId, type Extension, type Harness, type HookApi, type SubmissionDraft } from "@earendil-works/pi-durable";
 import type { EnsureActorInputSchema } from "rp-harness/contracts";
+import type { Sql } from "postgres";
 import { type Actor, type CoreDependencies, type CoreSession } from "../../core/index.ts";
 import { type GuidanceResolver } from "../../guidance/index.ts";
 import { type RetryPolicy, type RphModels } from "../../models/index.ts";
@@ -40,6 +41,16 @@ export declare function createListWindow(getModels: () => RphModels | undefined,
 export declare function createSessionRoomRouter(getSession: () => CoreSession | undefined): RoomRouter;
 export declare function createFauxActorTagExtension(faux: Start["faux"]): Extension[];
 export declare function installFauxProvider(models: RphModels, fauxSpec: true | FauxStep[]): NonNullable<Start["model"]>;
+export declare function syncCatalogMetadata(sql: Sql | undefined, sessionId: string, patch: {
+    autoTitleText?: string;
+    preview?: string;
+    conversationId?: number;
+}): Promise<void>;
+export declare function readConversationSpend(api: HookApi, ctx: Context, limitUsd?: number): Promise<{
+    currentUsd: number;
+    limitUsd: number;
+    tokensUsed: number;
+} | undefined>;
 export declare function workerSettings(guidance: GuidanceResolver): Promise<{
     compaction: {
         [k: string]: number;
@@ -49,6 +60,7 @@ export declare function workerSettings(guidance: GuidanceResolver): Promise<{
     } | {
         doorTokens?: undefined;
     };
+    spendLimitUsd: number | undefined;
     retry: {
         retries?: number | undefined;
         refusalRetries?: number | undefined;

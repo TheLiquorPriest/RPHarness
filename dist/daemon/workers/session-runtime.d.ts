@@ -6,6 +6,8 @@ import { RoomContract, SessionContract, type EntryProvenance } from "rp-harness/
 import type { Sql } from "postgres";
 import { type RphToolsOptions } from "../../tools/window/tools.ts";
 import { type HostModelBridge } from "./host-bridge.ts";
+import { createSessionEventStream } from "./event-stream.ts";
+import { createSessionControls } from "./session-controls.ts";
 import { workerInput } from "./session-helpers.ts";
 import { ApprovalSignal, Cell, QuestionSignal, type Start } from "./supervisor.ts";
 export { ApprovalSignal, QuestionSignal };
@@ -19,6 +21,8 @@ export declare const ProvenanceDoc: import("@earendil-works/pi-durable").Rewinda
 type Runtime = CoreSession & {
     publicGraph: Cell<import("@earendil-works/pi-durable").TaskGraph>;
     start: Start;
+    eventStream: ReturnType<typeof createSessionEventStream>;
+    controls: ReturnType<typeof createSessionControls>;
     refreshSettings(): Promise<void>;
     hostModels?: HostModelBridge;
     pgSql?: Sql;

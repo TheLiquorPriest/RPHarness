@@ -1,8 +1,9 @@
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { NOOP_TELEMETRY_CONTEXT } from "@earendil-works/pi-telemetry";
-import { AgentDoc, defineExtension, GenerationTask, hook, section, ToolTask } from "@earendil-works/pi-durable";
-import { contextInventory } from "../../context/index.js";
-import { ActorState, Rooms, visibleRoom } from "../../core/index.js";
+import { AgentDoc, defineExtension, GenerationTask, hook, section, ToolTask, UsageDoc } from "@earendil-works/pi-durable";
+import { autoTitleFromText, contextInventory, isRawMachineTitle } from "../../context/index.js";
+import { sessionKindLabel } from "rp-harness/contracts";
+import { ActorState, clearWaitEdge, Rooms, visibleRoom } from "../../core/index.js";
 import { configureSeat } from "../../core/actors/state.js";
 import { mapping } from "../../guidance/index.js";
 import { clampThinkingLevel, classifyFailure, createRetryExtension } from "../../models/index.js";
@@ -227,6 +228,11 @@ export function createSessionRoomRouter(getSession) {
         actorId: async (api, callCtx) => (await api.snapshot(ActorState, api.conversationId, callCtx))?.id,
         say: (actor, args, callCtx) => requireSession().rooms.say(actor, args, callCtx),
         listen: (args, api, callCtx) => requireSession().rooms.listen(args, api, callCtx),
+        cancel: async (_args, api, callCtx) => {
+            const state = await api.snapshot(ActorState, api.conversationId, callCtx);
+            if (state?.id)
+                await api.commit(tx => clearWaitEdge(tx, "actor:" + state.id, "wait:" + api.taskId), callCtx);
+        },
         makeRoom: async (actor, args, callCtx) => {
             const bound = requireSession();
             const existing = (await bound.harness.snapshot(Rooms, callCtx))?.byId["room:" + args.name];
@@ -382,6 +388,47 @@ export function installFauxProvider(models, fauxSpec) {
     }
     return model;
 }
+export async function syncCatalogMetadata(sql, sessionId, patch) {
+    if (!sql)
+        return;
+    try {
+        const [row] = await sql `
+      SELECT title, kind, created_at FROM rph_catalog_sessions WHERE id = ${sessionId}
+    `;
+        if (!row)
+            return;
+        const nextTitle = patch.autoTitleText && isRawMachineTitle(row.title)
+            ? autoTitleFromText(patch.autoTitleText, Number(row.created_at), sessionKindLabel(row.kind))
+            : row.title;
+        const preview = patch.preview ?? null;
+        const now = Date.now();
+        await sql `
+      UPDATE rph_catalog_sessions
+      SET title = ${nextTitle},
+          preview = COALESCE(${preview}, preview),
+          updated_at = GREATEST(updated_at, ${now}),
+          conversation_id = COALESCE(${patch.conversationId ?? null}, conversation_id)
+      WHERE id = ${sessionId}
+    `;
+    }
+    catch { /* catalog sync is best-effort */ }
+}
+export async function readConversationSpend(api, ctx, limitUsd) {
+    if (!limitUsd || !Number.isFinite(limitUsd) || limitUsd <= 0)
+        return undefined;
+    const usage = await api.snapshot(UsageDoc, api.conversationId, ctx);
+    let currentUsd = 0;
+    let tokensUsed = 0;
+    for (const bucket of [usage?.models, usage?.tools]) {
+        if (!bucket)
+            continue;
+        for (const item of Object.values(bucket)) {
+            currentUsd += item.cost?.total ?? 0;
+            tokensUsed += item.totalTokens ?? 0;
+        }
+    }
+    return { currentUsd, limitUsd, tokensUsed };
+}
 export async function workerSettings(guidance) {
     const config = (await guidance.resolve("config.yml"))?.header;
     const compaction = mapping(config?.compaction) ? config.compaction : {};
@@ -393,6 +440,8 @@ export async function workerSettings(guidance) {
         compaction: Object.fromEntries(["reserveTokens", "keepRecentTokens", "backgroundTokens"]
             .filter(key => natural(compaction[key])).map(key => [key, compaction[key]])),
         attachments: natural(results.doorTokens) ? { doorTokens: results.doorTokens } : {},
+        spendLimitUsd: typeof calls.spendLimitUsd === "number" && Number.isFinite(calls.spendLimitUsd) && calls.spendLimitUsd > 0
+            ? calls.spendLimitUsd : undefined,
         retry: {
             ...(natural(calls.retries) ? { retries: calls.retries } : {}),
             ...(natural(calls.refusalRetries) ? { refusalRetries: calls.refusalRetries } : {}),

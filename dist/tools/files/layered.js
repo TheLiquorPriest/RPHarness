@@ -1,4 +1,4 @@
-// CONTRACT §§3.3, 5.2, 8.2. Pi Durable supplies tool execution and Pi Schema
+// CONTRACT §§2.6, 3.3, 5.2, 8.2. Pi Durable supplies tool execution and Pi Schema
 // validates calls. Its single-root tools cannot resolve revisioned overlays
 // or hide unreached paths across layers.
 import { createHash } from "node:crypto";
@@ -9,9 +9,17 @@ import { defineTool } from "@earendil-works/pi-durable";
 import { int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { compose, indexOverlay, parseEntry, serialize, spellings } from "../../guidance/loader/composition.js";
 import { layerOrder } from "../../guidance/loader/roots.js";
+import { DelegationScopeDoc } from "../../core/delegation/manager.js";
 import { failure, guidanceText, result } from "./guidance-text.js";
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const lockPrefix = ".rph-cas-";
+function permitted(path, paths) {
+    if (!paths?.length)
+        return true;
+    if (/[\\:\0]/.test(path) || path.split("/").some(p => !p || p === "." || p === ".."))
+        return false;
+    return paths.some(prefix => path === prefix || path.startsWith(prefix + "/"));
+}
 function missing(error) {
     return error.code === "ENOENT";
 }
@@ -162,20 +170,22 @@ export function createLayeredFileTools({ roots, overlay, unreached = [], allowed
             }
         }
     }
-    function overlayEntry(files, path) {
+    function overlayEntry(files, path, paths) {
         for (const name of spellings(path).reverse()) {
             const marker = files.get(name + ".disabled");
             if (marker && !marker.off)
                 return { name, disabled: true };
             const entry = files.get(name);
+            if (entry && !permitted(name, paths))
+                return { name, disabled: true };
             if (entry)
                 return { name, disabled: entry.off === true, entry };
         }
     }
-    async function read(path, only, files) {
+    async function read(path, only, files, paths) {
         if (!files)
             return readDisk(path, only ? [only] : order, false);
-        const match = overlayEntry(files, path);
+        const match = overlayEntry(files, path, paths);
         if (match?.disabled || path.endsWith(".disabled"))
             return;
         if (match && (!only || only === "overlay") && visible(path, "overlay") && visible(match.name, "overlay")) {
@@ -186,6 +196,8 @@ export function createLayeredFileTools({ roots, overlay, unreached = [], allowed
             if (next.append) {
                 let base;
                 for (const name of spellings(path).reverse()) {
+                    if (!permitted(name, paths))
+                        continue;
                     base = await readDisk(name, ["shipped"], true);
                     if (base)
                         break;
@@ -203,20 +215,29 @@ export function createLayeredFileTools({ roots, overlay, unreached = [], allowed
         return readDisk(path, only ? [only] : overlayRoots, true);
     }
     const file_read = defineTool({
-        name: "file_read", description: text.tool("file_read"), replay: "safe",
+        name: "file_read", description: text.tool("file_read"), replay: "safe", executionMode: "parallel",
         parameters: obj({ path: str(), layer: layerParam }), structuredOutputSchema: {},
-        async execute({ path, layer }, _api, ctx) {
+        async execute({ path, layer }, api, ctx) {
+            const paths = (await api.snapshot(DelegationScopeDoc, api.conversationId, ctx))?.allowedPaths;
+            if (!permitted(path, paths))
+                return failure("path_forbidden");
             if (layer ? !visible(path, layer) : ![...names].some(l => visible(path, l)))
                 return failure("missing");
             const files = await currentOverlay(ctx);
-            const found = await read(path, layer, files).catch(() => undefined);
+            const found = await read(path, layer, files, paths).catch(error => {
+                if (!missing(error) && error.message !== "missing")
+                    throw error;
+            });
             return found ? result(found) : failure("missing");
         },
     });
     const file_write = defineTool({
         name: "file_write", description: text.tool("file_write"), structuredOutputSchema: {},
         parameters: obj({ path: str(), text: str(), expectedDigest: opt(str()), layer: layerParam }),
-        async execute({ path, text: body, expectedDigest, layer }, _api, ctx) {
+        async execute({ path, text: body, expectedDigest, layer }, api, ctx) {
+            const paths = (await api.snapshot(DelegationScopeDoc, api.conversationId, ctx))?.allowedPaths;
+            if (!permitted(path, paths))
+                return failure("path_forbidden");
             const files = await currentOverlay(ctx);
             layer ??= files ? "overlay" : order[0];
             if (!layer || !visible(path, layer))
@@ -237,7 +258,7 @@ export function createLayeredFileTools({ roots, overlay, unreached = [], allowed
                 let moved = false;
                 try {
                     if (expectedDigest !== undefined) {
-                        const current = await read(path, layer, files) ?? await read(path, undefined, files);
+                        const current = await read(path, layer, files, paths) ?? await read(path, undefined, files, paths);
                         if (expectedDigest !== current?.digest)
                             return failure("digest_mismatch");
                     }
@@ -257,7 +278,7 @@ export function createLayeredFileTools({ roots, overlay, unreached = [], allowed
             }
         },
     });
-    async function* walk(layer, root, childPeers, parent = "") {
+    async function* walk(layer, root, childPeers, paths, parent = "") {
         const dirPath = parent ? join(root, parent) : root;
         if (parent && insidePeer(dirPath, childPeers))
             return;
@@ -272,24 +293,33 @@ export function createLayeredFileTools({ roots, overlay, unreached = [], allowed
             const full = join(root, path);
             if (insidePeer(full, childPeers) || !visible(path, layer))
                 continue;
-            if (item.isDirectory())
-                yield* walk(layer, root, childPeers, path);
-            else if (item.isFile())
+            const allowed = permitted(path, paths);
+            if (item.isDirectory() && (allowed || paths?.some(prefix => prefix.startsWith(path + "/"))))
+                yield* walk(layer, root, childPeers, paths, path);
+            else if (item.isFile() && allowed)
                 yield path;
         }
     }
     const file_find = defineTool({
-        name: "file_find", description: text.tool("file_find"), replay: "safe", structuredOutputSchema: {},
+        name: "file_find", description: text.tool("file_find"), replay: "safe", executionMode: "parallel", structuredOutputSchema: {},
         parameters: obj({ glob: opt(str()), limit: opt(int({ minimum: 1 })) }),
-        async execute({ glob = "**/*", limit = findLimit }, _api, ctx) {
+        async execute({ glob = "**/*", limit = findLimit }, api, ctx) {
+            const paths = (await api.snapshot(DelegationScopeDoc, api.conversationId, ctx))?.allowedPaths;
+            if (paths?.length) {
+                if (glob.startsWith("/") || glob.split("/").includes("..") || /[\\:\0]/.test(glob))
+                    return failure("path_forbidden");
+                const prefix = glob.split(/[?*\[({!@+]/, 1)[0];
+                if (prefix && !permitted(prefix.replace(/\/$/, ""), paths) && !paths.some(path => path.startsWith(prefix)))
+                    return failure("path_forbidden");
+            }
             const found = new Map();
             const files = await currentOverlay(ctx);
             if (files)
                 for (const path of files.keys()) {
                     ctx.abortSignal?.throwIfAborted();
-                    if (path.endsWith(".disabled") || !visible(path, "overlay") || !matches(path, glob))
+                    if (!permitted(path, paths) || path.endsWith(".disabled") || !visible(path, "overlay") || !matches(path, glob))
                         continue;
-                    const match = overlayEntry(files, path);
+                    const match = overlayEntry(files, path, paths);
                     if (!match || match.name !== path || match.disabled || parseEntry(path, match.entry).disabled)
                         continue;
                     found.set(path, "overlay");
@@ -302,18 +332,21 @@ export function createLayeredFileTools({ roots, overlay, unreached = [], allowed
                 const resolved = await resolveLayerRoot(layer, !!files);
                 if (!resolved)
                     continue;
-                for await (const path of walk(layer, resolved.root, resolved.childPeers)) {
+                for await (const path of walk(layer, resolved.root, resolved.childPeers, paths)) {
                     ctx.abortSignal?.throwIfAborted();
                     if (found.has(path) || !matches(path, glob))
                         continue;
                     if (files) {
                         if (path.endsWith(".disabled"))
                             continue;
-                        const match = overlayEntry(files, path);
+                        const match = overlayEntry(files, path, paths);
                         if (match && (match.disabled || visible(match.name, "overlay")))
                             continue;
                     }
-                    if (!await locate(layer, path, !!files).catch(() => undefined))
+                    if (!await locate(layer, path, !!files).catch(error => {
+                        if (!missing(error) && error.message !== "missing")
+                            throw error;
+                    }))
                         continue;
                     found.set(path, layer);
                     if (found.size === limit)

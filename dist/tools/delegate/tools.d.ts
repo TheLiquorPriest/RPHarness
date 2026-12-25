@@ -7,6 +7,7 @@ type Identity = {
 };
 type Start = Identity & {
     prompt?: string;
+    allowedPaths?: string[];
 };
 export type DelegateOptions = {
     harness: () => Harness;
@@ -25,6 +26,7 @@ export declare function createDelegateExtension(options: DelegateOptions): impor
     role?: string | undefined;
     prompt: string;
     forkAt?: number | undefined;
+    allowedPaths?: string[] | undefined;
     wait?: boolean | undefined;
     background?: boolean | undefined;
 }>, JsonValue, JsonValue> | import("@earendil-works/pi-durable").ToolRegistration<import("@earendil-works/pi-schema").Schema<{

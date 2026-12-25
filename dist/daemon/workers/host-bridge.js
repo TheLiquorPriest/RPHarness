@@ -152,7 +152,7 @@ export function createHostToolsExtension(startOrBridge, specs, getHost, extensio
                     sessionId,
                     conversationId: api.conversationId,
                     actorId,
-                    callId: String(api.taskId),
+                    callId: api.callId ?? String(api.taskId),
                     tool: spec.name,
                     args: (args ?? {}),
                     ...(approved ? { approved: true } : {}),

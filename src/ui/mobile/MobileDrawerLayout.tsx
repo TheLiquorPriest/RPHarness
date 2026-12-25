@@ -49,8 +49,8 @@ export function ContextMeter({ inventory, open, compact }: {
   </button>;
 }
 
-function InventoryItem({ client, item, disabled, activeSpeakerName }: {
-  client: RphSessionClient; item: ContextWindowItem; disabled: boolean; activeSpeakerName: string;
+function InventoryItem({ client, item, disabled, activeSpeakerName, housekeepingCheckpoint }: {
+  client: RphSessionClient; item: ContextWindowItem; disabled: boolean; activeSpeakerName: string; housekeepingCheckpoint: boolean;
 }) {
   const { run, busy, error } = useAction();
   const badge = contextBadge(item, activeSpeakerName);
@@ -70,6 +70,7 @@ function InventoryItem({ client, item, disabled, activeSpeakerName }: {
           : "Removes this entry from the model's active prompt window without deleting it from your history."}
         onClick={() => run(() => client.windowOp({
           action: dropped ? "bring_back" : "let_go", entryIds: [item.entryId],
+          ...(housekeepingCheckpoint ? { housekeepingCheckpoint: true } : {}),
         }))}>{dropped ? "Restore" : "Drop from memory"}</button>
     </div>
     {error && <p role="alert">{error}</p>}
@@ -80,6 +81,7 @@ export function ContextDrawer({ session, client, mode, speakerName, compact, ope
   const { tokens, capacity, items } = session.contextInventory;
   const zones = cacheStatus(session.contextInventory);
   const [limit, setLimit] = useState(40);
+  const [checkpoint, setCheckpoint] = useState(false);
   const { run, busy, error } = useAction();
   const [confirmFresh, setConfirmFresh] = useState(false);
   const disabled = busy || session.status !== "live";
@@ -113,8 +115,10 @@ export function ContextDrawer({ session, client, mode, speakerName, compact, ope
             </span>}
       </div>
       {error && <p role="alert">{error}</p>}
+      <label class="subtle"><input type="checkbox" checked={checkpoint}
+        onChange={e => setCheckpoint(e.currentTarget.checked)} /> Save edits as housekeeping checkpoint</label>
       <div class="section-title">Entries in window <span>{items.length}</span></div>
-      <ul>{items.slice(0, limit).map(item => <InventoryItem key={item.entryId} {...{ item, client, disabled, activeSpeakerName }} />)}</ul>
+      <ul>{items.slice(0, limit).map(item => <InventoryItem key={item.entryId} {...{ item, client, disabled, activeSpeakerName, housekeepingCheckpoint: checkpoint }} />)}</ul>
       {items.length > limit && <button onClick={() => setLimit(limit + 40)}>Show more entries</button>}
       {!items.length && <p class="subtle">No entries in context</p>}
     </>}

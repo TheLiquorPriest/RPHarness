@@ -3,6 +3,8 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { AgentDoc, LiveDoc, configure } from "@earendil-works/pi-durable";
 import { bindLineage, discardBranch, initSessionLineage, MuxLineageDocToken, MuxSeatsDocToken, registerSeat, reportSeatFault, resolveLineageDocument, updateSeatStatus } from "pi-multiplex";
+import { clearWaitEdge, Waiters, WaitGraph } from "../../core/rooms/wait-graph.js";
+import { notifyQuiescence } from "../../core/rooms/engine.js";
 import { Actors, ActorState, registerActor } from "../../core/actors/registry.js";
 import { createPostgresStorageResolver } from "./postgres.js";
 import { seatTurns } from "./turns.js";
@@ -46,7 +48,7 @@ export async function openMultiplex(harness, actors, rootId, rootActor, ctx, opt
                     continue;
                 const key = seatId(actor.id);
                 const current = roster.seats[key];
-                if (!only && current?.status === "running")
+                if (!only && (current?.status === "running" || current?.status === "parked"))
                     active.add(actor.conversationId);
                 if (!current) {
                     await registerSeat(tx, { id: key, name: actor.name, kind: "pi_agent", conversationId: actor.conversationId });
@@ -61,13 +63,40 @@ export async function openMultiplex(harness, actors, rootId, rootActor, ctx, opt
             }
         }, callCtx);
     }
-    if (lineage.disposition !== "discarded")
+    if (lineage.disposition !== "discarded") {
         await sync(ctx);
+        await harness.commit(async (tx) => {
+            await bind(tx, ctx);
+            // Host waits end with their caller. Only live Pi tasks can resume
+            // a parked tool after the session has been reopened.
+            const { edges } = await tx.doc(WaitGraph);
+            const { byNode } = await tx.doc(Waiters);
+            for (const node of Object.keys(edges)) {
+                const id = byNode[node]?.taskId;
+                const task = id && await tx.task(id);
+                if (!task || task.state.status === "terminal" || task.state.status === "completing")
+                    await clearWaitEdge(tx, node);
+            }
+            await notifyQuiescence(tx);
+        }, ctx);
+    }
     // Pi publishes many streaming changes per run. Mirror only transitions,
     // checking again on the session line in case another run has already begun.
     let closed = false;
+    let checkingGates = false;
     const changes = harness.observeCommits({
         advance({ changes }) {
+            if (!checkingGates && changes.some(c => c.type === "document" && c.kind === "change" &&
+                (c.record.kind === "rph.pending-questions" || c.record.kind === "rph.pending-approvals"))) {
+                checkingGates = true;
+                queueMicrotask(() => {
+                    checkingGates = false;
+                    if (!closed)
+                        void harness.commit(notifyQuiescence, BACKGROUND_CONTEXT)
+                            .catch(error => { if (!closed)
+                            console.error(error); });
+                });
+            }
             for (const change of changes) {
                 if (change.type !== "document" || change.kind !== "change" || change.record.kind !== "pi.live")
                     continue;
@@ -87,12 +116,15 @@ export async function openMultiplex(harness, actors, rootId, rootActor, ctx, opt
                             return;
                         const key = seatId((await tx.doc(ActorState, conv)).id);
                         const record = (await tx.doc(MuxSeatsDocToken, "roster", null)).seats[key];
-                        if (record?.conversationId !== conv || record.status !== (running ? "idle" : "running"))
+                        if (record?.conversationId !== conv || record.status === "faulted")
                             return;
                         if (Boolean((await tx.doc(LiveDoc, conv)).run) !== running)
                             return;
                         await bind(tx, BACKGROUND_CONTEXT);
-                        await updateSeatStatus(tx, key, running ? "running" : "idle");
+                        if (record.status === (running ? "idle" : "running"))
+                            await updateSeatStatus(tx, key, running ? "running" : "idle");
+                        if (!running)
+                            await notifyQuiescence(tx);
                     }, BACKGROUND_CONTEXT).catch(error => { if (!closed)
                         console.error(error); });
                 });
@@ -144,12 +176,19 @@ export async function openMultiplex(harness, actors, rootId, rootActor, ctx, opt
         }, context);
     }
     async function fault(input, context) {
-        return harness.commit(async (tx) => {
+        const count = await harness.commit(async (tx) => {
             await bind(tx, context);
-            const count = (await reportSeatFault(tx, input)).length;
+            const finished = await reportSeatFault(tx, input);
+            if (!finished.length)
+                await notifyQuiescence(tx);
             await turns.finish(tx, input.seatId);
-            return count;
+            return finished.length;
         }, context);
+        // A faulted barrier has already signalled its task. Pi forbids a second
+        // task read after that write. Check surviving multi-peer waits next.
+        if (count)
+            await harness.commit(notifyQuiescence, context);
+        return count;
     }
     async function retrySeat(key, context) {
         return harness.commit(async (tx) => {
@@ -158,6 +197,7 @@ export async function openMultiplex(harness, actors, rootId, rootActor, ctx, opt
             if (!Object.hasOwn(seats, key))
                 throw new Error("seat_missing");
             const seat = await updateSeatStatus(tx, key, "idle");
+            await notifyQuiescence(tx);
             return { ...seat, capabilities: [...seat.capabilities] };
         }, context);
     }

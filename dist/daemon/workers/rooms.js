@@ -62,7 +62,7 @@ export function createRoom({ harness, rooms, rootActorId }, id, self) {
         postMessage: ({ actorId, text, to, wake = false, delivery, stage }, ctx) => rooms.say(actorId, { room: id, text, to: to ?? "*", wake, delivery, stage }, ctx),
         listMessages: ({ before, limit, actorId }, ctx) => rooms.messages(id, actorId ?? rootActorId, ctx, before, limit),
         updatePart: ({ part, text, revision, actorId }, ctx) => rooms.updatePart(id, actorId ?? rootActorId, part, text, revision, ctx),
-        addMember: ({ actorId }, ctx) => rooms.addMember(id, actorId, ctx),
+        addMember: ({ actorId, partitionKey }, ctx) => rooms.addMember(id, actorId, ctx, partitionKey !== undefined ? { partitionKey } : undefined),
         removeMember: ({ actorId }, ctx) => rooms.removeMember(id, actorId, ctx),
     };
 }

@@ -8,7 +8,7 @@ import {
 import { int, obj, opt, str } from "@earendil-works/pi-schema";
 import type { ArtifactListView, ArtifactMeta, ArtifactMutationResult, ArtifactReadView } from "rp-harness/contracts";
 import { canSeatObserve, MuxArtifactDocFamily, MuxSeatsDocToken } from "pi-multiplex";
-import { ActorState } from "../../core/actors/state.ts";
+import { resolveEffectiveActorId } from "../../core/actors/registry.ts";
 import { ArtifactAmendments, artifactMeta } from "../../multiplex/adapter/amendments.ts";
 import { seatId } from "../../multiplex/adapter/index.ts";
 import { failure, guidanceText, result, type TextProvider } from "../files/guidance-text.ts";
@@ -114,9 +114,11 @@ async function resolveRequirements(reader: DocumentReader, conversationId: Conve
   ids: Set<string>, index: Record<string, ArtifactMeta>, shared?: ReadonlyMap<string, ArtifactMeta | null>,
   artifacts?: WorkflowOptions["artifacts"]) {
   const values = new Map<string, ArtifactMeta>();
-  const [actor, roster] = await Promise.all([reader.snapshot(ActorState, conversationId, ctx),
-    reader.snapshot(MuxSeatsDocToken, "roster", ctx)]);
-  const seat = actor?.id && roster?.seats[seatId(actor.id)];
+  const [effectiveId, roster] = await Promise.all([
+    resolveEffectiveActorId(reader as Parameters<typeof resolveEffectiveActorId>[0], conversationId, ctx),
+    reader.snapshot(MuxSeatsDocToken, "roster", ctx),
+  ]);
+  const seat = effectiveId && roster?.seats[seatId(effectiveId)];
   await Promise.all([...ids].map(async id => {
     if (shared?.has(id)) {
       const meta = shared.get(id);

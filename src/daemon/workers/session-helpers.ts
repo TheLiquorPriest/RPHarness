@@ -16,6 +16,7 @@ import { autoTitleFromText, contextInventory, isRawMachineTitle } from "../../co
 import { sessionKindLabel } from "rp-harness/contracts";
 import { ActorState, bindRunEpoch, clearWaitEdge, isActorHeldInTx, Rooms, RunEpochRegistry, signalWaiters, visibleRoom,
   waitForAdmission, Waiters, WaitGraph, type Actor, type CoreDependencies, type CoreSession } from "../../core/index.ts";
+import { resolveEffectiveActorId } from "../../core/actors/registry.ts";
 import { configureSeat } from "../../core/actors/state.ts";
 import { mapping, type GuidanceResolver } from "../../guidance/index.ts";
 import { clampThinkingLevel, createRetryExtension, type RetryPolicy, type RphModels } from "../../models/index.ts";
@@ -280,17 +281,17 @@ export function createSessionRoomRouter(getSession: () => CoreSession | undefine
   };
   const norm = (who: string) => (who.startsWith("@") ? who.slice(1) : who);
   return {
-    actorId: async (api, callCtx) => (await api.snapshot(ActorState, api.conversationId, callCtx))?.id,
+    actorId: (api, callCtx) => resolveEffectiveActorId(api, api.conversationId, callCtx),
     say: (actor, args, callCtx) => requireSession().rooms.say(actor, args, callCtx),
     listen: (args, api, callCtx) => requireSession().rooms.listen(args, api, callCtx),
     cancel: async (_args, api, callCtx) => {
-      const state = await api.snapshot(ActorState, api.conversationId, callCtx);
-      if (state?.id) await api.commit(tx => clearWaitEdge(tx, "actor:" + state.id, "wait:" + api.taskId), callCtx);
+      const effectiveId = await resolveEffectiveActorId(api, api.conversationId, callCtx);
+      if (effectiveId) await api.commit(tx => clearWaitEdge(tx, "actor:" + effectiveId, "wait:" + api.taskId), callCtx);
     },
     makeRoom: async (actor, args, callCtx) => {
       const bound = requireSession();
       const existing = (await bound.harness.snapshot(Rooms, callCtx))?.byId["room:" + args.name];
-      if (existing && !existing.members.includes(actor)) throw new Error("room_member_required");
+      if (existing && !existing.members.includes(seatId(actor))) throw new Error("room_member_required");
       await bound.rooms.addMember(args.name, actor, callCtx);
       for (const member of args.members ?? []) {
         const target = norm(member.who);
@@ -338,14 +339,15 @@ export function createSessionRoomRouter(getSession: () => CoreSession | undefine
     listRooms: async (actor, callCtx) => {
       const bound = requireSession();
       const all = (await bound.harness.snapshot(Rooms, callCtx))?.byId ?? {};
-      return Object.values(all).filter(room => visibleRoom(room, actor));
+      const key = seatId(actor);
+      return Object.values(all).filter(room => visibleRoom(room, key));
     },
     readRoom: async (actor, name, callCtx) => {
       const bound = requireSession();
       const all = (await bound.harness.snapshot(Rooms, callCtx))?.byId ?? {};
       const direct = all[name] ?? all["room:" + name]
         ?? Object.values(all).find(r => r.id === name || r.id === "room:" + name || r.id.endsWith("/" + name));
-      return direct && visibleRoom(direct, actor) ? direct : null;
+      return direct && visibleRoom(direct, seatId(actor)) ? direct : null;
     },
   };
 }

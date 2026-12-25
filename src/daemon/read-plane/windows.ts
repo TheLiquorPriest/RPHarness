@@ -148,6 +148,20 @@ export async function resolveConversationId(sql: ISql, sessionId: string, explic
 
 type Chain = NonNullable<Awaited<ReturnType<typeof loadConversationChain>>>;
 
+// Pi's latestEntryId is the newest *visible* entry. An empty child can
+// inherit through several forks, each narrowing the inclusive cutoff.
+export async function conversationTip(sql: ISql, sessionId: string, chain: Chain) {
+  for (const { conversationId, upper } of chain.segments) {
+    const [tip] = await sql<{ id: string; xmin: string }[]>`
+      SELECT id, xmin FROM rph_entries
+      WHERE session_id = ${sessionId} AND conversation_id = ${conversationId}
+        ${upper === undefined ? sql`` : sql`AND id <= ${upper}`}
+      ORDER BY id DESC LIMIT 1
+    `;
+    if (tip) return tip;
+  }
+}
+
 // The active window may start after a reset or compaction. Load only the
 // requested historical sources, respecting each ancestor's inclusive fork cut.
 async function selectedEntries(sql: ISql, id: string, chain: Chain, ids: Set<EntryId>, window: EntryRecord[]) {
@@ -213,12 +227,12 @@ async function windowEntry(
     const entries = await selectedEntries(sql, input.id, chain, needed, window);
     const visible = new Map(buildContextInventory([...entries.values()].sort((a, b) => a.id - b.id))
       .items.map(item => [item.entryId, item.inContext]));
+    const selected = new Set([...ids].filter(target => input.action !== "bring_back" || !visible.get(target)));
     const head = window.findLast(entry => entry.head !== undefined)?.head;
     const changed = new Set<EntryId>();
-    for (const target of ids) {
+    for (const target of selected) {
       const entry = entries.get(target);
       if (!entry || !visible.has(target)) throw new Error("entry_missing");
-      if (input.action === "bring_back" && visible.get(target) && !checkpoint) continue;
       if (input.action !== "let_go") {
         if (removed?.[target] || entry.kind === "rph.window" || entry.kind === "rph.excise") throw new Error("entry_retracted");
         if (!entry.model?.length) throw new Error("entry_missing");
@@ -232,12 +246,12 @@ async function windowEntry(
       if (head !== undefined && target < head) {
         if (input.action === "let_go") released.push(target);
         const group = groups.get(target);
-        if (group && !changed.has(group.id)) {
+        if (group && visible.get(group.id) && !changed.has(group.id)) {
           changed.add(group.id);
           const kept: Message[] = [];
           if ((group.data as JsonObject).handoffNote && group.model?.[0]) kept.push(group.model[0]);
           for (const key of members.get(group.id)!) {
-            if (ids.has(key) || groups.get(key) !== group) continue;
+            if (selected.has(key) || groups.get(key) !== group) continue;
             const original = entries.get(key);
             if (!original?.model) throw new Error("entry_missing");
             kept.push(...original.model);
@@ -251,10 +265,6 @@ async function windowEntry(
         }
       } else {
         edits.push(messages ? { target, action: "replace", messages } : { target, action: "omit" });
-        if (checkpoint && messages) {
-          sources.push(target);
-          restored.push(...messages);
-        }
       }
       note = undefined;
     }
@@ -267,7 +277,7 @@ async function windowEntry(
     ...(sources.length && { sources, ...(input.action !== "let_go" && { restored: true }) }),
   };
   return { id, conversationId: chain.root.id, kind: "rph.window", edits,
-    ...(checkpoint && { head: id }), ...(restored.length && { model: restored }),
+    ...(handoff && { head: id }), ...(restored.length && { model: restored }),
     ...(Object.keys(data).length && { data }) };
 }
 
@@ -290,8 +300,7 @@ export async function curateWindowDirect(
       meta.conversation_id === null ? undefined : Number(meta.conversation_id));
     const chain = await loadConversationChain(tx, input.id, conv);
     if (!chain) throw new Error("conversation_missing");
-    const [tip] = await tx<{ id: string }[]>`SELECT id FROM rph_entries
-      WHERE session_id = ${input.id} AND conversation_id = ${conv} ORDER BY id DESC LIMIT 1`;
+    const tip = await conversationTip(tx, input.id, chain);
     const currentHeadId = Number(tip?.id ?? 0);
     const fullWindow = () => queryFullWindowEntries(tx, input.id, chain.segments);
     const tokens = (entries: EntryRecord[]) => buildContextInventory(entries, { completeWindow: true }).tokens!;

@@ -346,7 +346,8 @@ export function StudioLayout(props: Props) {
       {desktop && <button class="icon inspector-close" aria-label="Collapse inspector" title="Collapse inspector"
         onClick={() => setDesktopInspectorOpen(false)}>×</button>}
     </div>
-    {activeTab === "Context" ? <ContextDrawer {...props} /> : activeTab === "Tasks" ? <TaskGraph {...props} /> : <>
+    {activeTab === "Context" ? <ContextDrawer {...props} catalog={studio && !preview ? library?.catalog : undefined} />
+      : activeTab === "Tasks" ? <TaskGraph {...props} /> : <>
       <div class="lineage"><span>{branchInfo.pillLabel}</span> {title}</div>
       {library && !preview && <BranchControls {...props} library={library} view={view} />}
       {view && <Artifacts view={view} />}
@@ -415,8 +416,8 @@ export function StudioLayout(props: Props) {
         {!preview && (!desktop || !showDesktopInspector) && <ContextMeter inventory={session.contextInventory} open={openContext} compact />}
       </header>
       {renameAction.error && <p role="alert">{renameAction.error}</p>}
-      {multiple && view && <Coordination view={view} viewer={mux.viewer} choose={chooseSeat}
-        holds={session.holds} waitGraph={session.waitGraph} />}
+      {(multiple || preview) && view && <Coordination view={view} viewer={mux.viewer} choose={chooseSeat}
+        holds={session.holds} waitGraph={session.waitGraph} actors={session.actors} />}
       {mux.error && <div role="alert">{mux.error} <button onClick={mux.refresh}>Retry</button></div>}
       {stage ? <>
         {view && library ? <Stage key={JSON.stringify([mux.viewer, roomId])} {...props} catalog={library.catalog}

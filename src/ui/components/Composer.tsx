@@ -3,20 +3,29 @@
 // and Continue shown strictly when the previous turn ended interrupted/errored.
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { AgentState, InboxItem, InboxState } from "@earendil-works/pi-durable";
-import type { HostModelInfo, PendingApproval, PendingQuestion, RphSessionClient } from "rp-harness/client";
+import type { HostModelInfo, HumanGateResolveOutcome, PendingApproval, PendingQuestion, RphSessionClient } from "rp-harness/client";
 import { useAction, useModal, type ChatProps } from "../hooks/useClient.ts";
 import { ContextMeter } from "../mobile/MobileDrawerLayout.tsx";
 import { liveState } from "./EntryRow.tsx";
 import { canonicalProvider } from "../../models/provider.ts";
 import { capitalizeEffort, effortOptions, findModelInfo, formatConnectionLabel, humanConnection, humanizeToolName, shouldShowContinue } from "./entry-helpers.ts";
 
-function Approval({ item, slots, session, client }: ChatProps & { item: PendingApproval }) {
-  const { busy, run, error } = useAction();
+const gateMessages = {
+  already_answered: "Already answered — refreshing.",
+  target_changed: "This request changed — review the updated details.",
+  expired: "This request expired before it could be answered.",
+};
+type GateStatus = Exclude<HumanGateResolveOutcome["status"], "resolved">;
+type GateProps<T> = ChatProps & { item: T; notice?: GateStatus; report(status: GateStatus): void };
+
+function Approval({ item, slots, session, client, notice, report }: GateProps<PendingApproval>) {
+  const { busy: sending, run, error } = useAction();
+  const busy = sending || !!notice;
   const { taskId, key, callId, revision, digest } = item;
   const answer = (decision: "approve" | "deny" | "approve_spend_limit" | "end_job") =>
     run(async () => {
       const outcome = await client.answerApproval({ taskId, key, callId, expectedRevision: revision, digest, decision });
-      if (outcome.status !== "resolved") throw new Error(outcome.status);
+      if (outcome.status !== "resolved") report(outcome.status);
     });
   const preview = slots?.renderApprovalPreview?.(item, session);
   const isSpend = item.kind === "spend_limit";
@@ -38,12 +47,14 @@ function Approval({ item, slots, session, client }: ChatProps & { item: PendingA
         <button disabled={busy} onClick={() => answer("deny")}>Deny</button>
       </>}
     </div>
+    {notice && <p role="status">{gateMessages[notice]}</p>}
     {error && <p role="alert">{error}</p>}
   </section>;
 }
 
-function Question({ item, client }: ChatProps & { item: PendingQuestion }) {
-  const { busy, run, error } = useAction();
+function Question({ item, client, notice, report }: GateProps<PendingQuestion>) {
+  const { busy: sending, run, error } = useAction();
+  const busy = sending || !!notice;
   const [text, setText] = useState("");
   const { taskId, key, callId, revision } = item;
   const reply = (action: "answer" | "pass_empty", answer?: string) =>
@@ -51,7 +62,7 @@ function Question({ item, client }: ChatProps & { item: PendingQuestion }) {
       const outcome = await client.answerQuestion({
         taskId, key, callId, expectedRevision: revision, action, ...(answer !== undefined ? { answer } : {}),
       });
-      if (outcome.status !== "resolved") throw new Error(outcome.status);
+      if (outcome.status !== "resolved") report(outcome.status);
     });
   return <section class="gate">
     <strong>{item.question}</strong>
@@ -60,25 +71,53 @@ function Question({ item, client }: ChatProps & { item: PendingQuestion }) {
         <button type="button" class="choice" disabled={busy} onClick={() => reply("answer", answer)}>{answer}</button>)}
       <button type="button" disabled={busy} onClick={() => reply("pass_empty")}>Go on (no note)</button>
     </div>
-    <form onSubmit={e => { e.preventDefault(); if (text.trim()) void reply("answer", text); }}>
+    <form onSubmit={e => { e.preventDefault(); if (!busy && text.trim()) void reply("answer", text); }}>
       <input value={text} onInput={e => setText(e.currentTarget.value)} placeholder="Your reply" aria-label="Your reply" />
       <button disabled={busy || !text.trim()}>Reply</button>
     </form>
+    {notice && <p role="status">{gateMessages[notice]}</p>}
     {error && <p role="alert">{error}</p>}
   </section>;
 }
 
 export function GateCards(props: ChatProps) {
+  return <Decisions key={JSON.stringify([props.session.id, props.session.view.conversation.id])} {...props} />;
+}
+
+// The live watch can replace or retire a gate before its CAS reply arrives.
+// Keep that reply visible without attaching it to the next revision.
+function Decisions(props: ChatProps) {
   const { pendingApprovals, pendingQuestions, status } = props.session;
+  const [notices, setNotices] = useState(() => new Map<string, GateStatus>());
+  function update(key: string, notice?: GateStatus) {
+    setNotices(previous => {
+      const next = new Map(previous);
+      if (notice) next.set(key, notice);
+      else next.delete(key);
+      return next;
+    });
+  }
   const total = pendingApprovals.length + pendingQuestions.length;
-  if (!total) return null;
+  if (!total && !notices.size) return null;
+  const gates = [...pendingApprovals, ...pendingQuestions].map(item => ({
+    item, key: JSON.stringify([item.kind, item.taskId, item.key, item.callId, item.revision, "digest" in item ? item.digest : undefined]),
+  }));
+  const current = new Set(gates.map(gate => gate.key));
   return <fieldset class="gates" disabled={status !== "live"}>
     {total > 1 && <div class="gates-summary" role="status">
       <span>{total} pending decisions</span>
       <small>Scroll to review all</small>
     </div>}
-    {pendingApprovals.map(a => <Approval key={JSON.stringify([a.taskId, a.key, a.digest])} item={a} {...props} />)}
-    {pendingQuestions.map(q => <Question key={JSON.stringify([q.taskId, q.key])} item={q} {...props} />)}
+    {Array.from(notices, ([key, notice]) => !current.has(key) && <div class="gate" key={key}>
+      <p role="status">{notice === "already_answered" ? "Already answered." : gateMessages[notice]}</p>
+      <button type="button" onClick={() => update(key)}>Dismiss</button>
+    </div>)}
+    {gates.map(({ item, key }) => {
+      const report = (notice: GateStatus) => update(key, notice);
+      return "digest" in item
+        ? <Approval key={key} item={item} notice={notices.get(key)} report={report} {...props} />
+        : <Question key={key} item={item} notice={notices.get(key)} report={report} {...props} />;
+    })}
   </fieldset>;
 }
 

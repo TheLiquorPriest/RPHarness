@@ -34,7 +34,7 @@ import type {
 import type { Sql } from "postgres";
 import { buildContextInventory, previewFromEntry } from "../../context/window/zoom.ts";
 import {
-  curateWindowDirect, loadConversationChain, materializeDoc, queryFullWindowEntries, readDocumentSlice, resolveConversationId,
+  conversationTip, curateWindowDirect, loadConversationChain, materializeDoc, queryFullWindowEntries, readDocumentSlice, resolveConversationId,
 } from "./windows.ts";
 export { loadConversationChain, materializeDocById, queryFullWindowEntries } from "./windows.ts";
 import { multiplexReads } from "./multiplex.ts";
@@ -188,6 +188,7 @@ function buildProvenanceMap(
       ...(connectionName ? { connectionName } : {}),
       ...(model ? { model } : {}),
       ...(effort ? { effort } : {}),
+      ...(stored?.thinkingSummary !== undefined && { thinkingSummary: stored.thinkingSummary }),
       ...(typeof (stored?.timestamp ?? msg.timestamp) === "number" ? { timestamp: stored?.timestamp ?? msg.timestamp } : {}),
       ...(typeof (stored?.durationMs ?? provData?.durationMs) === "number"
         ? { durationMs: Number(stored?.durationMs ?? provData?.durationMs) }
@@ -258,6 +259,8 @@ export function createReadPlane(options: ReadPlaneOptions) {
       const limits = summary.limits ?? state?.limits ?? (turns ? { maxTurns: turns } : undefined);
       return { id: summary.id, name: summary.name, conversationId: summary.conversationId,
         standing: summary.standing ?? state?.standing ?? false,
+        standingPaused: summary.standingPaused ?? state?.standingPaused ?? false,
+        configGeneration: summary.configGeneration ?? state?.configGeneration ?? 0,
         ...(role && { role }), ...(effectiveModel && { model: canonicalModel(effectiveModel) }),
         ...(thinkingLevel && { thinkingLevel }), ...(sampling && { sampling }), ...(limits && { limits }) };
     });
@@ -309,8 +312,7 @@ export function createReadPlane(options: ReadPlaneOptions) {
   }
   async function inventoryFor(id: string, chain: NonNullable<Awaited<ReturnType<typeof loadConversationChain>>>,
     capacity?: number, complete?: EntryRecord[]): Promise<ContextInventory> {
-    const [tip] = await sql`SELECT id, xmin FROM rph_entries
-      WHERE session_id = ${id} AND conversation_id = ${chain.root.id} ORDER BY id DESC LIMIT 1`;
+    const tip = await conversationTip(sql, id, chain);
     const key = JSON.stringify([id, chain.segments, tip?.id, tip?.xmin]);
     let projection = inventories.get(key);
     if (!projection) {

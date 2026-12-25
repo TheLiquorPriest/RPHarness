@@ -79,8 +79,8 @@ export function useConversationRead(
         setState({ sessionId, conversationId, loading: false, error: "Session unavailable" });
         return;
       }
+      // The read-plane client already upgrades an active run and publishes failures.
       opened = createReadPlaneSessionClient(catalog!, read);
-      if (read.activeRun) void opened.ensureLive().catch(() => {});
       setState({ sessionId, conversationId, client: opened, read, loading: false, error: "" });
     }
 

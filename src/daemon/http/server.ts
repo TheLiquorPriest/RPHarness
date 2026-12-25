@@ -199,8 +199,8 @@ export async function serve(services: Services, listen: { host: string; port: nu
         const conversationId = input.conversationId ?? ref.view.value.conversation.id;
         const head = async () => {
           const page = await ref.entries({ conversationId, limit: 1, order: "descending" }, callCtx);
-          const tip = page.items[0];
-          return tip?.conversationId === conversationId ? tip.id : 0;
+          // Pi's descending scan already applies every ancestor's fork cutoff.
+          return page.items[0]?.id ?? 0;
         };
         const tokens = async () => {
           const inventory = await readPlane.readContextInventory({ id, conversationId }, callCtx);

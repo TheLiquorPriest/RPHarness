@@ -1,11 +1,12 @@
 // PLAN §§4, 2.1.1.10 (W4). Narrow modal drawers and human-labeled Context window
 // inventory with plain-English controls (Drop from memory, Restore, Start fresh window).
 import type { ComponentChildren } from "preact";
-import { useState } from "preact/hooks";
-import type { ContextInventory, ContextWindowItem, RphChatMode, RphSessionClient } from "rp-harness/client";
+import { useRef, useState } from "preact/hooks";
+import type { ContextInventory, ContextWindowItem, RphCatalogClient, RphChatMode, RphSessionClient } from "rp-harness/client";
 import { useModal, useAction, type ChatProps } from "../hooks/useClient.ts";
 import { cacheStatus } from "../components/multiplex.ts";
 import { cleanDisplayName, contextBadge } from "../components/entry-helpers.ts";
+import { DocumentSliceViewer } from "../components/DocumentSliceViewer.tsx";
 
 export type Panel = "sessions" | "inspector";
 
@@ -77,7 +78,56 @@ function InventoryItem({ client, item, disabled, activeSpeakerName, housekeeping
   </li>;
 }
 
-export function ContextDrawer({ session, client, mode, speakerName, compact, open }: ChatProps & { compact?: boolean; open?(): void }) {
+type DocumentTarget = { documentId: number; seq?: number };
+
+// The catalog reads a known document. Resolve links locally and bind the
+// request to this session, never fetch an address supplied by the reader.
+function documentTarget(input: string, sessionId: string): DocumentTarget | undefined {
+  const positive = (value: string) => /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) && Number(value) > 0;
+  if (positive(input)) return { documentId: Number(input) };
+  if (!URL.canParse(input, location.href)) return;
+  const url = new URL(input, location.href);
+  const parts = url.pathname.match(/\/api\/v2\/sessions\/([^/]+)\/documents\/(\d+)\/slice\/?$/);
+  if (url.origin !== location.origin || !parts || !positive(parts[2])) return;
+  try {
+    if (decodeURIComponent(parts[1]) !== sessionId) return;
+  } catch (error) {
+    if (error instanceof URIError) return;
+    throw error;
+  }
+  const revisions = url.searchParams.getAll("seq");
+  if (revisions.length > 1 || (revisions.length && !positive(revisions[0]))) return;
+  return { documentId: Number(parts[2]), ...(revisions.length && { seq: Number(revisions[0]) }) };
+}
+
+function DocumentPreview({ catalog, sessionId }: { catalog: RphCatalogClient; sessionId: string }) {
+  const [target, select] = useState<DocumentTarget>();
+  const [invalid, warn] = useState(false);
+  const input = useRef<HTMLInputElement>(null);
+  return <section class="doc-preview">
+    <form onSubmit={e => {
+      e.preventDefault();
+      const next = documentTarget(input.current!.value.trim(), sessionId);
+      warn(!next);
+      if (next) select(next);
+    }}>
+      <label>Session document
+        <input ref={input} placeholder="Document link or number" required aria-invalid={invalid}
+          onInput={() => warn(false)} />
+      </label>
+      <button type="submit">Open</button>
+    </form>
+    {invalid && <p role="alert">Enter a document link or number for this session.</p>}
+    {target && <DocumentSliceViewer catalog={catalog} sessionId={sessionId} {...target}
+      title={`Document ${target.documentId}`} onClose={() => {
+        select(undefined);
+        input.current?.focus();
+      }} />}
+  </section>;
+}
+
+export function ContextDrawer({ session, client, mode, speakerName, compact, open, catalog }:
+  ChatProps & { compact?: boolean; open?(): void; catalog?: RphCatalogClient }) {
   const { tokens, capacity, items } = session.contextInventory;
   const zones = cacheStatus(session.contextInventory);
   const [limit, setLimit] = useState(40);
@@ -117,6 +167,7 @@ export function ContextDrawer({ session, client, mode, speakerName, compact, ope
       {error && <p role="alert">{error}</p>}
       <label class="subtle"><input type="checkbox" checked={checkpoint}
         onChange={e => setCheckpoint(e.currentTarget.checked)} /> Save edits as housekeeping checkpoint</label>
+      {catalog && <DocumentPreview key={session.id} catalog={catalog} sessionId={session.id} />}
       <div class="section-title">Entries in window <span>{items.length}</span></div>
       <ul>{items.slice(0, limit).map(item => <InventoryItem key={item.entryId} {...{ item, client, disabled, activeSpeakerName, housekeepingCheckpoint: checkpoint }} />)}</ul>
       {items.length > limit && <button onClick={() => setLimit(limit + 40)}>Show more entries</button>}

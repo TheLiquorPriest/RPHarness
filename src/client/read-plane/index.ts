@@ -334,8 +334,8 @@ function fromRead(catalog: RphCatalogClient, initial: ReadConversationResult, op
       const conversationId = args.conversationId ?? latest.conversationId;
       const read = conversationId === latest.conversationId ? latest : await readConversation({ conversationId, limit: 1 });
       if (!read) throw new Error("conversation_missing");
-      const tip = read.view.entries.at(-1);
-      const expectedHeadEntryId = tip?.conversationId === conversationId ? tip.id : 0;
+      // The view includes the parent's visible tail on a freshly forked child.
+      const expectedHeadEntryId = args.expectedHeadEntryId ?? read.view.entries.at(-1)?.id ?? 0;
       const result = await curateWindowDirect({ ...args, conversationId, expectedHeadEntryId });
       if (result.conflict) throw new Error("window_conflict");
       return result.ok;

@@ -12,7 +12,7 @@ import type {
   UsageWindowRead,
 } from "./models/types.ts";
 import type { HostGuidanceRoots, SessionKindTag } from "./host-types.ts";
-import { CreateChannelOptionsSchema, DrainStageOptionsSchema, MuxChannelDocSchema, MuxMessageDocSchema,
+import { CreateChannelOptionsSchema, MuxChannelDocSchema, MuxMessageDocSchema,
   MuxSeatRecordSchema, RegisterSeatInputSchema, SeatFaultRecordSchema,
   MuxDeliveryModeSchema, MuxDispositionSchema, MuxArtifactViewSchema } from "pi-multiplex/schemas";
 import { AbortEpochInputSchema, AbortEpochResultSchema, ActorSummarySchema, AnswerApprovalInputSchema,
@@ -26,7 +26,7 @@ import { AbortEpochInputSchema, AbortEpochResultSchema, ActorSummarySchema, Answ
   JoinStandingActorsInputSchema, JoinStandingActorsResultSchema, MultiplexQuerySchema, MultiplexSummarySchema,
   PendingApprovalViewSchema, PendingQuestionViewSchema, ReadDocumentSliceInputSchema, ReadDocumentSliceResultSchema,
   ReadEventsInputSchema, ReadEventsResultSchema, RoomMessageSchema, RoomSummarySchema,
-  RphReadMultiplexViewResultSchema, ScopedHoldInputSchema,
+  RphDrainStageOptionsSchema, RphReadMultiplexViewResultSchema, ScopedHoldInputSchema,
   ScopedHoldResultSchema, SessionBranchSchema, SessionForkSchema, WaitGraphDocSchema,
   WakeActorNowInputSchema, WakeActorNowResultSchema, WakeStandingActorsInputSchema, WakeStandingActorsResultSchema,
   WithdrawQueuedSubmissionInputSchema, WithdrawQueuedSubmissionResultSchema } from "./models/schemas.ts";
@@ -155,7 +155,7 @@ export const SessionContract = remote("rph.session", {
     reportSeatFault: method(SeatFaultRecordSchema, int()),
     retrySeat: method(obj({ seatId: str({ min: 1 }) }), MuxSeatRecordSchema),
     createChannel: method(chordRecords(CreateChannelOptionsSchema), MuxChannelDocSchema),
-    drainStage: method(DrainStageOptionsSchema, arr(MuxMessageDocSchema)),
+    drainStage: method(RphDrainStageOptionsSchema, arr(MuxMessageDocSchema)),
     promoteArtifacts: method(obj({ fromSessionId: str(), artifactIds: arr(str()) }), arr(MuxArtifactViewSchema)),
     discardBranch: method(empty, MuxDispositionSchema),
     compact: method(obj({ ...target, instructions: opt(str()) }), obj({ taskId: int() })),

@@ -39112,6 +39112,12 @@ var HostToolResultSchema = obj({
   receipt: opt(jsonObject),
   isError: opt(bool())
 });
+var RphDrainStageOptionsSchema = obj({
+  stage: name2,
+  seatIds: opt(arr(name2)),
+  now: opt(num()),
+  runEpochId: opt(name2)
+});
 var MultiplexQuerySchema = obj({
   id: name2,
   viewerSeatId: name2,
@@ -39827,7 +39833,7 @@ var SessionContract = remote("rph.session", {
     reportSeatFault: method(SeatFaultRecordSchema, int2()),
     retrySeat: method(obj2({ seatId: str2({ min: 1 }) }), MuxSeatRecordSchema),
     createChannel: method(chordRecords(CreateChannelOptionsSchema), MuxChannelDocSchema),
-    drainStage: method(DrainStageOptionsSchema, arr2(MuxMessageDocSchema)),
+    drainStage: method(RphDrainStageOptionsSchema, arr2(MuxMessageDocSchema)),
     promoteArtifacts: method(obj2({ fromSessionId: str2(), artifactIds: arr2(str2()) }), arr2(MuxArtifactViewSchema)),
     discardBranch: method(empty, MuxDispositionSchema),
     compact: method(obj2({ ...target2, instructions: opt(str2()) }), obj2({ taskId: int2() })),
@@ -56980,7 +56986,8 @@ var RPH_UI_CSS = `
   & .mobile .model { max-width:clamp(32%,100% - 170px,60%) }
   & .mobile .drawer input { font-size:16px }
   & .mobile .chrome { padding-top:env(safe-area-inset-top); height:calc(54px + env(safe-area-inset-top)) }
-  & .mobile :is(button,select,textarea,input,summary) { min-height:44px; min-width:44px }
+  & .mobile :is(button,select,textarea,input:not([type=checkbox]),summary) { min-height:44px; min-width:44px }
+  & .mobile .inventory label.checkpoint-toggle { min-height:44px }
   & .mobile button.icon { width:44px; height:44px }
   & .mobile summary { align-content:center }
   & .mobile details.thinking { padding-block:0 }

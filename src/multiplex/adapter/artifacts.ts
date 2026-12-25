@@ -202,7 +202,7 @@ async function amend(tx: Tx, input: Amend, artifact: MuxArtifactDoc, state: Arti
       part.readiness = "anchored";
     } else if (changed.has(id) || part.feedsFromSectionIds?.some(section => changed.has(section))) {
       part.readiness = "superseded";
-    } else if (part.readiness !== "released") {
+    } else if (part.readiness !== "released" && part.readiness !== "superseded") {
       part.readiness = "anchored";
     }
   }

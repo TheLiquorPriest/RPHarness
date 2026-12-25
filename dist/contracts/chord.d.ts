@@ -606,6 +606,7 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                     stage: string;
                     seatIds?: string[] | undefined;
                     now?: number | undefined;
+                    runEpochId?: string | undefined;
                 }>, Schema<{
                     channelId: string;
                     fromSeatId: string;

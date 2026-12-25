@@ -80,7 +80,7 @@ async function quiescence(tx: Tx) {
           const queued = (await tx.doc(InboxDoc, conv)).items.length > 0;
           const parked = human.has(conv) || (await isActorHeldInTx(tx, conv)).held;
           const running = seat.kind === "pi_agent" && !!(await tx.doc(LiveDoc, conv)).run;
-          live.set(conv, queued ? "busy" : parked ? "parked" : running ? "busy" : "idle");
+          live.set(conv, parked ? "parked" : (queued || running) ? "busy" : "idle");
         }
         if (conv && live.get(conv) === "parked") parkedOnHumanSeats.push(id);
         else if ((conv && live.get(conv) === "busy") || (seat.kind !== "pi_agent" && seat.status !== "idle")) return;
@@ -546,9 +546,11 @@ export function createRoomEngine(harness: Harness, actors: ActorRegistry, mux: M
           case "room_idle": return { status: value.kind, channelId: value.channelId, idleSeats: value.idleSeats,
             parkedOnHumanSeats: value.parkedOnHumanSeats, faultedSeats: value.faultedSeats };
           case "preempted": {
-            // Previously parked tasks can carry the original untagged wake.
+            // Previously parked tasks can carry the original untagged wake; direct
+            // urgent_steer wakes carry taskId (not channel seq) and no partitionKey.
             const lease = await leaseOf(tx, value.message.roomId, key, mux, ctx);
-            if (!lease.active || !inLease(value.message.id, undefined, lease)) throw new Error("room_member_required");
+            if (!lease.active || (value.reason !== "urgent_steer" && !inLease(value.message.id, undefined, lease)))
+              throw new Error("room_member_required");
             return { status: value.kind, reason: value.reason, message: value.message };
           }
           case "cycle_detected": return { status: value.kind, cyclePath: value.cyclePath, brokenEdge: value.brokenEdge };

@@ -17,6 +17,12 @@ export declare const HostToolSpecSchema: Schema<HostToolSpec>;
 export declare const HostToolCallSchema: Schema<HostToolCall>;
 export declare const HostToolContentBlockSchema: Schema<HostToolContentBlock>;
 export declare const HostToolResultSchema: Schema<HostToolResult>;
+export declare const RphDrainStageOptionsSchema: Schema<{
+    stage: string;
+    seatIds?: string[] | undefined;
+    now?: number | undefined;
+    runEpochId?: string | undefined;
+}>;
 export declare const MultiplexQuerySchema: Schema<{
     id: string;
     viewerSeatId: string;

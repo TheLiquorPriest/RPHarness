@@ -155874,6 +155874,12 @@ var HostToolResultSchema = obj({
   receipt: opt(jsonObject),
   isError: opt(bool())
 });
+var RphDrainStageOptionsSchema = obj({
+  stage: name2,
+  seatIds: opt(arr(name2)),
+  now: opt(num()),
+  runEpochId: opt(name2)
+});
 var MultiplexQuerySchema = obj({
   id: name2,
   viewerSeatId: name2,
@@ -156589,7 +156595,7 @@ var SessionContract = remote("rph.session", {
     reportSeatFault: method(SeatFaultRecordSchema, int2()),
     retrySeat: method(obj2({ seatId: str2({ min: 1 }) }), MuxSeatRecordSchema),
     createChannel: method(chordRecords(CreateChannelOptionsSchema), MuxChannelDocSchema),
-    drainStage: method(DrainStageOptionsSchema, arr2(MuxMessageDocSchema)),
+    drainStage: method(RphDrainStageOptionsSchema, arr2(MuxMessageDocSchema)),
     promoteArtifacts: method(obj2({ fromSessionId: str2(), artifactIds: arr2(str2()) }), arr2(MuxArtifactViewSchema)),
     discardBranch: method(empty, MuxDispositionSchema),
     compact: method(obj2({ ...target2, instructions: opt(str2()) }), obj2({ taskId: int2() })),
@@ -173109,7 +173115,7 @@ async function quiescence(tx) {
           const queued = (await tx.doc(InboxDoc, conv)).items.length > 0;
           const parked = human.has(conv) || (await isActorHeldInTx(tx, conv)).held;
           const running = seat.kind === "pi_agent" && !!(await tx.doc(LiveDoc, conv)).run;
-          live.set(conv, queued ? "busy" : parked ? "parked" : running ? "busy" : "idle");
+          live.set(conv, parked ? "parked" : queued || running ? "busy" : "idle");
         }
         if (conv && live.get(conv) === "parked")
           parkedOnHumanSeats.push(id);
@@ -173655,7 +173661,7 @@ function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
             };
           case "preempted": {
             const lease = await leaseOf(tx, value.message.roomId, key, mux, ctx);
-            if (!lease.active || !inLease(value.message.id, undefined, lease))
+            if (!lease.active || value.reason !== "urgent_steer" && !inLease(value.message.id, undefined, lease))
               throw new Error("room_member_required");
             return { status: value.kind, reason: value.reason, message: value.message };
           }
@@ -190037,7 +190043,7 @@ async function amend(tx, input, artifact, state) {
       part.readiness = "anchored";
     } else if (changed.has(id) || part.feedsFromSectionIds?.some((section) => changed.has(section))) {
       part.readiness = "superseded";
-    } else if (part.readiness !== "released") {
+    } else if (part.readiness !== "released" && part.readiness !== "superseded") {
       part.readiness = "anchored";
     }
   }

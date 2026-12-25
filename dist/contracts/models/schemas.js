@@ -64,6 +64,12 @@ export const HostToolResultSchema = obj({
     text: opt(str()), output: opt(arr(HostToolContentBlockSchema)), details: opt(jsonObject),
     structuredOutput: opt(JsonValueSchema), receipt: opt(jsonObject), isError: opt(bool()),
 });
+export const RphDrainStageOptionsSchema = obj({
+    stage: name,
+    seatIds: opt(arr(name)),
+    now: opt(num()),
+    runEpochId: opt(name),
+});
 export const MultiplexQuerySchema = obj({ id: name, viewerSeatId: name, channelId: opt(name),
     beforeSeq: opt(positive), limit: opt(natural) });
 export const MultiplexSummarySchema = obj({ seats: natural, channels: natural, activeBarriers: natural,

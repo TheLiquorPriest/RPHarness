@@ -3,20 +3,22 @@
 // ApprovalSignal. Only the external process can continue its stdio request.
 import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
-import type { JsonValue } from "@earendil-works/chord/json";
+import { copyJson, type JsonValue } from "@earendil-works/chord/json";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
   AssistantEntry, defineTask, LiveDoc, type Conversation, type Harness, type Registry,
 } from "@earendil-works/pi-durable";
 import type { PendingApproval } from "../../contracts/index.ts";
-import { ApprovalSignal } from "../../daemon/workers/session-runtime.ts";
+import { ActorState } from "../../core/actors/state.ts";
+import { ApprovalSignal } from "../../daemon/workers/supervisor.ts";
+import { PendingApprovals, ResolvedGates } from "../../tools/room/gates.ts";
 import { configFingerprint } from "../mcp-client/gate.ts";
 import { object } from "../rpc.ts";
 import type { AcpCallbacks } from "./client.ts";
 import type { AcpProvenance } from "../acp-driver/driver.ts";
 import { cancelled, type AcpDecision, type AcpPermission, type AcpStop, type AcpUpdate } from "./protocol.ts";
 
-type Approval = { key: string; digest: string };
+type Approval = { key: string; digest: string; callId: string; revision: number };
 const PermissionTask = defineTask<Approval, { phase: "permission" }, boolean>({
   name: "rph.acp.permission", version: 1,
   initial: () => ({ phase: "permission" }),
@@ -29,12 +31,20 @@ const PermissionTask = defineTask<Approval, { phase: "permission" }, boolean>({
         }), context);
         return;
       }
-      const result = answer.kind === "value" && answer.value.digest === input.digest && answer.value.approved;
-      await runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result } }), context);
+      const result = answer.kind === "value" && answer.value.digest === input.digest &&
+        answer.value.callId === input.callId && answer.value.expectedRevision === input.revision &&
+        answer.value.decision === "approve" && answer.value.approved;
+      await runtime.commit(async tx => {
+        delete (await tx.doc(PendingApprovals)).byTask[runtime.taskId];
+        return { status: "terminal", outcome: { status: "completed", result } };
+      }, context);
     },
   },
   async abort(_task, runtime, context) {
-    await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context);
+    await runtime.commit(async tx => {
+      delete (await tx.doc(PendingApprovals)).byTask[runtime.taskId];
+      return { status: "terminal", outcome: { status: "aborted" } };
+    }, context);
   },
 });
 
@@ -142,28 +152,27 @@ export class AcpPiBridge implements AcpCallbacks {
     if (signal.aborted) return cancelled();
     const key = randomUUID();
     const digest = configFingerprint({ request, key, conversationId: conversation.id });
-    const taskId = await conversation.commit(async tx => {
-      const id = await tx.createTask(PermissionTask, { key, digest },
+    const callId = request.toolCall.toolCallId;
+    const pending = await conversation.commit(async tx => {
+      const actorId = (await tx.doc(ActorState, conversation.id)).id;
+      if (!actorId) throw new Error("actor_missing");
+      const revision = ++(await tx.doc(ResolvedGates)).revision;
+      const taskId = await tx.createTask(PermissionTask, { key, digest, callId, revision },
         { ownership: { kind: "conversation" }, abandonOnRestart: true });
+      const gate = {
+        id: key, kind: "tool_approval" as const, actorId, taskId, callId, revision, createdAt: Date.now(),
+        key, digest, tool: callId, args: copyJson(request), conversationId: conversation.id,
+      };
+      (await tx.doc(PendingApprovals)).byTask[taskId] = gate;
       await tx.appendEntry(conversation.id, { kind: "rph.acp.event",
-        data: { method: "session/request_permission", taskId: id, key, digest, request } as JsonValue });
-      return id;
+        data: { method: "session/request_permission", taskId, key, digest, request: gate.args } });
+      return gate;
     }, ctx);
-    const pending = {
-      id: key,
-      kind: "tool_approval" as const,
-      actorId: sessionId,
-      taskId,
-      callId: request.toolCall.toolCallId,
-      revision: 1,
-      createdAt: Date.now(),
-      key,
-      digest,
-      tool: request.toolCall.toolCallId,
-      args: structuredClone(request) as unknown as JsonValue,
-      conversationId: conversation.id,
+    const { taskId } = pending;
+    const abort = () => {
+      void harness.abortTask(taskId, ctx).catch(error =>
+        console.error("acp_permission_abort_failed", error instanceof Error ? error.name : "unknown"));
     };
-    const abort = () => { void harness.abortTask(taskId, ctx).catch(() => {}); };
     signal.addEventListener("abort", abort, { once: true });
     try {
       harness.resume();

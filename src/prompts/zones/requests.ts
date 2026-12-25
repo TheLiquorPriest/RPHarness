@@ -1,7 +1,7 @@
 // CONTRACT §3.1. Pi Durable records positional section deltas. Project those
 // into Pi AI messages before any provider can fold them into the system prefix,
 // then redistribute Pi's native cache hints on the final provider payload.
-import type { Message, SystemMessage, UserMessage } from "@earendil-works/pi-ai";
+import type { Context, Message, Models, SystemMessage, UserMessage } from "@earendil-works/pi-ai";
 import { contentText, renderSystemMessageUpdate } from "@earendil-works/pi-ai/utils/text";
 import { getCurrentSystemMessage, getInitialSystemMessage } from "@earendil-works/pi-ai/utils/transcript";
 import { AgentDoc, GenerationTask, hook, LiveDoc, type HookApi } from "@earendil-works/pi-durable";
@@ -219,20 +219,29 @@ export function normalizeCrossProviderThinking(messages: readonly Message[], tar
   });
 }
 
+// The worker's host resolves aliases after beforeRequest. Its inner Pi AI
+// stream sees the effective model, including a route changed during a hold.
+const routed = new WeakSet<Models>();
+export function thinkingAtDispatch(models: Models) {
+  routed.add(models);
+  return (context: Context, targetProvider: string): Context => ({
+    ...context, messages: normalizeCrossProviderThinking(context.messages, targetProvider),
+  });
+}
+
 export function zonedPromptHook({ statelessWindow = false }: Pick<CompileZonedPromptOptions, "statelessWindow"> = {}) {
   // Pi reuses the invocation for provider retries. Concurrent seats and new
   // attempts must never share a rendered prefix.
   const prompts = new WeakMap<HookApi, readonly CompiledPromptSegment[]>();
   return hook(GenerationTask, {
     async beforeRequest(request, api, ctx) {
-      const [agent, live] = await Promise.all([api.snapshot(AgentDoc, api.conversationId, ctx),
-        api.snapshot(LiveDoc, api.conversationId, ctx)]);
-      const provider = agent?.model?.provider;
-      let messages = provider ? normalizeCrossProviderThinking(request.messages, provider) : request.messages;
-      // Pi pins an attempt before calling hooks. A change during a hold
-      // must not forward the new provider's signatures to the pinned one.
-      const pinned = live?.generation?.model?.provider;
-      if (pinned && pinned !== provider) messages = normalizeCrossProviderThinking(messages, pinned);
+      let messages = request.messages;
+      if (!routed.has(api.models)) {
+        const ref = (await api.snapshot(LiveDoc, api.conversationId, ctx))?.generation?.model ??
+          (await api.snapshot(AgentDoc, api.conversationId, ctx))?.model;
+        const targetProvider = ref && api.models.getModel(ref.provider, ref.modelId)?.provider;
+        if (targetProvider) messages = normalizeCrossProviderThinking(messages, targetProvider);
+      }
       const initial = getInitialSystemMessage(messages);
       if (!initial) return { messages };
       const next = projectTranscript(messages, initial, statelessWindow);

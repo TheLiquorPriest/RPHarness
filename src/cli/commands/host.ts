@@ -67,13 +67,18 @@ export async function execute(command: string, options: Options, streams: RpcStr
         return await direct(streams, connect, options.session, signal, cancel);
       } finally { output.write(leave); }
     }
+    if (command === "mcp-serve") {
+      if (!options.url) daemon = await listen(options, false);
+      const { serveMcp } = await import("./protocols.ts");
+      return await serveMcp(options.url ?? daemon!.wsUrl, streams, signal);
+    }
     const client = await connect();
     // Once attached, give an interrupted turn a chance to abort its own receipt.
     signal.removeEventListener("abort", cancel);
     signal.throwIfAborted();
-    if (command === "mcp-serve" || command === "acp-serve") {
-      const { serveProtocol } = await import("./protocols.ts");
-      return await serveProtocol(command, client, streams, signal);
+    if (command === "acp-serve") {
+      const { serveAcp } = await import("./protocols.ts");
+      return await serveAcp(client, streams, signal);
     }
     const { runOnce } = await import("./exec.ts");
     return await runOnce(client, options, output, signal);

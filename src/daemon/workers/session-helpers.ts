@@ -2,22 +2,26 @@
 // and telemetry to a single attempt. Pi owns retries and provider dispatch.
 import type { Static } from "@earendil-works/chord";
 import type { Context } from "@earendil-works/chord/context";
+import { copyJson, type JsonRepresentation } from "@earendil-works/chord/json";
 import type { StreamOptions } from "@earendil-works/pi-ai";
+import { contentText } from "@earendil-works/pi-ai/utils/text";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 import { NOOP_TELEMETRY_CONTEXT } from "@earendil-works/pi-telemetry";
-import { AgentDoc, defineExtension, GenerationTask, hook, section, ToolTask, UsageDoc,
-  type AgentState, type ConversationId, type Extension, type GenerationHooks, type Harness, type HookApi, type ModelRef,
-  type SubmissionDraft } from "@earendil-works/pi-durable";
+import { AgentDoc, defineExtension, GenerationTask, hook, InboxDoc, LiveDoc, section, ToolTask, UsageDoc,
+  type AgentState, type ConversationId, type Extension, type Harness, type HookApi, type ModelRef,
+  type SubmissionDraft, type SubmissionId, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import type { ActorLimits, ActorSampling, EnsureActorInputSchema } from "rp-harness/contracts";
 import type { Sql } from "postgres";
 import { autoTitleFromText, contextInventory, isRawMachineTitle } from "../../context/index.ts";
 import { sessionKindLabel } from "rp-harness/contracts";
-import { ActorState, clearWaitEdge, Rooms, visibleRoom, type Actor, type CoreDependencies, type CoreSession } from "../../core/index.ts";
+import { ActorState, bindRunEpoch, clearWaitEdge, isActorHeldInTx, Rooms, RunEpochRegistry, signalWaiters, visibleRoom,
+  waitForAdmission, Waiters, WaitGraph, type Actor, type CoreDependencies, type CoreSession } from "../../core/index.ts";
 import { configureSeat } from "../../core/actors/state.ts";
 import { mapping, type GuidanceResolver } from "../../guidance/index.ts";
-import { clampThinkingLevel, classifyFailure, createRetryExtension, type RetryPolicy, type RphModels } from "../../models/index.ts";
+import { clampThinkingLevel, createRetryExtension, type RetryPolicy, type RphModels } from "../../models/index.ts";
 import { canonicalModel } from "../../models/provider.ts";
 import { seatId } from "../../multiplex/adapter/index.ts";
+import { thinkingAtDispatch } from "../../prompts/zones/requests.ts";
 import { recordCodemodeRunSpan, recordToolCallSpan, RPH_SPAN_NAMES } from "../../telemetry/index.ts";
 import type { createRphFitImagesExtension } from "../../tools/images/processor.ts";
 import type { RoomRouter } from "../../tools/room/tools.ts";
@@ -74,10 +78,31 @@ export async function warmSessionModels(
   return rootModel;
 }
 
-type Input = Omit<Extract<SubmissionDraft, { type: "input" }>, "type"> & { conversationId?: number };
+type Input = Omit<Extract<SubmissionDraft, { type: "input" }>, "type"> & { conversationId?: number; runEpochId?: string };
+
+async function preemptListen(tx: Tx, id: ConversationId, content: Input["content"]) {
+  const actor = await tx.doc(ActorState, id);
+  const node = "actor:" + actor.id;
+  const edge = (await tx.doc(WaitGraph)).edges[node];
+  if (edge?.kind !== "room_listen") return false;
+  const waiter = (await tx.doc(Waiters)).byNode[node];
+  if (!waiter?.taskId || !waiter.room) throw new Error("listen_waiter_missing");
+  const { taskId, room: { channelId } } = waiter;
+  const task = await tx.task(taskId as TaskId);
+  if (task?.conversationId !== id || task.abortRequested ||
+      task.state.status === "terminal" || task.state.status === "completing") return false;
+  const { signalKey } = edge;
+  await clearWaitEdge(tx, node, signalKey);
+  // Direct input does not advance a room cursor. The interrupted tool is
+  // the durable identity of this single wake, outside the channel log.
+  await signalWaiters(tx, [{ taskId, signalKey, payload: { kind: "preempted", reason: "urgent_steer",
+    message: { id: taskId, roomId: channelId, actorId: "user", delivery: "steer", text: contentText(content), at: Date.now() } } }]);
+  return true;
+}
+
 export function workerInput(session: CoreSession, images: ReturnType<typeof createRphFitImagesExtension>,
   host?: HostModelBridge) {
-  return async ({ conversationId, content, ...options }: Input, ctx: Context) => {
+  return async ({ conversationId, content, runEpochId, ...options }: Input, ctx: Context) => {
     const { harness, root } = session;
     const conversation = conversationId === undefined || conversationId === root.id ? root :
       await harness.conversation(conversationId as ConversationId, ctx);
@@ -85,46 +110,59 @@ export function workerInput(session: CoreSession, images: ReturnType<typeof crea
     const model = await readyModel(session, conversation.id, ctx, host);
     const fitted = await images.fitInput(content, model);
     ctx.abortSignal?.throwIfAborted();
-    return conversation.submit({ type: "input", ...options, content: fitted }, ctx);
+    const id = conversation.id;
+    const submissionId = await conversation.commit(async tx => {
+      const { requestId, whenBusy, onAbort, entry } = options;
+      const { run } = await tx.doc(LiveDoc, id);
+      const hold = !run && !options.whenIdle && !options.notify ? await isActorHeldInTx(tx, id, runEpochId) : undefined;
+      const steer = run && whenBusy === "steer";
+      const existing = requestId !== undefined && (runEpochId !== undefined || hold?.held || steer)
+        && await tx.submissionByRequest(id, requestId);
+      if (existing) {
+        if (existing.type !== "input") throw new Error("request_type_mismatch");
+        if (runEpochId !== undefined) {
+          const { epochs } = await tx.doc(RunEpochRegistry);
+          if (!Object.hasOwn(epochs, runEpochId) ||
+              !epochs[runEpochId].submissions.some(s => s.conversationId === id && s.submissionId === existing.id))
+            throw new Error("submission_epoch_mismatch");
+        }
+        return existing.id;
+      }
+      const epoch = runEpochId ?? hold?.runEpochId;
+      const inbox = (hold?.held || steer) && await tx.doc(InboxDoc, id);
+      let admitted: SubmissionId;
+      if (inbox && (hold?.held || await preemptListen(tx, id, fitted))) {
+        // Pi's ordinary idle admission would place immediately. A steer
+        // signal is itself a table write, after which admit cannot read.
+        // Stage Pi's queued input directly in these two cases only.
+        const notify = hold?.held ? await waitForAdmission(tx, id, epoch) : options.notify;
+        const item = await tx.createSubmission({ type: "input", conversationId: id, requestId, notify, status: "queued",
+          trace: ctx.telemetry.propagation?.inject(ctx.telemetry) });
+        admitted = item.id;
+        const queued = { id: admitted, mode: whenBusy === "steer" ? "steer" as const : "followUp" as const,
+          content: fitted, ...(entry && { entry }), ...(onAbort === "keep" && { onAbort }) };
+        inbox.items.push(copyJson(queued, { omitUndefinedProperties: true }) as JsonRepresentation<typeof queued>);
+      } else {
+        admitted = await conversation.admit(tx, { type: "input", ...options, content: fitted });
+      }
+      if (epoch !== undefined) await bindRunEpoch(tx, id, admitted, epoch);
+      return admitted;
+    }, ctx);
+    harness.resume();
+    const submission = await harness.submission(submissionId, ctx);
+    if (!submission) throw new Error("submission_missing");
+    return submission;
   };
 }
 
-// Pi assigns a fresh signal to each phase invocation. The host can choose a
-// different fallback on every request, even on two seats using the same model.
-// Keep references only for the attempt and leave receipt redaction, CAS and
-// retry decisions to the existing RPH retry extension.
+// Install the real beforeRequest hook even when no fallback is configured.
+// Pi pins the generation before dispatch. Only the fallback choice is late.
 export function hostRetry(getHarness: () => Harness, host: HostModelBridge | undefined, policy: RetryPolicy, models: RphModels) {
-  const requests = new WeakMap<HookApi, {
-    request: Parameters<GenerationHooks["beforeRequest"]>[0];
-    provider?: Parameters<GenerationHooks["beforeProviderRequest"]>[0];
-  }>();
-  return defineExtension({ name: "rph.retry", hooks: [hook(GenerationTask, {
-    beforeRequest(request, api) { if (host || policy.fallback) requests.set(api, { request }); },
-    beforeProviderRequest(provider, api) {
-      const saved = requests.get(api);
-      if (saved) saved.provider = provider;
-    },
-    async onFailedAttempt(failure, api, ctx) {
-      const attempt = host?.attempt(ctx.abortSignal);
-      const fallback = attempt?.fallback ?? policy.fallback;
-      const kind = failure.message && !failure.overflow && classifyFailure(failure.message);
-      const canSwitch = kind === "refusal" || kind === "rate_limit";
-      if (canSwitch && fallback && !resolveModel(models, fallback)) await host?.hydrate(fallback, ctx);
-      const retry = createRetryExtension(getHarness, { ...policy, fallback });
-      const handlers = retry.hooks![0].handlers as Pick<GenerationHooks, "beforeRequest" | "beforeProviderRequest" | "onFailedAttempt">;
-      const saved = requests.get(api);
-      if (saved) await handlers.beforeRequest(saved.request, api, ctx);
-      if (saved?.provider) await handlers.beforeProviderRequest(saved.provider, api, ctx);
-      // Some providers never call onPayload. Keep the actual connection for
-      // the retry CAS even when the error names its underlying transport.
-      const message = attempt && failure.message
-        ? { ...failure.message, provider: attempt.provider, model: attempt.modelId } : failure.message;
-      const decision = await handlers.onFailedAttempt({ ...failure, message }, api, ctx);
-      if (decision?.retry && canSwitch && fallback)
-        await getHarness().commit(tx => configureSeat(models, tx, api.conversationId), ctx);
-      return decision;
-    },
-  })] });
+  return createRetryExtension(getHarness, policy, host && (async ctx => {
+    const fallback = host.attempt(ctx.abortSignal)?.fallback ?? policy.fallback;
+    if (fallback && !resolveModel(models, fallback)) await host.hydrate(fallback, ctx);
+    return fallback;
+  }));
 }
 
 function actorStreamOptions(sampling: ActorSampling = {}, limits: ActorLimits = {}): StreamOptions {
@@ -172,8 +210,9 @@ export function createActorRuntimeExtension(sessionId: string, models: RphModels
   }
   const simple = models.streamSimple.bind(models);
   const stream = models.stream.bind(models);
-  models.streamSimple = (model, context, options) => simple(model, context, requestOptions(options));
-  models.stream = (model, context, options) => stream(model, context, requestOptions(options));
+  const normalize = thinkingAtDispatch(models);
+  models.streamSimple = (model, context, options) => simple(model, normalize(context, model.provider), requestOptions(options));
+  models.stream = (model, context, options) => stream(model, normalize(context, model.provider), requestOptions(options));
   return defineExtension({ name: "rph.actor.runtime", hooks: [
     hook(GenerationTask, {
       async beforeRequest(_, api, ctx) {

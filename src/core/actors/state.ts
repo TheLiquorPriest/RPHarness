@@ -2,7 +2,7 @@
 // effort into the named roster in the same transaction as the configuration.
 import type { Models } from "@earendil-works/pi-ai";
 import { clampThinkingLevel } from "@earendil-works/pi-ai/models";
-import { AgentDoc, configure, defineDoc, ProviderDoc, type AgentChange, type ConversationId, type Tx } from "@earendil-works/pi-durable";
+import { AgentDoc, configure, defineDoc, ProviderDoc, type AgentChange, type ConversationId, type ModelRef, type Tx } from "@earendil-works/pi-durable";
 import type { ActorSummary, ActorToolsSpec } from "rp-harness/contracts";
 
 export const Actors = defineDoc<{ byId: Record<string, ActorSummary> }>({
@@ -60,6 +60,17 @@ export async function configureSeat(models: Models | undefined, tx: Tx, id: Conv
     if (listed || byId[key]?.conversationId === id) byId[key] = actorSummary(state, id);
   }
   return model;
+}
+
+// A provider fallback belongs to the same temporary choice. Carry forward
+// only a still-current restoration so an intervening durable choice wins.
+export async function configureFallback(models: Models, tx: Tx, id: ConversationId, model: ModelRef) {
+  const state = await tx.doc(ActorState, id);
+  const saved = state.restoreDefault;
+  const carry = saved && saved.generation === state.configGeneration;
+  await configureSeat(models, tx, id, { model });
+  if (carry) saved.generation = state.configGeneration;
+  (await tx.doc(ProviderDoc, id)).sessionId = ProviderDoc.definition.initial().sessionId;
 }
 
 // An explicit, run-only swap keeps the original default across successive

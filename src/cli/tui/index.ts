@@ -23,7 +23,7 @@ export function runRphTui({ terminal, theme, catalog, sessionId, ownsScreen = tr
   let page: ReturnType<typeof paint>;
   let loading = false;
   let sessions: SessionSummary[] = [];
-  let escape = "", paste = false;
+  let escape = "", paste = false, afterReturn = false;
   const done = Promise.withResolvers<number>();
 
   function render() {
@@ -215,6 +215,9 @@ export function runRphTui({ terminal, theme, catalog, sessionId, ownsScreen = tr
     }
     for (const ch of data) {
       if (closed) return;
+      const crlf = afterReturn && ch === "\n";
+      afterReturn = ch === "\r";
+      if (crlf) continue;
       if (ch === "\x03") return void close();
       if (escape || ch === "\x1b") {
         escape += ch;
@@ -232,12 +235,13 @@ export function runRphTui({ terminal, theme, catalog, sessionId, ownsScreen = tr
       } else if (ch === "\r" || ch === "\n") {
         if (paste) { screen.input.splice(screen.cursor++, 0, " "); continue; }
         const line = screen.input.join("").trim();
-        if (!line) continue;
+        // Only the visible question accepts an empty reply. Pin its CAS
+        // fields now, even if another command is still in flight.
+        const shown = screen.client?.getSnapshot();
+        if (!line && (screen.stage || screen.list || shown?.pendingApprovals.length || !shown?.pendingQuestions.length)) continue;
         if (line === "/quit") return void close();
         screen.input = [];
         screen.cursor = 0;
-        // An answer belongs to the card visible at Enter, even when queued.
-        const shown = screen.client?.getSnapshot();
         queue = queue.then(() => command(line, shown)).catch(error => {
           if (!screen.input.length) { screen.input = [...line]; screen.cursor = screen.input.length; }
           problem(error);

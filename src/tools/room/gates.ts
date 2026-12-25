@@ -68,10 +68,17 @@ export const ResolvedGates = defineDoc<{ recent: Receipt[]; revision: number }>(
   initial: () => ({ recent: [], revision: 0 }),
 });
 type Snapshot = NonNullable<PendingApproval["spendSnapshot"]>;
-const SpendLimit = defineDoc<{ nextSpendLimitUsd?: number; run?: string }>({
+const SpendLimit = defineDoc<{ run?: string; baseUsd?: number; baseTokens?: number;
+  nextSpendLimitUsd?: number; approved?: boolean }>({
   kind: "rph.spend-limit", version: 1, scope: "conversation", history: "latest", fork: "initial",
   checkpointWhen: () => true, initial: () => ({}),
 });
+
+function spendRun(epoch: string | undefined, submission: number | undefined) {
+  if (epoch) return "epoch:" + epoch;
+  if (submission === undefined) throw new Error("spend_run_missing");
+  return "submission:" + submission;
+}
 
 async function gateBase(tx: Tx, api: Pick<HookApi, "taskId" | "conversationId" | "now">,
   key: string, callId: string): Promise<PendingHumanGateBase | undefined> {
@@ -123,8 +130,14 @@ async function resolveGate(harness: Harness, input: AnswerApprovalInput | Answer
     }
     const live = await tx.doc(LiveDoc, task.conversationId);
     const spend = record.kind === "spend_limit";
+    const permission = task.kind === "rph.acp.permission";
+    const binding = task.input;
     const matches = spend
       ? task.kind === SpendWait.definition.name && task.owner === live.run?.taskId
+      : permission ? approval && record.kind === "tool_approval" && binding && typeof binding === "object" &&
+        !Array.isArray(binding) && binding.key === key && binding.digest === input.digest &&
+        binding.callId === callId && binding.revision === expectedRevision &&
+        (await tx.doc(ActorState, task.conversationId)).id === record.actorId
       : record.kind === "artifact_hold" || (task.kind === ToolTask.definition.name &&
         (live.tools?.some(slot => slot.taskId === taskId && slot.callId === callId && slot.status !== "done") ||
          live.nestedTools?.some(slot => slot.taskId === taskId && slot.callId === callId && slot.status !== "done")));
@@ -133,6 +146,8 @@ async function resolveGate(harness: Harness, input: AnswerApprovalInput | Answer
       return { status: "expired" };
     }
     const { id, runEpochId } = record;
+    const limit = spend && approval && input.decision === "approve_spend_limit"
+      ? await tx.doc(SpendLimit, task.conversationId) : undefined;
     const sent = approval
       ? await tx.signal(task.id, ApprovalSignal, key, { digest: input.digest, callId, expectedRevision,
           approved: input.decision === "approve" || input.decision === "approve_spend_limit", decision: input.decision,
@@ -142,12 +157,17 @@ async function resolveGate(harness: Harness, input: AnswerApprovalInput | Answer
     if (sent === "invalid") throw new Error("invalid_gate_signal");
     delete pending.byTask[taskId];
     if (sent !== "delivered") return { status: "expired" };
-    if (approval && input.nextSpendLimitUsd !== undefined) {
-      const limit = await tx.doc(SpendLimit, task.conversationId);
-      limit.run = runEpochId ?? "submission:" + live.run?.inputs[0];
-      limit.nextSpendLimitUsd = input.nextSpendLimitUsd;
+    if (limit && approval) {
+      limit.run = spendRun(runEpochId, live.run?.inputs[0]);
+      if (input.nextSpendLimitUsd === undefined) {
+        limit.approved = true;
+        delete limit.nextSpendLimitUsd;
+      } else {
+        delete limit.approved;
+        limit.nextSpendLimitUsd = input.nextSpendLimitUsd;
+      }
     }
-    if (approval && input.decision === "end_job") abort = live.run?.taskId;
+    if (approval && input.decision === "end_job" && !permission) abort = live.run?.taskId;
     recent.push({ id, key, taskId, callId, revision: expectedRevision, ...(approval && { digest: input.digest }) });
     if (recent.length > 500) recent.splice(0, recent.length - 500);
     return { status: "resolved" };
@@ -285,11 +305,22 @@ export function createSpendLimitGate(getHarness: () => Harness,
         const wait = await harness.commit(async tx => {
           const limit = await tx.doc(SpendLimit, api.conversationId);
           const live = await tx.doc(LiveDoc, api.conversationId);
-          const run = await currentRunEpoch(tx, api.conversationId) ?? "submission:" + live.run?.inputs[0];
-          const limitUsd = limit.run === run ? limit.nextSpendLimitUsd ?? snapshot.limitUsd : snapshot.limitUsd;
-          if (snapshot.currentUsd < limitUsd) return;
+          const run = spendRun(await currentRunEpoch(tx, api.conversationId), live.run?.inputs[0]);
+          // UsageDoc is cumulative for this conversation. Measure the run's
+          // spend and tokens against one durable starting point across retries.
+          if (limit.run !== run) {
+            limit.run = run;
+            limit.baseUsd = snapshot.currentUsd;
+            limit.baseTokens = snapshot.tokensUsed;
+            delete limit.nextSpendLimitUsd;
+            delete limit.approved;
+          }
+          const currentUsd = Math.max(0, snapshot.currentUsd - (limit.baseUsd ?? 0));
+          const tokensUsed = Math.max(0, snapshot.tokensUsed - (limit.baseTokens ?? 0));
+          const limitUsd = limit.nextSpendLimitUsd ?? snapshot.limitUsd;
+          if (limit.approved || currentUsd < limitUsd) return;
           const callId = `spend:${api.taskId}:${live.generation?.attempt ?? 1}`;
-          return tx.createTask(SpendWait, { callId, spendSnapshot: { ...snapshot, limitUsd } },
+          return tx.createTask(SpendWait, { callId, spendSnapshot: { currentUsd, tokensUsed, limitUsd } },
             { ownership: { kind: "task", taskId: api.taskId }, abandonOnRestart: true });
         }, ctx);
         if (wait === undefined) return;

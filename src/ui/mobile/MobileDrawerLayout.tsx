@@ -165,7 +165,7 @@ export function ContextDrawer({ session, client, mode, speakerName, compact, ope
             </span>}
       </div>
       {error && <p role="alert">{error}</p>}
-      <label class="subtle"><input type="checkbox" checked={checkpoint}
+      <label class="subtle checkpoint-toggle"><input type="checkbox" checked={checkpoint}
         onChange={e => setCheckpoint(e.currentTarget.checked)} /> Save edits as housekeeping checkpoint</label>
       {catalog && <DocumentPreview key={session.id} catalog={catalog} sessionId={session.id} />}
       <div class="section-title">Entries in window <span>{items.length}</span></div>

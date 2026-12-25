@@ -60,7 +60,8 @@ export const RPH_UI_CSS = `
   & button.primary { color:#241b08; background:var(--rph-gold); font-weight:650; padding-inline:15px }
   & button.primary:hover:not(:disabled) { color:#1c1610; background:#eaba60 }
   & button.icon { height:36px; width:36px; flex:none; color:var(--rph-muted); font-size:22px; padding:0 }
-  & input { width:100%; min-height:38px; background:var(--rph-bg); padding:8px 11px; border:var(--border); border-radius:8px }
+  & input:not([type=checkbox]) { width:100%; min-height:38px; background:var(--rph-bg); padding:8px 11px; border:var(--border); border-radius:8px }
+  & input[type=checkbox] { width:16px; height:16px; min-height:16px; flex:none; accent-color:var(--rph-accent); cursor:pointer }
   & select { color:var(--rph-muted); padding:5px 3px }
   & option { background:var(--rph-panel); color:var(--rph-text) }
   & ::placeholder { color:var(--rph-muted); opacity:1 }
@@ -263,6 +264,7 @@ export const RPH_UI_CSS = `
   & .inventory [data-fidelity=missing] { color:var(--rph-error) }
   & .inventory [data-fidelity=reference] { color:var(--rph-muted) }
   & .inventory [data-fidelity=required_outlined] { color:var(--rph-accent) }
+  & .inventory label.checkpoint-toggle { display:flex; align-items:center; gap:8px; margin-top:10px; cursor:pointer; user-select:none }
   & .doc-preview { border-top:var(--border); margin-top:14px; padding-top:12px }
   & .doc-preview form { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:end; gap:8px }
   & .doc-preview label { display:grid; grid-template-columns:minmax(0,1fr); gap:6px; font-size:13px; font-weight:550 }

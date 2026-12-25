@@ -16,6 +16,10 @@ export type Actor = {
     limits?: ActorLimits | null;
     tools?: ActorToolsSpec | null;
 };
+export declare function resolveEffectiveActorIdInTx(tx: Tx, conversationId: ConversationId): Promise<string | undefined>;
+export declare function resolveEffectiveActorId(reader: Pick<Harness, "snapshot"> & {
+    commit?: <T>(fn: (tx: Tx) => Promise<T>, ctx: Context) => Promise<T>;
+}, conversationId: ConversationId, ctx: Context): Promise<string | undefined>;
 /**
  * Conversation-safe root binding for both single-session databases and carried-forward
  * multi-conversation legacy seats. Preserves any existing actor identity on `conversationId`

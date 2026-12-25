@@ -2,9 +2,10 @@
 // handles before accessing the roster. Pi conversations remain local to a branch.
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { AgentDoc, InboxDoc, LiveDoc, configure } from "@earendil-works/pi-durable";
-import { bindLineage, discardBranch, initSessionLineage, MuxLineageDocToken, MuxSeatsDocToken, registerSeat, reportSeatFault, resolveLineageDocument, updateSeatStatus } from "pi-multiplex";
+import { equal } from "@earendil-works/pi-schema";
+import { bindLineage, discardBranch, initSessionLineage, MuxCursorDocFamily, MuxLineageDocToken, MuxSeatsDocToken, registerSeat, reportSeatFault, resolveLineageDocument, updateSeatStatus } from "pi-multiplex";
 import { clearWaitEdge, Waiters, WaitGraph } from "../../core/rooms/wait-graph.js";
-import { notifyQuiescence, reconcileRoomDeliveries, RoomDelivery } from "../../core/rooms/engine.js";
+import { notifyQuiescence, reconcileRoomDeliveries, RoomDelivery, Rooms } from "../../core/rooms/engine.js";
 import { Actors, ActorState, registerActor } from "../../core/actors/registry.js";
 import { createPostgresStorageResolver } from "./postgres.js";
 import { seatTurns } from "./turns.js";
@@ -37,6 +38,58 @@ export async function openMultiplex(harness, actors, rootId, rootActor, ctx, opt
     };
     const inherited = source && lineage.ancestry.length && !await harness.snapshot(MuxSeatsDocToken, "roster", ctx)
         ? await resolveLineageDocument(source, lineage, { kind: "mux.seats", key: "roster" }, ctx) : undefined;
+    async function promoteToPiAgent(tx, roster, key, name, conversationId, options) {
+        const current = roster.seats[key];
+        if (!current || !Object.hasOwn(roster.seats, key)) {
+            return await registerSeat(tx, {
+                id: key, name, kind: "pi_agent", conversationId,
+                ...(options?.capabilities && { capabilities: [...options.capabilities] }),
+                ...(options?.toolAllowlist !== undefined && { toolAllowlist: options.toolAllowlist }),
+                ...(options?.status !== undefined && { status: options.status }),
+                ...(options?.lastFault !== undefined && { lastFault: options.lastFault }),
+            });
+        }
+        if (current.kind === "human")
+            throw new Error("seat_kind_mismatch");
+        const external = current.kind === "external";
+        if (external) {
+            // The external seat owned all deliveries through the current room head.
+            for (const room of Object.values((await tx.doc(Rooms)).byId)) {
+                if (!(room.observers ?? room.members).includes(key))
+                    continue;
+                const cursor = await tx.doc(MuxCursorDocFamily, key + ":" + room.id, {
+                    channelId: room.id, seatId: key, lastReadSeq: room.messageCount, updatedAt: Date.now(),
+                });
+                if (cursor.lastReadSeq < room.messageCount) {
+                    cursor.lastReadSeq = room.messageCount;
+                    cursor.updatedAt = Date.now();
+                }
+            }
+            await turns.finish(tx, key);
+        }
+        else if (current.conversationId === conversationId && current.name === name &&
+            (options?.capabilities === undefined || equal(current.capabilities, options.capabilities)) &&
+            (options?.toolAllowlist === undefined || equal(current.toolAllowlist, options.toolAllowlist)) &&
+            (options?.status === undefined || current.status === options.status) &&
+            (options?.lastFault === undefined || equal(current.lastFault, options.lastFault))) {
+            return current;
+        }
+        current.kind = "pi_agent";
+        current.conversationId = conversationId;
+        current.name = name;
+        if (options?.capabilities !== undefined)
+            current.capabilities = [...options.capabilities];
+        if (options?.toolAllowlist !== undefined)
+            current.toolAllowlist = options.toolAllowlist;
+        if (external) {
+            const running = Boolean((await tx.doc(LiveDoc, conversationId)).run);
+            return await updateSeatStatus(tx, key, options?.status ?? (running ? "running" : "idle"), options?.lastFault);
+        }
+        const nextStatus = options?.status ?? current.status;
+        const nextFault = options?.status !== undefined || options?.lastFault !== undefined
+            ? options?.lastFault : (nextStatus === "faulted" ? current.lastFault : undefined);
+        return await updateSeatStatus(tx, key, nextStatus, nextFault);
+    }
     const active = new Set();
     async function sync(callCtx, only) {
         await harness.commit(async (tx) => {
@@ -54,17 +107,7 @@ export async function openMultiplex(harness, actors, rootId, rootActor, ctx, opt
                 if (!actor)
                     continue;
                 const key = seatId(actor.id);
-                const current = roster.seats[key];
-                if (!current) {
-                    await registerSeat(tx, { id: key, name: actor.name, kind: "pi_agent", conversationId: actor.conversationId });
-                }
-                else if (current.kind !== "pi_agent")
-                    throw new Error("seat_kind_mismatch");
-                else if (current.conversationId !== actor.conversationId || current.name !== actor.name) {
-                    current.conversationId = actor.conversationId;
-                    current.name = actor.name;
-                    await updateSeatStatus(tx, key, current.status, current.lastFault);
-                }
+                await promoteToPiAgent(tx, roster, key, actor.name, actor.conversationId);
             }
         }, callCtx);
     }
@@ -163,10 +206,10 @@ export async function openMultiplex(harness, actors, rootId, rootActor, ctx, opt
     const registry = { ...actors,
         async ensure(actor, context) {
             const current = (await harness.snapshot(MuxSeatsDocToken, "roster", context))?.seats[seatId(actor.id)];
-            if (current && current.kind !== "pi_agent")
+            if (current?.kind === "human")
                 throw new Error("seat_kind_mismatch");
             const result = await actors.ensure(actor, context);
-            if (!current || current.conversationId !== result.id || actor.name !== undefined)
+            if (!current || current.kind !== "pi_agent" || current.conversationId !== result.id || actor.name !== undefined)
                 await sync(context, actor.id);
             return result;
         },
@@ -183,8 +226,28 @@ export async function openMultiplex(harness, actors, rootId, rootActor, ctx, opt
             const { id: key, kind, name } = input;
             if (key !== seatId(key))
                 throw new Error("invalid_seat_id");
+            const roster = await tx.doc(MuxSeatsDocToken, "roster", inherited ?? { seats: {}, waitSeq: 0 });
+            const existing = roster.seats[key];
             if (kind !== "pi_agent") {
-                const seat = await registerSeat(tx, input);
+                if (!existing || !Object.hasOwn(roster.seats, key)) {
+                    const seat = await registerSeat(tx, input);
+                    return { ...seat, capabilities: [...seat.capabilities] };
+                }
+                if ((existing.kind === "human") !== (kind === "human"))
+                    throw new Error("seat_kind_mismatch");
+                if (existing.kind === "pi_agent" && existing.conversationId !== undefined &&
+                    (await tx.doc(LiveDoc, existing.conversationId)).run)
+                    throw new Error("seat_busy");
+                existing.kind = kind;
+                existing.name = name;
+                existing.capabilities = [...(input.capabilities ?? existing.capabilities)];
+                if (input.toolAllowlist !== undefined)
+                    existing.toolAllowlist = input.toolAllowlist;
+                delete existing.conversationId;
+                const nextStatus = input.status ?? (existing.status === "faulted" ? "idle" : existing.status);
+                const nextFault = input.status !== undefined || input.lastFault !== undefined
+                    ? input.lastFault : (nextStatus === "faulted" ? existing.lastFault : undefined);
+                const seat = await updateSeatStatus(tx, key, nextStatus, nextFault);
                 return { ...seat, capabilities: [...seat.capabilities] };
             }
             const listed = (await tx.doc(Actors)).byId["actor:" + key];
@@ -198,8 +261,13 @@ export async function openMultiplex(harness, actors, rootId, rootActor, ctx, opt
                     await configure(tx, conversationId, { model });
                 await registerActor(tx, conversationId, { id: key, name });
             }
-            const seat = await registerSeat(tx, { ...input, conversationId });
-            return { ...seat, capabilities: [...seat.capabilities] };
+            const seat = await promoteToPiAgent(tx, roster, key, name, conversationId, {
+                capabilities: input.capabilities, toolAllowlist: input.toolAllowlist, status: input.status, lastFault: input.lastFault,
+            });
+            // An unchanged seat is a live Pi draft. Detach its nested fields before commit.
+            return { ...seat, capabilities: [...seat.capabilities],
+                ...(seat.toolAllowlist && { toolAllowlist: { ...seat.toolAllowlist } }),
+                ...(seat.lastFault && { lastFault: { ...seat.lastFault } }) };
         }, context);
     }
     async function fault(input, context) {

@@ -8,7 +8,7 @@ import { resolveOverlay } from "../../multiplex/adapter/overlays.js";
 import { asMessage, asRoom } from "../../multiplex/adapter/views.js";
 import { actorIdOf, seatId } from "../../multiplex/adapter/index.js";
 import { resolveAttachments, recordEvidence } from "../../context/index.js";
-import { activeRunEpoch, Actors, ActorState, recordRunEpochSubmission, recordRunEpochTask, RunEpochRegistry } from "../actors/registry.js";
+import { activeRunEpoch, Actors, ActorState, recordRunEpochSubmission, recordRunEpochTask, resolveEffectiveActorId, RunEpochRegistry } from "../actors/registry.js";
 import { assertNotHelperAncestorWait, cancelBarrier, clearWaitEdge, prepareMailboxAdvance, registerWaitEdge, signalWaiters, Waiters, WaitGraph, WaitGraphWakeSignal, waitPriority } from "./wait-graph.js";
 const session = { version: 1, scope: "session", checkpointWhen: () => true };
 const family = { ...session, family: true };
@@ -544,10 +544,12 @@ export function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
         return batch;
     }
     async function listen(args, api, ctx) {
-        const state = await api.snapshot(ActorState, api.conversationId, ctx);
-        if (!state?.id)
+        const [state, effectiveId] = await Promise.all([
+            api.snapshot(ActorState, api.conversationId, ctx), resolveEffectiveActorId(api, api.conversationId, ctx),
+        ]);
+        if (!effectiveId)
             throw new Error("actor_missing");
-        const key = seatId(state.id), waiterNodeId = "actor:" + state.id, signalKey = "wait:" + api.taskId;
+        const key = seatId(effectiveId), waiterNodeId = "actor:" + effectiveId, signalKey = "wait:" + api.taskId;
         const from = typeof args.from === "string" ? [args.from] : args.from;
         const requested = from && [...new Set(from.map(seatId))];
         // Signal delivery may precede the durable park if execution was interrupted.
@@ -625,7 +627,7 @@ export function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
                 throw new Error("room_cursor_not_advanced");
             const registered = await registerWaitEdge(tx, { kind: "room_listen", waiterNodeId, signalKey,
                 targetNodeIds: targets.map(peer => "actor:" + actorIdOf(peer)), createdAt: api.now(),
-                priority: waitPriority(api.conversationId, state.standing) }, { taskId: api.taskId,
+                priority: waitPriority(api.conversationId, state?.standing ?? false) }, { taskId: api.taskId,
                 room: { barrierId: result.barrier.id, channelId: id, seatIds: [...targets], wakeOnQuiescence: args.wakeOnQuiescence !== false } });
             if (!registered.ok) {
                 await cancelBarrier(tx, result.barrier.id);

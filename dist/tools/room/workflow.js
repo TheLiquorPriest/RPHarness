@@ -1,7 +1,7 @@
 import { defineDoc, defineDocFamily, defineExtension, defineTool, GenerationTask, hook, ToolTask, } from "@earendil-works/pi-durable";
 import { int, obj, opt, str } from "@earendil-works/pi-schema";
 import { canSeatObserve, MuxArtifactDocFamily, MuxSeatsDocToken } from "pi-multiplex";
-import { ActorState } from "../../core/actors/state.js";
+import { resolveEffectiveActorId } from "../../core/actors/registry.js";
 import { ArtifactAmendments, artifactMeta } from "../../multiplex/adapter/amendments.js";
 import { seatId } from "../../multiplex/adapter/index.js";
 import { failure, guidanceText, result } from "../files/guidance-text.js";
@@ -78,9 +78,11 @@ function parseRequirements(source) {
 // record whenever one exists, and never fall back through a denied membrane.
 async function resolveRequirements(reader, conversationId, ctx, ids, index, shared, artifacts) {
     const values = new Map();
-    const [actor, roster] = await Promise.all([reader.snapshot(ActorState, conversationId, ctx),
-        reader.snapshot(MuxSeatsDocToken, "roster", ctx)]);
-    const seat = actor?.id && roster?.seats[seatId(actor.id)];
+    const [effectiveId, roster] = await Promise.all([
+        resolveEffectiveActorId(reader, conversationId, ctx),
+        reader.snapshot(MuxSeatsDocToken, "roster", ctx),
+    ]);
+    const seat = effectiveId && roster?.seats[seatId(effectiveId)];
     await Promise.all([...ids].map(async (id) => {
         if (shared?.has(id)) {
             const meta = shared.get(id);

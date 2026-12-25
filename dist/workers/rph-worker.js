@@ -173626,10 +173626,13 @@ function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
     return batch;
   }
   async function listen(args, api, ctx) {
-    const state = await api.snapshot(ActorState, api.conversationId, ctx);
-    if (!state?.id)
+    const [state, effectiveId] = await Promise.all([
+      api.snapshot(ActorState, api.conversationId, ctx),
+      resolveEffectiveActorId(api, api.conversationId, ctx)
+    ]);
+    if (!effectiveId)
       throw new Error("actor_missing");
-    const key = seatId(state.id), waiterNodeId = "actor:" + state.id, signalKey = "wait:" + api.taskId;
+    const key = seatId(effectiveId), waiterNodeId = "actor:" + effectiveId, signalKey = "wait:" + api.taskId;
     const from = typeof args.from === "string" ? [args.from] : args.from;
     const requested = from && [...new Set(from.map(seatId))];
     const wake = await api.readSignal(WaitGraphWakeSignal, signalKey, ctx);
@@ -173722,7 +173725,7 @@ function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
         signalKey,
         targetNodeIds: targets.map((peer) => "actor:" + actorIdOf(peer)),
         createdAt: api.now(),
-        priority: waitPriority(api.conversationId, state.standing)
+        priority: waitPriority(api.conversationId, state?.standing ?? false)
       }, {
         taskId: api.taskId,
         room: { barrierId: result.barrier.id, channelId: id, seatIds: [...targets], wakeOnQuiescence: args.wakeOnQuiescence !== false }
@@ -175026,6 +175029,57 @@ async function openMultiplex(harness, actors, rootId, rootActor, ctx, options) {
       await bindLineage(tx, source, callCtx);
   };
   const inherited = source && lineage.ancestry.length && !await harness.snapshot(MuxSeatsDocToken, "roster", ctx) ? await resolveLineageDocument(source, lineage, { kind: "mux.seats", key: "roster" }, ctx) : undefined;
+  async function promoteToPiAgent(tx, roster, key, name, conversationId, options) {
+    const current = roster.seats[key];
+    if (!current || !Object.hasOwn(roster.seats, key)) {
+      return await registerSeat(tx, {
+        id: key,
+        name,
+        kind: "pi_agent",
+        conversationId,
+        ...options?.capabilities && { capabilities: [...options.capabilities] },
+        ...options?.toolAllowlist !== undefined && { toolAllowlist: options.toolAllowlist },
+        ...options?.status !== undefined && { status: options.status },
+        ...options?.lastFault !== undefined && { lastFault: options.lastFault }
+      });
+    }
+    if (current.kind === "human")
+      throw new Error("seat_kind_mismatch");
+    const external = current.kind === "external";
+    if (external) {
+      for (const room of Object.values((await tx.doc(Rooms)).byId)) {
+        if (!(room.observers ?? room.members).includes(key))
+          continue;
+        const cursor = await tx.doc(MuxCursorDocFamily, key + ":" + room.id, {
+          channelId: room.id,
+          seatId: key,
+          lastReadSeq: room.messageCount,
+          updatedAt: Date.now()
+        });
+        if (cursor.lastReadSeq < room.messageCount) {
+          cursor.lastReadSeq = room.messageCount;
+          cursor.updatedAt = Date.now();
+        }
+      }
+      await turns.finish(tx, key);
+    } else if (current.conversationId === conversationId && current.name === name && (options?.capabilities === undefined || deepEqual(current.capabilities, options.capabilities)) && (options?.toolAllowlist === undefined || deepEqual(current.toolAllowlist, options.toolAllowlist)) && (options?.status === undefined || current.status === options.status) && (options?.lastFault === undefined || deepEqual(current.lastFault, options.lastFault))) {
+      return current;
+    }
+    current.kind = "pi_agent";
+    current.conversationId = conversationId;
+    current.name = name;
+    if (options?.capabilities !== undefined)
+      current.capabilities = [...options.capabilities];
+    if (options?.toolAllowlist !== undefined)
+      current.toolAllowlist = options.toolAllowlist;
+    if (external) {
+      const running = Boolean((await tx.doc(LiveDoc, conversationId)).run);
+      return await updateSeatStatus(tx, key, options?.status ?? (running ? "running" : "idle"), options?.lastFault);
+    }
+    const nextStatus = options?.status ?? current.status;
+    const nextFault = options?.status !== undefined || options?.lastFault !== undefined ? options?.lastFault : nextStatus === "faulted" ? current.lastFault : undefined;
+    return await updateSeatStatus(tx, key, nextStatus, nextFault);
+  }
   const active = new Set;
   async function sync(callCtx, only) {
     await harness.commit(async (tx) => {
@@ -175043,16 +175097,7 @@ async function openMultiplex(harness, actors, rootId, rootActor, ctx, options) {
         if (!actor)
           continue;
         const key = seatId(actor.id);
-        const current = roster.seats[key];
-        if (!current) {
-          await registerSeat(tx, { id: key, name: actor.name, kind: "pi_agent", conversationId: actor.conversationId });
-        } else if (current.kind !== "pi_agent")
-          throw new Error("seat_kind_mismatch");
-        else if (current.conversationId !== actor.conversationId || current.name !== actor.name) {
-          current.conversationId = actor.conversationId;
-          current.name = actor.name;
-          await updateSeatStatus(tx, key, current.status, current.lastFault);
-        }
+        await promoteToPiAgent(tx, roster, key, actor.name, actor.conversationId);
       }
     }, callCtx);
   }
@@ -175158,10 +175203,10 @@ async function openMultiplex(harness, actors, rootId, rootActor, ctx, options) {
     ...actors,
     async ensure(actor, context) {
       const current = (await harness.snapshot(MuxSeatsDocToken, "roster", context))?.seats[seatId(actor.id)];
-      if (current && current.kind !== "pi_agent")
+      if (current?.kind === "human")
         throw new Error("seat_kind_mismatch");
       const result = await actors.ensure(actor, context);
-      if (!current || current.conversationId !== result.id || actor.name !== undefined)
+      if (!current || current.kind !== "pi_agent" || current.conversationId !== result.id || actor.name !== undefined)
         await sync(context, actor.id);
       return result;
     },
@@ -175178,8 +175223,26 @@ async function openMultiplex(harness, actors, rootId, rootActor, ctx, options) {
       const { id: key, kind, name } = input;
       if (key !== seatId(key))
         throw new Error("invalid_seat_id");
+      const roster = await tx.doc(MuxSeatsDocToken, "roster", inherited ?? { seats: {}, waitSeq: 0 });
+      const existing = roster.seats[key];
       if (kind !== "pi_agent") {
-        const seat = await registerSeat(tx, input);
+        if (!existing || !Object.hasOwn(roster.seats, key)) {
+          const seat = await registerSeat(tx, input);
+          return { ...seat, capabilities: [...seat.capabilities] };
+        }
+        if (existing.kind === "human" !== (kind === "human"))
+          throw new Error("seat_kind_mismatch");
+        if (existing.kind === "pi_agent" && existing.conversationId !== undefined && (await tx.doc(LiveDoc, existing.conversationId)).run)
+          throw new Error("seat_busy");
+        existing.kind = kind;
+        existing.name = name;
+        existing.capabilities = [...input.capabilities ?? existing.capabilities];
+        if (input.toolAllowlist !== undefined)
+          existing.toolAllowlist = input.toolAllowlist;
+        delete existing.conversationId;
+        const nextStatus = input.status ?? (existing.status === "faulted" ? "idle" : existing.status);
+        const nextFault = input.status !== undefined || input.lastFault !== undefined ? input.lastFault : nextStatus === "faulted" ? existing.lastFault : undefined;
+        const seat = await updateSeatStatus(tx, key, nextStatus, nextFault);
         return { ...seat, capabilities: [...seat.capabilities] };
       }
       const listed = (await tx.doc(Actors)).byId["actor:" + key];
@@ -175192,8 +175255,18 @@ async function openMultiplex(harness, actors, rootId, rootActor, ctx, options) {
           await configure(tx, conversationId, { model });
         await registerActor(tx, conversationId, { id: key, name });
       }
-      const seat = await registerSeat(tx, { ...input, conversationId });
-      return { ...seat, capabilities: [...seat.capabilities] };
+      const seat = await promoteToPiAgent(tx, roster, key, name, conversationId, {
+        capabilities: input.capabilities,
+        toolAllowlist: input.toolAllowlist,
+        status: input.status,
+        lastFault: input.lastFault
+      });
+      return {
+        ...seat,
+        capabilities: [...seat.capabilities],
+        ...seat.toolAllowlist && { toolAllowlist: { ...seat.toolAllowlist } },
+        ...seat.lastFault && { lastFault: { ...seat.lastFault } }
+      };
     }, context);
   }
   async function fault(input, context) {
@@ -175270,6 +175343,43 @@ var Workflow = defineDoc({
   initial: () => ({ work: null, chosen: null, loaded: [], skills: [] })
 });
 var CORE_EXT_NAMES = ["rph.context", "rph.retry", "rph.core", "rph.seat.tools", "rph.actor.runtime", "rph.holds", "rph.spend"];
+function namedActorId(state) {
+  if (state.id && !state.id.startsWith("branch:"))
+    return state.id;
+  if (state.parentActorId && !state.parentActorId.startsWith("branch:"))
+    return state.parentActorId;
+}
+async function resolveEffectiveActorIdInTx(tx, conversationId) {
+  const state = await tx.doc(ActorState, conversationId);
+  const id = namedActorId(state);
+  if (id)
+    return id;
+  let cur = (await tx.conversation(conversationId))?.parent?.conversationId;
+  const seen = new Set([conversationId]);
+  for (let hop = 0;hop < 32 && cur !== undefined && !seen.has(cur); hop++) {
+    seen.add(cur);
+    const ancestor = namedActorId(await tx.doc(ActorState, cur));
+    if (ancestor)
+      return ancestor;
+    cur = (await tx.conversation(cur))?.parent?.conversationId;
+  }
+  return;
+}
+async function resolveEffectiveActorId(reader, conversationId, ctx) {
+  const state = await reader.snapshot(ActorState, conversationId, ctx);
+  if (!state?.id)
+    return;
+  const id = namedActorId(state);
+  if (id)
+    return id;
+  if (typeof reader.commit !== "function")
+    return;
+  let inherited;
+  await reader.commit(async (tx) => {
+    inherited = await resolveEffectiveActorIdInTx(tx, conversationId);
+  }, ctx);
+  return inherited;
+}
 async function ensureConversationDocs(tx, conversationId) {
   const agent = await tx.doc(AgentDoc, conversationId);
   if (Array.isArray(agent.extensions)) {
@@ -175406,9 +175516,19 @@ function createActorRegistry(harness, root, models) {
       }, ctx);
     },
     async fork(parent, at, ctx, actor, rebind = false) {
+      const state = actor ? undefined : await harness.snapshot(ActorState, parent.id, ctx);
+      const needsWalk = !actor && (!state || !namedActorId(state));
+      const ancestor = needsWalk ? await harness.commit((tx) => resolveEffectiveActorIdInTx(tx, parent.id), ctx) : undefined;
       return parent.fork(at, {
         ownership: { kind: "ownerless" },
-        init: (tx, id) => registerActor(tx, id, actor ?? { id: "branch:" + id }, !!actor, rebind, models)
+        async init(tx, id) {
+          if (actor)
+            return registerActor(tx, id, actor, true, rebind, models);
+          const inheritedActorId = needsWalk ? ancestor : await resolveEffectiveActorIdInTx(tx, parent.id);
+          await registerActor(tx, id, { id: "branch:" + id }, false, rebind, models);
+          if (inheritedActorId)
+            (await tx.doc(ActorState, id)).parentActorId = inheritedActorId;
+        }
       }, ctx);
     }
   };
@@ -186418,11 +186538,11 @@ function parseRequirements(source) {
 }
 async function resolveRequirements(reader, conversationId, ctx, ids, index, shared, artifacts) {
   const values = new Map;
-  const [actor, roster] = await Promise.all([
-    reader.snapshot(ActorState, conversationId, ctx),
+  const [effectiveId, roster] = await Promise.all([
+    resolveEffectiveActorId(reader, conversationId, ctx),
     reader.snapshot(MuxSeatsDocToken, "roster", ctx)
   ]);
-  const seat = actor?.id && roster?.seats[seatId(actor.id)];
+  const seat = effectiveId && roster?.seats[seatId(effectiveId)];
   await Promise.all([...ids].map(async (id) => {
     if (shared?.has(id)) {
       const meta = shared.get(id);
@@ -189896,11 +190016,11 @@ async function publish2(tx, conversationId, artifact, parts, state) {
   return item;
 }
 async function viewerSeat(harness, conv, ctx) {
-  const [actor, roster] = await Promise.all([
-    harness.snapshot(ActorState, conv, ctx),
+  const [effectiveId, roster] = await Promise.all([
+    resolveEffectiveActorId(harness, conv, ctx),
     harness.snapshot(MuxSeatsDocToken, "roster", ctx)
   ]);
-  return actor?.id ? roster?.seats[seatId(actor.id)] : undefined;
+  return effectiveId ? roster?.seats[seatId(effectiveId)] : undefined;
 }
 async function listArtifacts(harness, mux, conv, ctx, limit = 100) {
   const source = mux.source;
@@ -190184,10 +190304,11 @@ async function changeArtifact(harness, mux, conversationId, input, ctx) {
   try {
     return await harness.commit(async (tx) => {
       await mux.bind(tx, ctx);
-      const actor = seatId((await tx.doc(ActorState, conversationId)).id);
+      const effectiveId = await resolveEffectiveActorIdInTx(tx, conversationId);
+      const actor = effectiveId ? seatId(effectiveId) : "";
       const { seats } = await tx.doc(MuxSeatsDocToken, "roster", null);
       const author = ("actorSeatId" in input ? input.actorSeatId : ("seatId" in input) ? input.seatId : ("authorSeatId" in input) ? input.authorSeatId : undefined) ?? actor;
-      if (!Object.hasOwn(seats, author))
+      if (!author || !Object.hasOwn(seats, author))
         throw new Error("seat_missing");
       const existing = mux.source ? await resolveLineageDocument(mux.source, mux.lineage, { kind: "mux.artifact", key: id }, ctx) : local ? MuxArtifactDocFamily.parse(copyJson(await tx.doc(MuxArtifactDocFamily, id, null))) : undefined;
       if (!existing && input.action !== "create")
@@ -190246,11 +190367,12 @@ async function promote(harness, mux, sql, conversationId, args, ctx) {
     await resolver.bind(mux.lineage);
     return await harness.commit(async (tx) => {
       await mux.bind(tx, ctx);
+      const effectiveId = await resolveEffectiveActorIdInTx(tx, conversationId);
+      const actor = effectiveId ? seatId(effectiveId) : "";
       const result = await promoteArtifacts(resolver.handles, tx, { ...args, toSessionId: mux.id, ctx });
-      const actor = seatId((await tx.doc(ActorState, conversationId)).id);
       const { seats } = await tx.doc(MuxSeatsDocToken, "roster", null);
       for (const artifact of result) {
-        if (!seats[actor] || !canSeatObserve(seats[actor], artifact.membrane))
+        if (!actor || !seats[actor] || !canSeatObserve(seats[actor], artifact.membrane))
           throw new Error("artifact_forbidden");
         const sourceState = await resolveOverlay(resolver.handles, from, ArtifactAmendments, artifact.id, ctx);
         if (sourceState?.lockState === "amending")
@@ -199804,18 +199926,18 @@ function createSessionRoomRouter(getSession) {
   };
   const norm = (who) => who.startsWith("@") ? who.slice(1) : who;
   return {
-    actorId: async (api, callCtx) => (await api.snapshot(ActorState, api.conversationId, callCtx))?.id,
+    actorId: (api, callCtx) => resolveEffectiveActorId(api, api.conversationId, callCtx),
     say: (actor, args, callCtx) => requireSession().rooms.say(actor, args, callCtx),
     listen: (args, api, callCtx) => requireSession().rooms.listen(args, api, callCtx),
     cancel: async (_args, api, callCtx) => {
-      const state = await api.snapshot(ActorState, api.conversationId, callCtx);
-      if (state?.id)
-        await api.commit((tx) => clearWaitEdge(tx, "actor:" + state.id, "wait:" + api.taskId), callCtx);
+      const effectiveId = await resolveEffectiveActorId(api, api.conversationId, callCtx);
+      if (effectiveId)
+        await api.commit((tx) => clearWaitEdge(tx, "actor:" + effectiveId, "wait:" + api.taskId), callCtx);
     },
     makeRoom: async (actor, args, callCtx) => {
       const bound = requireSession();
       const existing = (await bound.harness.snapshot(Rooms, callCtx))?.byId["room:" + args.name];
-      if (existing && !existing.members.includes(actor))
+      if (existing && !existing.members.includes(seatId(actor)))
         throw new Error("room_member_required");
       await bound.rooms.addMember(args.name, actor, callCtx);
       for (const member of args.members ?? []) {
@@ -199871,13 +199993,14 @@ function createSessionRoomRouter(getSession) {
     listRooms: async (actor, callCtx) => {
       const bound = requireSession();
       const all = (await bound.harness.snapshot(Rooms, callCtx))?.byId ?? {};
-      return Object.values(all).filter((room) => visibleRoom(room, actor));
+      const key = seatId(actor);
+      return Object.values(all).filter((room) => visibleRoom(room, key));
     },
     readRoom: async (actor, name, callCtx) => {
       const bound = requireSession();
       const all = (await bound.harness.snapshot(Rooms, callCtx))?.byId ?? {};
       const direct = all[name] ?? all["room:" + name] ?? Object.values(all).find((r) => r.id === name || r.id === "room:" + name || r.id.endsWith("/" + name));
-      return direct && visibleRoom(direct, actor) ? direct : null;
+      return direct && visibleRoom(direct, seatId(actor)) ? direct : null;
     }
   };
 }

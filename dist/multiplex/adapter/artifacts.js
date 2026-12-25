@@ -2,7 +2,7 @@ import { copyJson } from "@earendil-works/chord/json";
 import { defineDocFamily } from "@earendil-works/pi-durable";
 import { compile } from "@earendil-works/pi-schema";
 import { canSeatObserve, mutateMuxArtifact, MuxArtifactActionSchema, MuxArtifactDocFamily, MuxArtifactPartDocFamily, MuxSeatsDocToken, promoteArtifacts, resolveLineageDocument, resolveLineageDocumentsByKind } from "pi-multiplex";
-import { ActorState } from "../../core/actors/registry.js";
+import { resolveEffectiveActorId, resolveEffectiveActorIdInTx } from "../../core/actors/registry.js";
 import { Artifacts, WorkflowObligations, listSessionArtifacts, readSessionArtifact } from "../../tools/room/workflow.js";
 import { ArtifactAmendments, artifactMeta, artifactView, initialState, lockInfo, readiness } from "./amendments.js";
 export { ArtifactAmendments } from "./amendments.js";
@@ -67,9 +67,9 @@ async function publish(tx, conversationId, artifact, parts, state) {
     return item;
 }
 async function viewerSeat(harness, conv, ctx) {
-    const [actor, roster] = await Promise.all([harness.snapshot(ActorState, conv, ctx),
+    const [effectiveId, roster] = await Promise.all([resolveEffectiveActorId(harness, conv, ctx),
         harness.snapshot(MuxSeatsDocToken, "roster", ctx)]);
-    return actor?.id ? roster?.seats[seatId(actor.id)] : undefined;
+    return effectiveId ? roster?.seats[seatId(effectiveId)] : undefined;
 }
 export async function listArtifacts(harness, mux, conv, ctx, limit = 100) {
     const source = mux.source;
@@ -326,11 +326,12 @@ export async function changeArtifact(harness, mux, conversationId, input, ctx) {
     try {
         return await harness.commit(async (tx) => {
             await mux.bind(tx, ctx);
-            const actor = seatId((await tx.doc(ActorState, conversationId)).id);
+            const effectiveId = await resolveEffectiveActorIdInTx(tx, conversationId);
+            const actor = effectiveId ? seatId(effectiveId) : "";
             const { seats } = await tx.doc(MuxSeatsDocToken, "roster", null);
             const author = ("actorSeatId" in input ? input.actorSeatId : "seatId" in input ? input.seatId
                 : "authorSeatId" in input ? input.authorSeatId : undefined) ?? actor;
-            if (!Object.hasOwn(seats, author))
+            if (!author || !Object.hasOwn(seats, author))
                 throw new Error("seat_missing");
             const existing = mux.source ? await resolveLineageDocument(mux.source, mux.lineage, { kind: "mux.artifact", key: id }, ctx) : local ? MuxArtifactDocFamily.parse(copyJson(await tx.doc(MuxArtifactDocFamily, id, null))) : undefined;
             if (!existing && input.action !== "create")
@@ -393,11 +394,12 @@ export async function promote(harness, mux, sql, conversationId, args, ctx) {
         await resolver.bind(mux.lineage);
         return await harness.commit(async (tx) => {
             await mux.bind(tx, ctx);
+            const effectiveId = await resolveEffectiveActorIdInTx(tx, conversationId);
+            const actor = effectiveId ? seatId(effectiveId) : "";
             const result = await promoteArtifacts(resolver.handles, tx, { ...args, toSessionId: mux.id, ctx });
-            const actor = seatId((await tx.doc(ActorState, conversationId)).id);
             const { seats } = await tx.doc(MuxSeatsDocToken, "roster", null);
             for (const artifact of result) {
-                if (!seats[actor] || !canSeatObserve(seats[actor], artifact.membrane))
+                if (!actor || !seats[actor] || !canSeatObserve(seats[actor], artifact.membrane))
                     throw new Error("artifact_forbidden");
                 const sourceState = await resolveOverlay(resolver.handles, from, ArtifactAmendments, artifact.id, ctx);
                 if (sourceState?.lockState === "amending")

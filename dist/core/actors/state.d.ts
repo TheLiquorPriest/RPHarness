@@ -8,6 +8,7 @@ type ActorRecord = Omit<ActorSummary, "conversationId" | "standing"> & {
     standing: boolean;
     stretch: number;
     tools?: ActorToolsSpec;
+    parentActorId?: string;
     standingPaused?: boolean;
     configGeneration: number;
     restoreDefault?: Pick<ActorSummary, "model" | "thinkingLevel" | "sampling"> & {

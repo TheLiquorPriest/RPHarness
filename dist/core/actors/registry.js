@@ -1,4 +1,4 @@
-// CONTRACT §§2.6,5.2,8.2. Pi Durable owns each conversation's AgentDoc and
+// CONTRACT §§2.2,2.6,5.2,8.2. Pi Durable owns each conversation's AgentDoc and
 // rewindable configuration. Actor identity, sampling and the session roster
 // share its transaction so Pi AI sees the same choices after a restart.
 import { MuxSeatsDocToken } from "pi-multiplex";
@@ -18,6 +18,45 @@ export const Workflow = defineDoc({
     ...rewind, kind: "rph.workflow", initial: () => ({ work: null, chosen: null, loaded: [], skills: [] }),
 });
 const CORE_EXT_NAMES = ["rph.context", "rph.retry", "rph.core", "rph.seat.tools", "rph.actor.runtime", "rph.holds", "rph.spend"];
+// A branch keeps its own identity for host calls but uses the nearest named
+// actor's seat for room and artifact access.
+function namedActorId(state) {
+    if (state.id && !state.id.startsWith("branch:"))
+        return state.id;
+    if (state.parentActorId && !state.parentActorId.startsWith("branch:"))
+        return state.parentActorId;
+}
+export async function resolveEffectiveActorIdInTx(tx, conversationId) {
+    const state = await tx.doc(ActorState, conversationId);
+    const id = namedActorId(state);
+    if (id)
+        return id;
+    let cur = (await tx.conversation(conversationId))?.parent?.conversationId;
+    const seen = new Set([conversationId]);
+    for (let hop = 0; hop < 32 && cur !== undefined && !seen.has(cur); hop++) {
+        seen.add(cur);
+        const ancestor = namedActorId(await tx.doc(ActorState, cur));
+        if (ancestor)
+            return ancestor;
+        cur = (await tx.conversation(cur))?.parent?.conversationId;
+    }
+    return undefined;
+}
+export async function resolveEffectiveActorId(reader, conversationId, ctx) {
+    const state = await reader.snapshot(ActorState, conversationId, ctx);
+    if (!state?.id)
+        return undefined;
+    const id = namedActorId(state);
+    if (id)
+        return id;
+    if (typeof reader.commit !== "function")
+        return undefined;
+    // Pi passes the task runtime to workflow hooks. It treats a callback's
+    // return value as the next task state, so keep the result outside it.
+    let inherited;
+    await reader.commit(async (tx) => { inherited = await resolveEffectiveActorIdInTx(tx, conversationId); }, ctx);
+    return inherited;
+}
 async function ensureConversationDocs(tx, conversationId) {
     // A saved Pi allowlist predating the core would otherwise select Pi's
     // default summary prose. Preserve tool choices while retaining the hooks.
@@ -168,8 +207,22 @@ export function createActorRegistry(harness, root, models) {
             }, ctx);
         },
         async fork(parent, at, ctx, actor, rebind = false) {
-            return parent.fork(at, { ownership: { kind: "ownerless" },
-                init: (tx, id) => registerActor(tx, id, actor ?? { id: "branch:" + id }, !!actor, rebind, models) }, ctx);
+            // Pi has already staged the fork by init, so only document reads are
+            // legal there. Walk older branches without a cached parent beforehand.
+            const state = actor ? undefined : await harness.snapshot(ActorState, parent.id, ctx);
+            const needsWalk = !actor && (!state || !namedActorId(state));
+            const ancestor = needsWalk ? await harness.commit(tx => resolveEffectiveActorIdInTx(tx, parent.id), ctx) : undefined;
+            return parent.fork(at, {
+                ownership: { kind: "ownerless" },
+                async init(tx, id) {
+                    if (actor)
+                        return registerActor(tx, id, actor, true, rebind, models);
+                    const inheritedActorId = needsWalk ? ancestor : await resolveEffectiveActorIdInTx(tx, parent.id);
+                    await registerActor(tx, id, { id: "branch:" + id }, false, rebind, models);
+                    if (inheritedActorId)
+                        (await tx.doc(ActorState, id)).parentActorId = inheritedActorId;
+                },
+            }, ctx);
         },
     };
 }

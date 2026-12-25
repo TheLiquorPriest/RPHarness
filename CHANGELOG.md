@@ -2,6 +2,13 @@
 
 All notable changes to `rp-harness` are documented here, newest first.
 
+## 2.1.1.15.01 "Hardbottle" (alpha), 25 Dec 2026
+
+### Mended
+
+- **Idempotent Seat Registration & In-Place `"external" <-> "pi_agent"` Seat Transitions:** Updated `openMultiplex` (`sync`, `registry.ensure`, and `register`) so re-registering an existing seat updates metadata idempotently without throwing duplicate-seat errors, and non-human seats transition cleanly in place between `"external"` and `"pi_agent"`. Promoting an `"external"` seat to `"pi_agent"` advances its existing room `MuxCursorDocFamily` watermarks to each room's current message count so pre-promotion external room traffic never replays, clears stale parked external turns and fault metadata, and normalizes non-running seats to `"idle"`; downgrading a `"pi_agent"` seat to `"external"` guards active runs with `"seat_busy"`; and `"human"` seat kind boundaries continue to fail closed with `"seat_kind_mismatch"`.
+- **Unlisted Fork (`"branch:<id>"`) Parent-Seat Lineage Resolution:** Added optional `parentActorId` persistence on `ActorState` alongside `resolveEffectiveActorId` and `resolveEffectiveActorIdInTx` (with cycle-guarded `conversation.parent` ancestry walk fallback) and wired them through `createSessionRoomRouter`, `RoomEngine.listen`, shared `MuxArtifact` reads/mutations/promotions, and `WorkflowObligations` while preserving `"branch:<id>"` on `ActorState.id` for host-tool call provenance. Also normalized room router visibility checks (`makeRoom`, `listRooms`, `readRoom`) through `seatId(...)` for colon-bearing actor identifiers.
+
 ## 2.1.1.15.00 "Hardbottle" (alpha), 25 Dec 2026
 
 ### Added

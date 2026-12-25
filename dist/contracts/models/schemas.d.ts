@@ -109,6 +109,33 @@ export declare const MuxArtifactLockStateSchema: Schema<MuxArtifactLockState>;
 export declare const MuxPartReadinessSchema: Schema<MuxPartReadiness>;
 export declare const ArtifactMutationSchema: Schema<{
     conversationId?: number | undefined;
+    artifactId: string;
+    expectedRevision?: number | undefined;
+    now?: number | undefined;
+    partId: string;
+    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+    basedOnArtifactRevision?: number | undefined;
+    feedsFromSectionIds?: string[] | undefined;
+    content: string;
+    action: "upsertPart";
+    authorSeatId: string;
+    afterPartId?: string | undefined;
+    expectedPartRevision?: number | undefined;
+} | {
+    conversationId?: number | undefined;
+    artifactId: string;
+    expectedRevision?: number | undefined;
+    now?: number | undefined;
+    partId: string;
+    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+    basedOnArtifactRevision?: number | undefined;
+    feedsFromSectionIds?: string[] | undefined;
+    content: string;
+    action: "editPart";
+    authorSeatId?: string | undefined;
+    expectedPartRevision: number;
+} | {
+    conversationId?: number | undefined;
     id: string;
     expectedRevision?: number | undefined;
     revision?: number | undefined;
@@ -379,6 +406,149 @@ export declare const ArtifactMutationSchema: Schema<{
     expectedRevision: number;
     seatId?: string | undefined;
 }>;
+export declare const ArtifactPartViewSchema: Schema<{
+    artifactId: string;
+    partId: string;
+    revision: number;
+    content: string;
+    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+    authorSeatId: string;
+    updatedAt: number;
+    readiness?: "anchored" | "drafting" | "released" | "superseded" | undefined;
+    basedOnArtifactRevision?: number | undefined;
+    feedsFromSectionIds?: string[] | undefined;
+}>;
+export declare const RphMuxArtifactViewSchema: Schema<{
+    id: string;
+    kind: string;
+    revision: number;
+    locked: boolean;
+    lockedBy?: string | undefined;
+    signOffs: string[];
+    releasedThroughPart?: string | undefined;
+    partOrder: string[];
+    membrane: {
+        allowSeats?: string[] | undefined;
+        denySeats?: string[] | undefined;
+        requireCapabilities?: string[] | undefined;
+        archetype?: "backstage" | "private" | "public" | "ruling" | undefined;
+    };
+    updatedAt: number;
+    lockState?: "amending" | "drafting" | "locked" | undefined;
+    lockedRevision?: number | undefined;
+    draftRevision?: number | undefined;
+    partReadiness?: Record<string, MuxPartReadiness> | undefined;
+    parts: {
+        artifactId: string;
+        partId: string;
+        revision: number;
+        content: string;
+        metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+        authorSeatId: string;
+        updatedAt: number;
+        readiness?: "anchored" | "drafting" | "released" | "superseded" | undefined;
+        basedOnArtifactRevision?: number | undefined;
+        feedsFromSectionIds?: string[] | undefined;
+    }[];
+}>;
+export declare const RphReadMultiplexViewResultSchema: Schema<{
+    seats: {
+        id: string;
+        name: string;
+        kind: "external" | "human" | "pi_agent";
+        conversationId?: number | undefined;
+        toolAllowlist?: Record<string, "deferred" | "off" | "on"> | undefined;
+        lastFault?: {
+            seatId: string;
+            code: "auth_expired" | "cancelled" | "execution_error" | "process_exited" | "quota_exceeded" | "transport_lost";
+            message: string;
+            retryable: boolean;
+            at: number;
+        } | undefined;
+        capabilities: string[];
+        status: "faulted" | "idle" | "parked" | "running";
+    }[];
+    visibleChannels: {
+        id: string;
+        archetype: "backstage" | "private" | "public" | "ruling";
+        members: string[];
+        metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+        capabilitiesRequired: string[];
+        headMsgSeq: number;
+        createdAt: number;
+    }[];
+    messages: {
+        channelId: string;
+        fromSeatId: string;
+        toSeatIds?: string[] | undefined;
+        delivery: "passive" | "staged" | "steer" | "wake";
+        stage?: string | undefined;
+        payload: string | number | boolean | import("pi-multiplex").JsonValue[] | {
+            [key: string]: import("pi-multiplex").JsonValue;
+        } | null;
+        tags?: string[] | undefined;
+        seq: number;
+        createdAt: number;
+    }[];
+    artifacts: {
+        id: string;
+        kind: string;
+        revision: number;
+        locked: boolean;
+        lockedBy?: string | undefined;
+        signOffs: string[];
+        releasedThroughPart?: string | undefined;
+        partOrder: string[];
+        membrane: {
+            allowSeats?: string[] | undefined;
+            denySeats?: string[] | undefined;
+            requireCapabilities?: string[] | undefined;
+            archetype?: "backstage" | "private" | "public" | "ruling" | undefined;
+        };
+        updatedAt: number;
+        lockState?: "amending" | "drafting" | "locked" | undefined;
+        lockedRevision?: number | undefined;
+        draftRevision?: number | undefined;
+        partReadiness?: Record<string, MuxPartReadiness> | undefined;
+        parts: {
+            artifactId: string;
+            partId: string;
+            revision: number;
+            content: string;
+            metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+            authorSeatId: string;
+            updatedAt: number;
+            readiness?: "anchored" | "drafting" | "released" | "superseded" | undefined;
+            basedOnArtifactRevision?: number | undefined;
+            feedsFromSectionIds?: string[] | undefined;
+        }[];
+    }[];
+    activeBarriers: {
+        waitingSeatId: string;
+        targetSeatIds: string[];
+        mode: {
+            kind: "any";
+        } | {
+            kind: "all";
+        } | {
+            kind: "quorum";
+            count: number;
+        };
+        satisfiedBy: string[];
+        faults: Record<string, {
+            seatId: string;
+            code: "auth_expired" | "cancelled" | "execution_error" | "process_exited" | "quota_exceeded" | "transport_lost";
+            message: string;
+            retryable: boolean;
+            at: number;
+        }>;
+        status: "cancelled" | "faulted" | "satisfied" | "timed_out" | "waiting";
+        deadlineAt?: number | undefined;
+        channelId?: string | undefined;
+        createdAt?: number | undefined;
+    }[];
+    coordinationSummary: string[];
+}>;
 export declare const ArtifactListSchema: Schema<{
     items: {
         id: string;
@@ -388,6 +558,7 @@ export declare const ArtifactListSchema: Schema<{
         lockState?: "amending" | "drafting" | "locked" | undefined;
         lockedRevision?: number | undefined;
         draftRevision?: number | undefined;
+        partReadiness?: Record<string, MuxPartReadiness> | undefined;
     }[];
     total: number;
     workflow: string | null;
@@ -417,7 +588,20 @@ export declare const ArtifactReadSchema: Schema<{
     lockState?: "amending" | "drafting" | "locked" | undefined;
     lockedRevision?: number | undefined;
     draftRevision?: number | undefined;
+    partReadiness?: Record<string, MuxPartReadiness> | undefined;
     text: string;
+    parts?: {
+        artifactId: string;
+        partId: string;
+        revision: number;
+        content: string;
+        metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+        authorSeatId: string;
+        updatedAt: number;
+        readiness?: "anchored" | "drafting" | "released" | "superseded" | undefined;
+        basedOnArtifactRevision?: number | undefined;
+        feedsFromSectionIds?: string[] | undefined;
+    }[] | undefined;
     history?: {
         revision: number;
         text: string;
@@ -433,6 +617,7 @@ export declare const ArtifactMutationResultSchema: Schema<{
         lockState?: "amending" | "drafting" | "locked" | undefined;
         lockedRevision?: number | undefined;
         draftRevision?: number | undefined;
+        partReadiness?: Record<string, MuxPartReadiness> | undefined;
     } | undefined;
     artifact?: {
         id: string;

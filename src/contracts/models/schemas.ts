@@ -2,7 +2,9 @@
 // Only the worker resolution schema can carry provider credentials.
 import { arr, bool, int, lit, map, nul, num, obj, oneOf, opt, str, union, type Schema } from "@earendil-works/pi-schema";
 import { JsonValueSchema, MuxArtifactActionSchema, MuxArtifactDocSchema, MuxArtifactPartDocSchema,
-  MuxDeliveryModeSchema, MuxDispositionSchema, MuxMembraneSpecSchema, MuxChannelArchetypeSchema } from "pi-multiplex/schemas";
+  MuxBarrierModeSchema, MuxChannelArchetypeSchema, MuxChannelDocSchema, MuxDeliveryModeSchema,
+  MuxDispositionSchema, MuxMembraneSpecSchema, MuxMessageDocSchema, MuxSeatRecordSchema,
+  SeatFaultRecordSchema } from "pi-multiplex/schemas";
 import type { ActorLimits, ActorSampling, ActorToolsSpec, Effort, HoldScopeKind, HostActorHeldEvent,
   HostGuidanceOverlayFile, HostGuidanceOverlayResult,
   HostModelAuth, HostModelCost, HostModelDefault, HostModelInfo, HostModelResolved,
@@ -103,11 +105,17 @@ export const RoomReadResultSchema = obj({ rooms: arr(RoomSummarySchema), message
 const change = { ...target, id: name, kind: opt(name), expectedRevision: opt(natural), revision: opt(positive) };
 const part = { ...change, partId: name, metadata: opt(jsonObject), basedOnArtifactRevision: opt(positive),
   feedsFromSectionIds: opt(arr(name)) };
+const muxPart = { ...target, artifactId: name, expectedRevision: opt(natural), now: opt(num()), partId: name,
+  metadata: opt(jsonObject), basedOnArtifactRevision: opt(positive), feedsFromSectionIds: opt(arr(name)) };
 const content = [{ content: str() }, { text: str() }] as const;
 export const MuxArtifactLockStateSchema: Schema<MuxArtifactLockState> = oneOf(["drafting", "locked", "amending"]);
 export const MuxPartReadinessSchema: Schema<MuxPartReadiness> = oneOf(["drafting", "anchored", "superseded", "released"]);
 export const ArtifactMutationSchema = union([
   chordRecords(MuxArtifactActionSchema),
+  obj({ ...muxPart, content: str(), action: lit("upsertPart"), authorSeatId: name,
+    afterPartId: opt(name), expectedPartRevision: opt(natural) }),
+  obj({ ...muxPart, content: str(), action: lit("editPart"), authorSeatId: opt(name),
+    expectedPartRevision: positive }),
   obj({ ...change, action: lit("create"), kind: name, text: opt(str()), authorSeatId: opt(name), membrane: opt(MuxMembraneSpecSchema) }),
   obj({ ...change, action: lit("revise"), text: str(), authorSeatId: opt(name), expectedPartRevision: opt(natural) }),
   ...content.map(fields => obj({ ...part, ...fields, action: lit("upsertPart"), authorSeatId: name,
@@ -127,15 +135,43 @@ export const ArtifactMutationSchema = union([
   obj({ ...target, artifactId: name, action: lit("cancelAmend"), expectedDraftRevision: positive }),
   obj({ ...target, id: name, action: lit("cancelAmend"), expectedDraftRevision: positive }),
 ]);
+export const ArtifactPartViewSchema = obj({
+  artifactId: name, partId: name, revision: positive, content: str(), metadata: opt(jsonObject),
+  authorSeatId: name, updatedAt: num(), readiness: opt(MuxPartReadinessSchema),
+  basedOnArtifactRevision: opt(positive), feedsFromSectionIds: opt(arr(name)),
+});
+export const RphMuxArtifactViewSchema = obj({
+  id: name, kind: name, revision: positive, locked: bool(), lockedBy: opt(str()), signOffs: arr(str()),
+  releasedThroughPart: opt(str()), partOrder: arr(str()), membrane: MuxMembraneSpecSchema, updatedAt: num(),
+  lockState: opt(MuxArtifactLockStateSchema), lockedRevision: opt(natural), draftRevision: opt(natural),
+  partReadiness: opt(chordRecords(map(MuxPartReadinessSchema))),
+  parts: arr(ArtifactPartViewSchema),
+});
+const ActiveBarrierViewSchema = obj({
+  waitingSeatId: str(), targetSeatIds: arr(str()), mode: MuxBarrierModeSchema, satisfiedBy: arr(str()),
+  faults: chordRecords(map(SeatFaultRecordSchema)),
+  status: oneOf(["cancelled", "faulted", "satisfied", "timed_out", "waiting"]),
+  deadlineAt: opt(num()), channelId: opt(str()), createdAt: opt(num()),
+});
+export const RphReadMultiplexViewResultSchema = obj({
+  seats: arr(chordRecords(MuxSeatRecordSchema)),
+  visibleChannels: arr(chordRecords(MuxChannelDocSchema)),
+  messages: arr(chordRecords(MuxMessageDocSchema)),
+  artifacts: arr(RphMuxArtifactViewSchema),
+  activeBarriers: arr(ActiveBarrierViewSchema),
+  coordinationSummary: arr(str()),
+});
 const meta = { id: name, kind: name, revision: positive, locked: bool(), lockState: opt(MuxArtifactLockStateSchema),
-  lockedRevision: opt(natural), draftRevision: opt(natural) };
+  lockedRevision: opt(natural), draftRevision: opt(natural),
+  partReadiness: opt(chordRecords(map(MuxPartReadinessSchema))) };
 const fact = union([num(), str(), bool()]);
 const obligation = obj({ id: name, kind: name, mustLock: opt(bool()), before: opt(arr(str())),
   when: opt(obj({ field: str(), op: oneOf(["gt", "gte", "eq", "lt", "lte"]), value: fact })),
   active: bool(), satisfied: bool(), currentRevision: opt(positive), locked: opt(bool()) });
 export const ArtifactListSchema = obj({ items: arr(obj(meta)), total: natural, workflow: union([str(), nul()]),
   turnId: union([str(), nul()]), facts: chordRecords(map(fact)), obligations: arr(obligation) });
-export const ArtifactReadSchema = obj({ ...meta, text: str(), history: opt(arr(obj({ revision: positive, text: str() }))) });
+export const ArtifactReadSchema = obj({ ...meta, text: str(), parts: opt(arr(ArtifactPartViewSchema)),
+  history: opt(arr(obj({ revision: positive, text: str() }))) });
 export const ArtifactMutationResultSchema = obj({ ok: bool(), item: opt(obj(meta)), artifact: opt(MuxArtifactDocSchema),
   part: opt(MuxArtifactPartDocSchema), lockState: opt(MuxArtifactLockStateSchema), lockedRevision: opt(natural),
   draftRevision: opt(natural), partReadiness: opt(chordRecords(map(MuxPartReadinessSchema))),

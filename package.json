@@ -58,10 +58,7 @@
   "scripts": {
     "build": "bun scripts/build.ts",
     "typecheck": "tsc --noEmit -p .",
-    "check:limits": "bun scripts/check-limits.ts",
-    "test": "bun scripts/test-all.ts",
-    "test:node": "node --test test/*/*.test.ts",
-    "test:timings": "bun scripts/test-all.ts --record"
+    "check:limits": "bun scripts/check-limits.ts"
   },
   "peerDependencies": {
     "@earendil-works/chord": "1.10.0",

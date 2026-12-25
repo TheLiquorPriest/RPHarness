@@ -428,6 +428,18 @@ export type RoomReadResult = {
     rooms: RoomSummary[];
     messages?: RoomMessage[];
 };
+export type ArtifactPartView = {
+    artifactId: string;
+    partId: string;
+    revision: number;
+    content: string;
+    metadata?: JsonObject;
+    authorSeatId: string;
+    updatedAt: number;
+    readiness?: MuxPartReadiness;
+    basedOnArtifactRevision?: number;
+    feedsFromSectionIds?: string[];
+};
 export type ArtifactMeta = {
     id: string;
     kind: string;
@@ -436,6 +448,7 @@ export type ArtifactMeta = {
     lockState?: MuxArtifactLockState;
     lockedRevision?: number;
     draftRevision?: number;
+    partReadiness?: Record<string, MuxPartReadiness>;
 };
 export type EffectiveObligation = {
     id: string;
@@ -462,6 +475,7 @@ export type ArtifactListView = {
 };
 export type ArtifactReadView = ArtifactMeta & {
     text: string;
+    parts?: ArtifactPartView[];
     history?: {
         revision: number;
         text: string;

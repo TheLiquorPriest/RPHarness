@@ -1,8 +1,8 @@
 // PLAN §§2–4, 2.1.1.10. Chord routes each versioned RPC to the host that owns its state.
 // CatalogContract hosts the worker-free PostgreSQL Read Plane; SessionContract hosts Execution-Plane mutations.
 import { arr, bool, hostKind, int, map, method, nul, num, obj, oneOf, opt, remote, str, union, unknown } from "@earendil-works/chord";
-import { CreateChannelOptionsSchema, DrainStageOptionsSchema, MuxChannelDocSchema, MuxMessageDocSchema, MuxSeatRecordSchema, ReadMultiplexViewResultSchema, RegisterSeatInputSchema, SeatFaultRecordSchema, MuxDeliveryModeSchema, MuxDispositionSchema, MuxArtifactViewSchema } from "pi-multiplex/schemas";
-import { AbortEpochInputSchema, AbortEpochResultSchema, ActorSummarySchema, AnswerApprovalInputSchema, AnswerQuestionInputSchema, ArtifactListSchema, ArtifactReadSchema, RoomReadResultSchema, chordRecords, ArtifactMutationResultSchema, ArtifactMutationSchema, ConfigStateSchema, CurateWindowDirectInputSchema, CurateWindowDirectResultSchema, EditQueuedSubmissionInputSchema, EditQueuedSubmissionResultSchema, EnsureActorInputSchema, EnsureActorOutputSchema, ForkResultSchema, HoldsDocSchema, HostActorHeldEventSchema, HostGuidanceOverlayResultSchema, HostModelDefaultSchema, HostModelInfoSchema, HostModelResolvedSchema, HostToolCallSchema, HostToolResultSchema, HostToolSpecSchema, HotSwapModelInputSchema, HotSwapModelResultSchema, HumanGateResolveOutcomeSchema, JoinStandingActorsInputSchema, JoinStandingActorsResultSchema, MultiplexQuerySchema, MultiplexSummarySchema, PendingApprovalViewSchema, PendingQuestionViewSchema, ReadDocumentSliceInputSchema, ReadDocumentSliceResultSchema, ReadEventsInputSchema, ReadEventsResultSchema, RoomMessageSchema, RoomSummarySchema, ScopedHoldInputSchema, ScopedHoldResultSchema, SessionBranchSchema, SessionForkSchema, WaitGraphDocSchema, WakeActorNowInputSchema, WakeActorNowResultSchema, WakeStandingActorsInputSchema, WakeStandingActorsResultSchema, WithdrawQueuedSubmissionInputSchema, WithdrawQueuedSubmissionResultSchema } from "./models/schemas.js";
+import { CreateChannelOptionsSchema, DrainStageOptionsSchema, MuxChannelDocSchema, MuxMessageDocSchema, MuxSeatRecordSchema, RegisterSeatInputSchema, SeatFaultRecordSchema, MuxDeliveryModeSchema, MuxDispositionSchema, MuxArtifactViewSchema } from "pi-multiplex/schemas";
+import { AbortEpochInputSchema, AbortEpochResultSchema, ActorSummarySchema, AnswerApprovalInputSchema, AnswerQuestionInputSchema, ArtifactListSchema, ArtifactReadSchema, RoomReadResultSchema, chordRecords, ArtifactMutationResultSchema, ArtifactMutationSchema, ConfigStateSchema, CurateWindowDirectInputSchema, CurateWindowDirectResultSchema, EditQueuedSubmissionInputSchema, EditQueuedSubmissionResultSchema, EnsureActorInputSchema, EnsureActorOutputSchema, ForkResultSchema, HoldsDocSchema, HostActorHeldEventSchema, HostGuidanceOverlayResultSchema, HostModelDefaultSchema, HostModelInfoSchema, HostModelResolvedSchema, HostToolCallSchema, HostToolResultSchema, HostToolSpecSchema, HotSwapModelInputSchema, HotSwapModelResultSchema, HumanGateResolveOutcomeSchema, JoinStandingActorsInputSchema, JoinStandingActorsResultSchema, MultiplexQuerySchema, MultiplexSummarySchema, PendingApprovalViewSchema, PendingQuestionViewSchema, ReadDocumentSliceInputSchema, ReadDocumentSliceResultSchema, ReadEventsInputSchema, ReadEventsResultSchema, RoomMessageSchema, RoomSummarySchema, RphReadMultiplexViewResultSchema, ScopedHoldInputSchema, ScopedHoldResultSchema, SessionBranchSchema, SessionForkSchema, WaitGraphDocSchema, WakeActorNowInputSchema, WakeActorNowResultSchema, WakeStandingActorsInputSchema, WakeStandingActorsResultSchema, WithdrawQueuedSubmissionInputSchema, WithdrawQueuedSubmissionResultSchema } from "./models/schemas.js";
 export const ServerKind = hostKind("rph.server", {});
 export const SessionKind = hostKind("rph.session", { id: str() });
 const server = { version: 1, params: {}, hostAddress: () => ServerKind({}) };
@@ -63,7 +63,7 @@ export const CatalogContract = remote("rph.catalog", {
             before: opt(int()),
             limit,
         }), RoomReadResultSchema),
-        readMultiplexView: method(MultiplexQuerySchema, union([ReadMultiplexViewResultSchema, nul()])),
+        readMultiplexView: method(MultiplexQuerySchema, union([RphReadMultiplexViewResultSchema, nul()])),
         readStandingSummary: method(obj({ ...readTarget }), union([unknown(), nul()])),
         listCompactions: method(obj({ ...readTarget, limit }), unknown()),
         readUsageWindow: method(obj({ ...readTarget }), union([unknown(), nul()])),
@@ -166,7 +166,7 @@ export const RoomContract = remote("rph.room", {
     state: { room: RoomSummarySchema },
     methods: {
         postMessage: method(obj({ actorId: str(), text: str(), to: opt(union([str(), arr(str())])), wake: opt(bool()),
-            delivery: opt(MuxDeliveryModeSchema), stage: opt(str({ min: 1 })) }), RoomMessageSchema),
+            urgent: opt(bool()), delivery: opt(MuxDeliveryModeSchema), stage: opt(str({ min: 1 })) }), RoomMessageSchema),
         listMessages: method(obj({ before: opt(int()), limit, actorId: opt(str()) }), arr(RoomMessageSchema)),
         updatePart: method(obj({ part: str(), text: str(), revision: int(), actorId: opt(str()) }), bool()),
         addMember: method(addMemberInput, bool()),

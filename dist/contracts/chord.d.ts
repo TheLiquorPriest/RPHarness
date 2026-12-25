@@ -271,6 +271,10 @@ export declare const CatalogContract: import("@earendil-works/chord").Contract<{
                             archetype?: "backstage" | "private" | "public" | "ruling" | undefined;
                         };
                         updatedAt: number;
+                        lockState?: "amending" | "drafting" | "locked" | undefined;
+                        lockedRevision?: number | undefined;
+                        draftRevision?: number | undefined;
+                        partReadiness?: Record<string, import("./index.ts").MuxPartReadiness> | undefined;
                         parts: {
                             artifactId: string;
                             partId: string;
@@ -279,6 +283,9 @@ export declare const CatalogContract: import("@earendil-works/chord").Contract<{
                             metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
                             authorSeatId: string;
                             updatedAt: number;
+                            readiness?: "anchored" | "drafting" | "released" | "superseded" | undefined;
+                            basedOnArtifactRevision?: number | undefined;
+                            feedsFromSectionIds?: string[] | undefined;
                         }[];
                     }[];
                     activeBarriers: {
@@ -694,6 +701,7 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                         lockState?: "amending" | "drafting" | "locked" | undefined;
                         lockedRevision?: number | undefined;
                         draftRevision?: number | undefined;
+                        partReadiness?: Record<string, import("./index.ts").MuxPartReadiness> | undefined;
                     }[];
                     total: number;
                     workflow: string | null;
@@ -729,13 +737,53 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                     lockState?: "amending" | "drafting" | "locked" | undefined;
                     lockedRevision?: number | undefined;
                     draftRevision?: number | undefined;
+                    partReadiness?: Record<string, import("./index.ts").MuxPartReadiness> | undefined;
                     text: string;
+                    parts?: {
+                        artifactId: string;
+                        partId: string;
+                        revision: number;
+                        content: string;
+                        metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+                        authorSeatId: string;
+                        updatedAt: number;
+                        readiness?: "anchored" | "drafting" | "released" | "superseded" | undefined;
+                        basedOnArtifactRevision?: number | undefined;
+                        feedsFromSectionIds?: string[] | undefined;
+                    }[] | undefined;
                     history?: {
                         revision: number;
                         text: string;
                     }[] | undefined;
                 } | null>>;
                 readonly mutateArtifact: import("@earendil-works/chord").Method<Schema<{
+                    conversationId?: number | undefined;
+                    artifactId: string;
+                    expectedRevision?: number | undefined;
+                    now?: number | undefined;
+                    partId: string;
+                    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+                    basedOnArtifactRevision?: number | undefined;
+                    feedsFromSectionIds?: string[] | undefined;
+                    content: string;
+                    action: "upsertPart";
+                    authorSeatId: string;
+                    afterPartId?: string | undefined;
+                    expectedPartRevision?: number | undefined;
+                } | {
+                    conversationId?: number | undefined;
+                    artifactId: string;
+                    expectedRevision?: number | undefined;
+                    now?: number | undefined;
+                    partId: string;
+                    metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+                    basedOnArtifactRevision?: number | undefined;
+                    feedsFromSectionIds?: string[] | undefined;
+                    content: string;
+                    action: "editPart";
+                    authorSeatId?: string | undefined;
+                    expectedPartRevision: number;
+                } | {
                     conversationId?: number | undefined;
                     id: string;
                     expectedRevision?: number | undefined;
@@ -1016,6 +1064,7 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                         lockState?: "amending" | "drafting" | "locked" | undefined;
                         lockedRevision?: number | undefined;
                         draftRevision?: number | undefined;
+                        partReadiness?: Record<string, import("./index.ts").MuxPartReadiness> | undefined;
                     } | undefined;
                     artifact?: {
                         id: string;
@@ -1116,6 +1165,7 @@ export declare const RoomContract: import("@earendil-works/chord").Contract<{
                     text: string;
                     to?: string | string[] | undefined;
                     wake?: boolean | undefined;
+                    urgent?: boolean | undefined;
                     delivery?: "passive" | "staged" | "steer" | "wake" | undefined;
                     stage?: string | undefined;
                 }>, Schema<{

@@ -13,7 +13,7 @@ import type {
 } from "./models/types.ts";
 import type { HostGuidanceRoots, SessionKindTag } from "./host-types.ts";
 import { CreateChannelOptionsSchema, DrainStageOptionsSchema, MuxChannelDocSchema, MuxMessageDocSchema,
-  MuxSeatRecordSchema, ReadMultiplexViewResultSchema, RegisterSeatInputSchema, SeatFaultRecordSchema,
+  MuxSeatRecordSchema, RegisterSeatInputSchema, SeatFaultRecordSchema,
   MuxDeliveryModeSchema, MuxDispositionSchema, MuxArtifactViewSchema } from "pi-multiplex/schemas";
 import { AbortEpochInputSchema, AbortEpochResultSchema, ActorSummarySchema, AnswerApprovalInputSchema,
   AnswerQuestionInputSchema, ArtifactListSchema, ArtifactReadSchema, RoomReadResultSchema,
@@ -25,7 +25,8 @@ import { AbortEpochInputSchema, AbortEpochResultSchema, ActorSummarySchema, Answ
   HotSwapModelInputSchema, HotSwapModelResultSchema, HumanGateResolveOutcomeSchema,
   JoinStandingActorsInputSchema, JoinStandingActorsResultSchema, MultiplexQuerySchema, MultiplexSummarySchema,
   PendingApprovalViewSchema, PendingQuestionViewSchema, ReadDocumentSliceInputSchema, ReadDocumentSliceResultSchema,
-  ReadEventsInputSchema, ReadEventsResultSchema, RoomMessageSchema, RoomSummarySchema, ScopedHoldInputSchema,
+  ReadEventsInputSchema, ReadEventsResultSchema, RoomMessageSchema, RoomSummarySchema,
+  RphReadMultiplexViewResultSchema, ScopedHoldInputSchema,
   ScopedHoldResultSchema, SessionBranchSchema, SessionForkSchema, WaitGraphDocSchema,
   WakeActorNowInputSchema, WakeActorNowResultSchema, WakeStandingActorsInputSchema, WakeStandingActorsResultSchema,
   WithdrawQueuedSubmissionInputSchema, WithdrawQueuedSubmissionResultSchema } from "./models/schemas.ts";
@@ -92,7 +93,7 @@ export const CatalogContract = remote("rph.catalog", {
       before: opt(int()),
       limit,
     }), RoomReadResultSchema),
-    readMultiplexView: method(MultiplexQuerySchema, union([ReadMultiplexViewResultSchema, nul()])),
+    readMultiplexView: method(MultiplexQuerySchema, union([RphReadMultiplexViewResultSchema, nul()])),
     readStandingSummary: method(obj({ ...readTarget }), union([unknown() as Schema<StandingSummaryRead>, nul()])),
     listCompactions: method(obj({ ...readTarget, limit }), unknown() as Schema<CompactionSummaryItem[]>),
     readUsageWindow: method(obj({ ...readTarget }), union([unknown() as Schema<UsageWindowRead>, nul()])),
@@ -200,7 +201,7 @@ export const RoomContract = remote("rph.room", {
   state: { room: RoomSummarySchema },
   methods: {
     postMessage: method(obj({ actorId: str(), text: str(), to: opt(union([str(), arr(str())])), wake: opt(bool()),
-      delivery: opt(MuxDeliveryModeSchema), stage: opt(str({ min: 1 })) }), RoomMessageSchema),
+      urgent: opt(bool()), delivery: opt(MuxDeliveryModeSchema), stage: opt(str({ min: 1 })) }), RoomMessageSchema),
     listMessages: method(obj({ before: opt(int()), limit, actorId: opt(str()) }), arr(RoomMessageSchema)),
     updatePart: method(obj({ part: str(), text: str(), revision: int(), actorId: opt(str()) }), bool()),
     addMember: method(addMemberInput, bool()),

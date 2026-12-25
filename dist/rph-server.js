@@ -91504,11 +91504,36 @@ var part3 = {
   basedOnArtifactRevision: opt(positive2),
   feedsFromSectionIds: opt(arr(name2))
 };
+var muxPart = {
+  ...target,
+  artifactId: name2,
+  expectedRevision: opt(natural2),
+  now: opt(num()),
+  partId: name2,
+  metadata: opt(jsonObject),
+  basedOnArtifactRevision: opt(positive2),
+  feedsFromSectionIds: opt(arr(name2))
+};
 var content = [{ content: str() }, { text: str() }];
 var MuxArtifactLockStateSchema = oneOf(["drafting", "locked", "amending"]);
 var MuxPartReadinessSchema = oneOf(["drafting", "anchored", "superseded", "released"]);
 var ArtifactMutationSchema = union([
   chordRecords(MuxArtifactActionSchema),
+  obj({
+    ...muxPart,
+    content: str(),
+    action: lit("upsertPart"),
+    authorSeatId: name2,
+    afterPartId: opt(name2),
+    expectedPartRevision: opt(natural2)
+  }),
+  obj({
+    ...muxPart,
+    content: str(),
+    action: lit("editPart"),
+    authorSeatId: opt(name2),
+    expectedPartRevision: positive2
+  }),
   obj({ ...change2, action: lit("create"), kind: name2, text: opt(str()), authorSeatId: opt(name2), membrane: opt(MuxMembraneSpecSchema) }),
   obj({ ...change2, action: lit("revise"), text: str(), authorSeatId: opt(name2), expectedPartRevision: opt(natural2) }),
   ...content.map((fields) => obj({
@@ -91553,6 +91578,54 @@ var ArtifactMutationSchema = union([
   obj({ ...target, artifactId: name2, action: lit("cancelAmend"), expectedDraftRevision: positive2 }),
   obj({ ...target, id: name2, action: lit("cancelAmend"), expectedDraftRevision: positive2 })
 ]);
+var ArtifactPartViewSchema = obj({
+  artifactId: name2,
+  partId: name2,
+  revision: positive2,
+  content: str(),
+  metadata: opt(jsonObject),
+  authorSeatId: name2,
+  updatedAt: num(),
+  readiness: opt(MuxPartReadinessSchema),
+  basedOnArtifactRevision: opt(positive2),
+  feedsFromSectionIds: opt(arr(name2))
+});
+var RphMuxArtifactViewSchema = obj({
+  id: name2,
+  kind: name2,
+  revision: positive2,
+  locked: bool(),
+  lockedBy: opt(str()),
+  signOffs: arr(str()),
+  releasedThroughPart: opt(str()),
+  partOrder: arr(str()),
+  membrane: MuxMembraneSpecSchema,
+  updatedAt: num(),
+  lockState: opt(MuxArtifactLockStateSchema),
+  lockedRevision: opt(natural2),
+  draftRevision: opt(natural2),
+  partReadiness: opt(chordRecords(map(MuxPartReadinessSchema))),
+  parts: arr(ArtifactPartViewSchema)
+});
+var ActiveBarrierViewSchema = obj({
+  waitingSeatId: str(),
+  targetSeatIds: arr(str()),
+  mode: MuxBarrierModeSchema,
+  satisfiedBy: arr(str()),
+  faults: chordRecords(map(SeatFaultRecordSchema)),
+  status: oneOf(["cancelled", "faulted", "satisfied", "timed_out", "waiting"]),
+  deadlineAt: opt(num()),
+  channelId: opt(str()),
+  createdAt: opt(num())
+});
+var RphReadMultiplexViewResultSchema = obj({
+  seats: arr(chordRecords(MuxSeatRecordSchema)),
+  visibleChannels: arr(chordRecords(MuxChannelDocSchema)),
+  messages: arr(chordRecords(MuxMessageDocSchema)),
+  artifacts: arr(RphMuxArtifactViewSchema),
+  activeBarriers: arr(ActiveBarrierViewSchema),
+  coordinationSummary: arr(str())
+});
 var meta = {
   id: name2,
   kind: name2,
@@ -91560,7 +91633,8 @@ var meta = {
   locked: bool(),
   lockState: opt(MuxArtifactLockStateSchema),
   lockedRevision: opt(natural2),
-  draftRevision: opt(natural2)
+  draftRevision: opt(natural2),
+  partReadiness: opt(chordRecords(map(MuxPartReadinessSchema)))
 };
 var fact = union([num(), str(), bool()]);
 var obligation = obj({
@@ -91582,7 +91656,12 @@ var ArtifactListSchema = obj({
   facts: chordRecords(map(fact)),
   obligations: arr(obligation)
 });
-var ArtifactReadSchema = obj({ ...meta, text: str(), history: opt(arr(obj({ revision: positive2, text: str() }))) });
+var ArtifactReadSchema = obj({
+  ...meta,
+  text: str(),
+  parts: opt(arr(ArtifactPartViewSchema)),
+  history: opt(arr(obj({ revision: positive2, text: str() })))
+});
 var ArtifactMutationResultSchema = obj({
   ok: bool(),
   item: opt(obj(meta)),
@@ -91993,7 +92072,7 @@ var CatalogContract = remote("rph.catalog", {
       before: opt(int2()),
       limit
     }), RoomReadResultSchema),
-    readMultiplexView: method(MultiplexQuerySchema, union2([ReadMultiplexViewResultSchema, nul2()])),
+    readMultiplexView: method(MultiplexQuerySchema, union2([RphReadMultiplexViewResultSchema, nul2()])),
     readStandingSummary: method(obj2({ ...readTarget }), union2([unknown2(), nul2()])),
     listCompactions: method(obj2({ ...readTarget, limit }), unknown2()),
     readUsageWindow: method(obj2({ ...readTarget }), union2([unknown2(), nul2()])),
@@ -92127,6 +92206,7 @@ var RoomContract = remote("rph.room", {
       text: str2(),
       to: opt(union2([str2(), arr2(str2())])),
       wake: opt(bool2()),
+      urgent: opt(bool2()),
       delivery: opt(MuxDeliveryModeSchema),
       stage: opt(str2({ min: 1 }))
     }), RoomMessageSchema),

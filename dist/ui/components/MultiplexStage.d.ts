@@ -63,6 +63,10 @@ export declare function useMultiplex(session: SessionSnapshot, catalog?: Catalog
                 archetype?: "backstage" | "private" | "public" | "ruling" | undefined;
             };
             updatedAt: number;
+            lockState?: "amending" | "drafting" | "locked" | undefined;
+            lockedRevision?: number | undefined;
+            draftRevision?: number | undefined;
+            partReadiness?: Record<string, import("rp-harness/client").MuxPartReadiness> | undefined;
             parts: {
                 artifactId: string;
                 partId: string;
@@ -71,6 +75,9 @@ export declare function useMultiplex(session: SessionSnapshot, catalog?: Catalog
                 metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
                 authorSeatId: string;
                 updatedAt: number;
+                readiness?: "anchored" | "drafting" | "released" | "superseded" | undefined;
+                basedOnArtifactRevision?: number | undefined;
+                feedsFromSectionIds?: string[] | undefined;
             }[];
         }[];
         activeBarriers: {

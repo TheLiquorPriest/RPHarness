@@ -190006,11 +190006,13 @@ async function amend(tx, input, artifact, state) {
     reason: "relockAmend"
   });
   const changed = new Set(input.amendedSectionIds);
+  const editedInPass = new Set;
   for (const edit of draft?.edits ?? []) {
     if (edit.artifactId !== artifactId || edit.action !== "upsertPart" && edit.action !== "editPart")
       throw new Error("invalid_draft_edit");
     current = await apply2(tx, { ...edit, expectedRevision: current.artifact.revision });
     changed.add(edit.partId);
+    editedInPass.add(edit.partId);
   }
   if (draft)
     Object.assign(state.parts, draft.metadata);
@@ -190024,15 +190026,20 @@ async function amend(tx, input, artifact, state) {
       expectedRevision: current.artifact.revision
     });
     changed.add("body");
+    editedInPass.add("body");
     state.parts.body ??= { readiness: "drafting" };
   }
   const locked = await apply2(tx, { action: "lock", artifactId, seatId, expectedRevision: current.artifact.revision });
   state.lockedRevision = state.draftRevision = locked.artifact.revision;
   for (const [id, part] of Object.entries(state.parts)) {
-    if (changed.has(id) || part.feedsFromSectionIds?.some((section) => changed.has(section)))
-      part.readiness = "superseded";
-    else if (part.readiness !== "released")
+    if (editedInPass.has(id)) {
+      part.basedOnArtifactRevision = state.lockedRevision;
       part.readiness = "anchored";
+    } else if (changed.has(id) || part.feedsFromSectionIds?.some((section) => changed.has(section))) {
+      part.readiness = "superseded";
+    } else if (part.readiness !== "released") {
+      part.readiness = "anchored";
+    }
   }
   return { artifact: locked.artifact, part: current.part };
 }

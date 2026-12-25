@@ -3,11 +3,14 @@
 import type { Context } from "@earendil-works/chord/context";
 import {
   defineDoc, defineDocFamily, defineExtension, defineTool, GenerationTask, hook, ToolTask,
-  type ConversationId, type Harness, type HookApi,
+  type ConversationId, type DocumentReader, type Harness, type HookApi,
 } from "@earendil-works/pi-durable";
 import { int, obj, opt, str } from "@earendil-works/pi-schema";
 import type { ArtifactListView, ArtifactMeta, ArtifactMutationResult, ArtifactReadView } from "rp-harness/contracts";
-import { ArtifactAmendments } from "../../multiplex/adapter/artifacts.ts";
+import { canSeatObserve, MuxArtifactDocFamily, MuxSeatsDocToken } from "pi-multiplex";
+import { ActorState } from "../../core/actors/state.ts";
+import { ArtifactAmendments, artifactMeta } from "../../multiplex/adapter/amendments.ts";
+import { seatId } from "../../multiplex/adapter/index.ts";
 import { failure, guidanceText, result, type TextProvider } from "../files/guidance-text.ts";
 
 type WhenRule = { field: string; op: "gt" | "gte" | "eq" | "lt" | "lte"; value: number | string | boolean };
@@ -103,6 +106,50 @@ function parseRequirements(source: string) {
     }
     return fields;
   }) };
+}
+
+// A conversation index can predate another seat's edit. Prefer the session
+// record whenever one exists, and never fall back through a denied membrane.
+async function resolveRequirements(reader: DocumentReader, conversationId: ConversationId, ctx: Context,
+  ids: Set<string>, index: Record<string, ArtifactMeta>, shared?: ReadonlyMap<string, ArtifactMeta | null>,
+  artifacts?: WorkflowOptions["artifacts"]) {
+  const values = new Map<string, ArtifactMeta>();
+  const [actor, roster] = await Promise.all([reader.snapshot(ActorState, conversationId, ctx),
+    reader.snapshot(MuxSeatsDocToken, "roster", ctx)]);
+  const seat = actor?.id && roster?.seats[seatId(actor.id)];
+  await Promise.all([...ids].map(async id => {
+    if (shared?.has(id)) {
+      const meta = shared.get(id);
+      if (meta) values.set(id, meta);
+      return;
+    }
+    const doc = await reader.snapshot(MuxArtifactDocFamily, id, ctx);
+    if (doc) {
+      if (seat && canSeatObserve(seat, doc.membrane)) {
+        const state = await reader.snapshot(ArtifactAmendments, id, ctx);
+        values.set(id, artifactMeta(doc, state));
+      }
+      return;
+    }
+    // A fork has no local mux rows until its first edit. The worker's
+    // artifact reader resolves those from the immutable ancestry.
+    const local = index[artifactKey(id)];
+    const item = artifacts ? await artifacts.read(conversationId, id, undefined, ctx) : local;
+    if (item) values.set(id, item);
+  }));
+  return values;
+}
+
+function fresh(item?: ArtifactMeta) {
+  return item?.lockState === undefined ? item?.locked === true : item.lockState === "locked";
+}
+
+function satisfied(rule: WorkflowRequirement, items: Map<string, ArtifactMeta>, local?: ArtifactMeta) {
+  const item = items.get(rule.id);
+  // A peer may use only a published lock. The author may still meet a
+  // local drafting requirement when the workflow explicitly allows it.
+  return !!item && item.kind === rule.kind && ((!!local && !rule.mustLock) || fresh(item)) &&
+    (!rule.requiresFreshLock || fresh(items.get(rule.requiresFreshLock)));
 }
 
 export function createWorkflowObligationsExtension(options: WorkflowOptions = {}) {
@@ -206,18 +253,9 @@ export function createWorkflowObligationsExtension(options: WorkflowOptions = {}
     );
     if (!active.length) return;
     const index = await api.snapshot(Artifacts, api.conversationId, ctx);
-    const amending = new Set<string>();
-    if (beforeTool !== undefined) {
-      const locks = new Set(active.flatMap(rule => rule.requiresFreshLock ? [rule.requiresFreshLock] : []));
-      await Promise.all([...locks].map(async id => {
-        if ((await api.snapshot(ArtifactAmendments, id, ctx))?.lockState === "amending") amending.add(id);
-      }));
-    }
-    const missing = active.filter(r => {
-      if (r.requiresFreshLock && amending.has(r.requiresFreshLock)) return true;
-      const item = index?.items[key(r.id)];
-      return !item || item.kind !== r.kind || (r.mustLock && !item.locked);
-    });
+    const ids = new Set(active.flatMap(r => r.requiresFreshLock ? [r.id, r.requiresFreshLock] : [r.id]));
+    const items = await resolveRequirements(api, api.conversationId, ctx, ids, index?.items ?? {}, undefined, artifacts);
+    const missing = active.filter(r => !satisfied(r, items, index?.items[key(r.id)]));
     if (!missing.length) return;
     return text.prompt("workflow-obligations", { missing: JSON.stringify(missing) }) ||
       JSON.stringify({ code: "required_artifacts", missing });
@@ -249,27 +287,24 @@ export async function listSessionArtifacts(
   conversationId: ConversationId,
   ctx: Context,
   limit = 100,
+  shared?: ReadonlyMap<string, ArtifactMeta | null>,
 ): Promise<ArtifactListView> {
   const max = Math.max(1, Math.min(500, limit));
   const index = await harness.snapshot(Artifacts, conversationId, ctx);
   const dynamic = await harness.snapshot(WorkflowObligations, conversationId, ctx);
-  const all = Object.values(index?.items ?? {}).sort((a, b) => a.id.localeCompare(b.id));
+  const required = dynamic?.required ?? [];
+  const ids = new Set([...Object.values(index?.items ?? {}).map(item => item.id),
+    ...required.flatMap(r => r.requiresFreshLock ? [r.id, r.requiresFreshLock] : [r.id]), ...shared?.keys() ?? []]);
+  const items = await resolveRequirements(harness, conversationId, ctx, ids, index?.items ?? {}, shared);
+  const all = [...items.values()].sort((a, b) => a.id.localeCompare(b.id));
   const facts = dynamic?.facts ?? {};
-  const locks = new Set(dynamic?.required.flatMap(r => r.requiresFreshLock ? [r.requiresFreshLock] : []));
-  const amending = new Set<string>();
-  await Promise.all([...locks].map(async id => {
-    if ((await harness.snapshot(ArtifactAmendments, id, ctx))?.lockState === "amending") amending.add(id);
-  }));
-  const obligations = (dynamic?.required ?? []).map(({ requiresFreshLock, ...req }) => {
+  const obligations = required.map(rule => {
+    const { requiresFreshLock, ...req } = rule;
     const active = whenMatches(req.when, facts);
-    const item = index?.items[artifactKey(req.id)];
-    const fresh = !requiresFreshLock || !amending.has(requiresFreshLock);
-    const satisfied = !active || (fresh && !!item && item.kind === req.kind && (!req.mustLock || item.locked));
+    const item = items.get(req.id);
     return {
-      ...req,
-      active,
-      satisfied,
-      ...(item ? { currentRevision: item.revision, locked: item.locked } : {}),
+      ...req, active, satisfied: !active || satisfied(rule, items, index?.items[artifactKey(req.id)]),
+      ...(item ? { currentRevision: item.revision, locked: fresh(item) } : {}),
     };
   });
   return {

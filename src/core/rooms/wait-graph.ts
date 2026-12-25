@@ -110,6 +110,32 @@ export async function clearWaitEdge(tx: Tx, waiterNodeId: string, signalKey?: st
   return true;
 }
 
+// Capture live drafts before a Pi mailbox advance can signal a task.
+// Afterwards only the finished barriers need graph cleanup. Pi has already
+// removed them from its active list and reset their parked seats to idle.
+export async function prepareMailboxAdvance(tx: Tx, nodes: readonly string[]) {
+  const graph = await tx.doc(WaitGraph);
+  const { byNode } = await tx.doc(Waiters);
+  const roster = await tx.doc(MuxSeatsDocToken, "roster", null);
+  const finish: (() => void)[] = [];
+  for (const node of nodes) {
+    const room = byNode[node]?.room;
+    if (!room) continue;
+    const barrier = await tx.doc(MuxBarrierDocFamily, room.barrierId, null);
+    const id = barrier.waitingSeatId;
+    const conv = roster.seats[id]?.conversationId;
+    const running = conv && !!(await tx.doc(LiveDoc, conv as ConversationId)).run;
+    finish.push(() => {
+      if (barrier.status === "waiting") return;
+      if (running && roster.seats[id]?.status === "idle") roster.seats[id].status = "running";
+      delete byNode[node];
+      delete graph.edges[node];
+      graph.revision++;
+    });
+  }
+  return () => { for (const clear of finish) clear(); };
+}
+
 type Delivery = { taskId: number; signalKey: string; payload: Wake };
 export async function signalWaiters(tx: Tx, deliveries: Delivery[]) {
   // All task reads must start before the first signal stages a table write.

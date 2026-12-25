@@ -10,7 +10,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { activeRunEpoch, ActorState, recordRunEpochSubmission, recordRunEpochTask, RunEpochRegistry } from "../../core/actors/registry.ts";
-import { setDelegationScope } from "../../core/delegation/manager.ts";
+import { clearDelegateWait, delegateSignalKey, registerDelegateWait, setDelegationScope } from "../../core/delegation/manager.ts";
 import { assertNotHelperAncestorWait, clearWaitEdge, registerWaitEdge, waitPriority,
   WaitGraphWakeSignal } from "../../core/rooms/wait-graph.ts";
 import { failure, guidanceText, result, type TextProvider } from "../files/guidance-text.ts";
@@ -151,22 +151,42 @@ export function createDelegateExtension(options: DelegateOptions) {
         api.conversationId, forkAt as EntryId | undefined);
       await api.details(job, ctx);
       if (background) return result(job);
-      const key = "child";
-      const signal = await api.readSignal(SubmissionSettled, key, ctx);
-      if (signal) {
-        if (signal.kind !== "value" || signal.value.conversationId !== job.conversationId)
-          return failure("delegate_signal");
-        const reply = await api.commit(tx => answer(tx, signal.value), ctx);
-        return result({ ...job, ...reply }, reply.status !== "done");
+      const key = "child", signalKey = delegateSignalKey(api.taskId);
+      let parked = false;
+      try {
+        const wake = await api.readSignal(WaitGraphWakeSignal, signalKey, ctx);
+        if (wake?.kind === "value" && wake.value.kind === "cycle_detected") {
+          const child = await api.conversation(job.conversationId, ctx);
+          if (!child) return failure("delegate_missing");
+          await child.abort(ctx);
+          return result({ status: wake.value.kind, cyclePath: wake.value.cyclePath, brokenEdge: wake.value.brokenEdge });
+        }
+        const signal = await api.readSignal(SubmissionSettled, key, ctx);
+        if (signal) {
+          if (signal.kind !== "value" || signal.value.conversationId !== job.conversationId)
+            return failure("delegate_signal");
+          const reply = await api.commit(tx => answer(tx, signal.value), ctx);
+          return result({ ...job, ...reply }, reply.status !== "done");
+        }
+        const child = await api.conversation(job.conversationId, ctx);
+        if (!child) return failure("delegate_missing");
+        // A cycle eviction can signal a prior waiter. Pi requires admission
+        // to start in a fresh transaction before any signal write.
+        const edge = await api.commit(tx => registerDelegateWait(tx, api, child.id, api.taskId), ctx);
+        if (!edge.ok) return result({ status: edge.status, cyclePath: edge.cyclePath, brokenEdge: edge.brokenEdge });
+        await api.commit(async tx => {
+          const id = await child.admit(tx, { type: "input", content: prompt, requestId: "delegate-" + api.taskId,
+            notify: { taskId: api.taskId, key } });
+          if (job.runEpochId) await recordRunEpochSubmission(tx, job.runEpochId, child.id, id);
+        }, ctx);
+        parked = true;
+        return { kind: "sleep", signals: [WaitGraphWakeSignal.key(signalKey), SubmissionSettled.key(key)] };
+      } finally {
+        if (!parked) await api.commit(tx => clearDelegateWait(tx, api.conversationId, api.taskId), ctx);
       }
-      const child = await api.conversation(job.conversationId, ctx);
-      if (!child) return failure("delegate_missing");
-      await api.commit(async tx => {
-        const id = await child.admit(tx, { type: "input", content: prompt, requestId: "delegate-" + api.taskId,
-          notify: { taskId: api.taskId, key } });
-        if (job.runEpochId) await recordRunEpochSubmission(tx, job.runEpochId, child.id, id);
-      }, ctx);
-      return { kind: "sleep", signals: [SubmissionSettled.key(key)] };
+    },
+    async cancel(_, api, ctx) {
+      await api.commit(tx => clearDelegateWait(tx, api.conversationId, api.taskId), ctx);
     },
   });
   const control = defineTool({

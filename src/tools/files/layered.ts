@@ -27,7 +27,7 @@ const digest = (bytes: Uint8Array | string) => createHash("sha256").update(bytes
 const lockPrefix = ".rph-cas-";
 
 function permitted(path: string, paths?: readonly string[]) {
-  if (!paths?.length) return true;
+  if (paths === undefined) return true;
   if (/[\\:\0]/.test(path) || path.split("/").some(p => !p || p === "." || p === "..")) return false;
   return paths.some(prefix => path === prefix || path.startsWith(prefix + "/"));
 }
@@ -263,7 +263,8 @@ export function createLayeredFileTools({ roots, overlay, unreached = [], allowed
     parameters: obj({ glob: opt(str()), limit: opt(int({ minimum: 1 })) }),
     async execute({ glob = "**/*", limit = findLimit }, api, ctx) {
       const paths = (await api.snapshot(DelegationScopeDoc, api.conversationId, ctx))?.allowedPaths;
-      if (paths?.length) {
+      if (paths?.length === 0) return failure("path_forbidden");
+      if (paths !== undefined) {
         if (glob.startsWith("/") || glob.split("/").includes("..") || /[\\:\0]/.test(glob)) return failure("path_forbidden");
         const prefix = glob.split(/[?*\[({!@+]/, 1)[0];
         if (prefix && !permitted(prefix.replace(/\/$/, ""), paths) && !paths.some(path => path.startsWith(prefix)))

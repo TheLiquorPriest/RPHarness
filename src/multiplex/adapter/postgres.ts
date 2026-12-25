@@ -9,6 +9,9 @@ import type { Static } from "@earendil-works/pi-schema";
 import type { SessionBranchSchema, SessionSummary } from "rp-harness/contracts";
 import type { SessionCatalog } from "../../daemon/catalog/index.ts";
 import { deletePostgresSessionData, openPostgresStorage } from "../../storage/postgres/index.ts";
+import { MuxLeaseDocFamily } from "../../core/rooms/leases.ts";
+import { ArtifactAmendments } from "./amendments.ts";
+import { compactOverlay } from "./overlays.ts";
 
 type Branch = Static<typeof SessionBranchSchema>;
 export function createPostgresStorageResolver(sql: Sql) {
@@ -81,6 +84,10 @@ export async function forkPostgresSession(catalog: SessionCatalog, parentSession
         ...(input.label !== undefined && { label: input.label }), now }), ctx);
       if (lineage.ancestry.length > 8) {
         await resolver.bind(lineage);
+        await writer.commit(async tx => {
+          await compactOverlay(tx, resolver.handles, lineage, MuxLeaseDocFamily, ctx);
+          await compactOverlay(tx, resolver.handles, lineage, ArtifactAmendments, ctx);
+        }, ctx);
         await compactLineageBase(resolver.handles, id, ctx, { session: writer, createStorage: resolver.open });
       }
     } finally { await writer.close(BACKGROUND_CONTEXT); }

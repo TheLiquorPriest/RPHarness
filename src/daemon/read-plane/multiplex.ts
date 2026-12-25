@@ -5,12 +5,8 @@ import type { Sql } from "postgres";
 import type { MuxLeaseDoc } from "rp-harness/contracts";
 import { createPostgresStorageResolver, lineageOf } from "../../multiplex/adapter/postgres.ts";
 import { project, summaryOf, type ViewQuery } from "../../multiplex/adapter/views.ts";
-import { materializeDoc } from "./windows.ts";
-
-function messageAllowedByLease(seq: number, lease: MuxLeaseDoc | undefined): boolean {
-  if (!lease) return true;
-  return lease.intervals.some(iv => seq >= iv.joinedAtSeq && (iv.partedAtSeq == null || seq <= iv.partedAtSeq));
-}
+import { MuxLeaseDocFamily } from "../../core/rooms/leases.ts";
+import { overlayStamp, resolveOverlay } from "../../multiplex/adapter/overlays.ts";
 
 export function multiplexReads(sql: Sql) {
   async function load(args: ViewQuery) {
@@ -18,21 +14,43 @@ export function multiplexReads(sql: Sql) {
     try {
       const lineage = await lineageOf(await resolver.open(args.id), ctx);
       if (!lineage || lineage.sessionId !== args.id) return null;
-      const view = await project(await resolver.bind(lineage), args, ctx);
-      if (!view) return null;
-      if (view.messages.length) {
-        const channelIds = [...new Set(view.messages.map(m => m.channelId))];
-        const leases = new Map<string, MuxLeaseDoc | undefined>();
-        await Promise.all(channelIds.map(async chId => {
-          const doc = await materializeDoc(sql, args.id, "mux.lease", "session", 0, `${chId}:${args.viewerSeatId}`);
-          leases.set(chId, doc as unknown as MuxLeaseDoc | undefined);
+      const source = await resolver.bind(lineage);
+      const reader = source.get(args.id)!;
+      const head = await overlayStamp(reader, ctx);
+      const leases = new Map<string, MuxLeaseDoc>();
+      if (args.limit !== 0) {
+        // Fetch keys only for this viewer. The resolver then picks the
+        // rightmost incarnation alive at each ancestor's exact fork cutoff.
+        const suffix = ":" + args.viewerSeatId;
+        const keys = args.channelId !== undefined ? [{ key_value: args.channelId + suffix }]
+          : await sql<{ key_value: string }[]>`
+            SELECT DISTINCT key_value FROM rph_documents
+            WHERE session_id IN ${sql([args.id, ...lineage.ancestry.map(slice => slice.sessionId)])}
+              AND scope_kind = 'session' AND owner_id = 0 AND kind = 'mux.lease' AND family = 1
+              AND right(key_value, length(${suffix}::text)) = ${suffix}`;
+        await Promise.all(keys.map(async ({ key_value: key }) => {
+          const lease = await resolveOverlay(source, lineage, MuxLeaseDocFamily, key, ctx);
+          if (!lease) return;
+          if (lease.seatId !== args.viewerSeatId || lease.channelId + suffix !== key) throw new Error("lease_mismatch");
+          leases.set(lease.channelId, lease);
         }));
-        view.messages = view.messages.filter(m => messageAllowedByLease(m.seq, leases.get(m.channelId)));
       }
+      const view = await project(source, lineage, args, ctx, leases);
+      if (!view) return null;
+      // A concurrent join must never be projected using the pre-join map.
+      if (head !== await overlayStamp(reader, ctx)) return undefined;
       return { view, summary: summaryOf(view, lineage) };
     } finally { await resolver.close(); }
   }
-  type Result = Awaited<ReturnType<typeof load>>;
+  async function consistent(args: ViewQuery) {
+    // Ordinary speech cannot invalidate a pinned Pi page. Retry only a
+    // concurrent change to its lease or amendment data.
+    for (;;) {
+      const result = await load(args);
+      if (result !== undefined) return result;
+    }
+  }
+  type Result = Awaited<ReturnType<typeof consistent>>;
   const cache = new Map<string, { result: Promise<Result>; until: number; bytes: number }>();
   let retained = 0;
   function drop(key: string) {
@@ -48,7 +66,7 @@ export function multiplexReads(sql: Sql) {
     const saved = cache.get(key);
     if (saved && saved.until > Date.now()) return saved.result;
     drop(key);
-    const entry = { result: load(args), until: Infinity, bytes: 0 };
+    const entry = { result: consistent(args), until: Infinity, bytes: 0 };
     cache.set(key, entry);
     while (cache.size > 64) drop(cache.keys().next().value!);
     try {

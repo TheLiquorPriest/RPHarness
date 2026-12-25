@@ -1,13 +1,13 @@
 // CONTRACT-SPEC §§2,8. Bind Pi's transaction to the immutable ancestor
 // handles before accessing the roster. Pi conversations remain local to a branch.
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import { AgentDoc, LiveDoc, configure, type ConversationId, type Harness, type Storage, type TaskId, type Tx } from "@earendil-works/pi-durable";
+import { AgentDoc, InboxDoc, LiveDoc, configure, type ConversationId, type Harness, type Storage, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import { bindLineage, discardBranch, initSessionLineage, MuxLineageDocToken, MuxSeatsDocToken,
   registerSeat, reportSeatFault, resolveLineageDocument, updateSeatStatus,
   type MuxSeatsDoc, type RegisterSeatInput, type SeatFaultRecord } from "pi-multiplex";
 import type { Sql } from "postgres";
 import { clearWaitEdge, Waiters, WaitGraph } from "../../core/rooms/wait-graph.ts";
-import { notifyQuiescence } from "../../core/rooms/engine.ts";
+import { notifyQuiescence, reconcileRoomDeliveries, RoomDelivery } from "../../core/rooms/engine.ts";
 import { Actors, ActorState, registerActor, type ActorRegistry } from "../../core/actors/registry.ts";
 import { createPostgresStorageResolver } from "./postgres.ts";
 import { seatTurns } from "./turns.ts";
@@ -50,12 +50,15 @@ export async function openMultiplex(harness: Harness, actors: ActorRegistry, roo
       await bind(tx, callCtx);
       const roster = await tx.doc(MuxSeatsDocToken, "roster", inherited ?? { seats: {}, waitSeq: 0 });
       const listed = (await tx.doc(Actors)).byId;
-      for (const actor of only ? [listed["actor:" + only]] : Object.values(listed)) {
+      const targets = only ? [listed["actor:" + only]] : Object.values(listed);
+      if (!only) await Promise.all(targets.map(async actor => {
+        const id = actor.conversationId as ConversationId;
+        if ((await tx.doc(LiveDoc, id)).run) active.add(id);
+      }));
+      for (const actor of targets) {
         if (!actor) continue;
         const key = seatId(actor.id);
         const current = roster.seats[key];
-        if (!only && (current?.status === "running" || current?.status === "parked"))
-          active.add(actor.conversationId as ConversationId);
         if (!current) {
           await registerSeat(tx, { id: key, name: actor.name, kind: "pi_agent", conversationId: actor.conversationId });
         } else if (current.kind !== "pi_agent") throw new Error("seat_kind_mismatch");
@@ -81,6 +84,7 @@ export async function openMultiplex(harness: Harness, actors: ActorRegistry, roo
         if (!task || task.state.status === "terminal" || task.state.status === "completing")
           await clearWaitEdge(tx, node);
       }
+      await reconcileRoomDeliveries(tx);
       await notifyQuiescence(tx);
     }, ctx);
   }
@@ -88,19 +92,39 @@ export async function openMultiplex(harness: Harness, actors: ActorRegistry, roo
   // checking again on the session line in case another run has already begun.
   let closed = false;
   let checkingGates = false;
+  const settled = new Set<TaskId>();
+  const watched = new Set(["rph.pending-questions", "rph.pending-approvals", "rph.holds",
+    ActorState.definition.kind, InboxDoc.definition.kind]);
   const changes = harness.observeCommits({
     advance({ changes }) {
-      if (!checkingGates && changes.some(c => c.type === "document" && c.kind === "change" &&
-        (c.record.kind === "rph.pending-questions" || c.record.kind === "rph.pending-approvals"))) {
+      for (const change of changes) {
+        if (change.type === "task" && change.value.state.status === "terminal" &&
+            (change.value.kind === RoomDelivery.definition.name || change.value.kind === "rph.delegate" ||
+              change.value.kind === "pi.tool" && change.value.state.outcome.status !== "completed"))
+          settled.add(change.value.id);
+      }
+      if (!checkingGates && (settled.size || changes.some(c => c.type === "document" && c.kind === "change" &&
+          watched.has(c.record.kind)))) {
         checkingGates = true;
         queueMicrotask(() => {
           checkingGates = false;
-          if (!closed) void harness.commit(notifyQuiescence, BACKGROUND_CONTEXT)
+          const finished = [...settled];
+          settled.clear();
+          if (!closed) void harness.commit(async tx => {
+            if (finished.length) {
+              await reconcileRoomDeliveries(tx, finished);
+              const { byNode } = await tx.doc(Waiters);
+              for (const [node, waiter] of Object.entries(byNode)) {
+                if (waiter.taskId && finished.includes(waiter.taskId as TaskId)) await clearWaitEdge(tx, node);
+              }
+            }
+            await notifyQuiescence(tx);
+          }, BACKGROUND_CONTEXT)
             .catch(error => { if (!closed) console.error(error); });
         });
       }
       for (const change of changes) {
-        if (change.type !== "document" || change.kind !== "change" || change.record.kind !== "pi.live") continue;
+        if (change.type !== "document" || change.kind !== "change" || change.record.kind !== LiveDoc.definition.kind) continue;
         const conv = change.conversationId;
         const running = Boolean(change.value.run);
         if (!conv || running === active.has(conv)) continue;
@@ -186,7 +210,7 @@ export async function openMultiplex(harness: Harness, actors: ActorRegistry, roo
   }
   async function summary(context: Context) {
     if (!source) throw new Error("storage_missing");
-    const view = await project(source, { id, viewerSeatId: seatId(rootActor), limit: 0 }, context);
+    const view = await project(source, lineage, { id, viewerSeatId: seatId(rootActor), limit: 0 }, context);
     if (!view) throw new Error("missing_multiplex_view");
     return summaryOf(view, (await harness.snapshot(MuxLineageDocToken, "header", context))!);
   }

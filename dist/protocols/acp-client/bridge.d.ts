@@ -6,6 +6,8 @@ import { type AcpDecision, type AcpPermission, type AcpStop, type AcpUpdate } fr
 type Approval = {
     key: string;
     digest: string;
+    callId: string;
+    revision: number;
 };
 export declare const AcpApprovalExtension: {
     name: string;

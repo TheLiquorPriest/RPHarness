@@ -3,12 +3,20 @@
 // session's ordered cross-source delta history for a reconnecting reader.
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ownedSlice } from "@earendil-works/chord/delta";
-import { AssistantEntry, GenerationTask, LiveDoc, ToolResultEntry, ToolTask, } from "@earendil-works/pi-durable";
+import { AssistantEntry, defineDoc, GenerationTask, LiveDoc, ToolResultEntry, ToolTask, } from "@earendil-works/pi-durable";
 import { Cell } from "./supervisor.js";
 const structural = new Set([
     "rph.wait-graph", "rph.holds", "rph.actors", "rph.rooms", "rph.pending-approvals",
     "rph.pending-questions", "mux.artifact", "rph.artifact.amendment",
 ]);
+// Reserve ahead of publication. Even a hard kill between two deltas cannot
+// roll the next worker back. An unused suffix is a replay gap, never replayed
+// as events. This document is deliberately outside the structural event set.
+const EventSequence = defineDoc({
+    kind: "rph.event-seq", version: 1, scope: "session",
+    initial: () => ({ reservedUntil: 0 }), checkpointWhen: () => true,
+});
+const reservationSize = 65_536;
 export function safeUtf16Chunk(pendingHighSurrogate, nextChunk) {
     const text = pendingHighSurrogate + nextChunk;
     const last = text.charCodeAt(text.length - 1);
@@ -26,25 +34,73 @@ export function createSessionEventStream(harness, rootId, options) {
     const headEventSeq = new Cell(0);
     const sourceSeq = new Map();
     const calls = new Map();
+    let floor = 0;
+    let reservedUntil = 0;
     let droppedBeforeSeq = 0;
     let closed = false;
-    function emit({ at = Date.now(), reuseSourceSeq, ...event }) {
+    async function reserve(initial) {
+        const start = await harness.commit(async (tx) => {
+            const doc = await tx.doc(EventSequence);
+            const start = doc.reservedUntil;
+            if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(start + reservationSize))
+                throw new RangeError("invalid_event_sequence");
+            if (!initial && start !== reservedUntil)
+                throw new Error("event_stream_replaced");
+            doc.reservedUntil = start + reservationSize;
+            return start;
+        }, BACKGROUND_CONTEXT);
+        reservedUntil = start + reservationSize;
+        if (initial) {
+            floor = droppedBeforeSeq = start;
+            headEventSeq.set(start);
+        }
+    }
+    function emit({ at = Date.now(), ...event }) {
         if (closed)
             throw new Error("event_stream_closed");
         const eventSeq = headEventSeq.value + 1;
-        const previous = sourceSeq.get(event.sourceId) ?? 0;
-        const seq = reuseSourceSeq && previous ? previous : previous + 1;
-        sourceSeq.set(event.sourceId, seq);
+        if (eventSeq >= reservedUntil)
+            throw new RangeError("event_sequence_unreserved");
+        if (eventSeq === reservedUntil - reservationSize / 2) {
+            // Pi observers must return before starting another Session operation.
+            queueMicrotask(() => {
+                if (closed)
+                    return;
+                void reserve(false).catch(error => {
+                    console.error("event_sequence_reservation_failed", error);
+                    close();
+                });
+            });
+        }
+        const key = event.sourceId + ":" + event.callId;
+        const call = event.kind === "structural" ? undefined : calls.get(key);
+        const seq = call?.sourceSeq ?? (sourceSeq.get(event.sourceId) ?? floor) + 1;
+        if (call?.sourceSeq === undefined)
+            sourceSeq.set(event.sourceId, seq);
+        if (event.kind !== "structural") {
+            if (event.state === "completed" || event.state === "failed" || event.state === "aborted")
+                calls.delete(key);
+            else {
+                const active = call ?? {};
+                active.sourceSeq = seq;
+                if (event.state !== undefined)
+                    active.state = event.state;
+                if (!call)
+                    calls.set(key, active);
+            }
+        }
         const item = { ...event, eventSeq, sourceSeq: seq, at };
         ring[(eventSeq - 1) % capacity] = item;
-        droppedBeforeSeq = Math.max(0, eventSeq - capacity);
+        droppedBeforeSeq = Math.max(floor, eventSeq - capacity);
         // Publish last so a synchronous follower can already read through this head.
         headEventSeq.set(eventSeq);
         return item;
     }
     function readEvents(input) {
+        if (closed)
+            throw new Error("event_stream_closed");
         const limit = Math.min(Math.max(1, input.limit ?? 200), 200);
-        const gapDetected = Boolean(droppedBeforeSeq > 0 && input.afterEventSeq < droppedBeforeSeq);
+        const gapDetected = input.afterEventSeq < droppedBeforeSeq;
         const head = headEventSeq.value;
         const events = [];
         for (let seq = Math.max(droppedBeforeSeq, input.afterEventSeq) + 1; seq <= head && events.length < limit; seq++) {
@@ -57,11 +113,7 @@ export function createSessionEventStream(harness, rootId, options) {
         const call = calls.get(key);
         if (call?.state === state)
             return;
-        emit({ sourceId, callId, kind: "call_state", state, reuseSourceSeq: !!call });
-        if (state === "completed" || state === "failed" || state === "aborted")
-            calls.delete(key);
-        else
-            calls.set(key, { ...call, state });
+        emit({ sourceId, callId, kind: "call_state", state });
     }
     // Only visit the unfinished block and newly arrived blocks. Keep the raw
     // UTF-16 offset even when the last code unit is waiting for its other half.
@@ -104,9 +156,12 @@ export function createSessionEventStream(harness, rootId, options) {
         }
         const chunk = safeUtf16Chunk(cursor.carry, parts.join(""));
         cursor.carry = chunk.carry;
+        if (call)
+            call.cursor = cursor;
+        else
+            calls.set(key, { cursor });
         if (chunk.emit)
-            emit({ sourceId, callId, kind: "delta", text: chunk.emit, reuseSourceSeq: !!call });
-        calls.set(key, { ...call, cursor });
+            emit({ sourceId, callId, kind: "delta", text: chunk.emit });
     }
     const unassigned = new Map();
     function progress(id, live, ops) {
@@ -249,7 +304,7 @@ export function createSessionEventStream(harness, rootId, options) {
                     text(source, callId, message.content);
                     const key = source + ":" + callId;
                     const call = calls.get(key);
-                    if (call?.state)
+                    if (call && entry.byTaskId !== undefined)
                         delete call.cursor;
                     else
                         calls.delete(key);
@@ -295,12 +350,12 @@ export function createSessionEventStream(harness, rootId, options) {
         }
     }
     let detachGraph;
-    const commits = harness.observeCommits({ advance: committed, end: close });
+    let detachCommits;
     function close() {
         if (closed)
             return;
         closed = true;
-        commits.detach();
+        detachCommits?.();
         detachGraph?.();
         for (const id of mounts.keys())
             unmount(id);
@@ -309,10 +364,11 @@ export function createSessionEventStream(harness, rootId, options) {
         sourceSeq.clear();
     }
     let advanced = false;
-    const ready = harness.observeTaskGraph({
-        advance: graphChanged,
-        end: close,
-    }, BACKGROUND_CONTEXT).then(graph => {
+    const ready = reserve(true).then(async () => {
+        if (closed)
+            return;
+        detachCommits = harness.observeCommits({ advance: committed, end: close }).detach;
+        const graph = await harness.observeTaskGraph({ advance: graphChanged, end: close }, BACKGROUND_CONTEXT);
         if (closed)
             return graph.detach();
         detachGraph = graph.detach;

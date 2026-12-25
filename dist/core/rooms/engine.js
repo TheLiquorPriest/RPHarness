@@ -1,23 +1,35 @@
-import { defineDoc, defineDocFamily, defineTask, LiveDoc } from "@earendil-works/pi-durable";
-import { addChannelMember, canSeatObserveChannel, canSeatObserveMessage, createChannel, drainStage, MuxBarrierDocFamily, MuxChannelDocFamily, MuxCursorDocFamily, MuxMessageDocFamily, MuxStageDocFamily, MuxSeatsDocToken, MuxWaitSignal, parkSeatTurn, postChannelMessage, removeChannelMember, resolveLineageDocument, resolveLineageDocumentsByKind, updateSeatStatus, waitForMessages } from "pi-multiplex";
-import { asMessage, asRoom, project } from "../../multiplex/adapter/views.js";
+import { defineDoc, defineDocFamily, defineTask, InboxDoc, LiveDoc } from "@earendil-works/pi-durable";
+import { addChannelMember, canSeatObserveChannel, canSeatObserveMessage, createChannel, MuxBarrierDocFamily, MuxChannelDocFamily, MuxCursorDocFamily, MuxMessageDocFamily, MuxStageDocFamily, MuxSeatsDocToken, MuxWaitSignal, parkSeatTurn, postChannelMessage, removeChannelMember, resolveLineageDocument, resolveLineageDocumentsByKind, updateSeatStatus, waitForMessages } from "pi-multiplex";
+import { isActorHeldInTx } from "../actors/holds.js";
+import { canReadMessage, changeLease, inLease, leaseOf, MuxLeaseDocFamily, partitionOf, partitionTags, peersInPartition } from "./leases.js";
+export { filterMessagesByLease, MuxLeaseDocFamily } from "./leases.js";
+import { drainLeasedStage } from "./stages.js";
+import { resolveOverlay } from "../../multiplex/adapter/overlays.js";
+import { asMessage, asRoom } from "../../multiplex/adapter/views.js";
 import { actorIdOf, seatId } from "../../multiplex/adapter/index.js";
 import { resolveAttachments, recordEvidence } from "../../context/index.js";
 import { activeRunEpoch, Actors, ActorState, recordRunEpochSubmission, recordRunEpochTask, RunEpochRegistry } from "../actors/registry.js";
-import { assertNotHelperAncestorWait, cancelBarrier, clearWaitEdge, registerWaitEdge, signalWaiters, Waiters, WaitGraph, WaitGraphWakeSignal, waitPriority } from "./wait-graph.js";
+import { assertNotHelperAncestorWait, cancelBarrier, clearWaitEdge, prepareMailboxAdvance, registerWaitEdge, signalWaiters, Waiters, WaitGraph, WaitGraphWakeSignal, waitPriority } from "./wait-graph.js";
 const session = { version: 1, scope: "session", checkpointWhen: () => true };
 const family = { ...session, family: true };
-export const MuxLeaseDocFamily = defineDocFamily({
-    ...family, kind: "mux.lease", initial: seed => seed,
+// A live set, keyed by task for idempotent settlement and recovery. Keep the
+// logical seat too, since its conversation can be rebound between commits.
+const PendingDeliveries = defineDoc({
+    ...session, kind: "rph.room.deliveries", initial: () => ({ byTask: {} }),
 });
-export function filterMessagesByLease(messages, lease) {
-    return messages.filter(m => !lease || lease.intervals.some(iv => m.id >= iv.joinedAtSeq && (iv.partedAtSeq == null || m.id <= iv.partedAtSeq)));
-}
-function leaseOf(tx, channelId, seatId) {
-    // A member predating interval tracking held its original lease from sequence one.
-    return tx.doc(MuxLeaseDocFamily, channelId + ":" + seatId, {
-        channelId, seatId, intervals: [{ joinedAtSeq: 1 }], active: true, updatedAt: Date.now(),
-    });
+export async function reconcileRoomDeliveries(tx, finished) {
+    const { byTask } = await tx.doc(PendingDeliveries);
+    if (finished) {
+        for (const id of finished)
+            delete byTask[id];
+    }
+    else {
+        for (const id of Object.keys(byTask)) {
+            const record = await tx.task(Number(id));
+            if (!record || record.state.status === "terminal")
+                delete byTask[id];
+        }
+    }
 }
 // Read just the common gate identity. The gate tools own the full records,
 // including their private arguments and approval decisions.
@@ -29,8 +41,12 @@ function gate(kind) {
 const approvals = gate("rph.pending-approvals"), questions = gate("rph.pending-questions");
 async function quiescence(tx) {
     const { seats } = await tx.doc(MuxSeatsDocToken, "roster", null);
+    const actors = (await tx.doc(Actors)).byId;
     const human = new Set([...Object.values((await tx.doc(approvals)).byTask),
         ...Object.values((await tx.doc(questions)).byTask)].map(g => g.conversationId).filter(Boolean));
+    const pending = Object.values((await tx.doc(PendingDeliveries)).byTask);
+    const inFlight = new Set(pending.map(task => task.conversationId));
+    const addressed = new Set(pending.map(task => task.seatId));
     const live = new Map();
     return async (channelId, targets) => {
         const idleSeats = [], parkedOnHumanSeats = [], faultedSeats = [];
@@ -43,15 +59,25 @@ async function quiescence(tx) {
                     throw new Error("seat_fault_missing");
                 faultedSeats.push({ ...seat.lastFault });
             }
-            else if (seat.conversationId && human.has(seat.conversationId))
-                parkedOnHumanSeats.push(id);
             else {
-                const conv = seat.conversationId;
-                if (conv && !live.has(conv))
-                    live.set(conv, !!(await tx.doc(LiveDoc, conv)).run);
-                if (conv && seat.kind === "pi_agent" ? live.get(conv) : seat.status !== "idle")
+                // Inherited roster ids name the parent's conversations until a
+                // branch binds the logical actor to a local conversation.
+                const conv = (seat.kind === "pi_agent" ? actors["actor:" + actorIdOf(id)]?.conversationId :
+                    seat.conversationId);
+                if (addressed.has(id) || (conv && inFlight.has(conv)))
                     return;
-                idleSeats.push(id);
+                if (conv && !live.has(conv)) {
+                    const queued = (await tx.doc(InboxDoc, conv)).items.length > 0;
+                    const parked = human.has(conv) || (await isActorHeldInTx(tx, conv)).held;
+                    const running = seat.kind === "pi_agent" && !!(await tx.doc(LiveDoc, conv)).run;
+                    live.set(conv, queued ? "busy" : parked ? "parked" : running ? "busy" : "idle");
+                }
+                if (conv && live.get(conv) === "parked")
+                    parkedOnHumanSeats.push(id);
+                else if ((conv && live.get(conv) === "busy") || (seat.kind !== "pi_agent" && seat.status !== "idle"))
+                    return;
+                else
+                    idleSeats.push(id);
             }
         }
         return { channelId, idleSeats, parkedOnHumanSeats, faultedSeats };
@@ -81,7 +107,7 @@ export async function notifyQuiescence(tx) {
         const member = channel && visibleRoom(channel, barrier.waitingSeatId);
         if (member && !room.wakeOnQuiescence)
             continue;
-        const peers = member ? room.seatIds.filter(id => visibleRoom(channel, id)) : [];
+        const peers = member ? (await peersInPartition(tx, room.channelId, barrier.waitingSeatId, room.seatIds.filter(id => visibleRoom(channel, id)))).peers : [];
         const status = await check(room.channelId, peers);
         if (!status)
             continue;
@@ -90,17 +116,11 @@ export async function notifyQuiescence(tx) {
     }
     await signalWaiters(tx, deliveries);
 }
-async function clearDeliveredWaits(tx, recipients) {
-    const { byNode } = await tx.doc(Waiters);
-    for (const recipient of recipients) {
-        const node = "actor:" + actorIdOf(recipient);
-        const room = byNode[node]?.room;
-        if (room && (await tx.doc(MuxBarrierDocFamily, room.barrierId, null)).status !== "waiting")
-            await clearWaitEdge(tx, node);
-    }
-}
 export const Rooms = defineDoc({
     ...session, kind: "rph.rooms", initial: () => ({ byId: {} }),
+});
+const Preemption = defineDoc({
+    kind: "rph.room.preemption", scope: "task", version: 1, initial: () => ({}), checkpointWhen: () => true,
 });
 const Speech = defineDocFamily({ ...family, kind: "rph.room.message", initial: seed => seed });
 const Part = defineDocFamily({ ...family, kind: "rph.room.part", initial: text => ({ text }) });
@@ -113,24 +133,35 @@ const complete = { status: "terminal", outcome: { status: "completed", result: n
 export const RoomDelivery = defineTask({
     name: "rph.room.delivery", version: 1, initial: () => ({ phase: "deliver" }),
     phases: {
-        async deliver({ input, state }, runtime, ctx) {
+        async deliver({ input, state, id: taskId }, runtime, ctx) {
             const { recipientSeatId, runEpochId, message, content, evidence, wake, urgent } = input;
             const recipient = state.checkpoint.recipient ?? input.recipient;
             const conversation = await runtime.conversation(recipient, ctx);
             if (!conversation)
                 throw new Error("actor_missing");
             await runtime.commit(async (tx) => {
-                if (runEpochId && (await tx.doc(RunEpochRegistry)).epochs[runEpochId]?.silentAborted)
+                const { byTask } = await tx.doc(PendingDeliveries);
+                if (runEpochId && (await tx.doc(RunEpochRegistry)).epochs[runEpochId]?.silentAborted !== undefined) {
+                    delete byTask[taskId];
                     return { status: "terminal", outcome: { status: "aborted" } };
+                }
                 if (recipientSeatId) {
                     const current = (await tx.doc(Actors)).byId["actor:" + actorIdOf(recipientSeatId)];
                     if (!current)
                         throw new Error("actor_missing");
-                    if (current.conversationId !== recipient)
+                    if (current.conversationId !== recipient) {
+                        byTask[taskId] = { conversationId: current.conversationId, seatId: recipientSeatId };
                         return { status: "running", checkpoint: { phase: "deliver", recipient: current.conversationId } };
-                    const lease = await leaseOf(tx, message.roomId, recipientSeatId);
-                    if (!filterMessagesByLease([message], lease).length)
-                        throw new Error("room_member_required");
+                    }
+                    const room = (await tx.doc(Rooms)).byId["room:" + message.roomId];
+                    for (const id of [recipientSeatId, message.actorId]) {
+                        const lease = await leaseOf(tx, message.roomId, id);
+                        if (!room || !visibleRoom(room, id) || !lease.active || !inLease(message.id, input.partitionKey, lease) ||
+                            message.id < lease.intervals.at(-1).joinedAtSeq) {
+                            delete byTask[taskId];
+                            return { status: "terminal", outcome: { status: "aborted" } };
+                        }
+                    }
                 }
                 const inbox = await tx.doc(RoomInbox, inboxKey(recipient), null);
                 const { id, actorId, roomId } = message;
@@ -143,14 +174,18 @@ export const RoomDelivery = defineTask({
                     : { type: "write", entry: { ...entry, model: [{ role: "user", content, timestamp: message.at }] } });
                 if (runEpochId)
                     await recordRunEpochSubmission(tx, runEpochId, recipient, receipt);
+                delete byTask[taskId];
                 inbox.received++;
                 await recordEvidence(tx, recipient, String(receipt), evidence);
                 return complete;
             }, ctx);
         },
     },
-    async abort(_, runtime, ctx) {
-        await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), ctx);
+    async abort({ id }, runtime, ctx) {
+        await runtime.commit(async (tx) => {
+            await reconcileRoomDeliveries(tx, [id]);
+            return { status: "terminal", outcome: { status: "aborted" } };
+        }, ctx);
     },
 });
 function knot(id) {
@@ -243,14 +278,11 @@ export function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
     async function messages(id, actor, ctx, before, limit = 50) {
         const room = await view(id, actor, ctx);
         const viewerSeatId = seatId(actor);
-        const lease = await harness.snapshot(MuxLeaseDocFamily, id + ":" + viewerSeatId, ctx);
-        if (!lease && mux.source) {
-            const result = await project(mux.source, { id: mux.id, viewerSeatId, channelId: id, limit,
-                ...(before !== undefined && { beforeSeq: before }) }, ctx);
-            if (!result?.visibleChannels.length)
-                throw new Error("room_member_required");
-            return result.messages.map(asMessage);
-        }
+        const leaseKey = id + ":" + viewerSeatId;
+        const lease = mux.source ? await resolveOverlay(mux.source, mux.lineage, MuxLeaseDocFamily, leaseKey, ctx)
+            : await harness.snapshot(MuxLeaseDocFamily, leaseKey, ctx);
+        if (lease && !lease.active)
+            throw new Error("room_member_required");
         const seat = (await harness.snapshot(MuxSeatsDocToken, "roster", ctx)).seats[viewerSeatId];
         // Projected multiplex pages renumber gaps. Use immutable source sequences
         // for lease comparisons and skip entire gaps between membership intervals.
@@ -268,7 +300,7 @@ export function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
                         : harness.snapshot(MuxMessageDocFamily, key, ctx);
                 }));
                 for (const m of rows) {
-                    if (!m || !canSeatObserveMessage(seat, m))
+                    if (!m || !canSeatObserveMessage(seat, m) || !canReadMessage(m, lease))
                         continue;
                     if (m.delivery === "staged" && m.stage && m.fromSeatId !== viewerSeatId) {
                         const key = m.stage + ":" + viewerSeatId;
@@ -284,7 +316,7 @@ export function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
                 end -= count;
             }
         }
-        return filterMessagesByLease(mux.source ? page : page.reverse(), lease);
+        return page.reverse();
     }
     async function addMember(id, actorId, ctx, options) {
         const allowed = knot(id);
@@ -297,31 +329,24 @@ export function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
         return change(ctx, async (tx, byId, seats) => {
             const current = byId["room:" + id];
             if (current?.members.includes(key)) {
-                const lease = await leaseOf(tx, id, key);
+                const lease = await leaseOf(tx, id, key, mux, ctx);
                 if (options?.partitionKey !== undefined && lease.partitionKey !== options.partitionKey) {
-                    lease.partitionKey = options.partitionKey;
-                    lease.updatedAt = Date.now();
+                    await changeLease(tx, lease, current.messageCount, true, options.partitionKey);
+                    current.revision++;
+                    await notifyQuiescence(tx);
                 }
                 return false;
             }
             const channel = current ? await addChannelMember(tx, id, key)
                 : await createChannel(tx, { id, archetype: allowed ? "private" : "public", members: [key] });
-            const lease = await tx.doc(MuxLeaseDocFamily, id + ":" + key, {
-                channelId: id, seatId: key, intervals: [], active: false, updatedAt: Date.now(),
-            });
-            // A first-time member has no readable backlog. Seed Pi's cursor at
-            // the join boundary. Existing cursors keep earlier unread intervals.
+            const lease = await leaseOf(tx, id, key, mux, ctx, true);
+            // A first-time member has no readable backlog. Preserve earlier
+            // unread intervals for a returning member.
             if (!lease.intervals.length)
                 await tx.doc(MuxCursorDocFamily, key + ":" + id, {
                     channelId: id, seatId: key, lastReadSeq: channel.headMsgSeq, updatedAt: Date.now(),
                 });
-            lease.intervals.push({ joinedAtSeq: channel.headMsgSeq + 1 });
-            lease.active = true;
-            lease.updatedAt = Date.now();
-            if (options?.partitionKey !== undefined)
-                lease.partitionKey = options.partitionKey;
-            else
-                delete lease.partitionKey;
+            await changeLease(tx, lease, channel.headMsgSeq, true, options?.partitionKey);
             index(byId, seats, channel);
             return true;
         });
@@ -329,6 +354,8 @@ export function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
     async function deliver(tx, seats, message, recipients, content, evidence, urgent = false, runEpochId) {
         const tasks = [];
         const roster = (await tx.doc(Actors)).byId;
+        const pending = await tx.doc(PendingDeliveries);
+        const partitionKey = partitionOf(message);
         for (const key of recipients) {
             const seat = seats[key];
             if (seat.status === "faulted" || key === message.fromSeatId)
@@ -345,8 +372,10 @@ export function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
             if (!recipient)
                 throw new Error("actor_missing");
             const task = await tx.createTask(RoomDelivery, { recipient, recipientSeatId: key,
+                ...(partitionKey !== undefined && { partitionKey }),
                 ...(runEpochId && { runEpochId }), message: asMessage(message), content,
                 wake: message.delivery !== "passive", urgent: urgent || message.delivery === "steer", evidence }, { conversationId: recipient, ownership: { kind: "conversation" }, background: true });
+            pending.byTask[task] = { conversationId: recipient, seatId: key };
             if (runEpochId)
                 await recordRunEpochTask(tx, runEpochId, task);
             tasks.push(task);
@@ -371,6 +400,8 @@ export function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
     }
     async function say(actorId, speech, ctx) {
         const direct = [...new Set(Array.isArray(speech.to) ? speech.to : [speech.to])];
+        if (speech.to !== "*" && direct.includes("*"))
+            throw new Error("invalid_recipient");
         const members = [...new Set([actorId, ...direct])].sort();
         const id = speech.room ?? (speech.to === "*" ? "play/default" : "play/default/" + members.join("+"));
         if (!speech.room && speech.to !== "*") {
@@ -384,12 +415,26 @@ export function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
         }
         const before = await view(id, actorId, ctx);
         const sender = seatId(actorId);
-        const recipients = speech.to === "*" ? (before.observers ?? before.members).filter(m => m !== sender) : direct.map(seatId);
-        for (const to of recipients)
+        const broadcast = speech.to === "*";
+        let candidates = broadcast ? (before.observers ?? before.members).filter(m => m !== sender) : direct.map(seatId);
+        for (const to of candidates)
             requireMember(before, to);
         const delivery = speech.delivery ?? (speech.wake === false ? "passive" : "wake");
-        if (delivery !== "staged")
-            await ensureLocal(recipients, ctx);
+        if (delivery !== "staged" && mux.lineage.ancestry.length) {
+            // Binding a fork's inherited seat creates a local conversation. Only
+            // bind eligible recipients and revalidate them in the posting commit.
+            const { peers } = await change(ctx, async (tx, byId) => {
+                const room = byId["room:" + id];
+                for (const member of [sender, ...candidates])
+                    requireMember(room, member);
+                const { peers } = await peersInPartition(tx, id, sender, candidates, mux, ctx);
+                return { peers };
+            });
+            if (!broadcast && peers.length !== candidates.length)
+                throw new Error("room_member_required");
+            candidates = peers;
+            await ensureLocal(peers, ctx);
+        }
         const attached = await resolveAttachments(guidance, speech.attach ?? [], limits);
         const at = Date.now();
         const content = await guidance.prompt("inbox", { words: { items: [{
@@ -397,24 +442,42 @@ export function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
                     }] } });
         const { message, tasks } = await change(ctx, async (tx, byId, seats) => {
             const room = byId["room:" + id];
-            const senderConv = seats[sender]?.conversationId;
+            requireMember(room, sender);
+            for (const to of candidates)
+                requireMember(room, to);
+            const { lease, peers: recipients } = await peersInPartition(tx, id, sender, candidates, mux, ctx);
+            if (!broadcast && recipients.length !== candidates.length)
+                throw new Error("room_member_required");
+            const senderConv = (await tx.doc(Actors)).byId["actor:" + actorId]?.conversationId;
             const runEpochId = senderConv && await activeRunEpoch(tx, senderConv);
-            if (runEpochId && (await tx.doc(RunEpochRegistry)).epochs[runEpochId]?.silentAborted)
+            if (runEpochId && (await tx.doc(RunEpochRegistry)).epochs[runEpochId]?.silentAborted !== undefined)
                 throw new Error("epoch_aborted");
-            const preempt = [];
-            if (delivery === "steer" || speech.urgent) {
+            const preempt = new Map();
+            if (!broadcast && delivery !== "staged" && (delivery === "steer" || speech.urgent)) {
                 const graph = await tx.doc(WaitGraph);
                 const { byNode } = await tx.doc(Waiters);
                 for (const to of recipients) {
                     if (to === sender)
                         continue;
                     const node = "actor:" + actorIdOf(to);
-                    const edge = graph.edges[node], taskId = byNode[node]?.taskId;
-                    if (edge?.kind !== "room_listen" || !taskId)
+                    const waiter = byNode[node], taskId = waiter?.taskId;
+                    if (graph.edges[node]?.kind !== "room_listen" || !taskId || waiter.room?.channelId !== id)
                         continue;
-                    // Disarm the ordinary mailbox signal before advancing the channel.
-                    preempt.push({ signalKey: edge.signalKey, taskId });
-                    await clearWaitEdge(tx, node);
+                    const barrier = await tx.doc(MuxBarrierDocFamily, waiter.room.barrierId, null);
+                    const task = await tx.task(taskId);
+                    if (barrier.status !== "waiting" || barrier.taskId !== taskId || !task || task.abortRequested ||
+                        task.state.status === "terminal" || task.state.status === "completing")
+                        continue;
+                    // Let Pi send a single batch of ordinary and priority wakes. The
+                    // receipt distinguishes preemption on replay, without another
+                    // tx.signal after postChannelMessage has written its first task.
+                    barrier.targetSeatIds = [sender];
+                    barrier.satisfiedBy = [];
+                    barrier.faults = {};
+                    delete barrier.deadlineAt;
+                    const cursor = await tx.doc(MuxCursorDocFamily, to + ":" + id, null);
+                    const receipt = await tx.doc(Preemption, taskId);
+                    preempt.set(to, { cursor, receipt });
                 }
             }
             if (delivery === "steer") {
@@ -429,11 +492,17 @@ export function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
                         await updateSeatStatus(tx, to, "idle");
                 }
             }
+            const finish = await prepareMailboxAdvance(tx, recipients.map(to => "actor:" + actorIdOf(to)));
             const result = await postChannelMessage(tx, { channelId: id, fromSeatId: sender, toSeatIds: recipients,
-                delivery, ...(speech.stage !== undefined && { stage: speech.stage }), payload: speech.text, now: at });
-            await signalWaiters(tx, preempt.map(waiter => ({ ...waiter, payload: { kind: "preempted",
-                    reason: delivery === "steer" ? "urgent_steer" : "priority_escalation", message: asMessage(result.message) } })));
-            await clearDeliveredWaits(tx, recipients);
+                delivery, ...partitionTags(lease), ...(speech.stage !== undefined && { stage: speech.stage }), payload: speech.text, now: at });
+            for (const { cursor, receipt } of preempt.values()) {
+                cursor.lastReadSeq = result.message.seq;
+                cursor.updatedAt = at;
+                receipt.message = asMessage(result.message);
+                if (lease.partitionKey !== undefined)
+                    receipt.partitionKey = lease.partitionKey;
+            }
+            finish();
             if (seats[sender].kind !== "pi_agent" && seats[sender].status === "parked") {
                 await mux.turns.finish(tx, sender, id, speech.text);
             }
@@ -444,26 +513,30 @@ export function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
             if (content === undefined)
                 throw new Error("room_guidance_missing");
             const admitted = delivery === "passive" ? recipients : result.admissions.map(a => a.seatId);
-            const tasks = await deliver(tx, seats, result.message, admitted, content, attached.map(item => item.evidence), speech.urgent, runEpochId);
+            const tasks = await deliver(tx, seats, result.message, admitted.filter(key => !preempt.has(key)), content, attached.map(item => item.evidence), !broadcast && speech.urgent, runEpochId);
             return { message: asMessage(result.message), tasks };
         });
         await wait(tasks, ctx);
         return message;
     }
-    async function drain(input, ctx) {
+    async function drain({ runEpochId, ...input }, ctx) {
         if (mux.lineage.ancestry.length)
             await ensureLocal(input.seatIds ??
                 Object.keys((await harness.snapshot(MuxSeatsDocToken, "roster", ctx)).seats), ctx);
         const { batch, tasks } = await change(ctx, async (tx, _, seats) => {
-            const batch = await drainStage(tx, input);
+            if (runEpochId && (await tx.doc(RunEpochRegistry)).epochs[runEpochId]?.silentAborted !== undefined)
+                throw new Error("epoch_aborted");
+            const recipients = input.seatIds ?? Object.keys(seats);
+            const finish = await prepareMailboxAdvance(tx, recipients.map(to => "actor:" + actorIdOf(to)));
+            const batch = await drainLeasedStage(tx, mux, input, seats, ctx);
+            finish();
             const tasks = [];
-            await clearDeliveredWaits(tx, [...new Set(batch.flatMap(m => m.toSeatIds ?? []))]);
             for (const message of batch) {
                 const content = await guidance.prompt("inbox", { words: { items: [{ from: message.fromSeatId,
                                 text: asMessage(message).text, window: message.channelId, at: message.createdAt, attached: [] }] } });
                 if (content === undefined)
                     throw new Error("room_guidance_missing");
-                tasks.push(...await deliver(tx, seats, message, message.toSeatIds, content, []));
+                tasks.push(...await deliver(tx, seats, message, message.toSeatIds, content, [], false, runEpochId));
             }
             return { batch, tasks };
         });
@@ -482,12 +555,27 @@ export function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
         return api.commit(async (tx) => {
             await mux.bind(tx, ctx);
             await clearWaitEdge(tx, waiterNodeId, signalKey);
+            const receipt = await tx.doc(Preemption, api.taskId);
+            if (receipt.message) {
+                const message = { ...receipt.message };
+                const lease = await leaseOf(tx, message.roomId, key, mux, ctx);
+                if (!lease.active || !inLease(message.id, receipt.partitionKey, lease))
+                    throw new Error("room_member_required");
+                return { status: "preempted", message,
+                    reason: message.delivery === "steer" ? "urgent_steer" : "priority_escalation" };
+            }
             if (wake?.kind === "value") {
                 const value = wake.value;
                 switch (value.kind) {
                     case "room_idle": return { status: value.kind, channelId: value.channelId, idleSeats: value.idleSeats,
                         parkedOnHumanSeats: value.parkedOnHumanSeats, faultedSeats: value.faultedSeats };
-                    case "preempted": return { status: value.kind, reason: value.reason, message: value.message };
+                    case "preempted": {
+                        // Previously parked tasks can carry the original untagged wake.
+                        const lease = await leaseOf(tx, value.message.roomId, key, mux, ctx);
+                        if (!lease.active || !inLease(value.message.id, undefined, lease))
+                            throw new Error("room_member_required");
+                        return { status: value.kind, reason: value.reason, message: value.message };
+                    }
                     case "cycle_detected": return { status: value.kind, cyclePath: value.cyclePath, brokenEdge: value.brokenEdge };
                 }
             }
@@ -501,23 +589,21 @@ export function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
             const room = rooms["room:" + id];
             requireMember(room, key);
             const { seats } = await tx.doc(MuxSeatsDocToken, "roster", null);
-            const targets = requested ?? (room.observers ?? room.members).filter(peer => peer !== key && (seats[peer]?.kind === "pi_agent" || seats[peer]?.kind === "external"));
-            for (const peer of targets)
+            const candidates = requested ?? (room.observers ?? room.members).filter(peer => peer !== key);
+            for (const peer of candidates)
                 requireMember(room, peer);
+            const { lease, peers: sources } = await peersInPartition(tx, id, key, candidates, mux, ctx);
+            if (requested && sources.length !== requested.length)
+                throw new Error("room_member_required");
+            const targets = requested ?? sources.filter(peer => seats[peer]?.kind === "pi_agent" || seats[peer]?.kind === "external");
             const conversations = targets.flatMap(peer => seats[peer]?.conversationId ? [seats[peer].conversationId] : []);
             await assertNotHelperAncestorWait(tx, api.conversationId, conversations);
-            const lease = await leaseOf(tx, id, key);
-            if (!lease.active)
-                throw new Error("room_member_required");
-            // Unfiltered listens can also receive human speech. Only autonomous
-            // peers keep the room live while nobody has spoken.
-            const sources = requested ?? (room.observers ?? room.members).filter(peer => peer !== key);
             const read = () => waitForMessages(tx, { seatId: key, channelId: id, mode: { kind: "any" },
                 fromSeats: sources, taskId: api.taskId, now: api.now(),
                 ...(args.until !== undefined && { timeoutMs: Math.max(0, args.until - api.now()) }) });
             let result = sources.length ? await read() : undefined;
             if (result?.status === "ready") {
-                const messages = filterMessagesByLease(result.messages.map(asMessage), lease);
+                const messages = result.messages.filter(m => canReadMessage(m, lease)).map(asMessage);
                 if (messages.length)
                     return { status: "message", messages };
                 // Pi advanced the cursor over an earlier, invisible interval.
@@ -558,13 +644,8 @@ export function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
             if (!byId["room:" + id]?.members.includes(key))
                 return false;
             const channel = await removeChannelMember(tx, id, key);
-            const lease = await leaseOf(tx, id, key);
-            const interval = lease.intervals.at(-1);
-            if (!lease.active || !interval || interval.partedAtSeq !== undefined)
-                throw new Error("lease_not_open");
-            interval.partedAtSeq = channel.headMsgSeq;
-            lease.active = false;
-            lease.updatedAt = Date.now();
+            const lease = await leaseOf(tx, id, key, mux, ctx);
+            await changeLease(tx, lease, channel.headMsgSeq, false);
             index(byId, seats, channel);
             await notifyQuiescence(tx);
             if (seats[key].kind !== "pi_agent")

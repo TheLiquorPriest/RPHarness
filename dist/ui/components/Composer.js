@@ -8,22 +8,29 @@ import { ContextMeter } from "../mobile/MobileDrawerLayout.js";
 import { liveState } from "./EntryRow.js";
 import { canonicalProvider } from "../../models/provider.js";
 import { capitalizeEffort, effortOptions, findModelInfo, formatConnectionLabel, humanConnection, humanizeToolName, shouldShowContinue } from "./entry-helpers.js";
-function Approval({ item, slots, session, client }) {
-    const { busy, run, error } = useAction();
+const gateMessages = {
+    already_answered: "Already answered — refreshing.",
+    target_changed: "This request changed — review the updated details.",
+    expired: "This request expired before it could be answered.",
+};
+function Approval({ item, slots, session, client, notice, report }) {
+    const { busy: sending, run, error } = useAction();
+    const busy = sending || !!notice;
     const { taskId, key, callId, revision, digest } = item;
     const answer = (decision) => run(async () => {
         const outcome = await client.answerApproval({ taskId, key, callId, expectedRevision: revision, digest, decision });
         if (outcome.status !== "resolved")
-            throw new Error(outcome.status);
+            report(outcome.status);
     });
     const preview = slots?.renderApprovalPreview?.(item, session);
     const isSpend = item.kind === "spend_limit";
     return _jsxs("section", { class: "gate", children: [_jsx("strong", { children: isSpend ? "Spend limit reached" : `Allow ${humanizeToolName(item.tool ?? "action")}?` }), preview, isSpend && item.spendSnapshot && _jsxs("p", { class: "subtle", children: ["Spent $", item.spendSnapshot.currentUsd.toFixed(4), " / $", item.spendSnapshot.limitUsd.toFixed(4), " (", item.spendSnapshot.tokensUsed.toLocaleString(), " tokens)"] }), item.args !== undefined && (preview
                 ? _jsxs("details", { class: "tool-raw", children: [_jsx("summary", { children: "Arguments" }), _jsx("pre", { children: JSON.stringify(item.args, null, 2) })] })
-                : _jsx("pre", { children: JSON.stringify(item.args, null, 2) })), _jsx("div", { class: "actions", children: isSpend ? _jsxs(_Fragment, { children: [_jsx("button", { class: "primary", disabled: busy, onClick: () => answer("approve_spend_limit"), children: "Approve Spend Limit" }), _jsx("button", { disabled: busy, onClick: () => answer("end_job"), children: "End Job" })] }) : _jsxs(_Fragment, { children: [_jsx("button", { class: "primary", disabled: busy, onClick: () => answer("approve"), children: "Approve" }), _jsx("button", { disabled: busy, onClick: () => answer("deny"), children: "Deny" })] }) }), error && _jsx("p", { role: "alert", children: error })] });
+                : _jsx("pre", { children: JSON.stringify(item.args, null, 2) })), _jsx("div", { class: "actions", children: isSpend ? _jsxs(_Fragment, { children: [_jsx("button", { class: "primary", disabled: busy, onClick: () => answer("approve_spend_limit"), children: "Approve Spend Limit" }), _jsx("button", { disabled: busy, onClick: () => answer("end_job"), children: "End Job" })] }) : _jsxs(_Fragment, { children: [_jsx("button", { class: "primary", disabled: busy, onClick: () => answer("approve"), children: "Approve" }), _jsx("button", { disabled: busy, onClick: () => answer("deny"), children: "Deny" })] }) }), notice && _jsx("p", { role: "status", children: gateMessages[notice] }), error && _jsx("p", { role: "alert", children: error })] });
 }
-function Question({ item, client }) {
-    const { busy, run, error } = useAction();
+function Question({ item, client, notice, report }) {
+    const { busy: sending, run, error } = useAction();
+    const busy = sending || !!notice;
     const [text, setText] = useState("");
     const { taskId, key, callId, revision } = item;
     const reply = (action, answer) => run(async () => {
@@ -31,17 +38,42 @@ function Question({ item, client }) {
             taskId, key, callId, expectedRevision: revision, action, ...(answer !== undefined ? { answer } : {}),
         });
         if (outcome.status !== "resolved")
-            throw new Error(outcome.status);
+            report(outcome.status);
     });
-    return _jsxs("section", { class: "gate", children: [_jsx("strong", { children: item.question }), _jsxs("div", { class: "actions", children: [item.choices?.map(answer => _jsx("button", { type: "button", class: "choice", disabled: busy, onClick: () => reply("answer", answer), children: answer })), _jsx("button", { type: "button", disabled: busy, onClick: () => reply("pass_empty"), children: "Go on (no note)" })] }), _jsxs("form", { onSubmit: e => { e.preventDefault(); if (text.trim())
-                    void reply("answer", text); }, children: [_jsx("input", { value: text, onInput: e => setText(e.currentTarget.value), placeholder: "Your reply", "aria-label": "Your reply" }), _jsx("button", { disabled: busy || !text.trim(), children: "Reply" })] }), error && _jsx("p", { role: "alert", children: error })] });
+    return _jsxs("section", { class: "gate", children: [_jsx("strong", { children: item.question }), _jsxs("div", { class: "actions", children: [item.choices?.map(answer => _jsx("button", { type: "button", class: "choice", disabled: busy, onClick: () => reply("answer", answer), children: answer })), _jsx("button", { type: "button", disabled: busy, onClick: () => reply("pass_empty"), children: "Go on (no note)" })] }), _jsxs("form", { onSubmit: e => { e.preventDefault(); if (!busy && text.trim())
+                    void reply("answer", text); }, children: [_jsx("input", { value: text, onInput: e => setText(e.currentTarget.value), placeholder: "Your reply", "aria-label": "Your reply" }), _jsx("button", { disabled: busy || !text.trim(), children: "Reply" })] }), notice && _jsx("p", { role: "status", children: gateMessages[notice] }), error && _jsx("p", { role: "alert", children: error })] });
 }
 export function GateCards(props) {
+    return _jsx(Decisions, { ...props }, JSON.stringify([props.session.id, props.session.view.conversation.id]));
+}
+// The live watch can replace or retire a gate before its CAS reply arrives.
+// Keep that reply visible without attaching it to the next revision.
+function Decisions(props) {
     const { pendingApprovals, pendingQuestions, status } = props.session;
+    const [notices, setNotices] = useState(() => new Map());
+    function update(key, notice) {
+        setNotices(previous => {
+            const next = new Map(previous);
+            if (notice)
+                next.set(key, notice);
+            else
+                next.delete(key);
+            return next;
+        });
+    }
     const total = pendingApprovals.length + pendingQuestions.length;
-    if (!total)
+    if (!total && !notices.size)
         return null;
-    return _jsxs("fieldset", { class: "gates", disabled: status !== "live", children: [total > 1 && _jsxs("div", { class: "gates-summary", role: "status", children: [_jsxs("span", { children: [total, " pending decisions"] }), _jsx("small", { children: "Scroll to review all" })] }), pendingApprovals.map(a => _jsx(Approval, { item: a, ...props }, JSON.stringify([a.taskId, a.key, a.digest]))), pendingQuestions.map(q => _jsx(Question, { item: q, ...props }, JSON.stringify([q.taskId, q.key])))] });
+    const gates = [...pendingApprovals, ...pendingQuestions].map(item => ({
+        item, key: JSON.stringify([item.kind, item.taskId, item.key, item.callId, item.revision, "digest" in item ? item.digest : undefined]),
+    }));
+    const current = new Set(gates.map(gate => gate.key));
+    return _jsxs("fieldset", { class: "gates", disabled: status !== "live", children: [total > 1 && _jsxs("div", { class: "gates-summary", role: "status", children: [_jsxs("span", { children: [total, " pending decisions"] }), _jsx("small", { children: "Scroll to review all" })] }), Array.from(notices, ([key, notice]) => !current.has(key) && _jsxs("div", { class: "gate", children: [_jsx("p", { role: "status", children: notice === "already_answered" ? "Already answered." : gateMessages[notice] }), _jsx("button", { type: "button", onClick: () => update(key), children: "Dismiss" })] }, key)), gates.map(({ item, key }) => {
+                const report = (notice) => update(key, notice);
+                return "digest" in item
+                    ? _jsx(Approval, { item: item, notice: notices.get(key), report: report, ...props }, key)
+                    : _jsx(Question, { item: item, notice: notices.get(key), report: report, ...props }, key);
+            })] });
 }
 const labels = { steer: "Steer", followUp: "Follow-up" };
 function Queued({ client, session, item, edit }) {

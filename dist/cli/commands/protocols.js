@@ -1,17 +1,29 @@
 // PLAN §§4.4–4.5. W7 owns Pi MCP dispatch, ACP negotiation and stdio.
 // Adapt catalog state and the same Pi submission used by the headless runner.
-import { RPH_EXEC_EXIT } from "rp-harness/client";
+import { createHost, webSocketLink } from "@earendil-works/chord";
+import { nodeCompression } from "@earendil-works/chord/compression";
+import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
+import { ConfigContract, createCatalogClient, RPH_EXEC_EXIT } from "rp-harness/client";
 import { createAcpServer, createMcpStdioServer, McpActionRegistry, McpDispatcher, mcpResult } from "../../protocols/index.js";
 import { followTurn } from "./exec.js";
 import { entryText } from "./view.js";
-function mcp(catalog) {
+function mcp(catalog, host) {
     const status = () => {
         const { status, workers, ready } = catalog.getSnapshot();
         return { status, workers, ready };
     };
     return new McpDispatcher(new McpActionRegistry({
         bootstrap: async () => mcpResult({ version: "2.1.1", status: status(), sessions: await catalog.listSessions({}) }),
-        guidance: () => mcpResult({ layers: [] }),
+        async guidance(_, { signal }) {
+            const ctx = withAbortSignal(signal, BACKGROUND_CONTEXT);
+            const config = await host.get(ConfigContract, {}, ctx);
+            try {
+                return mcpResult({ layers: await config.listGuidance({}, ctx) });
+            }
+            finally {
+                config.release();
+            }
+        },
         resume: () => mcpResult({ status: status() }),
         approvalStatus: () => mcpResult({ workers: catalog.getSnapshot().workers }),
         listResources: async () => ({ resources: [] }),
@@ -77,9 +89,53 @@ function acp(catalog) {
         },
     };
 }
-export async function serveProtocol(command, catalog, streams, signal) {
-    const wire = command === "mcp-serve" ? createMcpStdioServer(mcp(catalog), streams)
-        : createAcpServer(acp(catalog), streams);
+// CatalogClient exposes no config reference. Own one Chord connection for
+// both facets, preserving an explicit proxy path exactly as the SDK does.
+export async function serveMcp(endpoint, streams, signal) {
+    signal.throwIfAborted();
+    const url = new URL(endpoint);
+    if (url.protocol === "http:")
+        url.protocol = "ws:";
+    if (url.protocol === "https:")
+        url.protocol = "wss:";
+    if (url.protocol !== "ws:" && url.protocol !== "wss:")
+        throw new Error("invalid_daemon_protocol");
+    if (!url.pathname.replace(/\/+$/, ""))
+        url.pathname = "/chord";
+    url.hash = "";
+    const ctx = withAbortSignal(signal, BACKGROUND_CONTEXT);
+    const host = createHost({ compression: nodeCompression, onError: error => console.error("mcp_connection_failed", error instanceof Error ? error.name : "unknown") });
+    const lost = new AbortController();
+    const lifetime = AbortSignal.any([signal, lost.signal]);
+    let closing;
+    const close = () => { closing ??= host.close(BACKGROUND_CONTEXT); };
+    lifetime.addEventListener("abort", close, { once: true });
+    try {
+        await host.load([], ctx);
+        const socket = new WebSocket(url);
+        socket.addEventListener("close", () => lost.abort(), { once: true });
+        host.connect(webSocketLink(socket), { principal: { kind: "server" } }, ctx);
+        const catalog = await createCatalogClient(host);
+        try {
+            const result = await serveWire(createMcpStdioServer(mcp(catalog, host), streams), lifetime);
+            if (lost.signal.aborted && !signal.aborted)
+                throw new Error("daemon_disconnected");
+            return result;
+        }
+        finally {
+            await catalog.close();
+        }
+    }
+    finally {
+        lifetime.removeEventListener("abort", close);
+        close();
+        await closing;
+    }
+}
+export function serveAcp(catalog, streams, signal) {
+    return serveWire(createAcpServer(acp(catalog), streams), signal);
+}
+async function serveWire(wire, signal) {
     signal.addEventListener("abort", wire.close, { once: true });
     try {
         if (signal.aborted)

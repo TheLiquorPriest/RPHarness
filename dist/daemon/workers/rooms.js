@@ -30,7 +30,8 @@ export function followMultiplex({ harness, mux }, self) {
         }
         const changes = harness.observeCommits({
             advance({ changes }) {
-                if (!changes.some(c => c.type === "document" && c.record.kind.startsWith("mux.")))
+                if (!changes.some(c => c.type === "document" &&
+                    (c.record.kind.startsWith("mux.") || c.record.kind === "rph.artifact.amendment")))
                     return;
                 dirty = true;
                 queueMicrotask(() => void refresh());
@@ -59,7 +60,7 @@ export function createRoom({ harness, rooms, rootActorId }, id, self) {
     });
     return {
         room,
-        postMessage: ({ actorId, text, to, wake = false, delivery, stage }, ctx) => rooms.say(actorId, { room: id, text, to: to ?? "*", wake, delivery, stage }, ctx),
+        postMessage: ({ actorId, text, to, wake = false, delivery, stage, urgent }, ctx) => rooms.say(actorId, { room: id, text, to: to ?? "*", wake, delivery, stage, urgent }, ctx),
         listMessages: ({ before, limit, actorId }, ctx) => rooms.messages(id, actorId ?? rootActorId, ctx, before, limit),
         updatePart: ({ part, text, revision, actorId }, ctx) => rooms.updatePart(id, actorId ?? rootActorId, part, text, revision, ctx),
         addMember: ({ actorId, partitionKey }, ctx) => rooms.addMember(id, actorId, ctx, partitionKey !== undefined ? { partitionKey } : undefined),

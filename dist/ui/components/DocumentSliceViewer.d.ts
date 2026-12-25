@@ -6,6 +6,7 @@ export interface DocumentSliceViewerProps {
     seq?: number;
     title?: string;
     maxBytes?: number;
+    onClose?(): void;
 }
-export declare function DocumentSliceViewer({ catalog, sessionId, documentId, seq, title, maxBytes, }: DocumentSliceViewerProps): import("preact").JSX.Element;
+export declare function DocumentSliceViewer(props: DocumentSliceViewerProps): import("preact").JSX.Element;
 //# sourceMappingURL=DocumentSliceViewer.d.ts.map

@@ -15,6 +15,13 @@ type Result = {
     conversationId: ConversationId;
     status: "done" | "unanswered";
     answer?: EntryId;
+} | {
+    status: "cycle_detected";
+    cyclePath: string[];
+    brokenEdge: {
+        fromNodeId: string;
+        toNodeId: string;
+    };
 };
 type Phase = {
     phase: "submit";
@@ -40,6 +47,22 @@ export type DelegateRequest = {
     key?: string;
     allowedPaths?: readonly string[];
 };
+export declare const delegateSignalKey: (id: TaskId) => string;
+export declare function registerDelegateWait(tx: Tx, api: ToolExecutionApi, helper: ConversationId, taskId: TaskId): Promise<{
+    readonly ok: false;
+    readonly status: "cycle_detected";
+    readonly cyclePath: string[];
+    readonly brokenEdge: {
+        fromNodeId: string;
+        toNodeId: string;
+    };
+} | {
+    status?: undefined;
+    readonly cyclePath?: undefined;
+    readonly brokenEdge?: undefined;
+    readonly ok: true;
+}>;
+export declare function clearDelegateWait(tx: Tx, conversationId: ConversationId, taskId: TaskId, owner?: TaskId): Promise<void>;
 export declare const DelegationTask: import("@earendil-works/pi-durable").Task<Input, Phase, Result, object>;
 export declare function createDelegationManager(harness: Harness): {
     start(parent: Conversation, args: DelegateRequest, ctx: Context): Promise<{
@@ -75,6 +98,13 @@ export declare function createDelegationManager(harness: Harness): {
         readonly error: import("@earendil-works/pi-durable").TaskOutcomeError;
         readonly result?: never;
         readonly reason?: never;
+    } | {
+        status: "cycle_detected";
+        cyclePath: string[];
+        brokenEdge: {
+            fromNodeId: string;
+            toNodeId: string;
+        };
     } | {
         taskId: TaskId<Result>;
         conversationId: ConversationId;

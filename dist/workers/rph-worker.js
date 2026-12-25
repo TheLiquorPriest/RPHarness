@@ -170875,6 +170875,15 @@ async function configureSeat(models, tx, id, change, listed, forceGeneration = f
   }
   return model;
 }
+async function configureFallback(models, tx, id, model) {
+  const state = await tx.doc(ActorState, id);
+  const saved = state.restoreDefault;
+  const carry = saved && saved.generation === state.configGeneration;
+  await configureSeat(models, tx, id, { model });
+  if (carry)
+    saved.generation = state.configGeneration;
+  (await tx.doc(ProviderDoc, id)).sessionId = ProviderDoc.definition.initial().sessionId;
+}
 async function restoreSeatDefault(tx, id, failedInputs) {
   const state = await tx.doc(ActorState, id);
   const saved = state.restoreDefault;
@@ -171003,6 +171012,34 @@ async function clearWaitEdge(tx, waiterNodeId, signalKey) {
   graph.revision++;
   return true;
 }
+async function prepareMailboxAdvance(tx, nodes) {
+  const graph = await tx.doc(WaitGraph);
+  const { byNode } = await tx.doc(Waiters3);
+  const roster = await tx.doc(MuxSeatsDocToken, "roster", null);
+  const finish = [];
+  for (const node of nodes) {
+    const room = byNode[node]?.room;
+    if (!room)
+      continue;
+    const barrier = await tx.doc(MuxBarrierDocFamily, room.barrierId, null);
+    const id = barrier.waitingSeatId;
+    const conv = roster.seats[id]?.conversationId;
+    const running = conv && !!(await tx.doc(LiveDoc, conv)).run;
+    finish.push(() => {
+      if (barrier.status === "waiting")
+        return;
+      if (running && roster.seats[id]?.status === "idle")
+        roster.seats[id].status = "running";
+      delete byNode[node];
+      delete graph.edges[node];
+      graph.revision++;
+    });
+  }
+  return () => {
+    for (const clear of finish)
+      clear();
+  };
+}
 async function signalWaiters(tx, deliveries) {
   const results = await Promise.all(deliveries.map(({ taskId, signalKey, payload }) => tx.signal(taskId, WaitGraphWakeSignal, signalKey, payload)));
   for (const result of results) {
@@ -171117,409 +171154,636 @@ async function hostWait(harness, ctx, prepare, run) {
   }
 }
 
-// src/core/actors/registry.ts
-var rewind = {
-  version: 1,
-  scope: "conversation",
-  history: "rewindable",
-  fork: "asOf",
-  checkpointWhen: () => true
-};
-var Todo = defineDoc({
-  ...rewind,
-  kind: "rph.todo",
-  initial: () => ({ work: null, items: [] })
-});
-var Workflow = defineDoc({
-  ...rewind,
-  kind: "rph.workflow",
-  initial: () => ({ work: null, chosen: null, loaded: [], skills: [] })
-});
-var CORE_EXT_NAMES = ["rph.context", "rph.retry", "rph.core", "rph.seat.tools", "rph.actor.runtime", "rph.holds", "rph.spend"];
-async function ensureConversationDocs(tx, conversationId) {
-  const agent = await tx.doc(AgentDoc, conversationId);
-  if (Array.isArray(agent.extensions)) {
-    for (const name of CORE_EXT_NAMES)
-      if (!agent.extensions.includes(name))
-        agent.extensions.push(name);
-  } else if (agent.extensions?.remove?.some((name) => CORE_EXT_NAMES.includes(name))) {
-    agent.extensions.remove = agent.extensions.remove.filter((name) => !CORE_EXT_NAMES.includes(name));
-  }
-  await tx.doc(Todo, conversationId);
-  await tx.doc(Workflow, conversationId);
-}
-async function ensureRootActor(tx, conversationId, actor, models) {
-  const actors = await tx.doc(Actors);
-  const state = await tx.doc(ActorState, conversationId);
-  if (state.id) {
-    const existingKey = "actor:" + state.id;
-    const listed = actors.byId[existingKey];
-    await registerActor(tx, conversationId, { ...actor, id: state.id }, !listed || listed.conversationId === conversationId, false, models);
-    return state.id;
-  }
-  const primaryKey = "actor:" + actor.id;
-  const primary = actors.byId[primaryKey];
-  if (!primary || primary.conversationId === conversationId) {
-    await registerActor(tx, conversationId, actor, true, false, models);
-    return actor.id;
-  }
-  const scopedId = `${actor.id}:${conversationId}`;
-  await registerActor(tx, conversationId, {
-    ...actor,
-    id: scopedId,
-    name: actor.name ?? actor.id
-  }, true, false, models);
-  return scopedId;
-}
-async function registerActor(tx, conversationId, actor, listed = true, rebind = false, models) {
-  if (!actor.id || actor.id.includes("/") || actor.id.includes("+"))
-    throw new Error("actor_id");
-  const actors = listed ? await tx.doc(Actors) : undefined;
-  const key = "actor:" + actor.id;
-  const existing = actors?.byId[key];
-  if (existing && existing.conversationId !== conversationId && !rebind)
-    throw new Error("actor_exists");
-  const state = await tx.doc(ActorState, conversationId);
-  if (state.id && state.id !== actor.id && !rebind)
-    throw new Error("actor_mismatch");
-  state.name = actor.name ?? (state.id ? state.name : actor.id);
-  state.id = actor.id;
-  state.standing = actor.standing ?? state.standing ?? false;
-  if (actor.role === null)
-    delete state.role;
-  else if (actor.role !== undefined)
-    state.role = actor.role;
-  if (actor.sampling === null)
-    delete state.sampling;
-  else if (actor.sampling !== undefined)
-    state.sampling = actor.sampling;
-  const hadTurnLimit = state.limits?.maxTurns !== undefined;
-  if (actor.limits === null)
-    delete state.limits;
-  else if (actor.limits !== undefined)
-    state.limits = actor.limits;
-  const replaceTurns = actor.limits === null || actor.limits?.maxTurns !== undefined || actor.limits !== undefined && hadTurnLimit;
-  await configureSeat(models, tx, conversationId, {
-    ...actor.agent,
-    ...actor.thinkingLevel !== undefined && { thinkingLevel: actor.thinkingLevel },
-    ...replaceTurns && { maxTurns: actor.limits?.maxTurns ?? null }
-  }, listed);
-  if (actor.tools !== undefined) {
-    const agent = await tx.doc(AgentDoc, conversationId);
-    if (actor.tools === null) {
-      delete state.tools;
-      delete agent.tools;
-    } else {
-      state.tools = actor.tools;
-      const tools = actor.tools;
-      if (isActorToolMap(tools))
-        agent.tools = { remove: Object.keys(tools).filter((name) => tools[name] === "off") };
-      else
-        agent.tools = Array.isArray(tools) ? [...tools] : { remove: [...tools.remove] };
-    }
-  }
-  await ensureConversationDocs(tx, conversationId);
-}
-function createActorRegistry(harness, root, models) {
-  async function ensure(actor, ctx) {
-    const id = await harness.commit(async (tx) => {
-      const existing = (await tx.doc(Actors)).byId["actor:" + actor.id];
-      if (existing) {
-        await registerActor(tx, existing.conversationId, actor, true, false, models);
-        return existing.conversationId;
-      }
-      const id = actor.id === "lead" ? root.id : (await tx.createConversation({ ownership: { kind: "ownerless" } })).id;
-      if (id !== root.id) {
-        const model = (await tx.doc(AgentDoc, root.id)).model;
-        if (model)
-          await configure(tx, id, { model });
-      }
-      await registerActor(tx, id, actor, true, false, models);
-      return id;
-    }, ctx);
-    return await harness.conversation(id, ctx);
-  }
-  async function find(id, ctx) {
-    const actor = (await harness.snapshot(Actors, ctx))?.byId["actor:" + id];
-    return actor && harness.conversation(actor.conversationId, ctx);
-  }
-  async function ensureRoot(actor, ctx) {
-    return harness.commit((tx) => ensureRootActor(tx, root.id, actor, models), ctx);
-  }
-  return {
-    ensure,
-    ensureRoot,
-    find,
-    async standing(tx, actorId) {
-      const actor = (await tx.doc(Actors)).byId["actor:" + actorId];
-      if (!actor)
-        throw new Error("actor_missing");
-      const id = actor.conversationId;
-      const state = await tx.doc(ActorState, id);
-      if (state.id !== actorId || !state.standing)
-        throw new Error("actor_not_standing");
-      return id;
-    },
-    async stretch(actorId, ctx) {
-      const actor = await find(actorId, ctx);
-      if (!actor)
-        throw new Error("actor_missing");
-      return actor.commit(async (tx) => {
-        const state = await tx.doc(ActorState, actor.id);
-        if (!state.standing)
-          throw new Error("actor_not_standing");
-        return tx.appendEntry(actor.id, { kind: "rph.stretch", data: { actorId, stretch: ++state.stretch } });
-      }, ctx);
-    },
-    async fork(parent, at, ctx, actor, rebind = false) {
-      return parent.fork(at, {
-        ownership: { kind: "ownerless" },
-        init: (tx, id) => registerActor(tx, id, actor ?? { id: "branch:" + id }, !!actor, rebind, models)
-      }, ctx);
-    }
-  };
-}
-var RunEpochRegistry = defineDoc({
-  kind: "rph.run-epochs",
-  version: 1,
-  scope: "session",
-  initial: () => ({ epochs: {} }),
-  checkpointWhen: () => true
-});
+// src/core/actors/holds.ts
+import { createHash } from "node:crypto";
 var Holds = defineDoc({
   kind: "rph.holds",
   version: 1,
   scope: "session",
-  checkpointWhen: () => true,
-  initial: () => ({ runEpochId: "", actorHolds: {}, roomHolds: {}, revision: 0 })
+  initial: () => ({ runEpochId: "", roomHolds: {}, actorHolds: {}, revision: 0 }),
+  checkpointWhen: () => true
 });
-var InputEpochs = defineDoc({
-  kind: "rph.input-epochs",
+var HoldResumeSignal = defineSignal({
+  name: "rph.hold.resume",
+  version: 1,
+  schema: obj({ scope: str(), revision: int() })
+});
+function computeExecutionRev(targetKey, conversationId, activeSubmissionId, configGen) {
+  return `${targetKey}:${conversationId}:${activeSubmissionId}:${configGen}`;
+}
+async function actorExecution(tx, actorId, id) {
+  const state = await tx.doc(ActorState, id);
+  const live = await tx.doc(LiveDoc, id);
+  const configGeneration = state.configGeneration ?? 0;
+  const executionRev = computeExecutionRev("actor:" + actorId, id, live.run?.inputs[0] ?? 0, configGeneration);
+  return { executionRev, configGeneration, running: !!live.run, first: live.run?.inputs[0] };
+}
+async function bindRunEpoch(tx, conversationId, submissionId, runEpochId) {
+  return recordRunEpochSubmission(tx, runEpochId, conversationId, submissionId);
+}
+async function currentRunEpoch(tx, conversationId) {
+  return activeRunEpoch(tx, conversationId);
+}
+async function releaseSubmissionEpoch(tx, ...submissionIds) {
+  return releaseEndedHolds(tx, new Set(submissionIds));
+}
+async function releaseEndedHolds(tx, settling, answered) {
+  const doc = await tx.doc(Holds);
+  const scoped = new Set([doc.sessionHold, ...Object.values(doc.actorHolds), ...Object.values(doc.roomHolds)].flatMap((hold) => hold?.runEpochId ? [hold.runEpochId] : []));
+  if (!scoped.size)
+    return;
+  const { epochs } = await tx.doc(RunEpochRegistry);
+  const ended = new Set;
+  for (const id of scoped) {
+    const inputs = epochs[id]?.submissions;
+    if (!inputs?.some((s) => settling.has(s.submissionId) || s.conversationId === answered))
+      continue;
+    const records = await Promise.all(inputs.filter((s) => !settling.has(s.submissionId)).map((s) => tx.submission(s.submissionId)));
+    if (!records.some((s) => s?.status === "queued" || s?.status === "placed"))
+      ended.add(id);
+  }
+  if (ended.size)
+    await clearEpochs(tx, ended);
+}
+var observing = new WeakSet;
+function observeFailedRuns(harness) {
+  if (observing.has(harness))
+    return;
+  observing.add(harness);
+  let closed = false;
+  const observation = harness.observeCommits({
+    advance({ changes }) {
+      const failed = [];
+      const seats = new Set;
+      for (const change of changes) {
+        if (change.type !== "submission" || change.value.status !== "unanswered")
+          continue;
+        const { id, conversationId, type, entry } = change.value;
+        failed.push(id);
+        if (type === "continue" || type === "input" && entry !== undefined)
+          seats.add(conversationId);
+      }
+      if (!failed.length)
+        return;
+      queueMicrotask(() => {
+        if (closed)
+          return;
+        harness.commit(async (tx) => {
+          const ids = new Set(failed);
+          await Promise.all([...seats].map((id) => restoreSeatDefault(tx, id, ids)));
+          await releaseSubmissionEpoch(tx, ...failed);
+        }, BACKGROUND_CONTEXT).catch((error) => {
+          if (!closed)
+            console.error("failed_run_cleanup", error instanceof Error ? error.name : "unknown");
+        });
+      });
+    },
+    end() {
+      closed = true;
+    }
+  });
+  harness.subscribeClose(() => {
+    closed = true;
+    observation.detach();
+  });
+}
+async function isActorHeldInTx(tx, conversationId, incomingEpoch) {
+  const { id: actorId, standingPaused } = await tx.doc(ActorState, conversationId);
+  const holds = await tx.doc(Holds);
+  const epoch = incomingEpoch ?? await currentRunEpoch(tx, conversationId);
+  const active = (record) => record && (!epoch || !record.runEpochId || epoch === record.runEpochId);
+  if (active(holds.sessionHold))
+    return { held: true, scope: "session", actorId, runEpochId: holds.sessionHold?.runEpochId };
+  if (Object.hasOwn(holds.actorHolds, actorId) && active(holds.actorHolds[actorId]))
+    return { held: true, scope: "actor", actorId, runEpochId: holds.actorHolds[actorId].runEpochId };
+  if (standingPaused)
+    return { held: true, scope: "standing_actor", actorId };
+  const rooms = Object.keys(holds.roomHolds);
+  if (rooms.length) {
+    const { byId } = await tx.doc(Rooms);
+    const member = seatId(actorId);
+    const room = rooms.find((id) => active(holds.roomHolds[id]) && byId["room:" + id]?.members.includes(member));
+    if (room)
+      return { held: true, scope: "room", actorId, runEpochId: holds.roomHolds[room].runEpochId };
+  }
+  return { held: false, actorId };
+}
+var Admission = defineDoc({
+  kind: "rph.admission",
   version: 1,
   scope: "conversation",
   history: "latest",
   fork: "initial",
-  initial: () => ({ byInput: {} }),
+  initial: () => ({}),
   checkpointWhen: () => true
 });
-async function epochFor(tx, id, abort = false) {
-  if (!id || Object.hasOwn(Object.prototype, id))
-    throw new Error("invalid_run_epoch");
-  const { epochs } = await tx.doc(RunEpochRegistry);
-  if (!epochs[id])
-    epochs[id] = { tasks: [], submissions: [], updatedAt: Date.now() };
-  const epoch = epochs[id];
-  if (!abort && epoch.silentAborted !== undefined)
-    throw new Error("epoch_aborted");
-  epoch.updatedAt = Date.now();
-  return epoch;
-}
-async function recordRunEpochTask(tx, runEpochId, taskId) {
-  const epoch = await epochFor(tx, runEpochId);
-  if (!epoch.tasks.includes(taskId))
-    epoch.tasks.push(taskId);
-}
-async function recordRunEpochSubmission(tx, runEpochId, conversationId, submissionId) {
-  const conv = conversationId;
-  const epoch = await epochFor(tx, runEpochId);
-  const { byInput } = await tx.doc(InputEpochs, conv);
-  if (byInput[submissionId] && byInput[submissionId] !== runEpochId)
-    throw new Error("submission_epoch_mismatch");
-  const run = (await tx.doc(LiveDoc, conv)).run;
-  const pending = new Set([...run?.inputs ?? [], ...(await tx.doc(InboxDoc, conv)).items.map((i) => i.id)]);
-  for (const key of Object.keys(byInput))
-    if (!pending.has(Number(key)))
-      delete byInput[key];
-  if (pending.has(submissionId))
-    byInput[submissionId] = runEpochId;
-  if (!epoch.submissions.some((s) => s.submissionId === submissionId))
-    epoch.submissions.push({ conversationId, submissionId });
-  if (run?.inputs.includes(submissionId))
-    await recordRunEpochTask(tx, runEpochId, run.taskId);
-}
-async function activeRunEpoch(tx, conversationId) {
-  const run = (await tx.doc(LiveDoc, conversationId)).run;
-  if (!run)
-    return;
-  const { byInput } = await tx.doc(InputEpochs, conversationId);
-  for (const id of run.inputs)
-    if (byInput[id])
-      return byInput[id];
-}
-async function wakeStandingActors(harness, actors, input, ctx) {
-  const { runEpochId } = input;
-  const woken = await Promise.all(input.targets.map(async ({ actorId, text, purpose, sliceTag, requestId }) => {
-    for (;; ) {
-      ctx.abortSignal?.throwIfAborted();
-      const conversation = await actors.find(actorId, ctx);
-      if (!conversation)
-        throw new Error("actor_missing");
-      const receipt = await harness.commit(async (tx) => {
-        const conversationId = await actors.standing(tx, actorId);
-        if (conversation.id !== conversationId)
-          return;
-        const data = {
-          actorId,
-          ...runEpochId !== undefined && { runEpochId },
-          ...purpose !== undefined && { purpose },
-          ...sliceTag !== undefined && { sliceTag }
-        };
-        const submissionId = await conversation.admit(tx, {
-          type: "input",
-          content: text,
-          requestId,
-          whenBusy: "followUp",
-          entry: { kind: "rph.actor.wake", data }
-        });
-        if (runEpochId !== undefined)
-          await recordRunEpochSubmission(tx, runEpochId, conversationId, submissionId);
-        return { actorId, conversationId, submissionId, ...requestId !== undefined && { requestId } };
+var Parked = defineDoc({
+  kind: "rph.hold.waiters",
+  version: 1,
+  scope: "session",
+  initial: () => ({ byTask: {} }),
+  checkpointWhen: () => true
+});
+var HoldWait = defineTask({
+  name: "rph.hold.wait",
+  version: 1,
+  initial: () => ({ phase: "gate", sequence: 0 }),
+  phases: {
+    async gate({ input, state }, runtime, ctx) {
+      const { taskId, conversationId } = runtime;
+      const conversation = input.admit && await runtime.conversation(conversationId, ctx);
+      if (input.admit && !conversation)
+        throw new Error("conversation_missing");
+      const settled = conversation && await runtime.readSignal(SubmissionSettled, "queued", ctx);
+      await runtime.commit(async (tx) => {
+        const { byTask } = await tx.doc(Parked);
+        delete byTask[taskId];
+        if (conversation && (settled || (await tx.doc(LiveDoc, conversationId)).run || !(await tx.doc(InboxDoc, conversationId)).items.some((item) => item.mode !== "write"))) {
+          return { status: "terminal", outcome: { status: "completed", result: null } };
+        }
+        if (!(await isActorHeldInTx(tx, conversationId, input.runEpochId)).held) {
+          if (conversation)
+            await conversation.admit(tx, { type: "continue" });
+          return { status: "terminal", outcome: { status: "completed", result: null } };
+        }
+        const sequence = state.checkpoint.sequence + 1;
+        const key = `hold-${taskId}-${sequence}`;
+        byTask[taskId] = { taskId, conversationId, key, ...input.runEpochId && { runEpochId: input.runEpochId } };
+        const signals = [HoldResumeSignal.key(key), ...conversation ? [SubmissionSettled.key("queued")] : []];
+        return { status: "sleeping", signals, checkpoint: { phase: "gate", sequence } };
       }, ctx);
-      if (receipt)
-        return receipt;
     }
-  }));
-  return { woken };
+  },
+  async abort(_, runtime, ctx) {
+    await runtime.commit(async (tx) => {
+      delete (await tx.doc(Parked)).byTask[runtime.taskId];
+      return { status: "terminal", outcome: { status: "aborted" } };
+    }, ctx);
+  }
+});
+async function waitForAdmission(tx, conversationId, runEpochId) {
+  const taskId = await tx.createTask(HoldWait, { admit: true, ...runEpochId && { runEpochId } }, { ownership: { kind: "conversation" }, conversationId });
+  return { taskId, key: "queued" };
 }
-function joined(actorId, conversationId, record) {
-  if (!record)
-    return { actorId, conversationId, status: "done" };
-  if (record.conversationId !== conversationId)
-    throw new Error("submission_mismatch");
-  const status = record.status === "done" ? "done" : record.reason === "aborted" ? "aborted" : record.reason === "faulted" || record.reason === "orphaned" ? "faulted" : "unanswered";
-  return { actorId, conversationId, submissionId: record.id, status, ...record.answer && { answer: record.answer } };
+async function wakeEligible(tx, scope, revision) {
+  const { byTask } = await tx.doc(Parked);
+  const waits = Object.values(byTask);
+  const states = await Promise.all(waits.map((wait) => isActorHeldInTx(tx, wait.conversationId, wait.runEpochId)));
+  const ready = waits.filter((_, i) => !states[i].held);
+  const results = await Promise.all(ready.map(({ taskId, key }) => tx.signal(taskId, HoldResumeSignal, key, { scope, revision })));
+  for (const [i, result] of results.entries()) {
+    if (result === "invalid")
+      throw new Error("invalid_hold_signal");
+    delete byTask[ready[i].taskId];
+  }
 }
-async function joinStandingActors(harness, actors, input, ctx, options = {}) {
-  const settled = [];
-  const pending = [];
-  const ids = new Set(input.actorIds);
-  const deadline = input.timeoutMs === undefined ? undefined : Date.now() + input.timeoutMs;
-  const waiter = options.waiterConversationId;
-  const result = await hostWait(harness, ctx, async (tx, signalKey) => {
-    const state = waiter && await tx.doc(ActorState, waiter);
-    const waiterNodeId = options.waiterNodeId ?? (state?.id ? "actor:" + state.id : "task:" + signalKey);
-    const targets = [];
-    for (const actorId of ids) {
-      const conversationId = await actors.standing(tx, actorId);
-      targets.push(conversationId);
-      const explicit = input.submissionIds?.[actorId];
-      const submissionId = explicit ?? (await tx.doc(LiveDoc, conversationId)).run?.inputs.at(-1);
-      const record = submissionId && await tx.submission(submissionId);
-      if (submissionId && (!record || record.conversationId !== conversationId))
-        throw new Error("submission_mismatch");
-      if (record && (record.status === "placed" || record.status === "queued"))
-        pending.push({ actorId, conversationId, submissionId: record.id });
-      else
-        settled.push(joined(actorId, conversationId, record || undefined));
-    }
-    if (waiter)
-      await assertNotHelperAncestorWait(tx, waiter, targets);
-    return {
-      waiterNodeId,
-      signalKey,
-      kind: "actor_join",
-      priority: waiter ? waitPriority(waiter, !!state?.standing) : 100,
-      targetNodeIds: input.mode === "any" && settled.length ? [] : pending.map((p) => "actor:" + p.actorId),
-      createdAt: Date.now()
-    };
-  }, async (cycle, release) => {
-    const stop = new AbortController;
-    const waitCtx = withAbortSignal(ctx.abortSignal ? AbortSignal.any([ctx.abortSignal, stop.signal]) : stop.signal, ctx);
-    let timer;
-    try {
-      if (!pending.length || input.mode === "any" && settled.length)
-        return "settled";
-      const waits = pending.map(async ({ actorId, conversationId, submissionId }) => {
-        const submission = await harness.submission(submissionId, waitCtx);
-        if (!submission)
-          throw new Error("submission_missing");
-        const record = await submission.wait(waitCtx);
-        if (!stop.signal.aborted) {
-          settled.push(joined(actorId, conversationId, record));
-          if (input.mode === "all" && settled.length < ids.size)
-            await release("actor:" + actorId);
-        }
-        return "settled";
-      });
-      const complete = input.mode === "any" ? Promise.race(waits) : Promise.all(waits).then(() => "settled");
-      const timeout = new Promise((resolve) => {
-        if (deadline !== undefined)
-          timer = setTimeout(() => resolve("timed_out"), Math.max(0, deadline - Date.now()));
-      });
-      return await Promise.race([cycle, complete, timeout]);
-    } finally {
-      clearTimeout(timer);
-      stop.abort();
-    }
-  });
-  if (typeof result !== "string")
-    return {
-      status: "cycle_detected",
-      cyclePath: result.cyclePath,
-      brokenEdge: result.brokenEdge,
-      settled
-    };
-  return { status: result === "settled" && settled.some((s) => s.status === "faulted") ? "faulted" : result, settled };
+function remainingEpoch(doc) {
+  return doc.sessionHold?.runEpochId ?? Object.values(doc.actorHolds)[0]?.runEpochId ?? Object.values(doc.roomHolds)[0]?.runEpochId ?? "";
 }
-async function abortRunEpoch(harness, input, ctx) {
-  const { runEpochId } = input;
-  const { tasks, submissionsAborted } = await harness.commit(async (tx) => {
-    const epoch = await epochFor(tx, runEpochId, true);
-    epoch.silentAborted = input.silent !== false;
-    const holds = await tx.doc(Holds);
-    const matches = (hold) => (hold.runEpochId ?? holds.runEpochId) === runEpochId;
-    let changed = holds.runEpochId === runEpochId;
-    if (holds.sessionHold && matches(holds.sessionHold)) {
-      delete holds.sessionHold;
-      changed = true;
-    }
-    for (const group of [holds.roomHolds, holds.actorHolds]) {
-      for (const key of Object.keys(group))
-        if (matches(group[key])) {
-          delete group[key];
-          changed = true;
-        }
-    }
-    if (holds.runEpochId === runEpochId)
-      holds.runEpochId = "";
-    if (changed)
-      holds.revision++;
-    const ids = new Set(epoch.tasks);
-    const queued = [];
-    for (const { conversationId, submissionId } of epoch.submissions) {
-      const conv = conversationId, id = submissionId;
-      const record = await tx.submission(id);
-      if (!record || record.conversationId !== conv)
-        throw new Error("submission_mismatch");
-      if (record.status === "queued")
-        queued.push({ conv, id });
-      if (record.status === "placed") {
-        const run = (await tx.doc(LiveDoc, conv)).run;
-        if (run?.inputs.includes(id))
-          ids.add(run.taskId);
+async function clearRunEpochHolds(tx, runEpochId) {
+  return clearEpochs(tx, runEpochId === undefined ? undefined : new Set([runEpochId]));
+}
+async function clearEpochs(tx, epochs) {
+  const doc = await tx.doc(Holds);
+  const matches = (value) => !epochs || epochs.has(value.runEpochId ?? "");
+  let changed = false;
+  if (doc.sessionHold && matches(doc.sessionHold)) {
+    delete doc.sessionHold;
+    changed = true;
+  }
+  for (const group of [doc.roomHolds, doc.actorHolds]) {
+    for (const [key, record] of Object.entries(group)) {
+      if (matches(record)) {
+        delete group[key];
+        changed = true;
       }
     }
-    const tasks = [];
-    for (const id of ids) {
-      const task = await tx.task(id);
-      if (task && !task.abortRequested && task.state.status !== "terminal" && task.state.status !== "completing")
-        tasks.push(task.id);
-    }
-    for (const { conv, id } of queued) {
-      const { items } = await tx.doc(InboxDoc, conv);
-      const index = items.findIndex((item) => item.id === id);
-      if (index < 0)
-        throw new Error("submission_queue_mismatch");
-      items.splice(index, 1);
-      tx.settleSubmission(id, { status: "unanswered", reason: "aborted" });
-    }
-    return { tasks, submissionsAborted: queued.length };
-  }, ctx);
-  const aborted = await Promise.all(tasks.map((id) => harness.abortTask(id, ctx)));
-  return { ok: true, runEpochId, tasksAborted: aborted.filter((status) => status === "marked").length, submissionsAborted };
+  }
+  if (changed) {
+    doc.runEpochId = remainingEpoch(doc);
+    await wakeEligible(tx, "session", ++doc.revision);
+  }
+  return changed;
 }
-// src/core/actors/holds.ts
-import { createHash } from "node:crypto";
+async function applyScopedHold(harness, input, ctx, hooks) {
+  const { scope, action, targetId, runEpochId, reason, expectedExecutionRev } = input;
+  const engage = action === "hold";
+  const { result, affected } = await harness.commit(async (tx) => {
+    const doc = await tx.doc(Holds);
+    const actors = (await tx.doc(Actors)).byId;
+    const target = targetId ?? "";
+    const seat = scope === "actor" || scope === "standing_actor";
+    const actor = seat && actors["actor:" + target];
+    const room = scope === "room" ? (await tx.doc(Rooms)).byId["room:" + target] : undefined;
+    const roster = Object.values(actors);
+    const members = new Set(room?.members);
+    const targets = actor ? [actor] : scope === "session" ? roster : roster.filter((item) => members.has(seatId(item.id)));
+    const executions = await Promise.all(targets.map(async (item) => {
+      const id = item.conversationId;
+      const execution = await actorExecution(tx, item.id, id);
+      const epoch = execution.running ? await currentRunEpoch(tx, id) : undefined;
+      return { ...execution, id, actorId: item.id, epoch };
+    }));
+    const currentExecutionRev = actor ? executions[0].executionRev : computeExecutionRev(room ? "room:" + target : scope, 0, createHash("sha256").update(JSON.stringify(executions.map((item) => item.executionRev).sort())).digest("hex"), 0);
+    const affected = executions.filter((item) => scope === "standing_actor" || !item.epoch || item.epoch === runEpochId);
+    function outcome(code) {
+      const result = {
+        ok: !code,
+        ...code && { code },
+        currentExecutionRev,
+        activeHolds: {
+          sessionHeld: !!doc.sessionHold,
+          roomHeldIds: Object.keys(doc.roomHolds),
+          actorHeldIds: Object.keys(doc.actorHolds),
+          standingPausedActorIds: Object.values(actors).filter((a) => a.standingPaused).map((a) => a.id)
+        }
+      };
+      return { result, affected: !code && engage ? affected.map((a) => a.actorId) : [] };
+    }
+    if (seat && !actor || scope === "room" && !room)
+      return outcome("not_found");
+    if (expectedExecutionRev !== undefined && expectedExecutionRev !== currentExecutionRev)
+      return outcome("target_changed");
+    if (scope === "standing_actor" && actor) {
+      const id = actor.conversationId;
+      const state = await tx.doc(ActorState, id);
+      if (state.id !== actor.id)
+        return outcome("target_changed");
+      state.standingPaused = engage;
+      actors["actor:" + actor.id] = actorSummary(state, id);
+    } else {
+      const group = scope === "actor" ? doc.actorHolds : doc.roomHolds;
+      const prior = scope === "session" ? doc.sessionHold : Object.hasOwn(group, target) ? group[target] : undefined;
+      if (prior && runEpochId !== undefined && prior.runEpochId !== runEpochId || engage && actor && !affected.length)
+        return outcome("target_changed");
+      if (engage) {
+        if (!runEpochId)
+          return outcome("not_found");
+        const record = {
+          scope,
+          runEpochId,
+          heldAt: Date.now(),
+          ...scope !== "session" && { targetId: target },
+          ...reason !== undefined && { reason }
+        };
+        if (scope === "session")
+          doc.sessionHold = record;
+        else
+          group[target] = record;
+        doc.runEpochId = runEpochId;
+        await Promise.all(affected.map(({ first, id, epoch }) => first !== undefined && !epoch ? bindRunEpoch(tx, id, first, runEpochId) : undefined));
+      } else if (prior) {
+        if (scope === "session")
+          delete doc.sessionHold;
+        else
+          delete group[target];
+        doc.runEpochId = remainingEpoch(doc);
+      }
+      if (engage || prior)
+        doc.revision++;
+    }
+    if (engage)
+      await notifyQuiescence(tx);
+    else
+      await wakeEligible(tx, scope, doc.revision);
+    return outcome();
+  }, ctx);
+  const held = hooks?.onActorHeld;
+  if (held && hooks) {
+    const results = await Promise.allSettled(affected.map(async (actorId) => held({ sessionId: hooks.sessionId, actorId, scope }, ctx)));
+    for (const item of results)
+      if (item.status === "rejected") {
+        console.warn("actor_hold_notification_failed", { scope, error: item.reason instanceof Error ? item.reason.name : "unknown" });
+      }
+  }
+  return result;
+}
+async function stopGeneration(harness, taskId, ctx) {
+  const signal = ctx.abortSignal;
+  signal?.throwIfAborted();
+  const stopped = Promise.withResolvers();
+  const onAbort = () => stopped.resolve();
+  signal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    await Promise.race([harness.abortTask(taskId, BACKGROUND_CONTEXT), stopped.promise]);
+    signal?.throwIfAborted();
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+  }
+}
+async function runGenerationGate(harness, taskId, ctx, gate) {
+  try {
+    await gate();
+  } catch (error) {
+    ctx.abortSignal?.throwIfAborted();
+    console.error("generation_gate_failed", error instanceof Error ? error.name : "unknown");
+    await stopGeneration(harness, taskId, ctx);
+    throw error;
+  }
+}
+function createHoldGateExtension(getHarness) {
+  return defineExtension({ name: "rph.holds", tasks: [HoldWait], hooks: [hook(GenerationTask, {
+    async beforeRequest(_, api, ctx) {
+      const harness = getHarness();
+      observeFailedRuns(harness);
+      let refreshed;
+      await runGenerationGate(harness, api.taskId, ctx, async () => {
+        for (;; ) {
+          const wait = await harness.commit(async (tx) => {
+            const { run } = await tx.doc(LiveDoc, api.conversationId);
+            const admission = await tx.doc(Admission, api.conversationId);
+            if (run?.taskId !== api.taskId || admission.stopping === api.taskId)
+              return "stop";
+            if (!(await isActorHeldInTx(tx, api.conversationId)).held) {
+              if (run.inputs.length)
+                admission.claimed = run.inputs[0];
+              const refresh = admission.refresh === api.taskId;
+              delete admission.refresh;
+              delete admission.stopping;
+              return refresh ? "refresh" : "ready";
+            }
+            return tx.createTask(HoldWait, {}, { ownership: { kind: "task", taskId: api.taskId }, abandonOnRestart: true });
+          }, ctx);
+          if (wait === "ready")
+            return;
+          if (wait === "stop")
+            return stopGeneration(harness, api.taskId, ctx);
+          if (wait === "refresh") {
+            const conversation = await harness.conversation(api.conversationId, ctx);
+            if (!conversation)
+              throw new Error("conversation_missing");
+            refreshed = await conversation.context(ctx);
+            return;
+          }
+          const terminal = await harness.waitForTask(wait, ctx);
+          ctx.abortSignal?.throwIfAborted();
+          if (terminal.state.outcome.status !== "completed") {
+            await stopGeneration(harness, api.taskId, ctx);
+            return;
+          }
+        }
+      });
+      if (refreshed)
+        return { messages: refreshed.messages };
+    },
+    async afterRun(_, api, ctx) {
+      await getHarness().commit(async (tx) => {
+        await restoreSeatDefault(tx, api.conversationId);
+        await releaseEndedHolds(tx, new Set, api.conversationId);
+      }, ctx);
+      return;
+    }
+  })] });
+}
+
+// src/multiplex/adapter/overlays.ts
+var Clock2 = muxFamily("rph.mux.clock", obj({ count: int({ minimum: 0 }) }));
+var Head2 = muxFamily("rph.mux.head", obj({}));
+var captured2 = new WeakMap;
+var Previous2 = defineDocFamily({
+  kind: "rph.mux.previous",
+  scope: "session",
+  version: 1,
+  family: true,
+  initial: (seed) => seed,
+  checkpointWhen: () => true
+});
+var scope3 = { kind: "session" };
+var address2 = (kind, key) => ({ scope: scope3, kind, key });
+async function preserveOverlay(tx, kind, key, value) {
+  const id = JSON.stringify([kind, key]);
+  const keys = captured2.get(tx) ?? new Set;
+  if (keys.has(id))
+    return;
+  keys.add(id);
+  if (keys.size === 1) {
+    captured2.set(tx, keys);
+    await tx.retireDoc(Head2, "head");
+    await tx.doc(Head2, "head", {});
+  }
+  const clock = await tx.doc(Clock2, id, { count: 0 });
+  await tx.doc(Previous2, id + ":" + ++clock.count, copyJson(value));
+}
+function storeFor(source, sessionId) {
+  const store = typeof source === "function" ? source(sessionId) : ("get" in source) ? source.get(sessionId) : source;
+  if (!store)
+    throw new Error("lineage_storage_missing");
+  return store;
+}
+async function historical(store, kind, key, at, ctx) {
+  const id = JSON.stringify([kind, key]);
+  const clock = await store.findDocument(address2(Clock2.definition.kind, id), "current", ctx);
+  if (!clock)
+    return;
+  let lo = 1, hi = Clock2.parse((await store.document(clock.id, "current", ctx))?.value).count;
+  let previous;
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const record = await store.findDocument(address2(Previous2.definition.kind, id + ":" + mid), "current", ctx);
+    if (!record)
+      throw new Error("lineage_history_missing");
+    if (record.createdAt > at) {
+      previous = record;
+      hi = mid - 1;
+    } else
+      lo = mid + 1;
+  }
+  if (previous) {
+    const doc = await store.document(previous.id, "current", ctx);
+    if (!doc)
+      throw new Error("lineage_value_missing");
+    return doc.value;
+  }
+}
+async function resolveOverlay(source, lineage, token, key, ctx, parentsOnly = false) {
+  const kind = token.definition.kind;
+  const start = parentsOnly ? lineage.ancestry.length - 1 : lineage.ancestry.length;
+  for (let i = start;i >= 0; i--) {
+    const slice = lineage.ancestry[i];
+    const store = storeFor(source, slice?.sessionId ?? lineage.sessionId);
+    const record = await store.findDocument(address2(kind, key), slice ? slice.maxSeq : "current", ctx);
+    if (!record)
+      continue;
+    const current = await store.document(record.id, "current", ctx);
+    const prior = slice && await historical(store, kind, key, slice.maxSeq, ctx);
+    return token.parse(prior ?? current?.value);
+  }
+}
+
+// src/core/rooms/leases.ts
+var MuxLeaseDocFamily = muxFamily("mux.lease", obj({
+  channelId: str(),
+  seatId: str(),
+  partitionKey: opt(str()),
+  active: bool(),
+  updatedAt: num(),
+  intervals: arr(obj({ joinedAtSeq: int({ minimum: 1 }), partedAtSeq: opt(int({ minimum: 0 })) }))
+}));
+var prefix = "partition:";
+function partitionTags(lease) {
+  return lease.partitionKey === undefined ? {} : { tags: [prefix + lease.partitionKey] };
+}
+function partitionOf(message) {
+  return message.tags?.find((tag) => tag.startsWith(prefix))?.slice(prefix.length);
+}
+function inLease(seq, partitionKey, lease) {
+  return partitionKey === lease?.partitionKey && (!lease || lease.intervals.some((iv) => seq >= iv.joinedAtSeq && (iv.partedAtSeq == null || seq <= iv.partedAtSeq)));
+}
+function canReadMessage(message, lease) {
+  return inLease(message.seq, partitionOf(message), lease);
+}
+async function leaseOf(tx, channelId, seatId, mux, ctx, joining = false) {
+  const key = channelId + ":" + seatId;
+  const inherited = mux?.source && mux.lineage.ancestry.length && ctx ? await resolveOverlay(mux.source, mux.lineage, MuxLeaseDocFamily, key, ctx, true) : undefined;
+  const lease = await tx.doc(MuxLeaseDocFamily, key, inherited ?? {
+    channelId,
+    seatId,
+    intervals: joining ? [] : [{ joinedAtSeq: 1 }],
+    active: !joining,
+    updatedAt: Date.now()
+  });
+  if (lease.channelId !== channelId || lease.seatId !== seatId)
+    throw new Error("lease_mismatch");
+  return lease;
+}
+async function changeLease(tx, lease, head, join, partitionKey) {
+  await preserveOverlay(tx, MuxLeaseDocFamily.definition.kind, lease.channelId + ":" + lease.seatId, lease);
+  if (lease.active) {
+    const interval = lease.intervals.at(-1);
+    if (!interval || interval.partedAtSeq !== undefined)
+      throw new Error("lease_not_open");
+    interval.partedAtSeq = head;
+  } else if (!join)
+    throw new Error("lease_not_open");
+  if (join) {
+    lease.intervals.push({ joinedAtSeq: head + 1 });
+    if (partitionKey !== undefined)
+      lease.partitionKey = partitionKey;
+    else
+      delete lease.partitionKey;
+  }
+  lease.active = join;
+  lease.updatedAt = Date.now();
+}
+async function peersInPartition(tx, channelId, seat, candidates, mux, ctx) {
+  const lease = await leaseOf(tx, channelId, seat, mux, ctx);
+  if (!lease.active)
+    throw new Error("room_member_required");
+  const peers = await Promise.all(candidates.map((peer) => leaseOf(tx, channelId, peer, mux, ctx)));
+  return { lease, peers: peers.filter((p) => p.active && p.partitionKey === lease.partitionKey).map((p) => p.seatId) };
+}
+// src/core/rooms/stages.ts
+async function drainLeasedStage(tx, mux, input, seats, ctx) {
+  const { byNode } = await tx.doc(Waiters3);
+  const eligible = async (m, recipient) => {
+    for (const seat of [m.fromSeatId, recipient]) {
+      const lease = await leaseOf(tx, m.channelId, seat, mux, ctx);
+      if (!lease.active || !canReadMessage(m, lease) || m.seq < lease.intervals.at(-1).joinedAtSeq)
+        return false;
+    }
+    return true;
+  };
+  const restore = [];
+  for (const seatId of input.seatIds ?? Object.keys(seats)) {
+    const wait = byNode["actor:" + actorIdOf(seatId)]?.room;
+    if (!wait)
+      continue;
+    const key = input.stage + ":" + seatId;
+    const queue = mux.source ? await resolveLineageDocument(mux.source, mux.lineage, { kind: "mux.stage", key }, ctx) : await tx.doc(MuxStageDocFamily, key, { seatId, stage: input.stage, pendingMessageKeys: [], updatedAt: Date.now() });
+    if (!queue?.pendingMessageKeys.length)
+      continue;
+    const barrier = await tx.doc(MuxBarrierDocFamily, wait.barrierId, null);
+    const targets = [...barrier.targetSeatIds];
+    const allowed = new Set;
+    for (const key of queue.pendingMessageKeys) {
+      const message = mux.source ? await resolveLineageDocument(mux.source, mux.lineage, { kind: "mux.message", key }, ctx) : await tx.doc(MuxMessageDocFamily, key, null);
+      if (!message)
+        throw new Error("room_message_missing");
+      if (message.channelId === wait.channelId && targets.includes(message.fromSeatId) && await eligible(message, seatId))
+        allowed.add(message.fromSeatId);
+    }
+    barrier.targetSeatIds = [...allowed];
+    restore.push(() => {
+      barrier.targetSeatIds = targets;
+    });
+  }
+  const drained = await drainStage(tx, input);
+  for (const reset of restore)
+    reset();
+  const batch = [];
+  for (const message of drained) {
+    const toSeatIds = [];
+    for (const recipient of message.toSeatIds ?? [])
+      if (await eligible(message, recipient))
+        toSeatIds.push(recipient);
+    if (toSeatIds.length)
+      batch.push({ ...message, toSeatIds });
+  }
+  return batch;
+}
+
+// src/multiplex/adapter/amendments.ts
+var partState = obj({
+  basedOnArtifactRevision: opt(int({ minimum: 1 })),
+  feedsFromSectionIds: opt(arr(str())),
+  readiness: MuxPartReadinessSchema
+});
+var amendment = obj({
+  id: str(),
+  lockState: MuxArtifactLockStateSchema,
+  lockedRevision: int(),
+  draftRevision: int(),
+  amendingBy: opt(str()),
+  parts: map(partState),
+  draft: opt(obj({
+    edits: arr(MuxArtifactActionSchema),
+    order: arr(str()),
+    changed: map(MuxArtifactPartDocSchema),
+    metadata: map(partState)
+  }))
+});
+var ArtifactAmendments = muxFamily("rph.artifact.amendment", amendment);
+function initialState(id, artifact) {
+  const released = artifact?.releasedThroughPart ? artifact.partOrder.indexOf(artifact.releasedThroughPart) : -1;
+  return {
+    id,
+    lockState: artifact?.locked ? "locked" : "drafting",
+    lockedRevision: artifact?.locked ? artifact.revision : 0,
+    draftRevision: artifact?.revision ?? 1,
+    parts: Object.fromEntries((artifact?.partOrder ?? []).map((key, i) => [key, { readiness: i <= released ? "released" : artifact?.locked ? "anchored" : "drafting" }]))
+  };
+}
+function lockInfo({ lockState, lockedRevision, draftRevision }) {
+  return { locked: lockState === "locked", lockState, lockedRevision, draftRevision };
+}
+function readiness(state) {
+  return Object.fromEntries(Object.entries({ ...state.parts, ...state.draft?.metadata }).map(([id, part]) => [id, part.readiness]));
+}
+function artifactMeta(artifact, state = initialState(artifact.id, artifact)) {
+  return {
+    id: artifact.id,
+    kind: artifact.kind,
+    revision: artifact.revision + (state.draft?.edits.length ?? 0),
+    ...lockInfo(state),
+    partReadiness: readiness(state)
+  };
+}
+function artifactView(artifact, state = initialState(artifact.id, artifact)) {
+  const partOrder = state.draft?.order ?? artifact.partOrder;
+  const saved = new Map(artifact.parts.map((part) => [part.partId, part]));
+  const parts = partOrder.map((id) => {
+    const part = state.draft?.changed[id] ?? saved.get(id);
+    if (!part)
+      throw new Error("artifact_part_missing");
+    return { ...part, ...state.draft?.metadata[id] ?? state.parts[id] };
+  });
+  const view = { ...artifact, ...artifactMeta(artifact, state), partOrder, parts };
+  if (!view.locked)
+    delete view.lockedBy;
+  if (state.draft?.edits.length)
+    view.signOffs = [];
+  return view;
+}
 
 // src/multiplex/adapter/views.ts
 function summaryOf2(view, lineage) {
@@ -171549,9 +171813,27 @@ function asRoom(channel, previous) {
     messageCount: channel.headMsgSeq
   };
 }
-async function project(source, { id: sessionId, ...opts }, ctx) {
+async function project(source, lineage, { id: sessionId, ...opts }, ctx, leases) {
   try {
-    return await readMultiplexView(source, { sessionId, ...opts, ctx });
+    if (opts.limit !== 0 && !leases)
+      throw new Error("viewer_leases_required");
+    const view = await readMultiplexView(source, {
+      sessionId,
+      ...opts,
+      ctx,
+      projector(item) {
+        if (!("seq" in item))
+          return item;
+        const lease = leases?.get(item.channelId);
+        return lease?.active !== false && canReadMessage(item, lease) ? item : null;
+      }
+    });
+    const artifacts = await Promise.all(view.artifacts.map(async (artifact) => artifactView(artifact, await resolveOverlay(source, lineage, ArtifactAmendments, artifact.id, ctx))));
+    const amending = artifacts.filter((a) => a.lockState === "amending");
+    const coordinationSummary = view.coordinationSummary.filter((line) => !amending.some((a) => line.startsWith("Artifact '" + a.id + "' locked")));
+    for (const artifact of amending)
+      coordinationSummary.push("Artifact '" + artifact.id + "' being amended");
+    return { ...view, artifacts, coordinationSummary };
   } catch (error) {
     if (error instanceof Error && (error.message === "Unknown viewer" || error.message === "Missing lineage"))
       return null;
@@ -171792,6 +172074,7 @@ function projection(options, selected) {
   let head;
   const changes = new Map;
   const groups = new Map;
+  const owners = new Map;
   const targets = new Map;
   const items = [];
   let total = 0;
@@ -171812,8 +172095,17 @@ function projection(options, selected) {
       return;
     const marker = entry.kind === "rph.window" || entry.kind === "rph.excise";
     const data = entry.data;
+    const inactive = beforeHead || entry.head !== undefined && entry !== head || edit?.action === "omit";
+    if (selected && marker && !beforeHead && entry.model?.length && Array.isArray(data?.sources)) {
+      for (const id of data.sources) {
+        if (!owners.has(id))
+          owners.set(id, inactive ? null : entry.id);
+      }
+    }
     if (marker && !beforeHead && Array.isArray(data?.released)) {
       for (const id of data.released) {
+        if (selected && !owners.has(id))
+          owners.set(id, null);
         if ((!selected || selected.has(id)) && !groups.has(id))
           groups.set(id, false);
       }
@@ -171826,7 +172118,6 @@ function projection(options, selected) {
     const effective = messages?.filter(contributes);
     if (messages?.length && !effective?.length)
       return;
-    const inactive = beforeHead || entry.head !== undefined && entry !== head || edit?.action === "omit";
     if (!inactive && marker && effective && Array.isArray(data?.sources)) {
       for (const id of data.sources) {
         if ((!selected || selected.has(id)) && !groups.has(id))
@@ -171862,7 +172153,7 @@ function projection(options, selected) {
       ...options.capacity !== undefined ? { capacity: options.capacity } : {}
     };
   }
-  return { visit, inventory, targets };
+  return { visit, inventory, targets, owners };
 }
 function buildContextInventory(entries, options = {}) {
   const view = projection(options);
@@ -171884,7 +172175,7 @@ async function selection(read, ids, ctx) {
     tip ??= entry.id;
     view.visit(entry);
   }, ctx);
-  return { tip, targets: view.targets };
+  return { tip, targets: view.targets, owners: view.owners };
 }
 async function restoreSelection(conversation, ids, ctx) {
   const unique = new Set(ids);
@@ -171953,12 +172244,12 @@ async function windowOp(conversation, op, ctx = BACKGROUND_CONTEXT, excise = fal
       if (live.run || live.compactions?.length)
         throw new Error("actor_busy");
     }
-    const { targets } = latestId === snapshot.tip ? snapshot : await selection((limit, cursor) => tx.scanEntries({ conversationId: id }, limit, cursor), requested, ctx);
+    const { targets, owners } = latestId === snapshot.tip ? snapshot : await selection((limit, cursor) => tx.scanEntries({ conversationId: id }, limit, cursor), requested, ctx);
     if (targets.size !== requested.size)
       throw new Error("entry_missing");
     const checkpoint = op.action === "handoff" || op.housekeepingCheckpoint === true;
-    const selected = new Set(ids.filter((target) => op.action !== "bring_back" || !targets.get(target).inContext || checkpoint));
-    if (!selected.size)
+    const selected = new Set(ids.filter((target) => op.action !== "bring_back" || !targets.get(target).inContext));
+    if (!selected.size && !checkpoint)
       return true;
     const head = await tx.latestHeadMarker(id);
     const edits = [];
@@ -171993,17 +172284,24 @@ async function windowOp(conversation, op, ctx = BACKGROUND_CONTEXT, excise = fal
       if (head && target < head.head) {
         if (op.action === "let_go")
           released.push(target);
-        if (previous?.entry && previous.entry >= head.head && !seen.has(previous.entry)) {
-          seen.add(previous.entry);
-          const group = await tx.entry(previous.entry);
+        const owner = owners.has(target) ? owners.get(target) : previous?.entry;
+        if (owner && owner >= head.head && !seen.has(owner)) {
+          seen.add(owner);
+          const group = await tx.entry(owner);
+          if (!group)
+            throw new Error("entry_missing");
           const sources = group?.data?.sources;
-          const remaining = sources?.filter((source) => !selected.has(source) && zoom.restored[String(source)] === previous.id) ?? [];
-          const kept = (await Promise.all(remaining.map((source) => tx.entry(source)))).flatMap((e) => e?.model ?? []);
-          if (group?.data?.handoffNote && group?.model?.[0])
+          const remaining = sources?.filter((source) => !selected.has(source) && owners.get(source) === owner) ?? [];
+          const kept = (await Promise.all(remaining.map((source) => tx.entry(source)))).flatMap((e) => {
+            if (!e?.model)
+              throw new Error("entry_missing");
+            return e.model;
+          });
+          if (group.data?.handoffNote && group.model?.[0])
             kept.unshift(group.model[0]);
-          edits.push(kept.length ? { target: previous.entry, action: "replace", messages: kept } : { target: previous.entry, action: "omit" });
+          edits.push(kept.length ? { target: owner, action: "replace", messages: kept } : { target: owner, action: "omit" });
           if (excise)
-            zoom.removed[String(previous.entry)] = true;
+            zoom.removed[String(owner)] = true;
         }
         delete zoom.restored[key];
         if (messages) {
@@ -172022,7 +172320,7 @@ async function windowOp(conversation, op, ctx = BACKGROUND_CONTEXT, excise = fal
     const draft = {
       kind: excise ? "rph.excise" : "rph.window",
       edits,
-      ...checkpoint ? { head: "self" } : {},
+      ...handoff ? { head: "self" } : {},
       ...restored.length ? { model: restored } : {},
       ...checkpoint || restored.length || released.length ? { data: {
         ...checkpoint ? { handoff: true } : {},
@@ -172755,22 +173053,23 @@ function createContextExtension({ guidance, compactionModel, getHarness, promptM
 // src/core/rooms/engine.ts
 var session2 = { version: 1, scope: "session", checkpointWhen: () => true };
 var family = { ...session2, family: true };
-var MuxLeaseDocFamily = defineDocFamily({
-  ...family,
-  kind: "mux.lease",
-  initial: (seed) => seed
+var PendingDeliveries = defineDoc({
+  ...session2,
+  kind: "rph.room.deliveries",
+  initial: () => ({ byTask: {} })
 });
-function filterMessagesByLease(messages, lease) {
-  return messages.filter((m) => !lease || lease.intervals.some((iv) => m.id >= iv.joinedAtSeq && (iv.partedAtSeq == null || m.id <= iv.partedAtSeq)));
-}
-function leaseOf(tx, channelId, seatId) {
-  return tx.doc(MuxLeaseDocFamily, channelId + ":" + seatId, {
-    channelId,
-    seatId,
-    intervals: [{ joinedAtSeq: 1 }],
-    active: true,
-    updatedAt: Date.now()
-  });
+async function reconcileRoomDeliveries(tx, finished) {
+  const { byTask } = await tx.doc(PendingDeliveries);
+  if (finished) {
+    for (const id of finished)
+      delete byTask[id];
+  } else {
+    for (const id of Object.keys(byTask)) {
+      const record = await tx.task(Number(id));
+      if (!record || record.state.status === "terminal")
+        delete byTask[id];
+    }
+  }
 }
 function gate(kind) {
   return defineDoc({
@@ -172783,10 +173082,14 @@ var approvals = gate("rph.pending-approvals");
 var questions = gate("rph.pending-questions");
 async function quiescence(tx) {
   const { seats } = await tx.doc(MuxSeatsDocToken, "roster", null);
+  const actors = (await tx.doc(Actors)).byId;
   const human = new Set([
     ...Object.values((await tx.doc(approvals)).byTask),
     ...Object.values((await tx.doc(questions)).byTask)
   ].map((g) => g.conversationId).filter(Boolean));
+  const pending = Object.values((await tx.doc(PendingDeliveries)).byTask);
+  const inFlight = new Set(pending.map((task) => task.conversationId));
+  const addressed = new Set(pending.map((task) => task.seatId));
   const live = new Map;
   return async (channelId, targets) => {
     const idleSeats = [], parkedOnHumanSeats = [], faultedSeats = [];
@@ -172798,15 +173101,22 @@ async function quiescence(tx) {
         if (!seat.lastFault)
           throw new Error("seat_fault_missing");
         faultedSeats.push({ ...seat.lastFault });
-      } else if (seat.conversationId && human.has(seat.conversationId))
-        parkedOnHumanSeats.push(id);
-      else {
-        const conv = seat.conversationId;
-        if (conv && !live.has(conv))
-          live.set(conv, !!(await tx.doc(LiveDoc, conv)).run);
-        if (conv && seat.kind === "pi_agent" ? live.get(conv) : seat.status !== "idle")
+      } else {
+        const conv = seat.kind === "pi_agent" ? actors["actor:" + actorIdOf(id)]?.conversationId : seat.conversationId;
+        if (addressed.has(id) || conv && inFlight.has(conv))
           return;
-        idleSeats.push(id);
+        if (conv && !live.has(conv)) {
+          const queued = (await tx.doc(InboxDoc, conv)).items.length > 0;
+          const parked = human.has(conv) || (await isActorHeldInTx(tx, conv)).held;
+          const running = seat.kind === "pi_agent" && !!(await tx.doc(LiveDoc, conv)).run;
+          live.set(conv, queued ? "busy" : parked ? "parked" : running ? "busy" : "idle");
+        }
+        if (conv && live.get(conv) === "parked")
+          parkedOnHumanSeats.push(id);
+        else if (conv && live.get(conv) === "busy" || seat.kind !== "pi_agent" && seat.status !== "idle")
+          return;
+        else
+          idleSeats.push(id);
       }
     }
     return { channelId, idleSeats, parkedOnHumanSeats, faultedSeats };
@@ -172835,7 +173145,7 @@ async function notifyQuiescence(tx) {
     const member = channel && visibleRoom(channel, barrier.waitingSeatId);
     if (member && !room.wakeOnQuiescence)
       continue;
-    const peers = member ? room.seatIds.filter((id) => visibleRoom(channel, id)) : [];
+    const peers = member ? (await peersInPartition(tx, room.channelId, barrier.waitingSeatId, room.seatIds.filter((id) => visibleRoom(channel, id)))).peers : [];
     const status = await check(room.channelId, peers);
     if (!status)
       continue;
@@ -172844,19 +173154,17 @@ async function notifyQuiescence(tx) {
   }
   await signalWaiters(tx, deliveries);
 }
-async function clearDeliveredWaits(tx, recipients) {
-  const { byNode } = await tx.doc(Waiters3);
-  for (const recipient of recipients) {
-    const node = "actor:" + actorIdOf(recipient);
-    const room = byNode[node]?.room;
-    if (room && (await tx.doc(MuxBarrierDocFamily, room.barrierId, null)).status !== "waiting")
-      await clearWaitEdge(tx, node);
-  }
-}
 var Rooms = defineDoc({
   ...session2,
   kind: "rph.rooms",
   initial: () => ({ byId: {} })
+});
+var Preemption = defineDoc({
+  kind: "rph.room.preemption",
+  scope: "task",
+  version: 1,
+  initial: () => ({}),
+  checkpointWhen: () => true
 });
 var Speech = defineDocFamily({ ...family, kind: "rph.room.message", initial: (seed) => seed });
 var Part = defineDocFamily({ ...family, kind: "rph.room.part", initial: (text) => ({ text }) });
@@ -172872,24 +173180,34 @@ var RoomDelivery = defineTask({
   version: 1,
   initial: () => ({ phase: "deliver" }),
   phases: {
-    async deliver({ input, state }, runtime, ctx) {
+    async deliver({ input, state, id: taskId }, runtime, ctx) {
       const { recipientSeatId, runEpochId, message, content, evidence, wake, urgent } = input;
       const recipient = state.checkpoint.recipient ?? input.recipient;
       const conversation = await runtime.conversation(recipient, ctx);
       if (!conversation)
         throw new Error("actor_missing");
       await runtime.commit(async (tx) => {
-        if (runEpochId && (await tx.doc(RunEpochRegistry)).epochs[runEpochId]?.silentAborted)
+        const { byTask } = await tx.doc(PendingDeliveries);
+        if (runEpochId && (await tx.doc(RunEpochRegistry)).epochs[runEpochId]?.silentAborted !== undefined) {
+          delete byTask[taskId];
           return { status: "terminal", outcome: { status: "aborted" } };
+        }
         if (recipientSeatId) {
           const current = (await tx.doc(Actors)).byId["actor:" + actorIdOf(recipientSeatId)];
           if (!current)
             throw new Error("actor_missing");
-          if (current.conversationId !== recipient)
+          if (current.conversationId !== recipient) {
+            byTask[taskId] = { conversationId: current.conversationId, seatId: recipientSeatId };
             return { status: "running", checkpoint: { phase: "deliver", recipient: current.conversationId } };
-          const lease = await leaseOf(tx, message.roomId, recipientSeatId);
-          if (!filterMessagesByLease([message], lease).length)
-            throw new Error("room_member_required");
+          }
+          const room = (await tx.doc(Rooms)).byId["room:" + message.roomId];
+          for (const id of [recipientSeatId, message.actorId]) {
+            const lease = await leaseOf(tx, message.roomId, id);
+            if (!room || !visibleRoom(room, id) || !lease.active || !inLease(message.id, input.partitionKey, lease) || message.id < lease.intervals.at(-1).joinedAtSeq) {
+              delete byTask[taskId];
+              return { status: "terminal", outcome: { status: "aborted" } };
+            }
+          }
         }
         const inbox = await tx.doc(RoomInbox, inboxKey(recipient), null);
         const { id, actorId, roomId } = message;
@@ -172914,14 +173232,18 @@ var RoomDelivery = defineTask({
         } : { type: "write", entry: { ...entry, model: [{ role: "user", content, timestamp: message.at }] } });
         if (runEpochId)
           await recordRunEpochSubmission(tx, runEpochId, recipient, receipt);
+        delete byTask[taskId];
         inbox.received++;
         await recordEvidence(tx, recipient, String(receipt), evidence);
         return complete2;
       }, ctx);
     }
   },
-  async abort(_, runtime, ctx) {
-    await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), ctx);
+  async abort({ id }, runtime, ctx) {
+    await runtime.commit(async (tx) => {
+      await reconcileRoomDeliveries(tx, [id]);
+      return { status: "terminal", outcome: { status: "aborted" } };
+    }, ctx);
   }
 });
 function knot(id) {
@@ -173014,19 +173336,10 @@ function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
   async function messages(id, actor, ctx, before, limit = 50) {
     const room = await view(id, actor, ctx);
     const viewerSeatId = seatId(actor);
-    const lease = await harness.snapshot(MuxLeaseDocFamily, id + ":" + viewerSeatId, ctx);
-    if (!lease && mux.source) {
-      const result = await project(mux.source, {
-        id: mux.id,
-        viewerSeatId,
-        channelId: id,
-        limit,
-        ...before !== undefined && { beforeSeq: before }
-      }, ctx);
-      if (!result?.visibleChannels.length)
-        throw new Error("room_member_required");
-      return result.messages.map(asMessage);
-    }
+    const leaseKey = id + ":" + viewerSeatId;
+    const lease = mux.source ? await resolveOverlay(mux.source, mux.lineage, MuxLeaseDocFamily, leaseKey, ctx) : await harness.snapshot(MuxLeaseDocFamily, leaseKey, ctx);
+    if (lease && !lease.active)
+      throw new Error("room_member_required");
     const seat = (await harness.snapshot(MuxSeatsDocToken, "roster", ctx)).seats[viewerSeatId];
     const page = [];
     const queues = new Map;
@@ -173041,7 +173354,7 @@ function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
           return mux.source ? resolveLineageDocument(mux.source, mux.lineage, { kind: "mux.message", key }, ctx) : harness.snapshot(MuxMessageDocFamily, key, ctx);
         }));
         for (const m of rows) {
-          if (!m || !canSeatObserveMessage(seat, m))
+          if (!m || !canSeatObserveMessage(seat, m) || !canReadMessage(m, lease))
             continue;
           if (m.delivery === "staged" && m.stage && m.fromSeatId !== viewerSeatId) {
             const key = m.stage + ":" + viewerSeatId;
@@ -173057,7 +173370,7 @@ function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
         end -= count;
       }
     }
-    return filterMessagesByLease(mux.source ? page : page.reverse(), lease);
+    return page.reverse();
   }
   async function addMember(id, actorId, ctx, options) {
     const allowed = knot(id);
@@ -173070,21 +173383,16 @@ function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
     return change(ctx, async (tx, byId, seats) => {
       const current = byId["room:" + id];
       if (current?.members.includes(key)) {
-        const lease = await leaseOf(tx, id, key);
+        const lease = await leaseOf(tx, id, key, mux, ctx);
         if (options?.partitionKey !== undefined && lease.partitionKey !== options.partitionKey) {
-          lease.partitionKey = options.partitionKey;
-          lease.updatedAt = Date.now();
+          await changeLease(tx, lease, current.messageCount, true, options.partitionKey);
+          current.revision++;
+          await notifyQuiescence(tx);
         }
         return false;
       }
       const channel = current ? await addChannelMember(tx, id, key) : await createChannel(tx, { id, archetype: allowed ? "private" : "public", members: [key] });
-      const lease = await tx.doc(MuxLeaseDocFamily, id + ":" + key, {
-        channelId: id,
-        seatId: key,
-        intervals: [],
-        active: false,
-        updatedAt: Date.now()
-      });
+      const lease = await leaseOf(tx, id, key, mux, ctx, true);
       if (!lease.intervals.length)
         await tx.doc(MuxCursorDocFamily, key + ":" + id, {
           channelId: id,
@@ -173092,13 +173400,7 @@ function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
           lastReadSeq: channel.headMsgSeq,
           updatedAt: Date.now()
         });
-      lease.intervals.push({ joinedAtSeq: channel.headMsgSeq + 1 });
-      lease.active = true;
-      lease.updatedAt = Date.now();
-      if (options?.partitionKey !== undefined)
-        lease.partitionKey = options.partitionKey;
-      else
-        delete lease.partitionKey;
+      await changeLease(tx, lease, channel.headMsgSeq, true, options?.partitionKey);
       index(byId, seats, channel);
       return true;
     });
@@ -173106,6 +173408,8 @@ function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
   async function deliver(tx, seats, message, recipients, content, evidence, urgent = false, runEpochId) {
     const tasks = [];
     const roster = (await tx.doc(Actors)).byId;
+    const pending = await tx.doc(PendingDeliveries);
+    const partitionKey = partitionOf(message);
     for (const key of recipients) {
       const seat = seats[key];
       if (seat.status === "faulted" || key === message.fromSeatId)
@@ -173128,6 +173432,7 @@ function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
       const task = await tx.createTask(RoomDelivery, {
         recipient,
         recipientSeatId: key,
+        ...partitionKey !== undefined && { partitionKey },
         ...runEpochId && { runEpochId },
         message: asMessage(message),
         content,
@@ -173135,6 +173440,7 @@ function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
         urgent: urgent || message.delivery === "steer",
         evidence
       }, { conversationId: recipient, ownership: { kind: "conversation" }, background: true });
+      pending.byTask[task] = { conversationId: recipient, seatId: key };
       if (runEpochId)
         await recordRunEpochTask(tx, runEpochId, task);
       tasks.push(task);
@@ -173159,6 +173465,8 @@ function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
   }
   async function say(actorId, speech, ctx) {
     const direct = [...new Set(Array.isArray(speech.to) ? speech.to : [speech.to])];
+    if (speech.to !== "*" && direct.includes("*"))
+      throw new Error("invalid_recipient");
     const members = [...new Set([actorId, ...direct])].sort();
     const id = speech.room ?? (speech.to === "*" ? "play/default" : "play/default/" + members.join("+"));
     if (!speech.room && speech.to !== "*") {
@@ -173172,12 +173480,24 @@ function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
     }
     const before = await view(id, actorId, ctx);
     const sender = seatId(actorId);
-    const recipients = speech.to === "*" ? (before.observers ?? before.members).filter((m) => m !== sender) : direct.map(seatId);
-    for (const to of recipients)
+    const broadcast = speech.to === "*";
+    let candidates = broadcast ? (before.observers ?? before.members).filter((m) => m !== sender) : direct.map(seatId);
+    for (const to of candidates)
       requireMember(before, to);
     const delivery = speech.delivery ?? (speech.wake === false ? "passive" : "wake");
-    if (delivery !== "staged")
-      await ensureLocal(recipients, ctx);
+    if (delivery !== "staged" && mux.lineage.ancestry.length) {
+      const { peers } = await change(ctx, async (tx, byId) => {
+        const room = byId["room:" + id];
+        for (const member of [sender, ...candidates])
+          requireMember(room, member);
+        const { peers } = await peersInPartition(tx, id, sender, candidates, mux, ctx);
+        return { peers };
+      });
+      if (!broadcast && peers.length !== candidates.length)
+        throw new Error("room_member_required");
+      candidates = peers;
+      await ensureLocal(peers, ctx);
+    }
     const attached = await resolveAttachments(guidance, speech.attach ?? [], limits);
     const at = Date.now();
     const content = await guidance.prompt("inbox", { words: { items: [{
@@ -173190,23 +173510,38 @@ function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
     }] } });
     const { message, tasks } = await change(ctx, async (tx, byId, seats) => {
       const room = byId["room:" + id];
-      const senderConv = seats[sender]?.conversationId;
+      requireMember(room, sender);
+      for (const to of candidates)
+        requireMember(room, to);
+      const { lease, peers: recipients } = await peersInPartition(tx, id, sender, candidates, mux, ctx);
+      if (!broadcast && recipients.length !== candidates.length)
+        throw new Error("room_member_required");
+      const senderConv = (await tx.doc(Actors)).byId["actor:" + actorId]?.conversationId;
       const runEpochId = senderConv && await activeRunEpoch(tx, senderConv);
-      if (runEpochId && (await tx.doc(RunEpochRegistry)).epochs[runEpochId]?.silentAborted)
+      if (runEpochId && (await tx.doc(RunEpochRegistry)).epochs[runEpochId]?.silentAborted !== undefined)
         throw new Error("epoch_aborted");
-      const preempt = [];
-      if (delivery === "steer" || speech.urgent) {
+      const preempt = new Map;
+      if (!broadcast && delivery !== "staged" && (delivery === "steer" || speech.urgent)) {
         const graph = await tx.doc(WaitGraph);
         const { byNode } = await tx.doc(Waiters3);
         for (const to of recipients) {
           if (to === sender)
             continue;
           const node = "actor:" + actorIdOf(to);
-          const edge = graph.edges[node], taskId = byNode[node]?.taskId;
-          if (edge?.kind !== "room_listen" || !taskId)
+          const waiter = byNode[node], taskId = waiter?.taskId;
+          if (graph.edges[node]?.kind !== "room_listen" || !taskId || waiter.room?.channelId !== id)
             continue;
-          preempt.push({ signalKey: edge.signalKey, taskId });
-          await clearWaitEdge(tx, node);
+          const barrier = await tx.doc(MuxBarrierDocFamily, waiter.room.barrierId, null);
+          const task = await tx.task(taskId);
+          if (barrier.status !== "waiting" || barrier.taskId !== taskId || !task || task.abortRequested || task.state.status === "terminal" || task.state.status === "completing")
+            continue;
+          barrier.targetSeatIds = [sender];
+          barrier.satisfiedBy = [];
+          barrier.faults = {};
+          delete barrier.deadlineAt;
+          const cursor = await tx.doc(MuxCursorDocFamily, to + ":" + id, null);
+          const receipt = await tx.doc(Preemption, taskId);
+          preempt.set(to, { cursor, receipt });
         }
       }
       if (delivery === "steer") {
@@ -173221,21 +173556,25 @@ function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
             await updateSeatStatus(tx, to, "idle");
         }
       }
+      const finish = await prepareMailboxAdvance(tx, recipients.map((to) => "actor:" + actorIdOf(to)));
       const result = await postChannelMessage(tx, {
         channelId: id,
         fromSeatId: sender,
         toSeatIds: recipients,
         delivery,
+        ...partitionTags(lease),
         ...speech.stage !== undefined && { stage: speech.stage },
         payload: speech.text,
         now: at
       });
-      await signalWaiters(tx, preempt.map((waiter) => ({ ...waiter, payload: {
-        kind: "preempted",
-        reason: delivery === "steer" ? "urgent_steer" : "priority_escalation",
-        message: asMessage(result.message)
-      } })));
-      await clearDeliveredWaits(tx, recipients);
+      for (const { cursor, receipt } of preempt.values()) {
+        cursor.lastReadSeq = result.message.seq;
+        cursor.updatedAt = at;
+        receipt.message = asMessage(result.message);
+        if (lease.partitionKey !== undefined)
+          receipt.partitionKey = lease.partitionKey;
+      }
+      finish();
       if (seats[sender].kind !== "pi_agent" && seats[sender].status === "parked") {
         await mux.turns.finish(tx, sender, id, speech.text);
       }
@@ -173246,19 +173585,23 @@ function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
       if (content === undefined)
         throw new Error("room_guidance_missing");
       const admitted = delivery === "passive" ? recipients : result.admissions.map((a) => a.seatId);
-      const tasks = await deliver(tx, seats, result.message, admitted, content, attached.map((item) => item.evidence), speech.urgent, runEpochId);
+      const tasks = await deliver(tx, seats, result.message, admitted.filter((key) => !preempt.has(key)), content, attached.map((item) => item.evidence), !broadcast && speech.urgent, runEpochId);
       return { message: asMessage(result.message), tasks };
     });
     await wait(tasks, ctx);
     return message;
   }
-  async function drain(input, ctx) {
+  async function drain({ runEpochId, ...input }, ctx) {
     if (mux.lineage.ancestry.length)
       await ensureLocal(input.seatIds ?? Object.keys((await harness.snapshot(MuxSeatsDocToken, "roster", ctx)).seats), ctx);
     const { batch, tasks } = await change(ctx, async (tx, _, seats) => {
-      const batch = await drainStage(tx, input);
+      if (runEpochId && (await tx.doc(RunEpochRegistry)).epochs[runEpochId]?.silentAborted !== undefined)
+        throw new Error("epoch_aborted");
+      const recipients = input.seatIds ?? Object.keys(seats);
+      const finish = await prepareMailboxAdvance(tx, recipients.map((to) => "actor:" + actorIdOf(to)));
+      const batch = await drainLeasedStage(tx, mux, input, seats, ctx);
+      finish();
       const tasks = [];
-      await clearDeliveredWaits(tx, [...new Set(batch.flatMap((m) => m.toSeatIds ?? []))]);
       for (const message of batch) {
         const content = await guidance.prompt("inbox", { words: { items: [{
           from: message.fromSeatId,
@@ -173269,7 +173612,7 @@ function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
         }] } });
         if (content === undefined)
           throw new Error("room_guidance_missing");
-        tasks.push(...await deliver(tx, seats, message, message.toSeatIds, content, []));
+        tasks.push(...await deliver(tx, seats, message, message.toSeatIds, content, [], false, runEpochId));
       }
       return { batch, tasks };
     });
@@ -173287,6 +173630,18 @@ function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
     return api.commit(async (tx) => {
       await mux.bind(tx, ctx);
       await clearWaitEdge(tx, waiterNodeId, signalKey);
+      const receipt = await tx.doc(Preemption, api.taskId);
+      if (receipt.message) {
+        const message = { ...receipt.message };
+        const lease = await leaseOf(tx, message.roomId, key, mux, ctx);
+        if (!lease.active || !inLease(message.id, receipt.partitionKey, lease))
+          throw new Error("room_member_required");
+        return {
+          status: "preempted",
+          message,
+          reason: message.delivery === "steer" ? "urgent_steer" : "priority_escalation"
+        };
+      }
       if (wake?.kind === "value") {
         const value = wake.value;
         switch (value.kind) {
@@ -173298,8 +173653,12 @@ function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
               parkedOnHumanSeats: value.parkedOnHumanSeats,
               faultedSeats: value.faultedSeats
             };
-          case "preempted":
+          case "preempted": {
+            const lease = await leaseOf(tx, value.message.roomId, key, mux, ctx);
+            if (!lease.active || !inLease(value.message.id, undefined, lease))
+              throw new Error("room_member_required");
             return { status: value.kind, reason: value.reason, message: value.message };
+          }
           case "cycle_detected":
             return { status: value.kind, cyclePath: value.cyclePath, brokenEdge: value.brokenEdge };
         }
@@ -173313,15 +173672,15 @@ function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
       const room = rooms["room:" + id];
       requireMember(room, key);
       const { seats } = await tx.doc(MuxSeatsDocToken, "roster", null);
-      const targets = requested ?? (room.observers ?? room.members).filter((peer) => peer !== key && (seats[peer]?.kind === "pi_agent" || seats[peer]?.kind === "external"));
-      for (const peer of targets)
+      const candidates = requested ?? (room.observers ?? room.members).filter((peer) => peer !== key);
+      for (const peer of candidates)
         requireMember(room, peer);
+      const { lease, peers: sources } = await peersInPartition(tx, id, key, candidates, mux, ctx);
+      if (requested && sources.length !== requested.length)
+        throw new Error("room_member_required");
+      const targets = requested ?? sources.filter((peer) => seats[peer]?.kind === "pi_agent" || seats[peer]?.kind === "external");
       const conversations = targets.flatMap((peer) => seats[peer]?.conversationId ? [seats[peer].conversationId] : []);
       await assertNotHelperAncestorWait(tx, api.conversationId, conversations);
-      const lease = await leaseOf(tx, id, key);
-      if (!lease.active)
-        throw new Error("room_member_required");
-      const sources = requested ?? (room.observers ?? room.members).filter((peer) => peer !== key);
       const read = () => waitForMessages(tx, {
         seatId: key,
         channelId: id,
@@ -173333,7 +173692,7 @@ function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
       });
       let result = sources.length ? await read() : undefined;
       if (result?.status === "ready") {
-        const messages = filterMessagesByLease(result.messages.map(asMessage), lease);
+        const messages = result.messages.filter((m) => canReadMessage(m, lease)).map(asMessage);
         if (messages.length)
           return { status: "message", messages };
         result = await read();
@@ -173387,13 +173746,8 @@ function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
       if (!byId["room:" + id]?.members.includes(key))
         return false;
       const channel = await removeChannelMember(tx, id, key);
-      const lease = await leaseOf(tx, id, key);
-      const interval = lease.intervals.at(-1);
-      if (!lease.active || !interval || interval.partedAtSeq !== undefined)
-        throw new Error("lease_not_open");
-      interval.partedAtSeq = channel.headMsgSeq;
-      lease.active = false;
-      lease.updatedAt = Date.now();
+      const lease = await leaseOf(tx, id, key, mux, ctx);
+      await changeLease(tx, lease, channel.headMsgSeq, false);
       index(byId, seats, channel);
       await notifyQuiescence(tx);
       if (seats[key].kind !== "pi_agent")
@@ -174672,13 +175026,18 @@ async function openMultiplex(harness, actors, rootId, rootActor, ctx, options) {
       await bind(tx, callCtx);
       const roster = await tx.doc(MuxSeatsDocToken, "roster", inherited ?? { seats: {}, waitSeq: 0 });
       const listed = (await tx.doc(Actors)).byId;
-      for (const actor of only ? [listed["actor:" + only]] : Object.values(listed)) {
+      const targets = only ? [listed["actor:" + only]] : Object.values(listed);
+      if (!only)
+        await Promise.all(targets.map(async (actor) => {
+          const id = actor.conversationId;
+          if ((await tx.doc(LiveDoc, id)).run)
+            active.add(id);
+        }));
+      for (const actor of targets) {
         if (!actor)
           continue;
         const key = seatId(actor.id);
         const current = roster.seats[key];
-        if (!only && (current?.status === "running" || current?.status === "parked"))
-          active.add(actor.conversationId);
         if (!current) {
           await registerSeat(tx, { id: key, name: actor.name, kind: "pi_agent", conversationId: actor.conversationId });
         } else if (current.kind !== "pi_agent")
@@ -174703,26 +175062,51 @@ async function openMultiplex(harness, actors, rootId, rootActor, ctx, options) {
         if (!task || task.state.status === "terminal" || task.state.status === "completing")
           await clearWaitEdge(tx, node);
       }
+      await reconcileRoomDeliveries(tx);
       await notifyQuiescence(tx);
     }, ctx);
   }
   let closed = false;
   let checkingGates = false;
+  const settled = new Set;
+  const watched = new Set([
+    "rph.pending-questions",
+    "rph.pending-approvals",
+    "rph.holds",
+    ActorState.definition.kind,
+    InboxDoc.definition.kind
+  ]);
   const changes = harness.observeCommits({
     advance({ changes }) {
-      if (!checkingGates && changes.some((c) => c.type === "document" && c.kind === "change" && (c.record.kind === "rph.pending-questions" || c.record.kind === "rph.pending-approvals"))) {
+      for (const change of changes) {
+        if (change.type === "task" && change.value.state.status === "terminal" && (change.value.kind === RoomDelivery.definition.name || change.value.kind === "rph.delegate" || change.value.kind === "pi.tool" && change.value.state.outcome.status !== "completed"))
+          settled.add(change.value.id);
+      }
+      if (!checkingGates && (settled.size || changes.some((c) => c.type === "document" && c.kind === "change" && watched.has(c.record.kind)))) {
         checkingGates = true;
         queueMicrotask(() => {
           checkingGates = false;
+          const finished = [...settled];
+          settled.clear();
           if (!closed)
-            harness.commit(notifyQuiescence, BACKGROUND_CONTEXT).catch((error) => {
+            harness.commit(async (tx) => {
+              if (finished.length) {
+                await reconcileRoomDeliveries(tx, finished);
+                const { byNode } = await tx.doc(Waiters3);
+                for (const [node, waiter] of Object.entries(byNode)) {
+                  if (waiter.taskId && finished.includes(waiter.taskId))
+                    await clearWaitEdge(tx, node);
+                }
+              }
+              await notifyQuiescence(tx);
+            }, BACKGROUND_CONTEXT).catch((error) => {
               if (!closed)
                 console.error(error);
             });
         });
       }
       for (const change of changes) {
-        if (change.type !== "document" || change.kind !== "change" || change.record.kind !== "pi.live")
+        if (change.type !== "document" || change.kind !== "change" || change.record.kind !== LiveDoc.definition.kind)
           continue;
         const conv = change.conversationId;
         const running = Boolean(change.value.run);
@@ -174833,7 +175217,7 @@ async function openMultiplex(harness, actors, rootId, rootActor, ctx, options) {
   async function summary(context) {
     if (!source)
       throw new Error("storage_missing");
-    const view = await project(source, { id, viewerSeatId: seatId(rootActor), limit: 0 }, context);
+    const view = await project(source, lineage, { id, viewerSeatId: seatId(rootActor), limit: 0 }, context);
     if (!view)
       throw new Error("missing_multiplex_view");
     return summaryOf2(view, await harness.snapshot(MuxLineageDocToken, "header", context));
@@ -174861,352 +175245,430 @@ async function openMultiplex(harness, actors, rootId, rootActor, ctx, options) {
   };
 }
 
-// src/core/actors/holds.ts
-var Holds2 = defineDoc({
-  kind: "rph.holds",
+// src/core/actors/registry.ts
+var rewind = {
   version: 1,
-  scope: "session",
-  initial: () => ({ runEpochId: "", roomHolds: {}, actorHolds: {}, revision: 0 }),
+  scope: "conversation",
+  history: "rewindable",
+  fork: "asOf",
   checkpointWhen: () => true
+};
+var Todo = defineDoc({
+  ...rewind,
+  kind: "rph.todo",
+  initial: () => ({ work: null, items: [] })
 });
-var HoldResumeSignal = defineSignal({
-  name: "rph.hold.resume",
-  version: 1,
-  schema: obj({ scope: str(), revision: int() })
+var Workflow = defineDoc({
+  ...rewind,
+  kind: "rph.workflow",
+  initial: () => ({ work: null, chosen: null, loaded: [], skills: [] })
 });
-function computeExecutionRev(targetKey, conversationId, activeSubmissionId, configGen) {
-  return `${targetKey}:${conversationId}:${activeSubmissionId}:${configGen}`;
-}
-async function actorExecution(tx, actorId, id) {
-  const state = await tx.doc(ActorState, id);
-  const live = await tx.doc(LiveDoc, id);
-  const configGeneration = state.configGeneration ?? 0;
-  const executionRev = computeExecutionRev("actor:" + actorId, id, live.run?.inputs[0] ?? 0, configGeneration);
-  return { executionRev, configGeneration, running: !!live.run, first: live.run?.inputs[0] };
-}
-var RunEpochs = defineDoc({
-  kind: "rph.hold.epochs",
-  version: 1,
-  scope: "session",
-  initial: () => ({ inputs: {} }),
-  checkpointWhen: () => true
-});
-async function bindRunEpoch(tx, conversationId, submissionId, runEpochId) {
-  const { inputs } = await tx.doc(RunEpochs);
-  const prior = inputs[submissionId];
-  if (prior && (prior.conversationId !== conversationId || prior.runEpochId !== runEpochId))
-    throw new Error("submission_epoch_mismatch");
-  inputs[submissionId] = { conversationId, runEpochId };
-}
-async function currentRunEpoch(tx, conversationId) {
-  const { run } = await tx.doc(LiveDoc, conversationId);
-  if (!run)
-    return;
-  const { inputs } = await tx.doc(RunEpochs);
-  for (const id of run.inputs)
-    if (inputs[id])
-      return inputs[id].runEpochId;
-}
-async function releaseSubmissionEpoch(tx, ...submissionIds) {
-  const { inputs } = await tx.doc(RunEpochs);
-  const ended = new Set;
-  for (const id of submissionIds) {
-    if (!inputs[id])
-      continue;
-    ended.add(inputs[id].runEpochId);
-    delete inputs[id];
+var CORE_EXT_NAMES = ["rph.context", "rph.retry", "rph.core", "rph.seat.tools", "rph.actor.runtime", "rph.holds", "rph.spend"];
+async function ensureConversationDocs(tx, conversationId) {
+  const agent = await tx.doc(AgentDoc, conversationId);
+  if (Array.isArray(agent.extensions)) {
+    for (const name of CORE_EXT_NAMES)
+      if (!agent.extensions.includes(name))
+        agent.extensions.push(name);
+  } else if (agent.extensions?.remove?.some((name) => CORE_EXT_NAMES.includes(name))) {
+    agent.extensions.remove = agent.extensions.remove.filter((name) => !CORE_EXT_NAMES.includes(name));
   }
-  for (const input of Object.values(inputs))
-    ended.delete(input.runEpochId);
-  if (ended.size)
-    await clearEpochs(tx, ended);
+  await tx.doc(Todo, conversationId);
+  await tx.doc(Workflow, conversationId);
 }
-var observing = new WeakSet;
-function observeFailedRuns(harness) {
-  if (observing.has(harness))
-    return;
-  observing.add(harness);
-  let closed = false;
-  const observation = harness.observeCommits({
-    advance({ changes }) {
-      const failed = [];
-      const seats = new Set;
-      for (const change of changes) {
-        if (change.type !== "submission" || change.value.status !== "unanswered")
-          continue;
-        const { id, conversationId, type, entry } = change.value;
-        failed.push(id);
-        if (type === "continue" || type === "input" && entry !== undefined)
-          seats.add(conversationId);
+async function ensureRootActor(tx, conversationId, actor, models) {
+  const actors = await tx.doc(Actors);
+  const state = await tx.doc(ActorState, conversationId);
+  if (state.id) {
+    const existingKey = "actor:" + state.id;
+    const listed = actors.byId[existingKey];
+    await registerActor(tx, conversationId, { ...actor, id: state.id }, !listed || listed.conversationId === conversationId, false, models);
+    return state.id;
+  }
+  const primaryKey = "actor:" + actor.id;
+  const primary = actors.byId[primaryKey];
+  if (!primary || primary.conversationId === conversationId) {
+    await registerActor(tx, conversationId, actor, true, false, models);
+    return actor.id;
+  }
+  const scopedId = `${actor.id}:${conversationId}`;
+  await registerActor(tx, conversationId, {
+    ...actor,
+    id: scopedId,
+    name: actor.name ?? actor.id
+  }, true, false, models);
+  return scopedId;
+}
+async function registerActor(tx, conversationId, actor, listed = true, rebind = false, models) {
+  if (!actor.id || actor.id.includes("/") || actor.id.includes("+"))
+    throw new Error("actor_id");
+  const actors = listed ? await tx.doc(Actors) : undefined;
+  const key = "actor:" + actor.id;
+  const existing = actors?.byId[key];
+  if (existing && existing.conversationId !== conversationId && !rebind)
+    throw new Error("actor_exists");
+  const state = await tx.doc(ActorState, conversationId);
+  if (state.id && state.id !== actor.id && !rebind)
+    throw new Error("actor_mismatch");
+  state.name = actor.name ?? (state.id ? state.name : actor.id);
+  state.id = actor.id;
+  state.standing = actor.standing ?? state.standing ?? false;
+  if (actor.role === null)
+    delete state.role;
+  else if (actor.role !== undefined)
+    state.role = actor.role;
+  if (actor.sampling === null)
+    delete state.sampling;
+  else if (actor.sampling !== undefined)
+    state.sampling = actor.sampling;
+  const hadTurnLimit = state.limits?.maxTurns !== undefined;
+  if (actor.limits === null)
+    delete state.limits;
+  else if (actor.limits !== undefined)
+    state.limits = actor.limits;
+  const replaceTurns = actor.limits === null || actor.limits?.maxTurns !== undefined || actor.limits !== undefined && hadTurnLimit;
+  await configureSeat(models, tx, conversationId, {
+    ...actor.agent,
+    ...actor.thinkingLevel !== undefined && { thinkingLevel: actor.thinkingLevel },
+    ...replaceTurns && { maxTurns: actor.limits?.maxTurns ?? null }
+  }, listed);
+  if (actor.tools !== undefined) {
+    const agent = await tx.doc(AgentDoc, conversationId);
+    if (actor.tools === null) {
+      delete state.tools;
+      delete agent.tools;
+    } else {
+      state.tools = actor.tools;
+      const tools = actor.tools;
+      if (isActorToolMap(tools))
+        agent.tools = { remove: Object.keys(tools).filter((name) => tools[name] === "off") };
+      else
+        agent.tools = Array.isArray(tools) ? [...tools] : { remove: [...tools.remove] };
+    }
+  }
+  await ensureConversationDocs(tx, conversationId);
+}
+function createActorRegistry(harness, root, models) {
+  async function ensure(actor, ctx) {
+    const id = await harness.commit(async (tx) => {
+      const existing = (await tx.doc(Actors)).byId["actor:" + actor.id];
+      if (existing) {
+        await registerActor(tx, existing.conversationId, actor, true, false, models);
+        return existing.conversationId;
       }
-      if (!failed.length)
-        return;
-      queueMicrotask(() => {
-        if (closed)
-          return;
-        harness.commit(async (tx) => {
-          const ids = new Set(failed);
-          await Promise.all([...seats].map((id) => restoreSeatDefault(tx, id, ids)));
-          await releaseSubmissionEpoch(tx, ...failed);
-        }, BACKGROUND_CONTEXT).catch((error) => {
-          if (!closed)
-            console.error("failed_run_cleanup", error instanceof Error ? error.name : "unknown");
-        });
-      });
-    },
-    end() {
-      closed = true;
-    }
-  });
-  harness.subscribeClose(() => {
-    closed = true;
-    observation.detach();
-  });
-}
-async function isActorHeldInTx(tx, conversationId) {
-  const { id: actorId, standingPaused } = await tx.doc(ActorState, conversationId);
-  const holds = await tx.doc(Holds2);
-  const epoch = await currentRunEpoch(tx, conversationId);
-  const active = (record) => record && (!epoch || !record.runEpochId || epoch === record.runEpochId);
-  if (active(holds.sessionHold))
-    return { held: true, scope: "session", actorId };
-  if (Object.hasOwn(holds.actorHolds, actorId) && active(holds.actorHolds[actorId]))
-    return { held: true, scope: "actor", actorId };
-  if (standingPaused)
-    return { held: true, scope: "standing_actor", actorId };
-  const rooms = Object.keys(holds.roomHolds);
-  if (rooms.length) {
-    const { byId } = await tx.doc(Rooms);
-    const member = seatId(actorId);
-    if (rooms.some((id) => active(holds.roomHolds[id]) && byId["room:" + id]?.members.includes(member)))
-      return { held: true, scope: "room", actorId };
-  }
-  return { held: false, actorId };
-}
-var Parked = defineDoc({
-  kind: "rph.hold.waiters",
-  version: 1,
-  scope: "session",
-  initial: () => ({ byTask: {} }),
-  checkpointWhen: () => true
-});
-var HoldWait = defineTask({
-  name: "rph.hold.wait",
-  version: 1,
-  initial: () => ({ phase: "gate", sequence: 0 }),
-  phases: {
-    async gate({ state }, runtime, ctx) {
-      const { taskId, conversationId } = runtime;
-      await runtime.commit(async (tx) => {
-        const { byTask } = await tx.doc(Parked);
-        if (!(await isActorHeldInTx(tx, conversationId)).held) {
-          delete byTask[taskId];
-          return { status: "terminal", outcome: { status: "completed", result: null } };
-        }
-        const sequence = state.checkpoint.sequence + 1;
-        const key = `hold-${taskId}-${sequence}`;
-        byTask[taskId] = { taskId, conversationId, key };
-        return { status: "sleeping", signals: [HoldResumeSignal.key(key)], checkpoint: { phase: "gate", sequence } };
-      }, ctx);
-    }
-  },
-  async abort(_, runtime, ctx) {
-    await runtime.commit(async (tx) => {
-      delete (await tx.doc(Parked)).byTask[runtime.taskId];
-      return { status: "terminal", outcome: { status: "aborted" } };
+      const id = actor.id === "lead" ? root.id : (await tx.createConversation({ ownership: { kind: "ownerless" } })).id;
+      if (id !== root.id) {
+        const model = (await tx.doc(AgentDoc, root.id)).model;
+        if (model)
+          await configure(tx, id, { model });
+      }
+      await registerActor(tx, id, actor, true, false, models);
+      return id;
     }, ctx);
+    return await harness.conversation(id, ctx);
   }
-});
-async function wakeEligible(tx, scope, revision) {
-  const { byTask } = await tx.doc(Parked);
-  const waits = Object.values(byTask);
-  const states = await Promise.all(waits.map((wait) => isActorHeldInTx(tx, wait.conversationId)));
-  const ready = waits.filter((_, i) => !states[i].held);
-  const results = await Promise.all(ready.map(({ taskId, key }) => tx.signal(taskId, HoldResumeSignal, key, { scope, revision })));
-  for (const [i, result] of results.entries()) {
-    if (result === "invalid")
-      throw new Error("invalid_hold_signal");
-    delete byTask[ready[i].taskId];
+  async function find(id, ctx) {
+    const actor = (await harness.snapshot(Actors, ctx))?.byId["actor:" + id];
+    return actor && harness.conversation(actor.conversationId, ctx);
   }
-}
-function remainingEpoch(doc) {
-  return doc.sessionHold?.runEpochId ?? Object.values(doc.actorHolds)[0]?.runEpochId ?? Object.values(doc.roomHolds)[0]?.runEpochId ?? "";
-}
-async function clearEpochs(tx, epochs) {
-  const doc = await tx.doc(Holds2);
-  const matches = (value) => !epochs || epochs.has(value.runEpochId ?? "");
-  const { inputs } = await tx.doc(RunEpochs);
-  for (const [id, value] of Object.entries(inputs))
-    if (matches(value))
-      delete inputs[id];
-  let changed = false;
-  if (doc.sessionHold && matches(doc.sessionHold)) {
-    delete doc.sessionHold;
-    changed = true;
+  async function ensureRoot(actor, ctx) {
+    return harness.commit((tx) => ensureRootActor(tx, root.id, actor, models), ctx);
   }
-  for (const group of [doc.roomHolds, doc.actorHolds]) {
-    for (const [key, record] of Object.entries(group)) {
-      if (matches(record)) {
-        delete group[key];
-        changed = true;
-      }
-    }
-  }
-  if (changed) {
-    doc.runEpochId = remainingEpoch(doc);
-    await wakeEligible(tx, "session", ++doc.revision);
-  }
-  return changed;
-}
-async function applyScopedHold(harness, input, ctx, hooks) {
-  const { scope, action, targetId, runEpochId, reason, expectedExecutionRev } = input;
-  const engage = action === "hold";
-  const { result, affected } = await harness.commit(async (tx) => {
-    const doc = await tx.doc(Holds2);
-    const actors = (await tx.doc(Actors)).byId;
-    const target = targetId ?? "";
-    const seat = scope === "actor" || scope === "standing_actor";
-    const actor = seat && actors["actor:" + target];
-    const room = scope === "room" ? (await tx.doc(Rooms)).byId["room:" + target] : undefined;
-    const roster = Object.values(actors);
-    const members = new Set(room?.members);
-    const targets = actor ? [actor] : scope === "session" ? roster : roster.filter((item) => members.has(seatId(item.id)));
-    const executions = await Promise.all(targets.map(async (item) => {
-      const id = item.conversationId;
-      const execution = await actorExecution(tx, item.id, id);
-      const epoch = execution.running ? await currentRunEpoch(tx, id) : undefined;
-      return { ...execution, id, actorId: item.id, epoch };
-    }));
-    const currentExecutionRev = actor ? executions[0].executionRev : computeExecutionRev(room ? "room:" + target : scope, 0, createHash("sha256").update(JSON.stringify(executions.map((item) => item.executionRev).sort())).digest("hex"), 0);
-    const affected = executions.filter((item) => scope === "standing_actor" || !item.epoch || item.epoch === runEpochId);
-    function outcome(code) {
-      const result = {
-        ok: !code,
-        ...code && { code },
-        currentExecutionRev,
-        activeHolds: {
-          sessionHeld: !!doc.sessionHold,
-          roomHeldIds: Object.keys(doc.roomHolds),
-          actorHeldIds: Object.keys(doc.actorHolds),
-          standingPausedActorIds: Object.values(actors).filter((a) => a.standingPaused).map((a) => a.id)
-        }
-      };
-      return { result, affected: !code && engage ? affected.map((a) => a.actorId) : [] };
-    }
-    if (seat && !actor || scope === "room" && !room)
-      return outcome("not_found");
-    if (expectedExecutionRev !== undefined && expectedExecutionRev !== currentExecutionRev)
-      return outcome("target_changed");
-    if (scope === "standing_actor" && actor) {
+  return {
+    ensure,
+    ensureRoot,
+    find,
+    async standing(tx, actorId) {
+      const actor = (await tx.doc(Actors)).byId["actor:" + actorId];
+      if (!actor)
+        throw new Error("actor_missing");
       const id = actor.conversationId;
       const state = await tx.doc(ActorState, id);
-      if (state.id !== actor.id)
-        return outcome("target_changed");
-      state.standingPaused = engage;
-      actors["actor:" + actor.id] = actorSummary(state, id);
-    } else {
-      const group = scope === "actor" ? doc.actorHolds : doc.roomHolds;
-      const prior = scope === "session" ? doc.sessionHold : Object.hasOwn(group, target) ? group[target] : undefined;
-      if (!runEpochId)
-        return outcome("not_found");
-      if (prior && prior.runEpochId !== runEpochId || engage && actor && !affected.length)
-        return outcome("target_changed");
-      if (engage) {
-        const record = {
-          scope,
-          runEpochId,
-          heldAt: Date.now(),
-          ...scope !== "session" && { targetId: target },
-          ...reason !== undefined && { reason }
-        };
-        if (scope === "session")
-          doc.sessionHold = record;
-        else
-          group[target] = record;
-        doc.runEpochId = runEpochId;
-        await Promise.all(affected.map(({ first, id, epoch }) => first !== undefined && !epoch ? bindRunEpoch(tx, id, first, runEpochId) : undefined));
-      } else if (prior) {
-        if (scope === "session")
-          delete doc.sessionHold;
-        else
-          delete group[target];
-        doc.runEpochId = remainingEpoch(doc);
-      }
-      if (engage || prior)
-        doc.revision++;
-    }
-    if (!engage)
-      await wakeEligible(tx, scope, doc.revision);
-    return outcome();
-  }, ctx);
-  const held = hooks?.onActorHeld;
-  if (held && hooks) {
-    const results = await Promise.allSettled(affected.map(async (actorId) => held({ sessionId: hooks.sessionId, actorId, scope }, ctx)));
-    const errors = results.flatMap((item) => item.status === "rejected" ? [item.reason] : []);
-    if (errors.length)
-      throw new AggregateError(errors, "actor_hold_notification_failed");
-  }
-  return result;
-}
-async function stopGeneration(harness, taskId, ctx) {
-  const signal = ctx.abortSignal;
-  signal?.throwIfAborted();
-  const stopped = Promise.withResolvers();
-  const onAbort = () => stopped.resolve();
-  signal?.addEventListener("abort", onAbort, { once: true });
-  try {
-    await Promise.race([harness.abortTask(taskId, BACKGROUND_CONTEXT), stopped.promise]);
-    signal?.throwIfAborted();
-  } finally {
-    signal?.removeEventListener("abort", onAbort);
-  }
-}
-async function runGenerationGate(harness, taskId, ctx, gate) {
-  try {
-    await gate();
-  } catch (error) {
-    ctx.abortSignal?.throwIfAborted();
-    console.error("generation_gate_failed", error instanceof Error ? error.name : "unknown");
-    await stopGeneration(harness, taskId, ctx);
-    throw error;
-  }
-}
-function createHoldGateExtension(getHarness) {
-  return defineExtension({ name: "rph.holds", tasks: [HoldWait], hooks: [hook(GenerationTask, {
-    async beforeRequest(_, api, ctx) {
-      const harness = getHarness();
-      observeFailedRuns(harness);
-      await runGenerationGate(harness, api.taskId, ctx, async () => {
-        for (;; ) {
-          const wait = await harness.commit(async (tx) => {
-            if (!(await isActorHeldInTx(tx, api.conversationId)).held)
-              return;
-            return tx.createTask(HoldWait, {}, { ownership: { kind: "task", taskId: api.taskId }, abandonOnRestart: true });
-          }, ctx);
-          if (wait === undefined)
-            return;
-          const terminal = await harness.waitForTask(wait, ctx);
-          ctx.abortSignal?.throwIfAborted();
-          if (terminal.state.outcome.status !== "completed") {
-            await stopGeneration(harness, api.taskId, ctx);
-            return;
-          }
-        }
-      });
+      if (state.id !== actorId || !state.standing)
+        throw new Error("actor_not_standing");
+      return id;
     },
-    async afterRun(_, api, ctx) {
-      await getHarness().commit(async (tx) => {
-        const { inputs } = await tx.doc(RunEpochs);
-        await restoreSeatDefault(tx, api.conversationId);
-        const ids = Object.keys(inputs).filter((id) => inputs[id].conversationId === api.conversationId);
-        const settled = await Promise.all(ids.map((id) => tx.submission(Number(id))));
-        const done = settled.flatMap((record, i) => record?.status === "placed" || record?.status === "queued" ? [] : [Number(ids[i])]);
-        if (done.length)
-          await releaseSubmissionEpoch(tx, ...done);
+    async stretch(actorId, ctx) {
+      const actor = await find(actorId, ctx);
+      if (!actor)
+        throw new Error("actor_missing");
+      return actor.commit(async (tx) => {
+        const state = await tx.doc(ActorState, actor.id);
+        if (!state.standing)
+          throw new Error("actor_not_standing");
+        return tx.appendEntry(actor.id, { kind: "rph.stretch", data: { actorId, stretch: ++state.stretch } });
       }, ctx);
-      return;
+    },
+    async fork(parent, at, ctx, actor, rebind = false) {
+      return parent.fork(at, {
+        ownership: { kind: "ownerless" },
+        init: (tx, id) => registerActor(tx, id, actor ?? { id: "branch:" + id }, !!actor, rebind, models)
+      }, ctx);
     }
-  })] });
+  };
+}
+var RunEpochRegistry = defineDoc({
+  kind: "rph.run-epochs",
+  version: 1,
+  scope: "session",
+  initial: () => ({ epochs: {} }),
+  checkpointWhen: () => true
+});
+var InputEpochs = defineDoc({
+  kind: "rph.input-epochs",
+  version: 1,
+  scope: "conversation",
+  history: "latest",
+  fork: "initial",
+  initial: () => ({ byInput: {} }),
+  checkpointWhen: () => true
+});
+async function epochFor(tx, id, abort = false) {
+  if (!id || Object.hasOwn(Object.prototype, id))
+    throw new Error("invalid_run_epoch");
+  const { epochs } = await tx.doc(RunEpochRegistry);
+  if (!epochs[id])
+    epochs[id] = { tasks: [], submissions: [], updatedAt: Date.now() };
+  const epoch = epochs[id];
+  if (!abort && epoch.silentAborted !== undefined)
+    throw new Error("epoch_aborted");
+  epoch.updatedAt = Date.now();
+  return epoch;
+}
+async function recordRunEpochTask(tx, runEpochId, taskId) {
+  const epoch = await epochFor(tx, runEpochId);
+  if (!epoch.tasks.includes(taskId))
+    epoch.tasks.push(taskId);
+}
+async function recordRunEpochSubmission(tx, runEpochId, conversationId, submissionId) {
+  const conv = conversationId;
+  const epoch = await epochFor(tx, runEpochId);
+  const { byInput } = await tx.doc(InputEpochs, conv);
+  if (byInput[submissionId] && byInput[submissionId] !== runEpochId)
+    throw new Error("submission_epoch_mismatch");
+  const run = (await tx.doc(LiveDoc, conv)).run;
+  const pending = new Set([...run?.inputs ?? [], ...(await tx.doc(InboxDoc, conv)).items.map((i) => i.id)]);
+  for (const key of Object.keys(byInput))
+    if (!pending.has(Number(key)))
+      delete byInput[key];
+  if (pending.has(submissionId))
+    byInput[submissionId] = runEpochId;
+  if (!epoch.submissions.some((s) => s.submissionId === submissionId))
+    epoch.submissions.push({ conversationId, submissionId });
+  if (run?.inputs.includes(submissionId))
+    await recordRunEpochTask(tx, runEpochId, run.taskId);
+}
+async function activeRunEpoch(tx, conversationId) {
+  const run = (await tx.doc(LiveDoc, conversationId)).run;
+  if (!run)
+    return;
+  const { byInput } = await tx.doc(InputEpochs, conversationId);
+  for (const id of run.inputs)
+    if (byInput[id])
+      return byInput[id];
+}
+async function wakeStandingActors(harness, actors, input, ctx) {
+  const { runEpochId } = input;
+  const woken = await Promise.all(input.targets.map(async ({ actorId, text, purpose, sliceTag, requestId }) => {
+    for (;; ) {
+      ctx.abortSignal?.throwIfAborted();
+      const conversation = await actors.find(actorId, ctx);
+      if (!conversation)
+        throw new Error("actor_missing");
+      const receipt = await harness.commit(async (tx) => {
+        const conversationId = await actors.standing(tx, actorId);
+        if (conversation.id !== conversationId)
+          return;
+        const data = {
+          actorId,
+          ...runEpochId !== undefined && { runEpochId },
+          ...purpose !== undefined && { purpose },
+          ...sliceTag !== undefined && { sliceTag }
+        };
+        const submissionId = await conversation.admit(tx, {
+          type: "input",
+          content: text,
+          requestId,
+          whenBusy: "followUp",
+          entry: { kind: "rph.actor.wake", data }
+        });
+        if (runEpochId !== undefined)
+          await recordRunEpochSubmission(tx, runEpochId, conversationId, submissionId);
+        return { actorId, conversationId, submissionId, ...requestId !== undefined && { requestId } };
+      }, ctx);
+      if (receipt)
+        return receipt;
+    }
+  }));
+  return { woken };
+}
+var faultReasons = new Set(["faulted", "orphaned", "model_error", "no_model", "restart_limit"]);
+async function ownsSubmission(tx, actorId, current, original) {
+  const seen = new Set;
+  while (current !== original) {
+    if (seen.has(current))
+      return false;
+    seen.add(current);
+    const parent = (await tx.conversation(current))?.parent;
+    if (!parent || (await tx.doc(ActorState, parent.conversationId)).id !== actorId)
+      return false;
+    current = parent.conversationId;
+  }
+  return true;
+}
+function joined(actorId, conversationId, record, faulted = false) {
+  const status = faulted || record?.reason && faultReasons.has(record.reason) ? "faulted" : !record || record.status === "done" ? "done" : record.reason === "aborted" ? "aborted" : "unanswered";
+  return {
+    actorId,
+    conversationId,
+    status,
+    ...record && { submissionId: record.id },
+    ...record?.answer && { answer: record.answer }
+  };
+}
+async function joinStandingActors(harness, actors, input, ctx, options = {}) {
+  const settled = [];
+  const pending = new Map;
+  const deadline = input.timeoutMs === undefined ? undefined : Date.now() + input.timeoutMs;
+  const waiter = options.waiterConversationId;
+  const fault = Promise.withResolvers();
+  function finish(item) {
+    if (!pending.delete(item.actorId))
+      return;
+    settled.push(item);
+    if (item.status === "faulted")
+      fault.resolve("faulted");
+  }
+  const observer = harness.observeCommits({
+    advance({ changes }) {
+      if (!pending.size)
+        return;
+      for (const change of changes) {
+        if (change.type !== "document" || change.kind !== "change" || change.record.kind !== MuxSeatsDocToken.definition.kind)
+          continue;
+        const { seats } = change.value;
+        for (const [actorId, target] of pending) {
+          if (seats[seatId(actorId)]?.status === "faulted")
+            finish({ actorId, ...target, status: "faulted" });
+        }
+      }
+    },
+    end() {
+      pending.clear();
+    }
+  });
+  const ready = () => !pending.size || settled.some((s) => s.status === "faulted") || input.mode === "any" && settled.length > 0;
+  try {
+    const result = await hostWait(harness, ctx, async (tx, signalKey) => {
+      const state = waiter && await tx.doc(ActorState, waiter);
+      const waiterNodeId = options.waiterNodeId ?? (!waiter ? "host:" + signalKey : state?.id ? "actor:" + state.id : "task:" + signalKey);
+      const { seats } = await tx.doc(MuxSeatsDocToken, "roster", { seats: {}, waitSeq: 0 });
+      const targets = [];
+      for (const actorId of new Set(input.actorIds)) {
+        const conversationId = await actors.standing(tx, actorId);
+        targets.push(conversationId);
+        const submissionId = input.submissionIds?.[actorId] ?? (await tx.doc(LiveDoc, conversationId)).run?.inputs.at(-1) ?? (await tx.doc(InboxDoc, conversationId)).items.at(-1)?.id;
+        const record = submissionId !== undefined ? await tx.submission(submissionId) : undefined;
+        if (submissionId !== undefined && (!record || !await ownsSubmission(tx, actorId, conversationId, record.conversationId)))
+          throw new Error("submission_mismatch");
+        const faulted = seats[seatId(actorId)]?.status === "faulted";
+        if (!faulted && record && (record.status === "placed" || record.status === "queued"))
+          pending.set(actorId, { conversationId, submissionId: record.id });
+        else
+          settled.push(joined(actorId, conversationId, record, faulted));
+      }
+      if (waiter)
+        await assertNotHelperAncestorWait(tx, waiter, targets);
+      return {
+        waiterNodeId,
+        signalKey,
+        kind: "actor_join",
+        priority: waiter ? waitPriority(waiter, !!state?.standing) : 100,
+        targetNodeIds: ready() ? [] : [...pending.keys()].map((id) => "actor:" + id),
+        createdAt: Date.now()
+      };
+    }, async (cycle, release) => {
+      if (ready())
+        return "settled";
+      const stop = new AbortController;
+      const waitCtx = withAbortSignal(ctx.abortSignal ? AbortSignal.any([ctx.abortSignal, stop.signal]) : stop.signal, ctx);
+      let timer;
+      try {
+        const waits = [...pending].map(async ([actorId, { conversationId, submissionId }]) => {
+          const submission = await harness.submission(submissionId, waitCtx);
+          if (!submission)
+            throw new Error("submission_missing");
+          const record = await submission.wait(waitCtx);
+          if (!stop.signal.aborted) {
+            finish(joined(actorId, conversationId, record));
+            if (!ready())
+              await release("actor:" + actorId);
+          }
+          return "settled";
+        });
+        const complete = input.mode === "any" ? Promise.race(waits) : Promise.all(waits).then(() => "settled");
+        const timeout = new Promise((resolve) => {
+          if (deadline !== undefined)
+            timer = setTimeout(() => resolve("timed_out"), Math.max(0, deadline - Date.now()));
+        });
+        return await Promise.race([cycle, fault.promise, complete, timeout]);
+      } finally {
+        clearTimeout(timer);
+        stop.abort();
+        pending.clear();
+      }
+    });
+    if (typeof result !== "string")
+      return {
+        status: "cycle_detected",
+        cyclePath: result.cyclePath,
+        brokenEdge: result.brokenEdge,
+        settled
+      };
+    return { status: result === "settled" && settled.some((s) => s.status === "faulted") ? "faulted" : result, settled };
+  } finally {
+    observer.detach();
+  }
+}
+async function abortRunEpoch(harness, input, ctx) {
+  const { runEpochId } = input;
+  const { tasks, submissionsAborted } = await harness.commit(async (tx) => {
+    const epoch = await epochFor(tx, runEpochId, true);
+    epoch.silentAborted = input.silent !== false;
+    const ids = new Set(epoch.tasks);
+    const queued = [];
+    for (const { conversationId, submissionId } of epoch.submissions) {
+      const conv = conversationId, id = submissionId;
+      const record = await tx.submission(id);
+      if (!record || record.conversationId !== conv)
+        throw new Error("submission_mismatch");
+      if (record.status === "queued")
+        queued.push({ conv, id });
+      if (record.status === "placed") {
+        const run = (await tx.doc(LiveDoc, conv)).run;
+        if (run?.inputs.includes(id))
+          ids.add(run.taskId);
+      }
+    }
+    const tasks = [];
+    for (const id of ids) {
+      const task = await tx.task(id);
+      if (task && !task.abortRequested && task.state.status !== "terminal" && task.state.status !== "completing")
+        tasks.push(task.id);
+    }
+    await clearRunEpochHolds(tx, runEpochId);
+    for (const { conv, id } of queued) {
+      const { items } = await tx.doc(InboxDoc, conv);
+      const index = items.findIndex((item) => item.id === id);
+      if (index < 0)
+        throw new Error("submission_queue_mismatch");
+      items.splice(index, 1);
+      tx.settleSubmission(id, { status: "unanswered", reason: "aborted" });
+    }
+    return { tasks, submissionsAborted: queued.length };
+  }, ctx);
+  const aborted = await Promise.all(tasks.map((id) => harness.abortTask(id, ctx)));
+  return { ok: true, runEpochId, tasksAborted: aborted.filter((status) => status === "marked").length, submissionsAborted };
 }
 // src/core/delegation/manager.ts
 import { createHash as createHash2 } from "node:crypto";
@@ -175230,10 +175692,10 @@ function normalizePrefix(path) {
 }
 async function setDelegationScope(tx, source, child, requested) {
   const parent = (await tx.doc(DelegationScopeDoc, source)).allowedPaths;
-  const paths = requested?.length ? [...new Set(requested.map(normalizePrefix))] : parent && [...parent];
-  if (!paths?.length)
+  const paths = requested === undefined ? parent && [...parent] : [...new Set(requested.map(normalizePrefix))];
+  if (paths === undefined)
     return;
-  if (parent?.length && paths.some((path) => !parent.some((p) => path === p || path.startsWith(p + "/"))))
+  if (parent !== undefined && paths.some((path) => !parent.some((p) => path === p || path.startsWith(p + "/"))))
     throw new Error("path_forbidden");
   (await tx.doc(DelegationScopeDoc, child)).allowedPaths = paths;
 }
@@ -175254,32 +175716,77 @@ var Calls = defineDocFamily({
   checkpointWhen: () => true
 });
 var key2 = "settled";
+var delegateSignalKey = (id) => "delegate:" + id;
+async function registerDelegateWait(tx, api, helper, taskId) {
+  await assertNotHelperAncestorWait(tx, api.conversationId, [helper]);
+  const parent = await tx.doc(ActorState, api.conversationId);
+  const target = await tx.doc(ActorState, helper);
+  if (!target.id)
+    throw new Error("delegate_missing");
+  const waiterNodeId = parent.id ? "actor:" + parent.id : "task:" + api.taskId;
+  return registerWaitEdge(tx, {
+    kind: "delegate_wait",
+    waiterNodeId,
+    signalKey: delegateSignalKey(taskId),
+    targetNodeIds: ["actor:" + target.id],
+    createdAt: api.now(),
+    priority: waitPriority(api.conversationId, parent.standing)
+  }, { taskId });
+}
+async function clearDelegateWait(tx, conversationId, taskId, owner = taskId) {
+  const state = await tx.doc(ActorState, conversationId);
+  await clearWaitEdge(tx, state.id ? "actor:" + state.id : "task:" + owner, delegateSignalKey(taskId));
+}
 var DelegationTask = defineTask({
   name: "rph.delegate",
   version: 1,
   initial: () => ({ phase: "submit" }),
   phases: {
-    async submit({ input, id }, runtime, ctx) {
+    async submit({ input, id, owner }, runtime, ctx) {
       const target = await runtime.snapshot(Targets, String(id), ctx);
       const child = target && await runtime.conversation(target.conversationId, ctx);
       if (!child)
         throw new Error("delegate_missing");
       await runtime.commit(async (tx) => {
-        if (input.runEpochId && (await tx.doc(RunEpochRegistry)).epochs[input.runEpochId]?.silentAborted)
+        if (input.runEpochId && (await tx.doc(RunEpochRegistry)).epochs[input.runEpochId]?.silentAborted) {
+          if (owner)
+            await clearDelegateWait(tx, runtime.conversationId, id, owner);
           return { status: "terminal", outcome: { status: "aborted" } };
+        }
         const notify = { taskId: id, key: key2 };
         const submissionId = await child.admit(tx, input.text === undefined ? { type: "continue", notify } : { type: "input", content: input.text, notify });
         if (input.runEpochId)
           await recordRunEpochSubmission(tx, input.runEpochId, child.id, submissionId);
-        return { status: "sleeping", signals: [SubmissionSettled.key(key2)], checkpoint: { phase: "settle", submissionId } };
+        const signals = [SubmissionSettled.key(key2), ...owner ? [WaitGraphWakeSignal.key(delegateSignalKey(id))] : []];
+        return { status: "sleeping", signals, checkpoint: { phase: "settle", submissionId } };
       }, ctx);
     },
-    async settle({ input, state }, runtime, ctx) {
+    async settle({ input, state, owner }, runtime, ctx) {
+      const wake = owner && await runtime.readSignal(WaitGraphWakeSignal, delegateSignalKey(runtime.taskId), ctx);
+      if (wake && wake.kind === "value" && wake.value.kind === "cycle_detected") {
+        const { cyclePath, brokenEdge } = wake.value;
+        const target = await runtime.snapshot(Targets, String(runtime.taskId), ctx);
+        const child = target && await runtime.conversation(target.conversationId, ctx);
+        if (!child)
+          throw new Error("delegate_missing");
+        await child.abort(ctx);
+        await runtime.commit(async (tx) => {
+          await clearDelegateWait(tx, runtime.conversationId, runtime.taskId, owner);
+          return { status: "terminal", outcome: {
+            status: "failed",
+            error: { message: "cycle_detected" },
+            result: { status: "cycle_detected", cyclePath, brokenEdge }
+          } };
+        }, ctx);
+        return;
+      }
       const receipt = await runtime.readSignal(SubmissionSettled, key2, ctx);
       if (receipt?.kind !== "value" || receipt.value.id !== state.checkpoint.submissionId)
         throw new Error("delegate_receipt");
       const { conversationId, status, answer, id } = receipt.value;
       await runtime.commit(async (tx) => {
+        if (owner)
+          await clearDelegateWait(tx, runtime.conversationId, runtime.taskId, owner);
         if (input.runEpochId && (await tx.doc(RunEpochRegistry)).epochs[input.runEpochId]?.silentAborted)
           return { status: "terminal", outcome: { status: "aborted" } };
         return { status: "terminal", outcome: {
@@ -175289,8 +175796,12 @@ var DelegationTask = defineTask({
       }, ctx);
     }
   },
-  async abort(_, runtime, ctx) {
-    await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), ctx);
+  async abort({ owner, id }, runtime, ctx) {
+    await runtime.commit(async (tx) => {
+      if (owner)
+        await clearDelegateWait(tx, runtime.conversationId, id, owner);
+      return { status: "terminal", outcome: { status: "aborted" } };
+    }, ctx);
   }
 });
 function createDelegationManager(harness) {
@@ -175340,8 +175851,34 @@ function createDelegationManager(harness) {
       await api.details({ ...handle }, ctx);
       if (handle.background)
         return handle;
-      const record = await api.getTask(handle.taskId, ctx);
-      return record?.state.status === "terminal" ? record.state.outcome : { kind: "wait", on: [handle.taskId], policy: "allSettled", checkpoint: { ...handle } };
+      let parked = false;
+      try {
+        const edge = await api.commit(async (tx) => {
+          const record = await tx.task(handle.taskId);
+          if (!record || record.owner !== api.taskId)
+            throw new Error("delegate_mismatch");
+          if (record.state.status === "terminal" || record.state.status === "completing")
+            return;
+          return registerDelegateWait(tx, api, handle.conversationId, handle.taskId);
+        }, ctx);
+        if (edge && !edge.ok) {
+          await harness.abortTask(handle.taskId, ctx);
+          return { status: edge.status, cyclePath: edge.cyclePath, brokenEdge: edge.brokenEdge };
+        }
+        const record = await api.getTask(handle.taskId, ctx);
+        if (!record)
+          throw new Error("delegate_missing");
+        if (record.state.status === "terminal") {
+          if (record.state.outcome.result?.status === "cycle_detected")
+            return record.state.outcome.result;
+          return record.state.outcome;
+        }
+        parked = true;
+        return { kind: "wait", on: [handle.taskId], policy: "allSettled", checkpoint: { ...handle } };
+      } finally {
+        if (!parked)
+          await api.commit((tx) => clearDelegateWait(tx, api.conversationId, handle.taskId, api.taskId), ctx);
+      }
     },
     async steer(handle, text, ctx) {
       return (await child(handle, ctx)).submit({ type: "input", content: text, whenBusy: "steer", whenIdle: "reject" }, ctx);
@@ -183978,7 +184515,7 @@ async function backoff(harness, api, ctx, gen, delayMs, error) {
   }
   return { retry: true, delayMs: 0 };
 }
-function createRetryExtension(getHarness, policy = {}) {
+function createRetryExtension(getHarness, policy = {}, resolveFallback) {
   const requests = new WeakMap;
   return defineExtension({ name: "rph.retry", hooks: [hook(GenerationTask, {
     async beforeRequest(request, api, ctx) {
@@ -183991,7 +184528,7 @@ function createRetryExtension(getHarness, policy = {}) {
       const ref = live?.generation?.model ?? (await api.snapshot(AgentDoc, api.conversationId, ctx))?.model;
       const model = ref && !known && !guardedSessions.has(getHarness()) && api.models.getModel(ref.provider, ref.modelId);
       const key = known ?? (model ? account(model.provider, await api.models.getAuth(model, { signal: ctx.abortSignal })) : undefined);
-      requests.set(api, { gen, model: ref, account: key, ...policy.fallback && { payload: request } });
+      requests.set(api, { gen, model: ref, account: key, ...(resolveFallback || policy.fallback) && { payload: request } });
       if (!known && key) {
         const fault = providerCircuitBreaker.check(key.provider, key.credentialFingerprint);
         if (fault) {
@@ -184006,7 +184543,7 @@ function createRetryExtension(getHarness, policy = {}) {
     },
     beforeProviderRequest({ model, payload }, api) {
       const request = requests.get(api);
-      if (request && policy.fallback && payload !== undefined) {
+      if (request && (resolveFallback || policy.fallback) && payload !== undefined) {
         request.model ??= { provider: model.provider, modelId: model.id };
         request.payload = payload;
       }
@@ -184046,7 +184583,7 @@ function createRetryExtension(getHarness, policy = {}) {
         const retries = kind === "refusal" ? policy.refusalRetries : policy.retries;
         if (retries !== undefined && attempt <= retries)
           return retry();
-        const fallback = policy.fallback;
+        const fallback = resolveFallback ? await resolveFallback(ctx) : policy.fallback;
         if (!fallback && kind === "rate_limit" && retries === undefined)
           return nativeRetry();
         if (!fallback || !api.models.getModel(fallback.provider, fallback.modelId))
@@ -184072,11 +184609,11 @@ function createRetryExtension(getHarness, policy = {}) {
           if (current?.provider !== provider || current.modelId !== modelId || (state.configGeneration ?? 0) !== gen)
             return;
           await tx.doc(RefusalReceiptDoc, api.conversationId, key, receipt);
-          await configureSeat(api.models, tx, api.conversationId, { model: fallback });
+          await configureFallback(api.models, tx, api.conversationId, fallback);
           return state.configGeneration;
         }, ctx);
         if (switched === undefined)
-          return { retry: false };
+          return { retry: true, delayMs: 0 };
         await policy.onReceipt?.(receipt, key);
         return retry(delayMs, switched);
       }
@@ -185791,361 +186328,6 @@ function failure(code) {
   return result({ code }, true);
 }
 
-// src/multiplex/adapter/artifacts.ts
-var ArtifactAmendments = defineDocFamily({
-  kind: "rph.artifact.amendment",
-  version: 1,
-  scope: "session",
-  family: true,
-  initial: (seed) => seed,
-  checkpointWhen: () => true
-});
-var Revision = defineDocFamily({
-  scope: "conversation",
-  history: "rewindable",
-  fork: "asOf",
-  version: 1,
-  checkpointWhen: () => true,
-  kind: "rph.artifact.revision",
-  family: true,
-  initial: (text) => ({ text })
-});
-function actionOf(input, actor) {
-  if ("artifactId" in input)
-    return input;
-  const { id: artifactId, action, revision, expectedRevision = revision } = input;
-  if (revision !== undefined && expectedRevision !== revision)
-    throw new Error("ambiguous_revision");
-  const base = { artifactId, ...expectedRevision !== undefined && { expectedRevision } };
-  switch (action) {
-    case "create":
-      return { ...base, action, kind: input.kind, ...input.membrane && { membrane: input.membrane } };
-    case "revise":
-      return {
-        ...base,
-        action: "upsertPart",
-        partId: "body",
-        authorSeatId: input.authorSeatId ?? actor,
-        content: input.text,
-        ...input.expectedPartRevision !== undefined && { expectedPartRevision: input.expectedPartRevision }
-      };
-    case "upsertPart":
-    case "editPart": {
-      const part = {
-        ...base,
-        partId: input.partId,
-        content: "text" in input ? input.text : input.content,
-        ...input.metadata && { metadata: input.metadata }
-      };
-      return input.action === "editPart" ? {
-        ...part,
-        action: input.action,
-        expectedPartRevision: input.expectedPartRevision,
-        ...input.authorSeatId && { authorSeatId: input.authorSeatId }
-      } : {
-        ...part,
-        action: input.action,
-        authorSeatId: input.authorSeatId,
-        ...input.afterPartId && { afterPartId: input.afterPartId },
-        ...input.expectedPartRevision !== undefined && { expectedPartRevision: input.expectedPartRevision }
-      };
-    }
-    case "releaseThrough":
-      return { ...base, action, partId: input.partId };
-    case "signOff":
-    case "lock":
-      return { ...base, action, seatId: input.seatId ?? actor };
-    case "amend":
-      if (!expectedRevision)
-        throw new Error("revision_required");
-      return { ...base, action, reason: input.reason, expectedRevision, seatId: input.seatId ?? actor };
-  }
-}
-async function publish2(tx, conversationId, artifact, parts, state) {
-  const { id, revision, kind, locked } = artifact;
-  const item = { id, kind, revision, locked, ...state && lockInfo(state) };
-  const key = "artifact:" + id;
-  (await tx.doc(Artifacts2, conversationId)).items[key] = item;
-  await tx.doc(Revision, conversationId, key + ":" + revision, parts.map((p) => p.content).join(`
-`));
-  return item;
-}
-async function branchArtifacts(harness, mux, conv, ctx) {
-  if (!mux.source || !mux.lineage.ancestry.length)
-    return [];
-  const actor = (await harness.snapshot(ActorState, conv, ctx))?.id;
-  if (!actor)
-    return [];
-  return (await project(mux.source, { id: mux.id, viewerSeatId: seatId(actor), limit: 0 }, ctx))?.artifacts ?? [];
-}
-async function listArtifacts(harness, mux, conv, ctx, limit = 100) {
-  const [list, inherited] = await Promise.all([
-    listSessionArtifacts(harness, conv, ctx, limit),
-    branchArtifacts(harness, mux, conv, ctx)
-  ]);
-  if (!inherited.length)
-    return list;
-  const items = new Map(list.items.map((item) => [item.id, item]));
-  const local = await harness.snapshot(Artifacts2, conv, ctx);
-  for (const { id, kind, revision, locked } of inherited) {
-    if (local?.items["artifact:" + id])
-      continue;
-    items.set(id, { id, kind, revision, locked });
-    list.total++;
-  }
-  list.items = [...items.values()].sort((a, b) => a.id.localeCompare(b.id)).slice(0, Math.max(1, Math.min(limit, 500)));
-  return list;
-}
-async function readArtifact(harness, mux, conv, id, ctx, options) {
-  const local = await readSessionArtifact(harness, conv, id, ctx, options);
-  if (local)
-    return local;
-  const inherited = (await branchArtifacts(harness, mux, conv, ctx)).find((a) => a.id === id);
-  if (!inherited || options.revision !== undefined && options.revision !== inherited.revision)
-    return null;
-  const { kind, revision, locked } = inherited;
-  const text = inherited.parts.map((p) => p.content).join(`
-`);
-  return { id, kind, revision, locked, text, ...options.includeHistory && { history: [{ revision, text }] } };
-}
-function lockInfo({ lockState, lockedRevision, draftRevision }) {
-  return { lockState, lockedRevision, draftRevision };
-}
-function readiness(state) {
-  return Object.fromEntries(Object.entries(state.parts).map(([id, part]) => [id, part.readiness]));
-}
-function initialState(id, artifact) {
-  const released = artifact?.releasedThroughPart ? artifact.partOrder.indexOf(artifact.releasedThroughPart) : -1;
-  return {
-    id,
-    lockState: artifact?.locked ? "locked" : "drafting",
-    lockedRevision: artifact?.locked ? artifact.revision : 0,
-    draftRevision: artifact?.revision ?? 1,
-    parts: Object.fromEntries((artifact?.partOrder ?? []).map((key, i) => [key, { readiness: i <= released ? "released" : artifact?.locked ? "anchored" : "drafting" }]))
-  };
-}
-
-class MutationRejected extends Error {
-  result;
-  constructor(result) {
-    super(result.error);
-    this.result = result;
-  }
-}
-async function apply2(tx, action) {
-  const result = await mutateMuxArtifact(tx, action);
-  if (!result.ok)
-    throw new MutationRejected(result);
-  return result;
-}
-function conflict2(currentRevision) {
-  throw new MutationRejected({ ok: false, error: "conflict_revision", currentRevision });
-}
-async function amend(tx, input, artifact, state) {
-  const artifactId = artifact.id;
-  if (input.action === "beginAmend") {
-    if (state.lockState !== "locked" || !artifact.locked)
-      throw new MutationRejected({ ok: false, error: "not_locked" });
-    if (input.expectedLockedRevision !== state.lockedRevision)
-      conflict2(state.lockedRevision);
-    state.lockState = "amending";
-    state.amendingBy = input.actorSeatId;
-    state.draftRevision = state.lockedRevision + 1;
-    return { artifact };
-  }
-  if (state.lockState !== "amending" || !state.amendingBy)
-    throw new MutationRejected({ ok: false, error: "not_amending" });
-  if (input.expectedDraftRevision !== state.draftRevision)
-    conflict2(state.draftRevision);
-  const seatId = state.amendingBy;
-  delete state.amendingBy;
-  state.lockState = "locked";
-  if (input.action === "cancelAmend") {
-    state.draftRevision = state.lockedRevision;
-    return { artifact };
-  }
-  const content = input.content ?? input.text;
-  if (input.content !== undefined && input.text !== undefined && input.content !== input.text)
-    throw new MutationRejected({ ok: false, error: "ambiguous_content" });
-  let current = await apply2(tx, {
-    action: "amend",
-    artifactId,
-    expectedRevision: artifact.revision,
-    seatId,
-    reason: "relockAmend"
-  });
-  if (content !== undefined) {
-    current = await apply2(tx, {
-      action: "upsertPart",
-      artifactId,
-      partId: "body",
-      authorSeatId: seatId,
-      content,
-      expectedRevision: current.artifact.revision
-    });
-  }
-  const locked = await apply2(tx, { action: "lock", artifactId, seatId, expectedRevision: current.artifact.revision });
-  state.lockedRevision = state.draftRevision;
-  const changed = new Set(input.amendedSectionIds);
-  for (const [id, part] of Object.entries(state.parts)) {
-    if (id === "body" && content !== undefined)
-      continue;
-    const overlaps = part.feedsFromSectionIds?.some((section) => changed.has(section)) ?? (changed.size > 0 && part.basedOnArtifactRevision !== undefined && part.basedOnArtifactRevision < state.lockedRevision);
-    if (overlaps)
-      part.readiness = "superseded";
-    else if (part.readiness !== "superseded" && part.readiness !== "released")
-      part.readiness = "anchored";
-  }
-  if (content !== undefined)
-    state.parts.body = { readiness: "anchored", basedOnArtifactRevision: state.lockedRevision };
-  return { artifact: locked.artifact, part: current.part };
-}
-async function mutate(tx, input, actor, author, existing, state) {
-  const action = actionOf(input, actor);
-  const { artifactId, expectedRevision } = action;
-  if (state.lockState === "amending")
-    throw new MutationRejected({ ok: false, error: "amending" });
-  if (expectedRevision !== undefined && expectedRevision !== (existing?.revision ?? 0))
-    conflict2(existing?.revision ?? 0);
-  let releasing = [];
-  if (action.action === "releaseThrough" && existing) {
-    releasing = existing.partOrder.slice(0, existing.partOrder.indexOf(action.partId) + 1);
-    if (releasing.some((id) => state.parts[id]?.readiness === "superseded"))
-      throw new MutationRejected({ ok: false, error: "part_superseded", partReadiness: readiness(state) });
-  }
-  const locked = existing?.locked && (action.action === "releaseThrough" || input.action === "upsertPart" || input.action === "editPart");
-  let current;
-  if (locked) {
-    const open = await apply2(tx, {
-      action: "amend",
-      artifactId,
-      expectedRevision: existing.revision,
-      seatId: author,
-      reason: action.action
-    });
-    current = await apply2(tx, { ...action, expectedRevision: open.artifact.revision });
-  } else
-    current = await apply2(tx, action);
-  if ("text" in input && input.text !== undefined && (action.action === "create" || action.action === "amend"))
-    current = await apply2(tx, {
-      action: "upsertPart",
-      artifactId,
-      partId: "body",
-      content: input.text,
-      authorSeatId: author,
-      expectedRevision: current.artifact.revision
-    });
-  const part = current.part;
-  if (locked) {
-    if (action.action === "releaseThrough")
-      for (const seatId of existing.signOffs)
-        current = await apply2(tx, { action: "signOff", artifactId, seatId, expectedRevision: current.artifact.revision });
-    current = await apply2(tx, {
-      action: "lock",
-      artifactId,
-      seatId: existing.lockedBy ?? author,
-      expectedRevision: current.artifact.revision
-    });
-  }
-  const { artifact } = current;
-  if (action.action === "lock") {
-    state.lockState = "locked";
-    state.lockedRevision = state.draftRevision = artifact.revision;
-    for (const part of Object.values(state.parts))
-      if (part.readiness === "drafting")
-        part.readiness = "anchored";
-  } else if (action.action === "amend")
-    state.lockState = "drafting";
-  if (state.lockState === "drafting" && action.action !== "create")
-    state.draftRevision = artifact.revision;
-  if (part) {
-    const old = state.parts[part.partId];
-    const basedOnArtifactRevision = "basedOnArtifactRevision" in input ? input.basedOnArtifactRevision : undefined;
-    const feeds = ("feedsFromSectionIds" in input ? input.feedsFromSectionIds : undefined) ?? old?.feedsFromSectionIds;
-    const anchored = state.lockState === "locked" && basedOnArtifactRevision === state.lockedRevision;
-    state.parts[part.partId] = {
-      ...basedOnArtifactRevision !== undefined && { basedOnArtifactRevision },
-      ...feeds && { feedsFromSectionIds: [...feeds] },
-      readiness: anchored ? "anchored" : old?.readiness === "superseded" ? "superseded" : "drafting"
-    };
-  }
-  for (const id of releasing)
-    state.parts[id].readiness = "released";
-  return { artifact, part };
-}
-async function changeArtifact(harness, mux, conversationId, input, ctx) {
-  const id = "artifactId" in input ? input.artifactId : input.id;
-  const local = !mux.source && await harness.snapshot(MuxArtifactDocFamily, id, ctx);
-  try {
-    return await harness.commit(async (tx) => {
-      await mux.bind(tx, ctx);
-      const actor = seatId((await tx.doc(ActorState, conversationId)).id);
-      const { seats } = await tx.doc(MuxSeatsDocToken, "roster", null);
-      const author = ("actorSeatId" in input ? input.actorSeatId : ("seatId" in input) ? input.seatId : ("authorSeatId" in input) ? input.authorSeatId : undefined) ?? actor;
-      if (!Object.hasOwn(seats, author))
-        throw new Error("seat_missing");
-      const existing = mux.source ? await resolveLineageDocument(mux.source, mux.lineage, { kind: "mux.artifact", key: id }, ctx) : local ? MuxArtifactDocFamily.parse(copyJson(await tx.doc(MuxArtifactDocFamily, id, null))) : undefined;
-      if (!existing && input.action !== "create")
-        return { ok: false, error: "not_found" };
-      if (existing && !canSeatObserve(seats[author], existing.membrane))
-        return { ok: false, error: "not_found" };
-      if (existing && "kind" in input && input.kind !== undefined && existing.kind !== input.kind)
-        return { ok: false, error: "kind_mismatch" };
-      const obligations = await tx.doc(WorkflowObligations, conversationId);
-      if (input.action === "create" && obligations.required.some((r) => r.id === id && r.kind !== input.kind))
-        return { ok: false, error: "kind_mismatch" };
-      const state = await tx.doc(ArtifactAmendments, id, initialState(id, existing));
-      const { artifact, part } = input.action === "beginAmend" || input.action === "relockAmend" || input.action === "cancelAmend" ? await amend(tx, input, existing, state) : await mutate(tx, input, actor, author, existing, state);
-      if (!canSeatObserve(seats[author], artifact.membrane))
-        throw new Error("artifact_forbidden");
-      const parts = await Promise.all(artifact.partOrder.map(async (partId) => {
-        if (part?.partId === partId)
-          return part;
-        const key = id + ":" + partId;
-        const saved = mux.source ? await resolveLineageDocument(mux.source, mux.lineage, { kind: "mux.artifact.part", key }, ctx) : await tx.doc(MuxArtifactPartDocFamily, key, null);
-        if (!saved)
-          throw new Error("artifact_part_missing");
-        return saved;
-      }));
-      const item = seats[actor] && canSeatObserve(seats[actor], artifact.membrane) ? await publish2(tx, conversationId, artifact, parts, state) : undefined;
-      return { ok: true, artifact, ...part && { part }, ...item && { item }, ...lockInfo(state), partReadiness: readiness(state) };
-    }, ctx);
-  } catch (error) {
-    if (error instanceof MutationRejected)
-      return error.result;
-    throw error;
-  }
-}
-async function promote(harness, mux, sql, conversationId, args, ctx) {
-  if (!sql)
-    throw new Error("postgres_required");
-  const resolver = createPostgresStorageResolver(sql);
-  try {
-    const [source] = await sql`SELECT id FROM rph_catalog_sessions WHERE id = ${args.fromSessionId}`;
-    if (!source)
-      throw new Error("session_missing");
-    const from = await lineageOf(await resolver.open(args.fromSessionId), ctx);
-    if (!from || from.parentSessionId !== mux.id)
-      throw new Error("invalid_parent");
-    await resolver.bind(from);
-    await resolver.bind(mux.lineage);
-    return await harness.commit(async (tx) => {
-      await mux.bind(tx, ctx);
-      const result = await promoteArtifacts(resolver.handles, tx, { ...args, toSessionId: mux.id, ctx });
-      const actor = seatId((await tx.doc(ActorState, conversationId)).id);
-      const { seats } = await tx.doc(MuxSeatsDocToken, "roster", null);
-      for (const artifact of result) {
-        if (!seats[actor] || !canSeatObserve(seats[actor], artifact.membrane))
-          throw new Error("artifact_forbidden");
-        await publish2(tx, conversationId, artifact, artifact.parts);
-      }
-      return result;
-    }, ctx);
-  } finally {
-    await resolver.close();
-  }
-}
-
 // src/tools/room/workflow.ts
 var semantics = {
   scope: "conversation",
@@ -186164,7 +186346,7 @@ var WorkflowObligations = defineDoc({
   kind: "rph.workflow.obligations",
   initial: () => ({ workflow: null, turnId: null, required: [], facts: {} })
 });
-var Revision2 = defineDocFamily({
+var Revision = defineDocFamily({
   ...semantics,
   kind: "rph.artifact.revision",
   family: true,
@@ -186228,6 +186410,42 @@ function parseRequirements(source) {
     return fields;
   }) };
 }
+async function resolveRequirements(reader, conversationId, ctx, ids, index, shared, artifacts) {
+  const values = new Map;
+  const [actor, roster] = await Promise.all([
+    reader.snapshot(ActorState, conversationId, ctx),
+    reader.snapshot(MuxSeatsDocToken, "roster", ctx)
+  ]);
+  const seat = actor?.id && roster?.seats[seatId(actor.id)];
+  await Promise.all([...ids].map(async (id) => {
+    if (shared?.has(id)) {
+      const meta = shared.get(id);
+      if (meta)
+        values.set(id, meta);
+      return;
+    }
+    const doc = await reader.snapshot(MuxArtifactDocFamily, id, ctx);
+    if (doc) {
+      if (seat && canSeatObserve(seat, doc.membrane)) {
+        const state = await reader.snapshot(ArtifactAmendments, id, ctx);
+        values.set(id, artifactMeta(doc, state));
+      }
+      return;
+    }
+    const local = index[artifactKey(id)];
+    const item = artifacts ? await artifacts.read(conversationId, id, undefined, ctx) : local;
+    if (item)
+      values.set(id, item);
+  }));
+  return values;
+}
+function fresh(item) {
+  return item?.lockState === undefined ? item?.locked === true : item.lockState === "locked";
+}
+function satisfied(rule, items, local) {
+  const item = items.get(rule.id);
+  return !!item && item.kind === rule.kind && (!!local && !rule.mustLock || fresh(item)) && (!rule.requiresFreshLock || fresh(items.get(rule.requiresFreshLock)));
+}
 function createWorkflowObligationsExtension(options = {}) {
   const text = options.text ?? guidanceText();
   let staticRequired = [];
@@ -186266,7 +186484,7 @@ function createWorkflowObligationsExtension(options = {}) {
         if (required.some((rule) => rule.id === id && rule.kind !== kind))
           return failure("kind_mismatch");
         const meta = { id, kind, revision: 1, locked: false };
-        await tx.doc(Revision2, api.conversationId, revisionKey(id, 1), text);
+        await tx.doc(Revision, api.conversationId, revisionKey(id, 1), text);
         index.items[key(id)] = meta;
         return result(meta);
       }, ctx);
@@ -186301,7 +186519,7 @@ function createWorkflowObligationsExtension(options = {}) {
             if (text === undefined)
               return failure("text_missing");
             meta.revision++;
-            await tx.doc(Revision2, api.conversationId, revisionKey(id, meta.revision), text);
+            await tx.doc(Revision, api.conversationId, revisionKey(id, meta.revision), text);
           }
           return result({ ...meta });
         }, ctx);
@@ -186323,7 +186541,7 @@ function createWorkflowObligationsExtension(options = {}) {
       if (!meta)
         return failure("missing");
       const rev = revision ?? meta.revision;
-      const record = await api.snapshot(Revision2, api.conversationId, revisionKey(id, rev), ctx);
+      const record = await api.snapshot(Revision, api.conversationId, revisionKey(id, rev), ctx);
       return record ? result({ ...meta, revision: rev, locked: meta.locked && rev === meta.revision, ...record }) : failure("missing");
     }
   });
@@ -186346,20 +186564,9 @@ function createWorkflowObligationsExtension(options = {}) {
     if (!active.length)
       return;
     const index = await api.snapshot(Artifacts2, api.conversationId, ctx);
-    const amending = new Set;
-    if (beforeTool !== undefined) {
-      const locks = new Set(active.flatMap((rule) => rule.requiresFreshLock ? [rule.requiresFreshLock] : []));
-      await Promise.all([...locks].map(async (id) => {
-        if ((await api.snapshot(ArtifactAmendments, id, ctx))?.lockState === "amending")
-          amending.add(id);
-      }));
-    }
-    const missing = active.filter((r) => {
-      if (r.requiresFreshLock && amending.has(r.requiresFreshLock))
-        return true;
-      const item = index?.items[key(r.id)];
-      return !item || item.kind !== r.kind || r.mustLock && !item.locked;
-    });
+    const ids = new Set(active.flatMap((r) => r.requiresFreshLock ? [r.id, r.requiresFreshLock] : [r.id]));
+    const items = await resolveRequirements(api, api.conversationId, ctx, ids, index?.items ?? {}, undefined, artifacts);
+    const missing = active.filter((r) => !satisfied(r, items, index?.items[key(r.id)]));
     if (!missing.length)
       return;
     return text.prompt("workflow-obligations", { missing: JSON.stringify(missing) }) || JSON.stringify({ code: "required_artifacts", missing });
@@ -186389,28 +186596,28 @@ function createWorkflowObligationsExtension(options = {}) {
 }
 var artifactKey = (id) => "artifact:" + id;
 var artifactRevKey = (id, revision) => artifactKey(id) + ":" + revision;
-async function listSessionArtifacts(harness, conversationId, ctx, limit = 100) {
+async function listSessionArtifacts(harness, conversationId, ctx, limit = 100, shared) {
   const max = Math.max(1, Math.min(500, limit));
   const index = await harness.snapshot(Artifacts2, conversationId, ctx);
   const dynamic = await harness.snapshot(WorkflowObligations, conversationId, ctx);
-  const all = Object.values(index?.items ?? {}).sort((a, b) => a.id.localeCompare(b.id));
+  const required = dynamic?.required ?? [];
+  const ids = new Set([
+    ...Object.values(index?.items ?? {}).map((item) => item.id),
+    ...required.flatMap((r) => r.requiresFreshLock ? [r.id, r.requiresFreshLock] : [r.id]),
+    ...shared?.keys() ?? []
+  ]);
+  const items = await resolveRequirements(harness, conversationId, ctx, ids, index?.items ?? {}, shared);
+  const all = [...items.values()].sort((a, b) => a.id.localeCompare(b.id));
   const facts = dynamic?.facts ?? {};
-  const locks = new Set(dynamic?.required.flatMap((r) => r.requiresFreshLock ? [r.requiresFreshLock] : []));
-  const amending = new Set;
-  await Promise.all([...locks].map(async (id) => {
-    if ((await harness.snapshot(ArtifactAmendments, id, ctx))?.lockState === "amending")
-      amending.add(id);
-  }));
-  const obligations = (dynamic?.required ?? []).map(({ requiresFreshLock, ...req }) => {
+  const obligations = required.map((rule) => {
+    const { requiresFreshLock, ...req } = rule;
     const active = whenMatches(req.when, facts);
-    const item = index?.items[artifactKey(req.id)];
-    const fresh = !requiresFreshLock || !amending.has(requiresFreshLock);
-    const satisfied = !active || fresh && !!item && item.kind === req.kind && (!req.mustLock || item.locked);
+    const item = items.get(req.id);
     return {
       ...req,
       active,
-      satisfied,
-      ...item ? { currentRevision: item.revision, locked: item.locked } : {}
+      satisfied: !active || satisfied(rule, items, index?.items[artifactKey(req.id)]),
+      ...item ? { currentRevision: item.revision, locked: fresh(item) } : {}
     };
   });
   return {
@@ -186427,7 +186634,7 @@ async function readSessionArtifact(harness, conversationId, id, ctx, options = {
   if (!meta)
     return null;
   const rev = options.revision ?? meta.revision;
-  const record = await harness.snapshot(Revision2, conversationId, artifactRevKey(id, rev), ctx);
+  const record = await harness.snapshot(Revision, conversationId, artifactRevKey(id, rev), ctx);
   if (!record)
     return null;
   let history;
@@ -186436,7 +186643,7 @@ async function readSessionArtifact(harness, conversationId, id, ctx, options = {
     const start = Math.max(1, meta.revision - cap + 1);
     const rows = await Promise.all(Array.from({ length: meta.revision - start + 1 }, async (_, idx) => {
       const r = start + idx;
-      const doc = await harness.snapshot(Revision2, conversationId, artifactRevKey(id, r), ctx);
+      const doc = await harness.snapshot(Revision, conversationId, artifactRevKey(id, r), ctx);
       return doc ? { revision: r, text: doc.text } : undefined;
     }));
     history = rows.filter((row) => row !== undefined);
@@ -186515,6 +186722,13 @@ var SpendLimit3 = defineDoc({
   checkpointWhen: () => true,
   initial: () => ({})
 });
+function spendRun(epoch, submission) {
+  if (epoch)
+    return "epoch:" + epoch;
+  if (submission === undefined)
+    throw new Error("spend_run_missing");
+  return "submission:" + submission;
+}
 async function gateBase(tx, api, key, callId) {
   const { conversationId, taskId } = api;
   const resolved = await tx.doc(ResolvedGates);
@@ -186569,12 +186783,15 @@ async function resolveGate(harness, input, ctx) {
     }
     const live = await tx.doc(LiveDoc, task.conversationId);
     const spend = record.kind === "spend_limit";
-    const matches = spend ? task.kind === SpendWait.definition.name && task.owner === live.run?.taskId : record.kind === "artifact_hold" || task.kind === ToolTask.definition.name && (live.tools?.some((slot) => slot.taskId === taskId && slot.callId === callId && slot.status !== "done") || live.nestedTools?.some((slot) => slot.taskId === taskId && slot.callId === callId && slot.status !== "done"));
+    const permission = task.kind === "rph.acp.permission";
+    const binding = task.input;
+    const matches = spend ? task.kind === SpendWait.definition.name && task.owner === live.run?.taskId : permission ? approval && record.kind === "tool_approval" && binding && typeof binding === "object" && !Array.isArray(binding) && binding.key === key && binding.digest === input.digest && binding.callId === callId && binding.revision === expectedRevision && (await tx.doc(ActorState, task.conversationId)).id === record.actorId : record.kind === "artifact_hold" || task.kind === ToolTask.definition.name && (live.tools?.some((slot) => slot.taskId === taskId && slot.callId === callId && slot.status !== "done") || live.nestedTools?.some((slot) => slot.taskId === taskId && slot.callId === callId && slot.status !== "done"));
     if (!matches) {
       delete pending.byTask[taskId];
       return { status: "expired" };
     }
     const { id, runEpochId } = record;
+    const limit = spend && approval && input.decision === "approve_spend_limit" ? await tx.doc(SpendLimit3, task.conversationId) : undefined;
     const sent = approval ? await tx.signal(task.id, ApprovalSignal, key, {
       digest: input.digest,
       callId,
@@ -186593,12 +186810,17 @@ async function resolveGate(harness, input, ctx) {
     delete pending.byTask[taskId];
     if (sent !== "delivered")
       return { status: "expired" };
-    if (approval && input.nextSpendLimitUsd !== undefined) {
-      const limit = await tx.doc(SpendLimit3, task.conversationId);
-      limit.run = runEpochId ?? "submission:" + live.run?.inputs[0];
-      limit.nextSpendLimitUsd = input.nextSpendLimitUsd;
+    if (limit && approval) {
+      limit.run = spendRun(runEpochId, live.run?.inputs[0]);
+      if (input.nextSpendLimitUsd === undefined) {
+        limit.approved = true;
+        delete limit.nextSpendLimitUsd;
+      } else {
+        delete limit.approved;
+        limit.nextSpendLimitUsd = input.nextSpendLimitUsd;
+      }
     }
-    if (approval && input.decision === "end_job")
+    if (approval && input.decision === "end_job" && !permission)
       abort = live.run?.taskId;
     recent.push({ id, key, taskId, callId, revision: expectedRevision, ...approval && { digest: input.digest } });
     if (recent.length > 500)
@@ -186766,12 +186988,21 @@ function createSpendLimitGate(getHarness, readSpend) {
         const wait = await harness.commit(async (tx) => {
           const limit = await tx.doc(SpendLimit3, api.conversationId);
           const live = await tx.doc(LiveDoc, api.conversationId);
-          const run = await currentRunEpoch(tx, api.conversationId) ?? "submission:" + live.run?.inputs[0];
-          const limitUsd = limit.run === run ? limit.nextSpendLimitUsd ?? snapshot.limitUsd : snapshot.limitUsd;
-          if (snapshot.currentUsd < limitUsd)
+          const run = spendRun(await currentRunEpoch(tx, api.conversationId), live.run?.inputs[0]);
+          if (limit.run !== run) {
+            limit.run = run;
+            limit.baseUsd = snapshot.currentUsd;
+            limit.baseTokens = snapshot.tokensUsed;
+            delete limit.nextSpendLimitUsd;
+            delete limit.approved;
+          }
+          const currentUsd = Math.max(0, snapshot.currentUsd - (limit.baseUsd ?? 0));
+          const tokensUsed = Math.max(0, snapshot.tokensUsed - (limit.baseTokens ?? 0));
+          const limitUsd = limit.nextSpendLimitUsd ?? snapshot.limitUsd;
+          if (limit.approved || currentUsd < limitUsd)
             return;
           const callId = `spend:${api.taskId}:${live.generation?.attempt ?? 1}`;
-          return tx.createTask(SpendWait, { callId, spendSnapshot: { ...snapshot, limitUsd } }, { ownership: { kind: "task", taskId: api.taskId }, abandonOnRestart: true });
+          return tx.createTask(SpendWait, { callId, spendSnapshot: { currentUsd, tokensUsed, limitUsd } }, { ownership: { kind: "task", taskId: api.taskId }, abandonOnRestart: true });
         }, ctx);
         if (wait === undefined)
           return;
@@ -189560,6 +189791,470 @@ function createRphFitImagesExtension(options = {}) {
     }
   })] };
 }
+// src/multiplex/adapter/artifacts.ts
+var Revision2 = defineDocFamily({
+  scope: "conversation",
+  history: "rewindable",
+  fork: "asOf",
+  version: 1,
+  checkpointWhen: () => true,
+  kind: "rph.artifact.revision",
+  family: true,
+  initial: (text) => ({ text })
+});
+var Catalog = defineDocFamily({
+  kind: "mux.index",
+  scope: "session",
+  version: 1,
+  family: true,
+  initial: (seed) => seed,
+  checkpointWhen: () => true
+});
+function actionOf(input, actor) {
+  if ("artifactId" in input) {
+    if (input.action !== "upsertPart" && input.action !== "editPart")
+      return input;
+    const { artifactId, partId, content, metadata, expectedRevision, now, authorSeatId, expectedPartRevision } = input;
+    const base = {
+      artifactId,
+      partId,
+      content,
+      ...metadata && { metadata },
+      ...expectedRevision !== undefined && { expectedRevision },
+      ...now !== undefined && { now }
+    };
+    return input.action === "editPart" ? { ...base, action: input.action, expectedPartRevision: input.expectedPartRevision, ...authorSeatId && { authorSeatId } } : {
+      ...base,
+      action: input.action,
+      authorSeatId: input.authorSeatId,
+      ...input.afterPartId !== undefined && { afterPartId: input.afterPartId },
+      ...expectedPartRevision !== undefined && { expectedPartRevision }
+    };
+  }
+  const { id: artifactId, action, revision, expectedRevision = revision } = input;
+  if (revision !== undefined && expectedRevision !== revision)
+    throw new Error("ambiguous_revision");
+  const base = { artifactId, ...expectedRevision !== undefined && { expectedRevision } };
+  switch (action) {
+    case "create":
+      return { ...base, action, kind: input.kind, ...input.membrane && { membrane: input.membrane } };
+    case "revise":
+      return {
+        ...base,
+        action: "upsertPart",
+        partId: "body",
+        authorSeatId: input.authorSeatId ?? actor,
+        content: input.text,
+        ...input.expectedPartRevision !== undefined && { expectedPartRevision: input.expectedPartRevision }
+      };
+    case "upsertPart":
+    case "editPart": {
+      const part = {
+        ...base,
+        partId: input.partId,
+        content: "text" in input ? input.text : input.content,
+        ...input.metadata && { metadata: input.metadata }
+      };
+      return input.action === "editPart" ? {
+        ...part,
+        action: input.action,
+        expectedPartRevision: input.expectedPartRevision,
+        ...input.authorSeatId && { authorSeatId: input.authorSeatId }
+      } : {
+        ...part,
+        action: input.action,
+        authorSeatId: input.authorSeatId,
+        ...input.afterPartId && { afterPartId: input.afterPartId },
+        ...input.expectedPartRevision !== undefined && { expectedPartRevision: input.expectedPartRevision }
+      };
+    }
+    case "releaseThrough":
+      return { ...base, action, partId: input.partId };
+    case "signOff":
+    case "lock":
+      return { ...base, action, seatId: input.seatId ?? actor };
+    case "amend":
+      if (!expectedRevision)
+        throw new Error("revision_required");
+      return { ...base, action, reason: input.reason, expectedRevision, seatId: input.seatId ?? actor };
+  }
+}
+async function publish2(tx, conversationId, artifact, parts, state) {
+  const item = artifactMeta(artifact, state);
+  const key = "artifact:" + artifact.id;
+  (await tx.doc(Artifacts2, conversationId)).items[key] = item;
+  if (state.lockState !== "amending") {
+    await tx.doc(Revision2, conversationId, key + ":" + artifact.revision, parts.map((p) => p.content).join(`
+`));
+  }
+  return item;
+}
+async function viewerSeat(harness, conv, ctx) {
+  const [actor, roster] = await Promise.all([
+    harness.snapshot(ActorState, conv, ctx),
+    harness.snapshot(MuxSeatsDocToken, "roster", ctx)
+  ]);
+  return actor?.id ? roster?.seats[seatId(actor.id)] : undefined;
+}
+async function listArtifacts(harness, mux, conv, ctx, limit = 100) {
+  const source = mux.source;
+  const [seat, docs] = await Promise.all([
+    viewerSeat(harness, conv, ctx),
+    source ? resolveLineageDocumentsByKind(source, mux.lineage, "mux.artifact", ctx) : harness.snapshot(Catalog, "catalog", ctx).then((catalog) => Promise.all((catalog?.artifacts ?? []).map(async (id) => {
+      const doc = await harness.snapshot(MuxArtifactDocFamily, id, ctx);
+      if (!doc)
+        throw new Error("artifact_missing");
+      return doc;
+    })))
+  ]);
+  const shared = new Map;
+  await Promise.all(docs.map(async (doc) => {
+    const visible = seat && canSeatObserve(seat, doc.membrane);
+    shared.set(doc.id, visible ? artifactMeta(doc, source ? await resolveOverlay(source, mux.lineage, ArtifactAmendments, doc.id, ctx) : await harness.snapshot(ArtifactAmendments, doc.id, ctx)) : null);
+  }));
+  return listSessionArtifacts(harness, conv, ctx, limit, shared);
+}
+async function readArtifact(harness, mux, conv, id, ctx, options) {
+  const doc = mux.source ? await resolveLineageDocument(mux.source, mux.lineage, { kind: "mux.artifact", key: id }, ctx) : await harness.snapshot(MuxArtifactDocFamily, id, ctx);
+  if (!doc)
+    return readSessionArtifact(harness, conv, id, ctx, options);
+  const seat = await viewerSeat(harness, conv, ctx);
+  if (!seat || !canSeatObserve(seat, doc.membrane))
+    return null;
+  const state = mux.source ? await resolveOverlay(mux.source, mux.lineage, ArtifactAmendments, id, ctx) : await harness.snapshot(ArtifactAmendments, id, ctx);
+  const meta = artifactMeta(doc, state);
+  if (options.revision !== undefined && options.revision !== meta.revision) {
+    const past = await readSessionArtifact(harness, conv, id, ctx, options);
+    if (!past)
+      return null;
+    return {
+      id,
+      kind: past.kind,
+      revision: past.revision,
+      text: past.text,
+      locked: false,
+      ...past.history && { history: past.history }
+    };
+  }
+  const parts = await Promise.all(doc.partOrder.map(async (partId) => {
+    const key = id + ":" + partId;
+    const part = mux.source ? await resolveLineageDocument(mux.source, mux.lineage, { kind: "mux.artifact.part", key }, ctx) : await harness.snapshot(MuxArtifactPartDocFamily, key, ctx);
+    if (!part || part.artifactId !== id || part.partId !== partId)
+      throw new Error("artifact_part_missing");
+    return part;
+  }));
+  const view = artifactView({ ...doc, parts }, state);
+  const text = view.parts.map((p) => p.content).join(`
+`);
+  if (!options.includeHistory)
+    return { ...meta, text, parts: view.parts };
+  const saved = await readSessionArtifact(harness, conv, id, ctx, options);
+  const history = saved?.history?.filter((h) => h.revision < meta.revision) ?? [];
+  history.push({ revision: meta.revision, text });
+  return { ...meta, text, parts: view.parts, history: history.slice(-Math.max(1, Math.min(options.historyLimit ?? 25, 100))) };
+}
+
+class MutationRejected extends Error {
+  result;
+  constructor(result) {
+    super(result.error);
+    this.result = result;
+  }
+}
+async function apply2(tx, action) {
+  const result = await mutateMuxArtifact(tx, action);
+  if (!result.ok)
+    throw new MutationRejected(result);
+  return result;
+}
+function conflict2(currentRevision) {
+  throw new MutationRejected({ ok: false, error: "conflict_revision", currentRevision });
+}
+async function amend(tx, input, artifact, state) {
+  const artifactId = artifact.id;
+  if (input.action === "beginAmend") {
+    if (state.lockState !== "locked" || !artifact.locked)
+      throw new MutationRejected({ ok: false, error: "not_locked" });
+    if (input.expectedLockedRevision !== state.lockedRevision)
+      conflict2(state.lockedRevision);
+    state.lockState = "amending";
+    state.amendingBy = input.actorSeatId;
+    state.draftRevision = state.lockedRevision + 1;
+    return { artifact };
+  }
+  if (state.lockState !== "amending" || !state.amendingBy)
+    throw new MutationRejected({ ok: false, error: "not_amending" });
+  if (input.expectedDraftRevision !== state.draftRevision)
+    conflict2(state.draftRevision);
+  const seatId = state.amendingBy;
+  const draft = state.draft && ArtifactAmendments.parse(copyJson(state)).draft;
+  delete state.amendingBy;
+  delete state.draft;
+  state.lockState = "locked";
+  if (input.action === "cancelAmend") {
+    state.draftRevision = state.lockedRevision;
+    return { artifact };
+  }
+  const content = input.content ?? input.text;
+  if (input.content !== undefined && input.text !== undefined && input.content !== input.text)
+    throw new MutationRejected({ ok: false, error: "ambiguous_content" });
+  let current = await apply2(tx, {
+    action: "amend",
+    artifactId,
+    expectedRevision: artifact.revision,
+    seatId,
+    reason: "relockAmend"
+  });
+  const changed = new Set(input.amendedSectionIds);
+  for (const edit of draft?.edits ?? []) {
+    if (edit.artifactId !== artifactId || edit.action !== "upsertPart" && edit.action !== "editPart")
+      throw new Error("invalid_draft_edit");
+    current = await apply2(tx, { ...edit, expectedRevision: current.artifact.revision });
+    changed.add(edit.partId);
+  }
+  if (draft)
+    Object.assign(state.parts, draft.metadata);
+  if (content !== undefined) {
+    current = await apply2(tx, {
+      action: "upsertPart",
+      artifactId,
+      partId: "body",
+      authorSeatId: seatId,
+      content,
+      expectedRevision: current.artifact.revision
+    });
+    changed.add("body");
+    state.parts.body ??= { readiness: "drafting" };
+  }
+  const locked = await apply2(tx, { action: "lock", artifactId, seatId, expectedRevision: current.artifact.revision });
+  state.lockedRevision = state.draftRevision = locked.artifact.revision;
+  for (const [id, part] of Object.entries(state.parts)) {
+    if (changed.has(id) || part.feedsFromSectionIds?.some((section) => changed.has(section)))
+      part.readiness = "superseded";
+    else if (part.readiness !== "released")
+      part.readiness = "anchored";
+  }
+  return { artifact: locked.artifact, part: current.part };
+}
+var validateAction = compile(MuxArtifactActionSchema);
+function dependencies(input, old) {
+  const based = ("basedOnArtifactRevision" in input ? input.basedOnArtifactRevision : undefined) ?? old?.basedOnArtifactRevision;
+  const feeds = ("feedsFromSectionIds" in input ? input.feedsFromSectionIds : undefined) ?? old?.feedsFromSectionIds;
+  return { ...based !== undefined && { basedOnArtifactRevision: based }, ...feeds && { feedsFromSectionIds: [...feeds] } };
+}
+async function stageEdit2(tx, input, edit, artifact, state, mux, ctx) {
+  if (!validateAction.check(edit))
+    throw new MutationRejected({ ok: false, error: "invalid_draft_edit" });
+  const { partId, artifactId } = edit;
+  if (Object.hasOwn(Object.prototype, partId))
+    throw new MutationRejected({ ok: false, error: "invalid_part" });
+  state.draft ??= { edits: [], order: [...artifact.partOrder], changed: {}, metadata: {} };
+  const { edits, order, changed, metadata } = state.draft;
+  let old = changed[partId];
+  if (!old && order.includes(partId)) {
+    const key = artifactId + ":" + partId;
+    old = mux.source ? await resolveLineageDocument(mux.source, mux.lineage, { kind: "mux.artifact.part", key }, ctx) : await tx.doc(MuxArtifactPartDocFamily, key, null);
+    if (!old)
+      throw new Error("artifact_part_missing");
+  }
+  if (!old && edit.action === "editPart")
+    throw new MutationRejected({ ok: false, error: "not_found" });
+  const revision = old?.revision ?? 0;
+  if (edit.expectedPartRevision !== undefined && edit.expectedPartRevision !== revision)
+    conflict2(revision);
+  if (edit.action === "upsertPart" && (!old || edit.afterPartId !== undefined)) {
+    const after = edit.afterPartId;
+    const released = artifact.releasedThroughPart ? order.indexOf(artifact.releasedThroughPart) : -1;
+    if (after !== undefined && (!order.includes(after) || after === partId || order.indexOf(after) < released) || old && order.indexOf(partId) <= released)
+      throw new MutationRejected({ ok: false, error: "invalid_order" });
+    if (old)
+      order.splice(order.indexOf(partId), 1);
+    order.splice(after === undefined ? order.length : order.indexOf(after) + 1, 0, partId);
+  }
+  const updatedAt = edit.now ?? Date.now();
+  const part = MuxArtifactPartDocFamily.parse(copyJson({
+    ...old,
+    partId,
+    artifactId,
+    content: edit.content,
+    authorSeatId: edit.authorSeatId ?? old?.authorSeatId,
+    revision: revision + 1,
+    updatedAt,
+    ...edit.metadata && { metadata: edit.metadata }
+  }));
+  changed[partId] = part;
+  metadata[partId] = { ...dependencies(input, metadata[partId] ?? state.parts[partId]), readiness: "drafting" };
+  edits.push({ ...edit, now: updatedAt, expectedPartRevision: revision });
+  state.draftRevision++;
+  return { artifact, part };
+}
+async function mutate(tx, input, actor, author, existing, state, mux, ctx) {
+  const action = actionOf(input, actor);
+  const { artifactId, expectedRevision } = action;
+  const revision = (existing?.revision ?? 0) + (state.draft?.edits.length ?? 0);
+  if (expectedRevision !== undefined && expectedRevision !== revision)
+    conflict2(revision);
+  if ("partId" in action && Object.hasOwn(Object.prototype, action.partId))
+    throw new MutationRejected({ ok: false, error: "invalid_part" });
+  if (state.lockState === "amending") {
+    if (existing && (action.action === "editPart" || action.action === "upsertPart"))
+      return stageEdit2(tx, input, action, existing, state, mux, ctx);
+    throw new MutationRejected({ ok: false, error: "amending" });
+  }
+  let releasing = [];
+  if (action.action === "releaseThrough" && existing) {
+    releasing = existing.partOrder.slice(0, existing.partOrder.indexOf(action.partId) + 1);
+    if (releasing.some((id) => state.parts[id]?.readiness === "superseded"))
+      throw new MutationRejected({ ok: false, error: "part_superseded", partReadiness: readiness(state) });
+  }
+  const locked = existing?.locked && (action.action === "releaseThrough" || input.action === "upsertPart" || input.action === "editPart" || action.action === "lock" && Object.values(state.parts).some((p) => p.readiness === "superseded"));
+  let current;
+  if (locked) {
+    const open = await apply2(tx, {
+      action: "amend",
+      artifactId,
+      expectedRevision: existing.revision,
+      seatId: author,
+      reason: action.action
+    });
+    current = await apply2(tx, { ...action, expectedRevision: open.artifact.revision });
+  } else
+    current = await apply2(tx, action);
+  if ("text" in input && input.text !== undefined && (action.action === "create" || action.action === "amend"))
+    current = await apply2(tx, {
+      action: "upsertPart",
+      artifactId,
+      partId: "body",
+      content: input.text,
+      authorSeatId: author,
+      expectedRevision: current.artifact.revision
+    });
+  const part = current.part;
+  if (locked && action.action !== "lock") {
+    if (action.action === "releaseThrough")
+      for (const seatId of existing.signOffs)
+        current = await apply2(tx, { action: "signOff", artifactId, seatId, expectedRevision: current.artifact.revision });
+    current = await apply2(tx, {
+      action: "lock",
+      artifactId,
+      seatId: existing.lockedBy ?? author,
+      expectedRevision: current.artifact.revision
+    });
+  }
+  const { artifact } = current;
+  if (action.action === "lock") {
+    state.lockState = "locked";
+    state.lockedRevision = state.draftRevision = artifact.revision;
+    for (const part of Object.values(state.parts))
+      if (part.readiness !== "released")
+        part.readiness = "anchored";
+  } else if (action.action === "amend")
+    state.lockState = "drafting";
+  if (state.lockState === "drafting")
+    state.draftRevision = artifact.revision;
+  if (part) {
+    const old = state.parts[part.partId];
+    const info = dependencies(input, old);
+    const anchored = state.lockState === "locked" && "basedOnArtifactRevision" in input && input.basedOnArtifactRevision === state.lockedRevision;
+    state.parts[part.partId] = {
+      ...info,
+      readiness: anchored ? "anchored" : old?.readiness === "superseded" ? "superseded" : "drafting"
+    };
+  }
+  for (const id of releasing)
+    state.parts[id].readiness = "released";
+  return { artifact, part };
+}
+async function changeArtifact(harness, mux, conversationId, input, ctx) {
+  const id = "artifactId" in input ? input.artifactId : input.id;
+  const local = !mux.source && await harness.snapshot(MuxArtifactDocFamily, id, ctx);
+  try {
+    return await harness.commit(async (tx) => {
+      await mux.bind(tx, ctx);
+      const actor = seatId((await tx.doc(ActorState, conversationId)).id);
+      const { seats } = await tx.doc(MuxSeatsDocToken, "roster", null);
+      const author = ("actorSeatId" in input ? input.actorSeatId : ("seatId" in input) ? input.seatId : ("authorSeatId" in input) ? input.authorSeatId : undefined) ?? actor;
+      if (!Object.hasOwn(seats, author))
+        throw new Error("seat_missing");
+      const existing = mux.source ? await resolveLineageDocument(mux.source, mux.lineage, { kind: "mux.artifact", key: id }, ctx) : local ? MuxArtifactDocFamily.parse(copyJson(await tx.doc(MuxArtifactDocFamily, id, null))) : undefined;
+      if (!existing && input.action !== "create")
+        return { ok: false, error: "not_found" };
+      if (existing && !canSeatObserve(seats[author], existing.membrane))
+        return { ok: false, error: "not_found" };
+      if (existing && "kind" in input && input.kind !== undefined && existing.kind !== input.kind)
+        return { ok: false, error: "kind_mismatch" };
+      const obligations = await tx.doc(WorkflowObligations, conversationId);
+      if (input.action === "create" && obligations.required.some((r) => r.id === id && r.kind !== input.kind))
+        return { ok: false, error: "kind_mismatch" };
+      const inherited = mux.source && mux.lineage.ancestry.length ? await resolveOverlay(mux.source, mux.lineage, ArtifactAmendments, id, ctx, true) : undefined;
+      const state = await tx.doc(ArtifactAmendments, id, inherited ?? initialState(id, existing));
+      if (existing)
+        await preserveOverlay(tx, ArtifactAmendments.definition.kind, id, state);
+      const { artifact, part } = input.action === "beginAmend" || input.action === "relockAmend" || input.action === "cancelAmend" ? await amend(tx, input, existing, state) : await mutate(tx, input, actor, author, existing, state, mux, ctx);
+      if (!canSeatObserve(seats[author], artifact.membrane))
+        throw new Error("artifact_forbidden");
+      const parts = state.lockState === "amending" ? [] : await Promise.all(artifact.partOrder.map(async (partId) => {
+        const key = id + ":" + partId;
+        const inherited = mux.source && mux.lineage.ancestry.length ? await resolveLineageDocument(mux.source, mux.lineage, { kind: "mux.artifact.part", key }, ctx) : undefined;
+        return MuxArtifactPartDocFamily.parse(copyJson(await tx.doc(MuxArtifactPartDocFamily, key, inherited ?? null)));
+      }));
+      const item = seats[actor] && canSeatObserve(seats[actor], artifact.membrane) ? await publish2(tx, conversationId, artifact, parts, state) : undefined;
+      const { locked, ...lock } = lockInfo(state);
+      const projected = {
+        ...artifact,
+        locked,
+        revision: artifact.revision + (state.draft?.edits.length ?? 0),
+        partOrder: [...state.draft?.order ?? artifact.partOrder]
+      };
+      if (!locked)
+        delete projected.lockedBy;
+      if (state.draft?.edits.length)
+        projected.signOffs = [];
+      return { ok: true, artifact: projected, ...part && { part }, ...item && { item }, ...lock, partReadiness: readiness(state) };
+    }, ctx);
+  } catch (error) {
+    if (error instanceof MutationRejected)
+      return error.result;
+    throw error;
+  }
+}
+async function promote(harness, mux, sql, conversationId, args, ctx) {
+  if (!sql)
+    throw new Error("postgres_required");
+  const resolver = createPostgresStorageResolver(sql);
+  try {
+    const [source] = await sql`SELECT id FROM rph_catalog_sessions WHERE id = ${args.fromSessionId}`;
+    if (!source)
+      throw new Error("session_missing");
+    const from = await lineageOf(await resolver.open(args.fromSessionId), ctx);
+    if (!from || from.parentSessionId !== mux.id)
+      throw new Error("invalid_parent");
+    await resolver.bind(from);
+    await resolver.bind(mux.lineage);
+    return await harness.commit(async (tx) => {
+      await mux.bind(tx, ctx);
+      const result = await promoteArtifacts(resolver.handles, tx, { ...args, toSessionId: mux.id, ctx });
+      const actor = seatId((await tx.doc(ActorState, conversationId)).id);
+      const { seats } = await tx.doc(MuxSeatsDocToken, "roster", null);
+      for (const artifact of result) {
+        if (!seats[actor] || !canSeatObserve(seats[actor], artifact.membrane))
+          throw new Error("artifact_forbidden");
+        const sourceState = await resolveOverlay(resolver.handles, from, ArtifactAmendments, artifact.id, ctx);
+        if (sourceState?.lockState === "amending")
+          throw new Error("amending");
+        const state = await tx.doc(ArtifactAmendments, artifact.id, initialState(artifact.id, artifact));
+        if (state.lockState === "amending")
+          throw new Error("amending");
+        await preserveOverlay(tx, ArtifactAmendments.definition.kind, artifact.id, state);
+        Object.assign(state, sourceState ?? initialState(artifact.id, artifact));
+        await publish2(tx, conversationId, artifact, artifact.parts, state);
+      }
+      return result;
+    }, ctx);
+  } finally {
+    await resolver.close();
+  }
+}
 
 // src/daemon/workers/rooms.ts
 function followMultiplex({ harness, mux }, self2) {
@@ -189586,7 +190281,7 @@ function followMultiplex({ harness, mux }, self2) {
     }
     const changes = harness.observeCommits({
       advance({ changes }) {
-        if (!changes.some((c) => c.type === "document" && c.record.kind.startsWith("mux.")))
+        if (!changes.some((c) => c.type === "document" && (c.record.kind.startsWith("mux.") || c.record.kind === "rph.artifact.amendment")))
           return;
         dirty = true;
         queueMicrotask(() => void refresh());
@@ -189620,7 +190315,7 @@ function createRoom({ harness, rooms, rootActorId }, id, self2) {
   });
   return {
     room,
-    postMessage: ({ actorId, text, to, wake = false, delivery, stage }, ctx) => rooms.say(actorId, { room: id, text, to: to ?? "*", wake, delivery, stage }, ctx),
+    postMessage: ({ actorId, text, to, wake = false, delivery, stage, urgent }, ctx) => rooms.say(actorId, { room: id, text, to: to ?? "*", wake, delivery, stage, urgent }, ctx),
     listMessages: ({ before, limit, actorId }, ctx) => rooms.messages(id, actorId ?? rootActorId, ctx, before, limit),
     updatePart: ({ part, text, revision, actorId }, ctx) => rooms.updatePart(id, actorId ?? rootActorId, part, text, revision, ctx),
     addMember: ({ actorId, partitionKey }, ctx) => rooms.addMember(id, actorId, ctx, partitionKey !== undefined ? { partitionKey } : undefined),
@@ -189918,19 +190613,25 @@ function normalizeCrossProviderThinking(messages, targetProvider) {
     return content.length === message.content.length ? message : { ...message, content };
   });
 }
+var routed = new WeakSet;
+function thinkingAtDispatch(models) {
+  routed.add(models);
+  return (context, targetProvider) => ({
+    ...context,
+    messages: normalizeCrossProviderThinking(context.messages, targetProvider)
+  });
+}
 function zonedPromptHook({ statelessWindow = false } = {}) {
   const prompts = new WeakMap;
   return hook(GenerationTask, {
     async beforeRequest(request, api, ctx) {
-      const [agent, live] = await Promise.all([
-        api.snapshot(AgentDoc, api.conversationId, ctx),
-        api.snapshot(LiveDoc, api.conversationId, ctx)
-      ]);
-      const provider = agent?.model?.provider;
-      let messages = provider ? normalizeCrossProviderThinking(request.messages, provider) : request.messages;
-      const pinned = live?.generation?.model?.provider;
-      if (pinned && pinned !== provider)
-        messages = normalizeCrossProviderThinking(messages, pinned);
+      let messages = request.messages;
+      if (!routed.has(api.models)) {
+        const ref = (await api.snapshot(LiveDoc, api.conversationId, ctx))?.generation?.model ?? (await api.snapshot(AgentDoc, api.conversationId, ctx))?.model;
+        const targetProvider = ref && api.models.getModel(ref.provider, ref.modelId)?.provider;
+        if (targetProvider)
+          messages = normalizeCrossProviderThinking(messages, targetProvider);
+      }
       const initial = getInitialSystemMessage(messages);
       if (!initial)
         return { messages };
@@ -190730,28 +191431,49 @@ function createDelegateExtension(options) {
       await api.details(job, ctx);
       if (background)
         return result(job);
-      const key = "child";
-      const signal = await api.readSignal(SubmissionSettled, key, ctx);
-      if (signal) {
-        if (signal.kind !== "value" || signal.value.conversationId !== job.conversationId)
-          return failure("delegate_signal");
-        const reply = await api.commit((tx) => answer4(tx, signal.value), ctx);
-        return result({ ...job, ...reply }, reply.status !== "done");
+      const key = "child", signalKey = delegateSignalKey(api.taskId);
+      let parked = false;
+      try {
+        const wake = await api.readSignal(WaitGraphWakeSignal, signalKey, ctx);
+        if (wake?.kind === "value" && wake.value.kind === "cycle_detected") {
+          const child = await api.conversation(job.conversationId, ctx);
+          if (!child)
+            return failure("delegate_missing");
+          await child.abort(ctx);
+          return result({ status: wake.value.kind, cyclePath: wake.value.cyclePath, brokenEdge: wake.value.brokenEdge });
+        }
+        const signal = await api.readSignal(SubmissionSettled, key, ctx);
+        if (signal) {
+          if (signal.kind !== "value" || signal.value.conversationId !== job.conversationId)
+            return failure("delegate_signal");
+          const reply = await api.commit((tx) => answer4(tx, signal.value), ctx);
+          return result({ ...job, ...reply }, reply.status !== "done");
+        }
+        const child = await api.conversation(job.conversationId, ctx);
+        if (!child)
+          return failure("delegate_missing");
+        const edge = await api.commit((tx) => registerDelegateWait(tx, api, child.id, api.taskId), ctx);
+        if (!edge.ok)
+          return result({ status: edge.status, cyclePath: edge.cyclePath, brokenEdge: edge.brokenEdge });
+        await api.commit(async (tx) => {
+          const id = await child.admit(tx, {
+            type: "input",
+            content: prompt,
+            requestId: "delegate-" + api.taskId,
+            notify: { taskId: api.taskId, key }
+          });
+          if (job.runEpochId)
+            await recordRunEpochSubmission(tx, job.runEpochId, child.id, id);
+        }, ctx);
+        parked = true;
+        return { kind: "sleep", signals: [WaitGraphWakeSignal.key(signalKey), SubmissionSettled.key(key)] };
+      } finally {
+        if (!parked)
+          await api.commit((tx) => clearDelegateWait(tx, api.conversationId, api.taskId), ctx);
       }
-      const child = await api.conversation(job.conversationId, ctx);
-      if (!child)
-        return failure("delegate_missing");
-      await api.commit(async (tx) => {
-        const id = await child.admit(tx, {
-          type: "input",
-          content: prompt,
-          requestId: "delegate-" + api.taskId,
-          notify: { taskId: api.taskId, key }
-        });
-        if (job.runEpochId)
-          await recordRunEpochSubmission(tx, job.runEpochId, child.id, id);
-      }, ctx);
-      return { kind: "sleep", signals: [SubmissionSettled.key(key)] };
+    },
+    async cancel(_, api, ctx) {
+      await api.commit((tx) => clearDelegateWait(tx, api.conversationId, api.taskId), ctx);
     }
   });
   const control = defineTool({
@@ -190886,7 +191608,7 @@ import { join as join4, matchesGlob, resolve as resolve4, sep as sep2 } from "no
 var digest = (bytes) => createHash7("sha256").update(bytes).digest("hex");
 var lockPrefix = ".rph-cas-";
 function permitted(path, paths) {
-  if (!paths?.length)
+  if (paths === undefined)
     return true;
   if (/[\\:\0]/.test(path) || path.split("/").some((p) => !p || p === "." || p === ".."))
     return false;
@@ -191177,7 +191899,9 @@ function createLayeredFileTools({ roots, overlay, unreached = [], allowedTopDirs
     parameters: obj({ glob: opt(str()), limit: opt(int({ minimum: 1 })) }),
     async execute({ glob = "**/*", limit = findLimit }, api, ctx) {
       const paths = (await api.snapshot(DelegationScopeDoc, api.conversationId, ctx))?.allowedPaths;
-      if (paths?.length) {
+      if (paths?.length === 0)
+        return failure("path_forbidden");
+      if (paths !== undefined) {
         if (glob.startsWith("/") || glob.split("/").includes("..") || /[\\:\0]/.test(glob))
           return failure("path_forbidden");
         const prefix = glob.split(/[?*\[({!@+]/, 1)[0];
@@ -198278,6 +199002,14 @@ var structural = new Set([
   "mux.artifact",
   "rph.artifact.amendment"
 ]);
+var EventSequence = defineDoc({
+  kind: "rph.event-seq",
+  version: 1,
+  scope: "session",
+  initial: () => ({ reservedUntil: 0 }),
+  checkpointWhen: () => true
+});
+var reservationSize = 65536;
 function safeUtf16Chunk(pendingHighSurrogate, nextChunk) {
   const text = pendingHighSurrogate + nextChunk;
   const last = text.charCodeAt(text.length - 1);
@@ -198293,24 +199025,71 @@ function createSessionEventStream(harness, rootId, options) {
   const headEventSeq = new Cell(0);
   const sourceSeq = new Map;
   const calls = new Map;
+  let floor = 0;
+  let reservedUntil = 0;
   let droppedBeforeSeq = 0;
   let closed = false;
-  function emit({ at = Date.now(), reuseSourceSeq, ...event }) {
+  async function reserve(initial) {
+    const start = await harness.commit(async (tx) => {
+      const doc = await tx.doc(EventSequence);
+      const start = doc.reservedUntil;
+      if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(start + reservationSize))
+        throw new RangeError("invalid_event_sequence");
+      if (!initial && start !== reservedUntil)
+        throw new Error("event_stream_replaced");
+      doc.reservedUntil = start + reservationSize;
+      return start;
+    }, BACKGROUND_CONTEXT);
+    reservedUntil = start + reservationSize;
+    if (initial) {
+      floor = droppedBeforeSeq = start;
+      headEventSeq.set(start);
+    }
+  }
+  function emit({ at = Date.now(), ...event }) {
     if (closed)
       throw new Error("event_stream_closed");
     const eventSeq = headEventSeq.value + 1;
-    const previous = sourceSeq.get(event.sourceId) ?? 0;
-    const seq = reuseSourceSeq && previous ? previous : previous + 1;
-    sourceSeq.set(event.sourceId, seq);
+    if (eventSeq >= reservedUntil)
+      throw new RangeError("event_sequence_unreserved");
+    if (eventSeq === reservedUntil - reservationSize / 2) {
+      queueMicrotask(() => {
+        if (closed)
+          return;
+        reserve(false).catch((error) => {
+          console.error("event_sequence_reservation_failed", error);
+          close();
+        });
+      });
+    }
+    const key = event.sourceId + ":" + event.callId;
+    const call = event.kind === "structural" ? undefined : calls.get(key);
+    const seq = call?.sourceSeq ?? (sourceSeq.get(event.sourceId) ?? floor) + 1;
+    if (call?.sourceSeq === undefined)
+      sourceSeq.set(event.sourceId, seq);
+    if (event.kind !== "structural") {
+      if (event.state === "completed" || event.state === "failed" || event.state === "aborted")
+        calls.delete(key);
+      else {
+        const active = call ?? {};
+        active.sourceSeq = seq;
+        if (event.state !== undefined)
+          active.state = event.state;
+        if (!call)
+          calls.set(key, active);
+      }
+    }
     const item = { ...event, eventSeq, sourceSeq: seq, at };
     ring[(eventSeq - 1) % capacity] = item;
-    droppedBeforeSeq = Math.max(0, eventSeq - capacity);
+    droppedBeforeSeq = Math.max(floor, eventSeq - capacity);
     headEventSeq.set(eventSeq);
     return item;
   }
   function readEvents(input) {
+    if (closed)
+      throw new Error("event_stream_closed");
     const limit = Math.min(Math.max(1, input.limit ?? 200), 200);
-    const gapDetected = Boolean(droppedBeforeSeq > 0 && input.afterEventSeq < droppedBeforeSeq);
+    const gapDetected = input.afterEventSeq < droppedBeforeSeq;
     const head = headEventSeq.value;
     const events = [];
     for (let seq = Math.max(droppedBeforeSeq, input.afterEventSeq) + 1;seq <= head && events.length < limit; seq++) {
@@ -198323,11 +199102,7 @@ function createSessionEventStream(harness, rootId, options) {
     const call = calls.get(key);
     if (call?.state === state)
       return;
-    emit({ sourceId, callId, kind: "call_state", state, reuseSourceSeq: !!call });
-    if (state === "completed" || state === "failed" || state === "aborted")
-      calls.delete(key);
-    else
-      calls.set(key, { ...call, state });
+    emit({ sourceId, callId, kind: "call_state", state });
   }
   function text(sourceId, callId, blocks, attempt, dropped) {
     const key = sourceId + ":" + callId;
@@ -198366,9 +199141,12 @@ function createSessionEventStream(harness, rootId, options) {
     }
     const chunk = safeUtf16Chunk(cursor.carry, parts.join(""));
     cursor.carry = chunk.carry;
+    if (call)
+      call.cursor = cursor;
+    else
+      calls.set(key, { cursor });
     if (chunk.emit)
-      emit({ sourceId, callId, kind: "delta", text: chunk.emit, reuseSourceSeq: !!call });
-    calls.set(key, { ...call, cursor });
+      emit({ sourceId, callId, kind: "delta", text: chunk.emit });
   }
   const unassigned = new Map;
   function progress(id, live, ops) {
@@ -198507,7 +199285,7 @@ function createSessionEventStream(harness, rootId, options) {
           text(source, callId, message.content);
           const key = source + ":" + callId;
           const call = calls.get(key);
-          if (call?.state)
+          if (call && entry.byTaskId !== undefined)
             delete call.cursor;
           else
             calls.delete(key);
@@ -198557,12 +199335,12 @@ function createSessionEventStream(harness, rootId, options) {
     }
   }
   let detachGraph;
-  const commits = harness.observeCommits({ advance: committed, end: close });
+  let detachCommits;
   function close() {
     if (closed)
       return;
     closed = true;
-    commits.detach();
+    detachCommits?.();
     detachGraph?.();
     for (const id of mounts.keys())
       unmount(id);
@@ -198571,10 +199349,11 @@ function createSessionEventStream(harness, rootId, options) {
     sourceSeq.clear();
   }
   let advanced = false;
-  const ready = harness.observeTaskGraph({
-    advance: graphChanged,
-    end: close
-  }, BACKGROUND_CONTEXT).then((graph) => {
+  const ready = reserve(true).then(async () => {
+    if (closed)
+      return;
+    detachCommits = harness.observeCommits({ advance: committed, end: close }).detach;
+    const graph = await harness.observeTaskGraph({ advance: graphChanged, end: close }, BACKGROUND_CONTEXT);
     if (closed)
       return graph.detach();
     detachGraph = graph.detach;
@@ -198600,6 +199379,13 @@ async function queued(tx, root, input) {
   const record = await tx.submissionByRequest(id, requestId);
   if (!record || record.type !== "input")
     return "not_found";
+  if (record.status === "placed") {
+    const { run, generation } = await tx.doc(LiveDoc, id);
+    const admission = await tx.doc(Admission, id);
+    if (!run || run.turns || !run.inputs.includes(record.id) || admission.claimed === run.inputs[0] || admission.stopping === run.taskId || (generation?.attempt ?? 1) > 1 || generation?.message)
+      return "already_delivered";
+    return { kind: "placed", id, run, admission, record };
+  }
   if (record.status !== "queued")
     return record.entry === undefined ? "not_found" : "already_delivered";
   const { items } = await tx.doc(InboxDoc, id);
@@ -198609,14 +199395,16 @@ async function queued(tx, root, input) {
     const { run } = await tx.doc(LiveDoc, id);
     return run?.inputs.includes(record.id) ? "already_delivered" : "not_found";
   }
-  return { id, items, item, index };
+  return { kind: "queued", id, items, item, index };
 }
 async function hostTools(host, ctx) {
   try {
     return await host.get(HostToolsContract, {}, ctx);
   } catch (error) {
-    if (isChordError(error, "unavailable") && (error.reason === "undeclared" || error.message.includes("not served")))
+    if (isChordError(error, "unavailable") && (error.reason === "undeclared" || error.message.includes("not served"))) {
+      console.warn("actor_hold_notification_unavailable", { reason: error.reason });
       return;
+    }
     throw error;
   }
 }
@@ -198633,21 +199421,49 @@ function createSessionControls(deps) {
         if (target === "already_delivered")
           return { ok: false, code: target, phase: "delivered_to_model" };
         const { held } = await isActorHeldInTx(tx, target.id);
-        target.item.content = input.text;
+        if (target.kind === "placed") {
+          const original = (await tx.entry(target.record.entry))?.model?.[0];
+          if (original?.role !== "user")
+            throw new Error("submission_entry_mismatch");
+          target.admission.refresh = target.run.taskId;
+          await tx.appendEntry(target.id, { kind: "rph.window", edits: [{
+            target: target.record.entry,
+            action: "replace",
+            messages: [{ ...original, content: input.text }]
+          }] });
+        } else
+          target.item.content = input.text;
         return { ok: true, phase: held ? "held_at_seat" : "waiting_to_send" };
       }, ctx);
     },
-    withdrawQueuedSubmission(input, ctx) {
-      return harness.commit(async (tx) => {
+    async withdrawQueuedSubmission(input, ctx) {
+      let stop;
+      const result = await harness.commit(async (tx) => {
         const target = await queued(tx, root, input);
         if (typeof target === "string")
           return { ok: false, code: target };
-        const submissionId = target.item.id;
-        await releaseSubmissionEpoch(tx, submissionId);
-        target.items.splice(target.index, 1);
+        const submissionId = target.kind === "placed" ? target.record.id : target.item.id;
+        if (target.kind === "placed") {
+          const { run, admission, record, id } = target;
+          const others = await Promise.all(run.inputs.filter((entry) => entry !== submissionId).map((entry) => tx.submission(entry)));
+          if (others.some((input) => input?.type === "input")) {
+            run.inputs.splice(run.inputs.indexOf(submissionId), 1);
+            admission.refresh = run.taskId;
+          } else {
+            stop = admission.stopping = run.taskId;
+          }
+          await releaseSubmissionEpoch(tx, submissionId);
+          await tx.appendEntry(id, { kind: "rph.excise", edits: [{ target: record.entry, action: "omit" }] });
+        } else {
+          target.items.splice(target.index, 1);
+          await releaseSubmissionEpoch(tx, submissionId);
+        }
         tx.settleSubmission(submissionId, { status: "unanswered", reason: "aborted" });
         return { ok: true };
       }, ctx);
+      if (stop !== undefined)
+        await harness.abortTask(stop, BACKGROUND_CONTEXT);
+      return result;
     },
     async wakeActorNow({ actorId, requestId }, ctx) {
       const conversation = await actors.find(actorId, ctx);
@@ -198661,7 +199477,8 @@ function createSessionControls(deps) {
           const existing = await tx.submissionByRequest(id, requestId);
           if (existing && existing.type !== "continue")
             return { ok: false };
-        } else if (!(await tx.doc(InboxDoc, id)).items.length) {
+        }
+        if (!(await tx.doc(InboxDoc, id)).items.length) {
           const latest = await tx.latestEntryId(id);
           const tail = latest && await tx.entry(latest);
           const message = tail && tail.model?.at(-1);
@@ -198674,6 +199491,7 @@ function createSessionControls(deps) {
     },
     async holdScope(input, ctx) {
       let tools;
+      let acquired;
       try {
         return await applyScopedHold(harness, input, ctx, {
           sessionId,
@@ -198681,13 +199499,13 @@ function createSessionControls(deps) {
             const host = deps.getHost?.();
             if (!host)
               return;
-            const ref = await (tools ??= hostTools(host, callCtx));
-            if (ref && !await ref.onActorHeld(event, callCtx))
+            acquired = await (tools ??= hostTools(host, callCtx));
+            if (acquired && !await acquired.onActorHeld(event, callCtx))
               throw new Error("actor_hold_not_accepted");
           }
         });
       } finally {
-        (await tools)?.release();
+        acquired?.release();
       }
     },
     hotSwapModel(input, ctx) {
@@ -198701,7 +199519,6 @@ function createSessionControls(deps) {
     }
   };
 }
-
 // src/daemon/workers/session-helpers.ts
 init_dist();
 
@@ -198750,8 +199567,30 @@ async function warmSessionModels(session, rootId, initialAgent, actors, ctx, hos
   }));
   return rootModel;
 }
+async function preemptListen(tx, id, content) {
+  const actor = await tx.doc(ActorState, id);
+  const node = "actor:" + actor.id;
+  const edge = (await tx.doc(WaitGraph)).edges[node];
+  if (edge?.kind !== "room_listen")
+    return false;
+  const waiter = (await tx.doc(Waiters3)).byNode[node];
+  if (!waiter?.taskId || !waiter.room)
+    throw new Error("listen_waiter_missing");
+  const { taskId, room: { channelId } } = waiter;
+  const task = await tx.task(taskId);
+  if (task?.conversationId !== id || task.abortRequested || task.state.status === "terminal" || task.state.status === "completing")
+    return false;
+  const { signalKey } = edge;
+  await clearWaitEdge(tx, node, signalKey);
+  await signalWaiters(tx, [{ taskId, signalKey, payload: {
+    kind: "preempted",
+    reason: "urgent_steer",
+    message: { id: taskId, roomId: channelId, actorId: "user", delivery: "steer", text: contentText2(content), at: Date.now() }
+  } }]);
+  return true;
+}
 function workerInput(session, images, host) {
-  return async ({ conversationId, content, ...options }, ctx) => {
+  return async ({ conversationId, content, runEpochId, ...options }, ctx) => {
     const { harness, root } = session;
     const conversation = conversationId === undefined || conversationId === root.id ? root : await harness.conversation(conversationId, ctx);
     if (!conversation)
@@ -198759,42 +199598,66 @@ function workerInput(session, images, host) {
     const model = await readyModel(session, conversation.id, ctx, host);
     const fitted = await images.fitInput(content, model);
     ctx.abortSignal?.throwIfAborted();
-    return conversation.submit({ type: "input", ...options, content: fitted }, ctx);
+    const id = conversation.id;
+    const submissionId = await conversation.commit(async (tx) => {
+      const { requestId, whenBusy, onAbort, entry } = options;
+      const { run } = await tx.doc(LiveDoc, id);
+      const hold = !run && !options.whenIdle && !options.notify ? await isActorHeldInTx(tx, id, runEpochId) : undefined;
+      const steer = run && whenBusy === "steer";
+      const existing = requestId !== undefined && (runEpochId !== undefined || hold?.held || steer) && await tx.submissionByRequest(id, requestId);
+      if (existing) {
+        if (existing.type !== "input")
+          throw new Error("request_type_mismatch");
+        if (runEpochId !== undefined) {
+          const { epochs } = await tx.doc(RunEpochRegistry);
+          if (!Object.hasOwn(epochs, runEpochId) || !epochs[runEpochId].submissions.some((s) => s.conversationId === id && s.submissionId === existing.id))
+            throw new Error("submission_epoch_mismatch");
+        }
+        return existing.id;
+      }
+      const epoch = runEpochId ?? hold?.runEpochId;
+      const inbox = (hold?.held || steer) && await tx.doc(InboxDoc, id);
+      let admitted;
+      if (inbox && (hold?.held || await preemptListen(tx, id, fitted))) {
+        const notify = hold?.held ? await waitForAdmission(tx, id, epoch) : options.notify;
+        const item = await tx.createSubmission({
+          type: "input",
+          conversationId: id,
+          requestId,
+          notify,
+          status: "queued",
+          trace: ctx.telemetry.propagation?.inject(ctx.telemetry)
+        });
+        admitted = item.id;
+        const queued = {
+          id: admitted,
+          mode: whenBusy === "steer" ? "steer" : "followUp",
+          content: fitted,
+          ...entry && { entry },
+          ...onAbort === "keep" && { onAbort }
+        };
+        inbox.items.push(copyJson(queued, { omitUndefinedProperties: true }));
+      } else {
+        admitted = await conversation.admit(tx, { type: "input", ...options, content: fitted });
+      }
+      if (epoch !== undefined)
+        await bindRunEpoch(tx, id, admitted, epoch);
+      return admitted;
+    }, ctx);
+    harness.resume();
+    const submission = await harness.submission(submissionId, ctx);
+    if (!submission)
+      throw new Error("submission_missing");
+    return submission;
   };
 }
 function hostRetry(getHarness, host, policy, models) {
-  const requests = new WeakMap;
-  return defineExtension({ name: "rph.retry", hooks: [hook(GenerationTask, {
-    beforeRequest(request, api) {
-      if (host || policy.fallback)
-        requests.set(api, { request });
-    },
-    beforeProviderRequest(provider, api) {
-      const saved = requests.get(api);
-      if (saved)
-        saved.provider = provider;
-    },
-    async onFailedAttempt(failure, api, ctx) {
-      const attempt = host?.attempt(ctx.abortSignal);
-      const fallback = attempt?.fallback ?? policy.fallback;
-      const kind = failure.message && !failure.overflow && classifyFailure(failure.message);
-      const canSwitch = kind === "refusal" || kind === "rate_limit";
-      if (canSwitch && fallback && !resolveModel(models, fallback))
-        await host?.hydrate(fallback, ctx);
-      const retry = createRetryExtension(getHarness, { ...policy, fallback });
-      const handlers = retry.hooks[0].handlers;
-      const saved = requests.get(api);
-      if (saved)
-        await handlers.beforeRequest(saved.request, api, ctx);
-      if (saved?.provider)
-        await handlers.beforeProviderRequest(saved.provider, api, ctx);
-      const message = attempt && failure.message ? { ...failure.message, provider: attempt.provider, model: attempt.modelId } : failure.message;
-      const decision = await handlers.onFailedAttempt({ ...failure, message }, api, ctx);
-      if (decision?.retry && canSwitch && fallback)
-        await getHarness().commit((tx) => configureSeat(models, tx, api.conversationId), ctx);
-      return decision;
-    }
-  })] });
+  return createRetryExtension(getHarness, policy, host && (async (ctx) => {
+    const fallback = host.attempt(ctx.abortSignal)?.fallback ?? policy.fallback;
+    if (fallback && !resolveModel(models, fallback))
+      await host.hydrate(fallback, ctx);
+    return fallback;
+  }));
 }
 function actorStreamOptions(sampling = {}, limits = {}) {
   const { temperature, topP, topK, minP, presencePenalty, frequencyPenalty, repetitionPenalty, seed, stop } = sampling;
@@ -198845,8 +199708,9 @@ function createActorRuntimeExtension(sessionId, models) {
   }
   const simple = models.streamSimple.bind(models);
   const stream = models.stream.bind(models);
-  models.streamSimple = (model, context, options) => simple(model, context, requestOptions(options));
-  models.stream = (model, context, options) => stream(model, context, requestOptions(options));
+  const normalize = thinkingAtDispatch(models);
+  models.streamSimple = (model, context, options) => simple(model, normalize(context, model.provider), requestOptions(options));
+  models.stream = (model, context, options) => stream(model, normalize(context, model.provider), requestOptions(options));
   return defineExtension({ name: "rph.actor.runtime", hooks: [
     hook(GenerationTask, {
       async beforeRequest(_, api, ctx) {
@@ -199318,9 +200182,9 @@ function createSessionWorkerFacet(runtime, extensions = {}, onTrackConversation)
       });
       const holds = self2.follow(async (observer, ctx) => {
         await harness.commit(async (tx) => {
-          await tx.doc(Holds2);
+          await tx.doc(Holds);
         }, ctx);
-        return harness.observeDoc(Holds2, observer, ctx);
+        return harness.observeDoc(Holds, observer, ctx);
       });
       const pending = pendingViews(harness, self2);
       return {
@@ -199352,13 +200216,7 @@ function createSessionWorkerFacet(runtime, extensions = {}, onTrackConversation)
         async submit({ text, conversationId, runEpochId, ...options }, ctx) {
           const id = conversationId ?? root.id;
           await onTrackConversation?.(id, ctx, false);
-          const sub = await runtime.submitInput({ conversationId: id, ...options, content: text }, ctx);
-          if (runEpochId) {
-            await harness.commit(async (tx) => {
-              await recordRunEpochSubmission(tx, runEpochId, id, sub.id);
-              await bindRunEpoch(tx, id, sub.id, runEpochId);
-            }, ctx);
-          }
+          const sub = await runtime.submitInput({ conversationId: id, runEpochId, ...options, content: text }, ctx);
           if (id === root.id && text.trim()) {
             syncCatalogMetadata(pgSql, start.id, {
               autoTitleText: text,
@@ -199372,7 +200230,7 @@ function createSessionWorkerFacet(runtime, extensions = {}, onTrackConversation)
         withdrawQueuedSubmission: controls.withdrawQueuedSubmission,
         wakeActorNow: controls.wakeActorNow,
         wakeActors: (input, ctx) => wakeStandingActors(harness, actors, input, ctx),
-        joinActors: (input, ctx) => joinStandingActors(harness, actors, input, ctx, { waiterConversationId: root.id }),
+        joinActors: (input, ctx) => joinStandingActors(harness, actors, input, ctx),
         abortEpoch: (input, ctx) => abortRunEpoch(harness, input, ctx),
         holdScope: controls.holdScope,
         hotSwapModel: controls.hotSwapModel,

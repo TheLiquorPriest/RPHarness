@@ -1,6 +1,6 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { MuxChannelDoc, MuxLineageDoc, MuxMessageDoc, ReadMultiplexViewResult, StorageResolver } from "pi-multiplex";
-import type { MultiplexSummary, RoomMessage, RoomSummary } from "rp-harness/contracts";
+import type { MultiplexSummary, MuxLeaseDoc, RoomMessage, RoomSummary } from "rp-harness/contracts";
 export declare function summaryOf(view: ReadMultiplexViewResult, lineage: MuxLineageDoc): MultiplexSummary;
 export declare function asMessage(message: MuxMessageDoc): RoomMessage;
 export declare function asRoom(channel: MuxChannelDoc, previous?: RoomSummary): RoomSummary;
@@ -11,7 +11,7 @@ export type ViewQuery = {
     limit?: number;
     beforeSeq?: number;
 };
-export declare function project(source: StorageResolver, { id: sessionId, ...opts }: ViewQuery, ctx: Context): Promise<{
+export declare function project(source: StorageResolver, lineage: MuxLineageDoc, { id: sessionId, ...opts }: ViewQuery, ctx: Context, leases?: ReadonlyMap<string, MuxLeaseDoc>): Promise<{
     seats: {
         id: string;
         name: string;
@@ -50,32 +50,6 @@ export declare function project(source: StorageResolver, { id: sessionId, ...opt
         seq: number;
         createdAt: number;
     }[];
-    artifacts: {
-        id: string;
-        kind: string;
-        revision: number;
-        locked: boolean;
-        lockedBy?: string | undefined;
-        signOffs: string[];
-        releasedThroughPart?: string | undefined;
-        partOrder: string[];
-        membrane: {
-            allowSeats?: string[] | undefined;
-            denySeats?: string[] | undefined;
-            requireCapabilities?: string[] | undefined;
-            archetype?: "backstage" | "private" | "public" | "ruling" | undefined;
-        };
-        updatedAt: number;
-        parts: {
-            artifactId: string;
-            partId: string;
-            revision: number;
-            content: string;
-            metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
-            authorSeatId: string;
-            updatedAt: number;
-        }[];
-    }[];
     activeBarriers: {
         waitingSeatId: string;
         targetSeatIds: string[];
@@ -99,6 +73,39 @@ export declare function project(source: StorageResolver, { id: sessionId, ...opt
         deadlineAt?: number | undefined;
         channelId?: string | undefined;
         createdAt?: number | undefined;
+    }[];
+    artifacts: {
+        lockedBy?: string | undefined;
+        signOffs: string[];
+        releasedThroughPart?: string | undefined;
+        membrane: {
+            allowSeats?: string[] | undefined;
+            denySeats?: string[] | undefined;
+            requireCapabilities?: string[] | undefined;
+            archetype?: "backstage" | "private" | "public" | "ruling" | undefined;
+        };
+        updatedAt: number;
+        id: string;
+        kind: string;
+        revision: number;
+        locked: boolean;
+        lockState?: import("rp-harness/contracts").MuxArtifactLockState;
+        lockedRevision?: number;
+        draftRevision?: number;
+        partReadiness?: Record<string, import("rp-harness/contracts").MuxPartReadiness>;
+        partOrder: string[];
+        parts: {
+            artifactId: string;
+            partId: string;
+            revision: number;
+            content: string;
+            metadata?: Record<string, import("pi-multiplex").JsonValue> | undefined;
+            authorSeatId: string;
+            updatedAt: number;
+            basedOnArtifactRevision?: number | undefined;
+            feedsFromSectionIds?: string[] | undefined;
+            readiness: "anchored" | "drafting" | "released" | "superseded";
+        }[];
     }[];
     coordinationSummary: string[];
 } | null>;

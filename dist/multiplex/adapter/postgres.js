@@ -4,6 +4,9 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createSession } from "@earendil-works/pi-durable";
 import { compactLineageBase, forkSessionLineage, initSessionLineage, MuxLineageDocToken } from "pi-multiplex";
 import { deletePostgresSessionData, openPostgresStorage } from "../../storage/postgres/index.js";
+import { MuxLeaseDocFamily } from "../../core/rooms/leases.js";
+import { ArtifactAmendments } from "./amendments.js";
+import { compactOverlay } from "./overlays.js";
 export function createPostgresStorageResolver(sql) {
     const handles = new Map();
     async function open(id) {
@@ -84,6 +87,10 @@ export async function forkPostgresSession(catalog, parentSessionId, input, ctx) 
                 ...(input.label !== undefined && { label: input.label }), now }), ctx);
             if (lineage.ancestry.length > 8) {
                 await resolver.bind(lineage);
+                await writer.commit(async (tx) => {
+                    await compactOverlay(tx, resolver.handles, lineage, MuxLeaseDocFamily, ctx);
+                    await compactOverlay(tx, resolver.handles, lineage, ArtifactAmendments, ctx);
+                }, ctx);
                 await compactLineageBase(resolver.handles, id, ctx, { session: writer, createStorage: resolver.open });
             }
         }

@@ -17,8 +17,9 @@ type Input = Omit<Extract<SubmissionDraft, {
     type: "input";
 }>, "type"> & {
     conversationId?: number;
+    runEpochId?: string;
 };
-export declare function workerInput(session: CoreSession, images: ReturnType<typeof createRphFitImagesExtension>, host?: HostModelBridge): ({ conversationId, content, ...options }: Input, ctx: Context) => Promise<import("@earendil-works/pi-durable").Submission>;
+export declare function workerInput(session: CoreSession, images: ReturnType<typeof createRphFitImagesExtension>, host?: HostModelBridge): ({ conversationId, content, runEpochId, ...options }: Input, ctx: Context) => Promise<import("@earendil-works/pi-durable").Submission>;
 export declare function hostRetry(getHarness: () => Harness, host: HostModelBridge | undefined, policy: RetryPolicy, models: RphModels): Extension<import("@earendil-works/pi-durable").ToolRegistration>;
 export declare function createActorRuntimeExtension(sessionId: string, models: RphModels): Extension<import("@earendil-works/pi-durable").ToolRegistration>;
 export declare function createListWindow(getModels: () => RphModels | undefined, getHarness: () => Harness | undefined): (conversationId: ConversationId, callCtx: Context) => Promise<{

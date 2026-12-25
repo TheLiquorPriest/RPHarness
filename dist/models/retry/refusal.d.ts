@@ -1,3 +1,4 @@
+import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { AssistantMessage, Models } from "@earendil-works/pi-ai";
 import { type Harness, type ModelRef } from "@earendil-works/pi-durable";
@@ -55,6 +56,6 @@ export declare class ProviderCircuitBreaker {
 }
 export declare const providerCircuitBreaker: ProviderCircuitBreaker;
 export declare function guardProviderAuth(models: Models, harness?: Harness, mux?: Pick<Multiplex, "fault">): void;
-export declare function createRetryExtension(getHarness: () => Harness, policy?: RetryPolicy): import("@earendil-works/pi-durable").Extension<import("@earendil-works/pi-durable").ToolRegistration>;
+export declare function createRetryExtension(getHarness: () => Harness, policy?: RetryPolicy, resolveFallback?: (ctx: Context) => Promise<ModelRef | undefined>): import("@earendil-works/pi-durable").Extension<import("@earendil-works/pi-durable").ToolRegistration>;
 export {};
 //# sourceMappingURL=refusal.d.ts.map

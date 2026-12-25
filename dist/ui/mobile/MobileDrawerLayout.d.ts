@@ -1,5 +1,5 @@
 import type { ComponentChildren } from "preact";
-import type { ContextInventory, RphChatMode } from "rp-harness/client";
+import type { ContextInventory, RphCatalogClient, RphChatMode } from "rp-harness/client";
 import { type ChatProps } from "../hooks/useClient.ts";
 export type Panel = "sessions" | "inspector";
 export declare function MobileDrawerLayout({ panel, mode, close, children }: {
@@ -17,8 +17,9 @@ export declare function ContextMeter({ inventory, open, compact }: {
     open(): void;
     compact?: boolean;
 }): import("preact").JSX.Element;
-export declare function ContextDrawer({ session, client, mode, speakerName, compact, open }: ChatProps & {
+export declare function ContextDrawer({ session, client, mode, speakerName, compact, open, catalog }: ChatProps & {
     compact?: boolean;
     open?(): void;
+    catalog?: RphCatalogClient;
 }): import("preact").JSX.Element;
 //# sourceMappingURL=MobileDrawerLayout.d.ts.map

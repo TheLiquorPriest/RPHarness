@@ -3,46 +3,60 @@ import { jsx as _jsx, jsxs as _jsxs } from "preact/jsx-runtime";
 // reading directly from CatalogContract.readDocumentSlice with zero SessionWorker spawns.
 import { useEffect, useState } from "preact/hooks";
 const MAX_SLICE_BYTES = 65_536;
-export function DocumentSliceViewer({ catalog, sessionId, documentId, seq, title = "Document (Paged View)", maxBytes = MAX_SLICE_BYTES, }) {
-    const pageBytes = Math.min(Math.max(1, Math.floor(maxBytes)), MAX_SLICE_BYTES);
-    const [offsets, setOffsets] = useState([0]);
-    const [slice, setSlice] = useState(null);
-    const [loading, setLoading] = useState(true);
-    const [error, setError] = useState("");
-    const [attempt, setAttempt] = useState(0);
-    const currentOffset = offsets[offsets.length - 1] ?? 0;
-    useEffect(() => {
-        setOffsets([0]);
-    }, [sessionId, documentId, seq, pageBytes]);
+const missing = "This document or revision is no longer available.";
+function errorText(error) {
+    const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+    const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+    if (code === "document_missing" || message.includes("document_missing"))
+        return missing;
+    if (code === "invalid_query" || message.includes("invalid_query"))
+        return "This page couldn’t be opened. Check the document link and try again.";
+    return "Couldn’t load this page. Check your connection and try again.";
+}
+export function DocumentSliceViewer(props) {
+    const { sessionId, documentId, seq, maxBytes = MAX_SLICE_BYTES } = props;
+    const pageBytes = Number.isFinite(maxBytes) ? Math.min(Math.max(1, Math.floor(maxBytes)), MAX_SLICE_BYTES) : MAX_SLICE_BYTES;
+    const key = `${sessionId}:${documentId}:${seq ?? "head"}:${pageBytes}`;
+    // Remount before effects run. A new document never inherits a prior
+    // document's offset, pinned revision, body or in-flight request.
+    return _jsx(DocumentPages, { ...props, pageBytes: pageBytes }, key);
+}
+function DocumentPages({ catalog, sessionId, documentId, seq, pageBytes, title = "Document preview", onClose }) {
+    const [page, request] = useState({ offsets: [0], pinnedSeq: seq });
+    const [response, receive] = useState();
+    const current = response?.page === page && response.catalog === catalog ? response : undefined;
+    const { slice, error } = current ?? {};
+    const { offsets, pinnedSeq } = page;
+    const size = pageBytes < 1024 ? pageBytes + " B" : (pageBytes / 1024).toLocaleString(undefined, {
+        maximumFractionDigits: 2,
+    }) + " KiB";
     useEffect(() => {
         let active = true;
-        setLoading(true);
-        setError("");
-        void catalog.readDocumentSlice({
-            id: sessionId,
-            documentId,
-            ...(seq !== undefined ? { seq } : {}),
-            byteOffset: currentOffset,
-            maxBytes: pageBytes,
-        }).then(res => {
-            if (!active)
-                return;
-            setSlice(res);
-            setLoading(false);
-        }, err => {
-            if (!active)
-                return;
-            setError(err instanceof Error ? err.message : "Could not load document slice.");
-            setLoading(false);
-        });
+        async function read() {
+            try {
+                const result = await catalog.readDocumentSlice({
+                    id: sessionId, documentId, ...(pinnedSeq !== undefined && { seq: pinnedSeq }),
+                    byteOffset: offsets.at(-1), maxBytes: pageBytes,
+                });
+                if (active)
+                    receive({ page, catalog, ...(result ? { slice: result } : { error: missing }) });
+            }
+            catch (cause) {
+                if (active)
+                    receive({ page, catalog, error: errorText(cause) });
+            }
+        }
+        void read();
         return () => { active = false; };
-    }, [catalog, sessionId, documentId, seq, currentOffset, pageBytes, attempt]);
-    const endByte = slice ? (slice.nextByteOffset ?? slice.totalBytes) : currentOffset;
-    return _jsxs("section", { class: "doc-slice-viewer", "data-rph": "document-slice-viewer", "aria-label": title, children: [_jsxs("header", { class: "doc-slice-head", children: [_jsx("strong", { children: title }), _jsx("small", { children: slice
-                            ? `Bytes ${slice.byteOffset.toLocaleString()}–${endByte.toLocaleString()} of ${slice.totalBytes.toLocaleString()} (Rev ${slice.seq})`
-                            : loading ? "Loading slice…" : "Unavailable" })] }), error && _jsxs("p", { role: "alert", children: [error, " ", _jsx("button", { type: "button", onClick: () => setAttempt(n => n + 1), children: "Retry" })] }), !error && !loading && !slice && _jsx("p", { class: "subtle", children: "Document slice not found." }), slice && _jsx("pre", { class: "doc-slice-body", children: slice.sliceText }), _jsxs("footer", { class: "actions doc-slice-nav", children: [_jsxs("button", { type: "button", disabled: loading || offsets.length <= 1, onClick: () => setOffsets(prev => prev.length > 1 ? prev.slice(0, -1) : prev), children: ["\u2190 Previous ", Math.round(pageBytes / 1024), " KiB"] }), _jsxs("button", { type: "button", disabled: loading || !slice || slice.nextByteOffset === null, onClick: () => {
-                            if (slice?.nextByteOffset != null)
-                                setOffsets(prev => [...prev, slice.nextByteOffset]);
-                        }, children: ["Next ", Math.round(pageBytes / 1024), " KiB \u2192"] })] })] });
+    }, [catalog, sessionId, documentId, pageBytes, page]);
+    const end = slice?.nextByteOffset ?? slice?.totalBytes;
+    return _jsxs("section", { class: "doc-slice-viewer", "data-rph": "document-slice-viewer", "aria-label": title, children: [_jsxs("header", { class: "doc-slice-head", children: [_jsxs("div", { children: [_jsx("strong", { children: title }), _jsx("small", { role: "status", children: slice
+                                    ? `Page ${offsets.length} · Revision ${slice.seq}`
+                                    : error ? "Page unavailable" : "Loading page…" }), slice && _jsx("small", { children: slice.totalBytes === 0 ? "Empty document"
+                                    : `Bytes ${(slice.byteOffset + 1).toLocaleString()}–${end?.toLocaleString()} of ${slice.totalBytes.toLocaleString()}` })] }), onClose && _jsx("button", { type: "button", onClick: onClose, "aria-label": "Close document", children: "Close" })] }), error && _jsxs("p", { role: "alert", children: [error, " ", _jsx("button", { type: "button", onClick: () => request({ ...page }), children: "Retry" })] }), slice && _jsx("pre", { class: "doc-slice-body", tabIndex: 0, children: slice.sliceText }, slice.byteOffset), _jsxs("footer", { class: "actions doc-slice-nav", children: [_jsxs("button", { type: "button", disabled: !current || offsets.length <= 1, onClick: () => request({ offsets: offsets.slice(0, -1), pinnedSeq }), children: ["\u2190 Previous ", size] }), _jsxs("button", { type: "button", disabled: slice?.nextByteOffset == null, onClick: () => {
+                            if (slice?.nextByteOffset != null) {
+                                request({ offsets: [...offsets, slice.nextByteOffset], pinnedSeq: pinnedSeq ?? slice.seq });
+                            }
+                        }, children: ["Next ", size, " \u2192"] })] })] });
 }
 //# sourceMappingURL=DocumentSliceViewer.js.map

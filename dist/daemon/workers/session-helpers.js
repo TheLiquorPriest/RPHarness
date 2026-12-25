@@ -1,14 +1,17 @@
+import { copyJson } from "@earendil-works/chord/json";
+import { contentText } from "@earendil-works/pi-ai/utils/text";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { NOOP_TELEMETRY_CONTEXT } from "@earendil-works/pi-telemetry";
-import { AgentDoc, defineExtension, GenerationTask, hook, section, ToolTask, UsageDoc } from "@earendil-works/pi-durable";
+import { AgentDoc, defineExtension, GenerationTask, hook, InboxDoc, LiveDoc, section, ToolTask, UsageDoc } from "@earendil-works/pi-durable";
 import { autoTitleFromText, contextInventory, isRawMachineTitle } from "../../context/index.js";
 import { sessionKindLabel } from "rp-harness/contracts";
-import { ActorState, clearWaitEdge, Rooms, visibleRoom } from "../../core/index.js";
+import { ActorState, bindRunEpoch, clearWaitEdge, isActorHeldInTx, Rooms, RunEpochRegistry, signalWaiters, visibleRoom, waitForAdmission, Waiters, WaitGraph } from "../../core/index.js";
 import { configureSeat } from "../../core/actors/state.js";
 import { mapping } from "../../guidance/index.js";
-import { clampThinkingLevel, classifyFailure, createRetryExtension } from "../../models/index.js";
+import { clampThinkingLevel, createRetryExtension } from "../../models/index.js";
 import { canonicalModel } from "../../models/provider.js";
 import { seatId } from "../../multiplex/adapter/index.js";
+import { thinkingAtDispatch } from "../../prompts/zones/requests.js";
 import { recordCodemodeRunSpan, recordToolCallSpan, RPH_SPAN_NAMES } from "../../telemetry/index.js";
 function resolveModel(models, ref) {
     return ref ? models.getModel(ref.provider, ref.modelId) : undefined;
@@ -53,8 +56,30 @@ export async function warmSessionModels(session, rootId, initialAgent, actors, c
     }));
     return rootModel;
 }
+async function preemptListen(tx, id, content) {
+    const actor = await tx.doc(ActorState, id);
+    const node = "actor:" + actor.id;
+    const edge = (await tx.doc(WaitGraph)).edges[node];
+    if (edge?.kind !== "room_listen")
+        return false;
+    const waiter = (await tx.doc(Waiters)).byNode[node];
+    if (!waiter?.taskId || !waiter.room)
+        throw new Error("listen_waiter_missing");
+    const { taskId, room: { channelId } } = waiter;
+    const task = await tx.task(taskId);
+    if (task?.conversationId !== id || task.abortRequested ||
+        task.state.status === "terminal" || task.state.status === "completing")
+        return false;
+    const { signalKey } = edge;
+    await clearWaitEdge(tx, node, signalKey);
+    // Direct input does not advance a room cursor. The interrupted tool is
+    // the durable identity of this single wake, outside the channel log.
+    await signalWaiters(tx, [{ taskId, signalKey, payload: { kind: "preempted", reason: "urgent_steer",
+                message: { id: taskId, roomId: channelId, actorId: "user", delivery: "steer", text: contentText(content), at: Date.now() } } }]);
+    return true;
+}
 export function workerInput(session, images, host) {
-    return async ({ conversationId, content, ...options }, ctx) => {
+    return async ({ conversationId, content, runEpochId, ...options }, ctx) => {
         const { harness, root } = session;
         const conversation = conversationId === undefined || conversationId === root.id ? root :
             await harness.conversation(conversationId, ctx);
@@ -63,47 +88,63 @@ export function workerInput(session, images, host) {
         const model = await readyModel(session, conversation.id, ctx, host);
         const fitted = await images.fitInput(content, model);
         ctx.abortSignal?.throwIfAborted();
-        return conversation.submit({ type: "input", ...options, content: fitted }, ctx);
+        const id = conversation.id;
+        const submissionId = await conversation.commit(async (tx) => {
+            const { requestId, whenBusy, onAbort, entry } = options;
+            const { run } = await tx.doc(LiveDoc, id);
+            const hold = !run && !options.whenIdle && !options.notify ? await isActorHeldInTx(tx, id, runEpochId) : undefined;
+            const steer = run && whenBusy === "steer";
+            const existing = requestId !== undefined && (runEpochId !== undefined || hold?.held || steer)
+                && await tx.submissionByRequest(id, requestId);
+            if (existing) {
+                if (existing.type !== "input")
+                    throw new Error("request_type_mismatch");
+                if (runEpochId !== undefined) {
+                    const { epochs } = await tx.doc(RunEpochRegistry);
+                    if (!Object.hasOwn(epochs, runEpochId) ||
+                        !epochs[runEpochId].submissions.some(s => s.conversationId === id && s.submissionId === existing.id))
+                        throw new Error("submission_epoch_mismatch");
+                }
+                return existing.id;
+            }
+            const epoch = runEpochId ?? hold?.runEpochId;
+            const inbox = (hold?.held || steer) && await tx.doc(InboxDoc, id);
+            let admitted;
+            if (inbox && (hold?.held || await preemptListen(tx, id, fitted))) {
+                // Pi's ordinary idle admission would place immediately. A steer
+                // signal is itself a table write, after which admit cannot read.
+                // Stage Pi's queued input directly in these two cases only.
+                const notify = hold?.held ? await waitForAdmission(tx, id, epoch) : options.notify;
+                const item = await tx.createSubmission({ type: "input", conversationId: id, requestId, notify, status: "queued",
+                    trace: ctx.telemetry.propagation?.inject(ctx.telemetry) });
+                admitted = item.id;
+                const queued = { id: admitted, mode: whenBusy === "steer" ? "steer" : "followUp",
+                    content: fitted, ...(entry && { entry }), ...(onAbort === "keep" && { onAbort }) };
+                inbox.items.push(copyJson(queued, { omitUndefinedProperties: true }));
+            }
+            else {
+                admitted = await conversation.admit(tx, { type: "input", ...options, content: fitted });
+            }
+            if (epoch !== undefined)
+                await bindRunEpoch(tx, id, admitted, epoch);
+            return admitted;
+        }, ctx);
+        harness.resume();
+        const submission = await harness.submission(submissionId, ctx);
+        if (!submission)
+            throw new Error("submission_missing");
+        return submission;
     };
 }
-// Pi assigns a fresh signal to each phase invocation. The host can choose a
-// different fallback on every request, even on two seats using the same model.
-// Keep references only for the attempt and leave receipt redaction, CAS and
-// retry decisions to the existing RPH retry extension.
+// Install the real beforeRequest hook even when no fallback is configured.
+// Pi pins the generation before dispatch. Only the fallback choice is late.
 export function hostRetry(getHarness, host, policy, models) {
-    const requests = new WeakMap();
-    return defineExtension({ name: "rph.retry", hooks: [hook(GenerationTask, {
-                beforeRequest(request, api) { if (host || policy.fallback)
-                    requests.set(api, { request }); },
-                beforeProviderRequest(provider, api) {
-                    const saved = requests.get(api);
-                    if (saved)
-                        saved.provider = provider;
-                },
-                async onFailedAttempt(failure, api, ctx) {
-                    const attempt = host?.attempt(ctx.abortSignal);
-                    const fallback = attempt?.fallback ?? policy.fallback;
-                    const kind = failure.message && !failure.overflow && classifyFailure(failure.message);
-                    const canSwitch = kind === "refusal" || kind === "rate_limit";
-                    if (canSwitch && fallback && !resolveModel(models, fallback))
-                        await host?.hydrate(fallback, ctx);
-                    const retry = createRetryExtension(getHarness, { ...policy, fallback });
-                    const handlers = retry.hooks[0].handlers;
-                    const saved = requests.get(api);
-                    if (saved)
-                        await handlers.beforeRequest(saved.request, api, ctx);
-                    if (saved?.provider)
-                        await handlers.beforeProviderRequest(saved.provider, api, ctx);
-                    // Some providers never call onPayload. Keep the actual connection for
-                    // the retry CAS even when the error names its underlying transport.
-                    const message = attempt && failure.message
-                        ? { ...failure.message, provider: attempt.provider, model: attempt.modelId } : failure.message;
-                    const decision = await handlers.onFailedAttempt({ ...failure, message }, api, ctx);
-                    if (decision?.retry && canSwitch && fallback)
-                        await getHarness().commit(tx => configureSeat(models, tx, api.conversationId), ctx);
-                    return decision;
-                },
-            })] });
+    return createRetryExtension(getHarness, policy, host && (async (ctx) => {
+        const fallback = host.attempt(ctx.abortSignal)?.fallback ?? policy.fallback;
+        if (fallback && !resolveModel(models, fallback))
+            await host.hydrate(fallback, ctx);
+        return fallback;
+    }));
 }
 function actorStreamOptions(sampling = {}, limits = {}) {
     const { temperature, topP, topK, minP, presencePenalty, frequencyPenalty, repetitionPenalty, seed, stop } = sampling;
@@ -151,8 +192,9 @@ export function createActorRuntimeExtension(sessionId, models) {
     }
     const simple = models.streamSimple.bind(models);
     const stream = models.stream.bind(models);
-    models.streamSimple = (model, context, options) => simple(model, context, requestOptions(options));
-    models.stream = (model, context, options) => stream(model, context, requestOptions(options));
+    const normalize = thinkingAtDispatch(models);
+    models.streamSimple = (model, context, options) => simple(model, normalize(context, model.provider), requestOptions(options));
+    models.stream = (model, context, options) => stream(model, normalize(context, model.provider), requestOptions(options));
     return defineExtension({ name: "rph.actor.runtime", hooks: [
             hook(GenerationTask, {
                 async beforeRequest(_, api, ctx) {

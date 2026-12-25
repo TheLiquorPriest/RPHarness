@@ -8,8 +8,8 @@ import { loadQuickJSWasm } from "@earendil-works/pi-codemode";
 import { compile } from "@earendil-works/pi-schema";
 import { constant, defineFacet, type Host, type Implementation, type Self } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import { abortRunEpoch, Actors, ActorState, bindRunEpoch, createHoldGateExtension, Holds, joinStandingActors,
-  recordRunEpochSubmission, Rooms, WaitGraph, wakeStandingActors, createCoreSessionExtensions, registerActor, visibleRoom,
+import { abortRunEpoch, Actors, ActorState, createHoldGateExtension, Holds, joinStandingActors,
+  Rooms, WaitGraph, wakeStandingActors, createCoreSessionExtensions, registerActor, visibleRoom,
   type CoreSession, type CoreDependencies } from "../../core/index.ts";
 import { actorSummary, configureSeat, isActorToolMap } from "../../core/actors/state.ts";
 import { buildContextInventory, contextInventory, exciseActorEntries, previewFromEntry, windowOp } from "../../context/index.ts";
@@ -279,13 +279,7 @@ export function createSessionWorkerFacet(
         async submit({ text, conversationId, runEpochId, ...options }, ctx) {
           const id = conversationId ?? root.id;
           await onTrackConversation?.(id, ctx, false);
-          const sub = await runtime.submitInput({ conversationId: id, ...options, content: text }, ctx);
-          if (runEpochId) {
-            await harness.commit(async tx => {
-              await recordRunEpochSubmission(tx, runEpochId, id, sub.id);
-              await bindRunEpoch(tx, id as ConversationId, sub.id, runEpochId);
-            }, ctx);
-          }
+          const sub = await runtime.submitInput({ conversationId: id, runEpochId, ...options, content: text }, ctx);
           if (id === root.id && text.trim()) {
             void syncCatalogMetadata(pgSql, start.id, {
               autoTitleText: text, preview: text.replace(/\s+/g, " ").trim().slice(0, 120), conversationId: root.id,
@@ -297,7 +291,7 @@ export function createSessionWorkerFacet(
         withdrawQueuedSubmission: controls.withdrawQueuedSubmission,
         wakeActorNow: controls.wakeActorNow,
         wakeActors: (input, ctx) => wakeStandingActors(harness, actors, input, ctx),
-        joinActors: (input, ctx) => joinStandingActors(harness, actors, input, ctx, { waiterConversationId: root.id }),
+        joinActors: (input, ctx) => joinStandingActors(harness, actors, input, ctx),
         abortEpoch: (input, ctx) => abortRunEpoch(harness, input, ctx),
         holdScope: controls.holdScope,
         hotSwapModel: controls.hotSwapModel,

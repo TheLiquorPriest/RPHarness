@@ -1,5 +1,5 @@
 import { type Host } from "@earendil-works/chord";
-import type { Context } from "@earendil-works/chord/context";
+import { type Context } from "@earendil-works/chord/context";
 import { type Conversation, type Harness } from "@earendil-works/pi-durable";
 import { type AnswerApprovalInput, type AnswerQuestionInput, type EditQueuedSubmissionInput, type EditQueuedSubmissionResult, type HotSwapModelInput, type ScopedHoldInput, type WakeActorNowInput, type WakeActorNowResult, type WithdrawQueuedSubmissionInput, type WithdrawQueuedSubmissionResult } from "rp-harness/contracts";
 import type { ActorRegistry } from "../../core/actors/registry.ts";

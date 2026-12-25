@@ -221,21 +221,29 @@ export function normalizeCrossProviderThinking(messages, targetProvider) {
         return content.length === message.content.length ? message : { ...message, content };
     });
 }
+// The worker's host resolves aliases after beforeRequest. Its inner Pi AI
+// stream sees the effective model, including a route changed during a hold.
+const routed = new WeakSet();
+export function thinkingAtDispatch(models) {
+    routed.add(models);
+    return (context, targetProvider) => ({
+        ...context, messages: normalizeCrossProviderThinking(context.messages, targetProvider),
+    });
+}
 export function zonedPromptHook({ statelessWindow = false } = {}) {
     // Pi reuses the invocation for provider retries. Concurrent seats and new
     // attempts must never share a rendered prefix.
     const prompts = new WeakMap();
     return hook(GenerationTask, {
         async beforeRequest(request, api, ctx) {
-            const [agent, live] = await Promise.all([api.snapshot(AgentDoc, api.conversationId, ctx),
-                api.snapshot(LiveDoc, api.conversationId, ctx)]);
-            const provider = agent?.model?.provider;
-            let messages = provider ? normalizeCrossProviderThinking(request.messages, provider) : request.messages;
-            // Pi pins an attempt before calling hooks. A change during a hold
-            // must not forward the new provider's signatures to the pinned one.
-            const pinned = live?.generation?.model?.provider;
-            if (pinned && pinned !== provider)
-                messages = normalizeCrossProviderThinking(messages, pinned);
+            let messages = request.messages;
+            if (!routed.has(api.models)) {
+                const ref = (await api.snapshot(LiveDoc, api.conversationId, ctx))?.generation?.model ??
+                    (await api.snapshot(AgentDoc, api.conversationId, ctx))?.model;
+                const targetProvider = ref && api.models.getModel(ref.provider, ref.modelId)?.provider;
+                if (targetProvider)
+                    messages = normalizeCrossProviderThinking(messages, targetProvider);
+            }
             const initial = getInitialSystemMessage(messages);
             if (!initial)
                 return { messages };

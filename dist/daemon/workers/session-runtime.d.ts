@@ -40,7 +40,7 @@ export interface SessionExtensions {
 export declare function createSessionWorkerFacet(runtime: Runtime, extensions?: SessionExtensions, onTrackConversation?: (conversationId: number, ctx: Context, isFresh?: boolean) => Promise<void> | void): import("@earendil-works/chord").Facet<import("@earendil-works/chord").Principal>;
 export declare function openSessionWorker(start: Start, ctx: Context, extensions?: SessionExtensions): Promise<{
     facet: import("@earendil-works/chord").Facet<import("@earendil-works/chord").Principal>;
-    submitInput: ({ conversationId, content, ...options }: Omit<{
+    submitInput: ({ conversationId, content, runEpochId, ...options }: Omit<{
         readonly requestId?: string;
         readonly notify?: import("@earendil-works/pi-durable").SubmissionNotify;
     } & {
@@ -52,6 +52,7 @@ export declare function openSessionWorker(start: Start, ctx: Context, extensions
         readonly entry?: import("@earendil-works/pi-durable").InputEntry;
     }, "type"> & {
         conversationId?: number;
+        runEpochId?: string;
     }, ctx: Context) => Promise<import("@earendil-works/pi-durable").Submission>;
     busy: Cell<{
         tasks: number;

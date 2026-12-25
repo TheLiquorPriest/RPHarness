@@ -59,8 +59,8 @@ export function Roster({ view, viewer, choose, client, catalog, refresh }) {
             }), retried && retried.source !== view && seats.some(s => s.id === retried.id && s.status === "faulted") &&
                 _jsx("p", { role: "status", class: "subtle", children: "Still unavailable. Check the external connection." }), error && _jsx("p", { role: "alert", children: "Couldn\u2019t retry. Check the connection and try again." })] });
 }
-export function Coordination({ view, viewer, choose, holds, waitGraph }) {
-    const lines = coordination(view, { holds, waitGraph });
+export function Coordination({ view, viewer, choose, holds, waitGraph, actors }) {
+    const lines = coordination(view, { holds, waitGraph, actors });
     return _jsxs("div", { class: "coordination", "data-rph": "coordination", children: [_jsxs("label", { class: "perspective", children: [_jsxs("span", { children: ["Viewing as: ", seatName(view.seats.find(s => s.id === viewer)), " \u2304"] }), _jsx("select", { "aria-label": "View as", value: viewer, onChange: e => choose(e.currentTarget.value), children: view.seats.map(seat => _jsx("option", { value: seat.id, children: seatName(seat) }, seat.id)) })] }), _jsx("span", { role: "status", title: lines.join(" · "), children: lines.join(" · ") })] });
 }
 export function Artifacts({ view }) {

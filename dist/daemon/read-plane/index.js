@@ -1,5 +1,5 @@
 import { buildContextInventory, previewFromEntry } from "../../context/window/zoom.js";
-import { curateWindowDirect, loadConversationChain, materializeDoc, queryFullWindowEntries, readDocumentSlice, resolveConversationId, } from "./windows.js";
+import { conversationTip, curateWindowDirect, loadConversationChain, materializeDoc, queryFullWindowEntries, readDocumentSlice, resolveConversationId, } from "./windows.js";
 export { loadConversationChain, materializeDocById, queryFullWindowEntries } from "./windows.js";
 import { multiplexReads } from "./multiplex.js";
 import { seatId } from "../../multiplex/adapter/index.js";
@@ -124,6 +124,7 @@ function buildProvenanceMap(entries, provenanceDoc, agentDoc, actorName, models)
             ...(connectionName ? { connectionName } : {}),
             ...(model ? { model } : {}),
             ...(effort ? { effort } : {}),
+            ...(stored?.thinkingSummary !== undefined && { thinkingSummary: stored.thinkingSummary }),
             ...(typeof (stored?.timestamp ?? msg.timestamp) === "number" ? { timestamp: stored?.timestamp ?? msg.timestamp } : {}),
             ...(typeof (stored?.durationMs ?? provData?.durationMs) === "number"
                 ? { durationMs: Number(stored?.durationMs ?? provData?.durationMs) }
@@ -187,6 +188,8 @@ export function createReadPlane(options) {
             const limits = summary.limits ?? state?.limits ?? (turns ? { maxTurns: turns } : undefined);
             return { id: summary.id, name: summary.name, conversationId: summary.conversationId,
                 standing: summary.standing ?? state?.standing ?? false,
+                standingPaused: summary.standingPaused ?? state?.standingPaused ?? false,
+                configGeneration: summary.configGeneration ?? state?.configGeneration ?? 0,
                 ...(role && { role }), ...(effectiveModel && { model: canonicalModel(effectiveModel) }),
                 ...(thinkingLevel && { thinkingLevel }), ...(sampling && { sampling }), ...(limits && { limits }) };
         });
@@ -231,8 +234,7 @@ export function createReadPlane(options) {
         }
     }
     async function inventoryFor(id, chain, capacity, complete) {
-        const [tip] = await sql `SELECT id, xmin FROM rph_entries
-      WHERE session_id = ${id} AND conversation_id = ${chain.root.id} ORDER BY id DESC LIMIT 1`;
+        const tip = await conversationTip(sql, id, chain);
         const key = JSON.stringify([id, chain.segments, tip?.id, tip?.xmin]);
         let projection = inventories.get(key);
         if (!projection) {

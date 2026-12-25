@@ -57,6 +57,7 @@ export declare function seatStatus(seat: Seat): string;
 export declare function coordination(view: View, live?: {
     holds?: HoldsDoc;
     waitGraph?: WaitGraphDoc;
+    actors?: SessionSnapshot["actors"];
 }): string[];
 type Zone = {
     zone: 0 | 1 | 2 | 3;

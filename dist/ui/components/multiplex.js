@@ -1,10 +1,12 @@
 import { cleanDisplayName, formatTimestamp } from "./entry-helpers.js";
 export const seatKinds = { pi_agent: "AI Agent", human: "Human", external: "External (ACP)" };
 export const channelKinds = { public: "Public", private: "Private Whisper", backstage: "Backstage", ruling: "Artifact / Ruling" };
+function actorSeatId(id) {
+    return id.includes(":") || id.startsWith("actor%") ? "actor%" + encodeURIComponent(id) : id;
+}
 export function defaultSeat(session) {
     const actor = session.actors.find(a => a.conversationId === session.view.conversation.id);
-    const id = actor?.id ?? "lead";
-    return id.includes(":") || id.startsWith("actor%") ? "actor%" + encodeURIComponent(id) : id;
+    return actorSeatId(actor?.id ?? "lead");
 }
 export function seatName(seat) {
     return cleanDisplayName(seat?.name) ?? (seat ? seatKinds[seat.kind] : "Participant");
@@ -66,27 +68,41 @@ export function seatHealth(view) {
 }
 export function seatStatus(seat) {
     if (seat.status === "faulted")
-        return seat.lastFault ? faults[seat.lastFault.code] : "Paused";
+        return seat.lastFault ? faults[seat.lastFault.code] : "Unavailable";
     return { idle: "Idle", running: "Working…", parked: "Waiting" }[seat.status];
 }
 export function coordination(view, live) {
     const seats = new Map(seatHealth(view).map(s => [s.id, s]));
-    const seatLabel = (nodeId) => {
-        const id = nodeId.startsWith("actor:") ? nodeId.slice(6) : nodeId;
-        return seatName(seats.get(id));
+    const channels = new Map(view.visibleChannels.map(c => [c.id, c]));
+    const waitSeat = (nodeId) => {
+        if (nodeId.startsWith("task:"))
+            return;
+        return seats.get(nodeId.startsWith("actor:") ? actorSeatId(nodeId.slice(6)) : nodeId);
     };
     const lines = [];
     if (live?.holds?.sessionHold)
         lines.push("Session held");
     for (const roomId of Object.keys(live?.holds?.roomHolds ?? {})) {
-        const channel = view.visibleChannels.find(c => c.id === roomId);
-        lines.push((channel ? channelName(channel) : "Room") + " held");
+        const channel = channels.get(roomId);
+        if (channel)
+            lines.push(channelName(channel) + " held");
     }
     for (const actorId of Object.keys(live?.holds?.actorHolds ?? {})) {
-        lines.push(seatLabel(actorId) + " paused");
+        const seat = seats.get(actorSeatId(actorId));
+        if (seat)
+            lines.push(seatName(seat) + " held");
     }
+    for (const actor of live?.actors ?? []) {
+        if (!actor.standingPaused)
+            continue;
+        const seat = seats.get(actorSeatId(actor.id));
+        if (seat)
+            lines.push(seatName(seat) + " paused");
+    }
+    const waiting = new Set();
     for (const b of view.activeBarriers) {
-        if (b.status !== "waiting")
+        if (b.status !== "waiting" || (b.channelId !== undefined && !channels.has(b.channelId)) || !seats.has(b.waitingSeatId)
+            || !b.targetSeatIds.every(id => seats.has(id)))
             continue;
         const pending = b.targetSeatIds.filter(id => !b.satisfiedBy.includes(id) && !b.faults[id]);
         if (!pending.length)
@@ -94,16 +110,19 @@ export function coordination(view, live) {
         const targets = pending.map(id => seatName(seats.get(id)));
         const remaining = b.mode.kind === "quorum" ? b.mode.count - b.satisfiedBy.length : undefined;
         const who = remaining ? remaining + " of " + targets.join(", ") : targets.join(b.mode.kind === "any" ? " or " : " and ");
+        waiting.add(b.waitingSeatId);
         lines.push(seatName(seats.get(b.waitingSeatId)) + " is waiting on " + who);
     }
-    const barrierWaiters = new Set(view.activeBarriers.map(b => b.waitingSeatId));
     for (const edge of Object.values(live?.waitGraph?.edges ?? {})) {
-        const waiterId = edge.waiterNodeId.startsWith("actor:") ? edge.waiterNodeId.slice(6) : edge.waiterNodeId;
-        if (barrierWaiters.has(waiterId) || !edge.targetNodeIds.length)
+        const waiter = waitSeat(edge.waiterNodeId);
+        if (!waiter || waiting.has(waiter.id) || !edge.targetNodeIds.length)
             continue;
-        lines.push(seatLabel(edge.waiterNodeId) + " is waiting on " + edge.targetNodeIds.map(seatLabel).join(" and "));
+        const targets = edge.targetNodeIds.map(waitSeat);
+        if (targets.some(target => !target))
+            continue;
+        waiting.add(waiter.id);
+        lines.push(seatName(waiter) + " is waiting on " + targets.map(seatName).join(" and "));
     }
-    const waiting = new Set(view.activeBarriers.map(b => b.waitingSeatId));
     for (const seat of seats.values()) {
         if (seat.status === "idle" || (seat.status === "parked" && waiting.has(seat.id)))
             continue;

@@ -52,7 +52,7 @@ export declare const WorkflowObligations: import("@earendil-works/pi-durable").R
     facts: Record<string, number | string | boolean>;
 }>;
 export declare function createWorkflowObligationsExtension(options?: WorkflowOptions): import("@earendil-works/pi-durable").Extension<import("@earendil-works/pi-durable").ToolRegistration<import("@earendil-works/pi-schema").Schema<{}>, import("pi-multiplex").JsonValue, import("pi-multiplex").JsonValue>>;
-export declare function listSessionArtifacts(harness: Harness, conversationId: ConversationId, ctx: Context, limit?: number): Promise<ArtifactListView>;
+export declare function listSessionArtifacts(harness: Harness, conversationId: ConversationId, ctx: Context, limit?: number, shared?: ReadonlyMap<string, ArtifactMeta | null>): Promise<ArtifactListView>;
 export declare function readSessionArtifact(harness: Harness, conversationId: ConversationId, id: string, ctx: Context, options?: {
     revision?: number;
     includeHistory?: boolean;

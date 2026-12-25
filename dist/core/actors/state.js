@@ -53,6 +53,17 @@ export async function configureSeat(models, tx, id, change, listed, forceGenerat
     }
     return model;
 }
+// A provider fallback belongs to the same temporary choice. Carry forward
+// only a still-current restoration so an intervening durable choice wins.
+export async function configureFallback(models, tx, id, model) {
+    const state = await tx.doc(ActorState, id);
+    const saved = state.restoreDefault;
+    const carry = saved && saved.generation === state.configGeneration;
+    await configureSeat(models, tx, id, { model });
+    if (carry)
+        saved.generation = state.configGeneration;
+    (await tx.doc(ProviderDoc, id)).sessionId = ProviderDoc.definition.initial().sessionId;
+}
 // An explicit, run-only swap keeps the original default across successive
 // changes. A later durable configuration always wins over a deferred restore.
 export async function restoreSeatDefault(tx, id, failedInputs) {

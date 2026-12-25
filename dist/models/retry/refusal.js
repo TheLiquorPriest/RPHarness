@@ -6,7 +6,7 @@ import { getOverflowPatterns, isContextOverflow } from "@earendil-works/pi-ai/ut
 import { AgentDoc, DEFAULT_RETRY_POLICY, defineDocFamily, defineExtension, GenerationTask, hook, LiveDoc } from "@earendil-works/pi-durable";
 import { MuxSeatsDocToken, reportSeatFault } from "pi-multiplex";
 import { stopGeneration } from "../../core/actors/holds.js";
-import { ActorState, configureSeat } from "../../core/actors/state.js";
+import { ActorState, configureFallback } from "../../core/actors/state.js";
 import { seatId } from "../../multiplex/adapter/index.js";
 import { onConfigGenerationChange } from "../hotswap.js";
 // One immutable document per failed attempt. A fallback never reads or
@@ -225,9 +225,7 @@ async function backoff(harness, api, ctx, gen, delayMs, error) {
     }
     return { retry: true, delayMs: 0 };
 }
-export function createRetryExtension(getHarness, policy = {}) {
-    // The worker may replay these hooks only after a failed host attempt.
-    // Prefer the account observed by Pi over another resolution in that case.
+export function createRetryExtension(getHarness, policy = {}, resolveFallback) {
     const requests = new WeakMap();
     return defineExtension({ name: "rph.retry", hooks: [hook(GenerationTask, {
                 async beforeRequest(request, api, ctx) {
@@ -240,9 +238,7 @@ export function createRetryExtension(getHarness, policy = {}) {
                     const ref = live?.generation?.model ?? (await api.snapshot(AgentDoc, api.conversationId, ctx))?.model;
                     const model = ref && !known && !guardedSessions.has(getHarness()) && api.models.getModel(ref.provider, ref.modelId);
                     const key = known ?? (model ? account(model.provider, await api.models.getAuth(model, { signal: ctx.abortSignal })) : undefined);
-                    requests.set(api, { gen, model: ref, account: key, ...(policy.fallback && { payload: request }) });
-                    // A replay has already been refused by getAuth. Let onFailedAttempt
-                    // deliver its receipt once and return the non-retrying decision.
+                    requests.set(api, { gen, model: ref, account: key, ...((resolveFallback || policy.fallback) && { payload: request }) });
                     if (!known && key) {
                         const fault = providerCircuitBreaker.check(key.provider, key.credentialFingerprint);
                         if (fault) {
@@ -258,7 +254,7 @@ export function createRetryExtension(getHarness, policy = {}) {
                 },
                 beforeProviderRequest({ model, payload }, api) {
                     const request = requests.get(api);
-                    if (request && policy.fallback && payload !== undefined) {
+                    if (request && (resolveFallback || policy.fallback) && payload !== undefined) {
                         request.model ??= { provider: model.provider, modelId: model.id };
                         request.payload = payload;
                     }
@@ -305,7 +301,7 @@ export function createRetryExtension(getHarness, policy = {}) {
                         const retries = kind === "refusal" ? policy.refusalRetries : policy.retries;
                         if (retries !== undefined && attempt <= retries)
                             return retry();
-                        const fallback = policy.fallback;
+                        const fallback = resolveFallback ? await resolveFallback(ctx) : policy.fallback;
                         if (!fallback && kind === "rate_limit" && retries === undefined)
                             return nativeRetry();
                         if (!fallback || !api.models.getModel(fallback.provider, fallback.modelId))
@@ -324,13 +320,13 @@ export function createRetryExtension(getHarness, policy = {}) {
                             const current = (await tx.doc(AgentDoc, api.conversationId)).model;
                             const state = await tx.doc(ActorState, api.conversationId);
                             if (current?.provider !== provider || current.modelId !== modelId || (state.configGeneration ?? 0) !== gen)
-                                return;
+                                return undefined;
                             await tx.doc(RefusalReceiptDoc, api.conversationId, key, receipt);
-                            await configureSeat(api.models, tx, api.conversationId, { model: fallback });
+                            await configureFallback(api.models, tx, api.conversationId, fallback);
                             return state.configGeneration;
                         }, ctx);
                         if (switched === undefined)
-                            return { retry: false };
+                            return { retry: true, delayMs: 0 };
                         await policy.onReceipt?.(receipt, key);
                         return retry(delayMs, switched);
                     }

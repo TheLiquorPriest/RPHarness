@@ -7,13 +7,12 @@ export declare function safeUtf16Chunk(pendingHighSurrogate: string, nextChunk: 
 };
 type EventInput = Omit<SessionStreamEvent, "eventSeq" | "sourceSeq" | "at"> & {
     at?: number;
-    reuseSourceSeq?: boolean;
 };
 export declare function createSessionEventStream(harness: Harness, rootId: ConversationId, options?: {
     ringCapacity?: number;
 }): {
     headEventSeq: Cell<number>;
-    emit: ({ at, reuseSourceSeq, ...event }: EventInput) => SessionStreamEvent;
+    emit: ({ at, ...event }: EventInput) => SessionStreamEvent;
     readEvents: (input: ReadEventsInput) => ReadEventsResult;
     close: () => void;
     ready: Promise<void>;

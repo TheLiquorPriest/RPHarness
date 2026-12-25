@@ -1,5 +1,5 @@
 import type { Models } from "@earendil-works/pi-ai";
-import { type AgentChange, type ConversationId, type Tx } from "@earendil-works/pi-durable";
+import { type AgentChange, type ConversationId, type ModelRef, type Tx } from "@earendil-works/pi-durable";
 import type { ActorSummary, ActorToolsSpec } from "rp-harness/contracts";
 export declare const Actors: import("@earendil-works/pi-durable").SessionDocToken<{
     byId: Record<string, ActorSummary>;
@@ -34,6 +34,7 @@ export declare function actorSummary(state: ActorRecord, conversationId: Convers
     limits?: import("rp-harness/contracts").ActorLimits | undefined;
 };
 export declare function configureSeat(models: Models | undefined, tx: Tx, id: ConversationId, change?: AgentChange, listed?: boolean, forceGeneration?: boolean): Promise<import("@earendil-works/pi-ai").Model<import("@earendil-works/pi-ai").Api> | undefined>;
+export declare function configureFallback(models: Models, tx: Tx, id: ConversationId, model: ModelRef): Promise<void>;
 export declare function restoreSeatDefault(tx: Tx, id: ConversationId, failedInputs?: ReadonlySet<number>): Promise<void>;
 export {};
 //# sourceMappingURL=state.d.ts.map

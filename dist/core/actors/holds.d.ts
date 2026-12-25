@@ -21,8 +21,18 @@ type Held = {
     held: boolean;
     scope?: HoldScopeKind;
     actorId?: string;
+    runEpochId?: string;
 };
-export declare function isActorHeldInTx(tx: Tx, conversationId: ConversationId): Promise<Held>;
+export declare function isActorHeldInTx(tx: Tx, conversationId: ConversationId, incomingEpoch?: string): Promise<Held>;
+export declare const Admission: import("@earendil-works/pi-durable").ConversationDocToken<{
+    claimed?: SubmissionId;
+    refresh?: TaskId;
+    stopping?: TaskId;
+}>;
+export declare function waitForAdmission(tx: Tx, conversationId: ConversationId, runEpochId?: string): Promise<{
+    taskId: TaskId<null>;
+    key: string;
+}>;
 export declare function clearRunEpochHolds(tx: Tx, runEpochId?: string): Promise<boolean>;
 type HoldHooks = {
     sessionId: string;

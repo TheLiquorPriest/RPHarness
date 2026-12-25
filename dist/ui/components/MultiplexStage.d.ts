@@ -116,12 +116,13 @@ export declare function Roster({ view, viewer, choose, client, catalog, refresh 
     catalog: CatalogClient;
     refresh(): void;
 }): import("preact").JSX.Element;
-export declare function Coordination({ view, viewer, choose, holds, waitGraph }: {
+export declare function Coordination({ view, viewer, choose, holds, waitGraph, actors }: {
     view: View;
     viewer: string;
     choose(id: string): void;
     holds?: SessionSnapshot["holds"];
     waitGraph?: SessionSnapshot["waitGraph"];
+    actors: SessionSnapshot["actors"];
 }): import("preact").JSX.Element;
 export declare function Artifacts({ view }: {
     view: View;

@@ -20,6 +20,12 @@ export declare function queryFullWindowEntries(sql: ISql, sessionId: string, seg
     upper?: number;
 }>): Promise<EntryRecord[]>;
 export declare function resolveConversationId(sql: ISql, sessionId: string, explicit?: number, catalogConvId?: number): Promise<number>;
+type Chain = NonNullable<Awaited<ReturnType<typeof loadConversationChain>>>;
+export declare function conversationTip(sql: ISql, sessionId: string, chain: Chain): Promise<{
+    id: string;
+    xmin: string;
+} | undefined>;
 export declare function curateWindowDirect(sql: Sql, catalog: SessionCatalog, input: CurateWindowDirectInput, ctx: Context): Promise<CurateWindowDirectResult>;
 export declare function readDocumentSlice(sql: Sql, input: ReadDocumentSliceInput): Promise<ReadDocumentSliceResult | null>;
+export {};
 //# sourceMappingURL=windows.d.ts.map

@@ -93,6 +93,7 @@ export declare function waitPriority(id: ConversationId, standing: boolean): 10 
 export declare function assertNotHelperAncestorWait(tx: Tx, conversationId: ConversationId, targetConversationIds: readonly ConversationId[]): Promise<void>;
 export declare function cancelBarrier(tx: Tx, id: string): Promise<void>;
 export declare function clearWaitEdge(tx: Tx, waiterNodeId: string, signalKey?: string): Promise<boolean>;
+export declare function prepareMailboxAdvance(tx: Tx, nodes: readonly string[]): Promise<() => void>;
 type Delivery = {
     taskId: number;
     signalKey: string;

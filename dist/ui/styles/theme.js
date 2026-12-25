@@ -263,6 +263,30 @@ export const RPH_UI_CSS = `
   & .inventory [data-fidelity=missing] { color:var(--rph-error) }
   & .inventory [data-fidelity=reference] { color:var(--rph-muted) }
   & .inventory [data-fidelity=required_outlined] { color:var(--rph-accent) }
+  & .doc-preview { border-top:var(--border); margin-top:14px; padding-top:12px }
+  & .doc-preview form { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:end; gap:8px }
+  & .doc-preview label { display:grid; grid-template-columns:minmax(0,1fr); gap:6px; font-size:13px; font-weight:550 }
+  & .doc-preview input { min-height:44px; font-weight:400; border-color:var(--rph-control) }
+  & .doc-preview form button,& .doc-slice-viewer button {
+    min-width:44px; min-height:44px; padding:7px 9px; background:var(--rph-surface); color:var(--rph-text);
+    border:var(--border); white-space:normal; overflow-wrap:anywhere; font-variant-numeric:tabular-nums }
+  & .doc-slice-viewer {
+    display:grid; grid-template-columns:minmax(0,1fr); min-width:0; width:100%; max-width:100%;
+    border:var(--border); border-radius:12px; margin:12px 0; background:var(--rph-bg); color:var(--rph-text) }
+  & .doc-slice-head { display:flex; justify-content:space-between; align-items:start; gap:8px; min-width:0;
+    padding:10px; background:var(--rph-surface); border-radius:11px 11px 0 0; border-bottom:var(--border) }
+  & .doc-slice-head div { min-width:0; overflow-wrap:anywhere }
+  & .doc-slice-head small { display:block; font-variant-numeric:tabular-nums }
+  & .doc-slice-head button { flex:none; color:var(--rph-accent); background:var(--rph-panel) }
+  & .doc-slice-viewer [role=alert] { max-height:none; padding:10px }
+  & .doc-slice-body { min-width:0; max-width:100%; max-height:min(52dvh,40rem); overflow:auto;
+    padding:12px; white-space:pre-wrap; overflow-wrap:anywhere; tab-size:2; overscroll-behavior:contain;
+    font:13px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace; color:var(--rph-text) }
+  & .doc-slice-nav { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px;
+    margin:0; padding:8px; border-top:var(--border) }
+  & .doc-slice-nav button { height:100%; padding-inline:5px }
+  & .mobile .doc-slice-body { max-height:46dvh; font-size:14px }
+  & .mobile .doc-slice-nav { padding-bottom:max(8px,env(safe-area-inset-bottom)) }
   & .room { padding:12px 0; white-space:pre-wrap }
   & .room p { margin-bottom:10px }
   & dialog { color:var(--rph-text); background:var(--rph-panel); border:none; margin:auto; padding:0 }

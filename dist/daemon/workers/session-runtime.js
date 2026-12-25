@@ -8,7 +8,7 @@ import { loadQuickJSWasm } from "@earendil-works/pi-codemode";
 import { compile } from "@earendil-works/pi-schema";
 import { constant, defineFacet } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { abortRunEpoch, Actors, ActorState, bindRunEpoch, createHoldGateExtension, Holds, joinStandingActors, recordRunEpochSubmission, Rooms, WaitGraph, wakeStandingActors, createCoreSessionExtensions, registerActor, visibleRoom } from "../../core/index.js";
+import { abortRunEpoch, Actors, ActorState, createHoldGateExtension, Holds, joinStandingActors, Rooms, WaitGraph, wakeStandingActors, createCoreSessionExtensions, registerActor, visibleRoom } from "../../core/index.js";
 import { actorSummary, configureSeat, isActorToolMap } from "../../core/actors/state.js";
 import { buildContextInventory, contextInventory, exciseActorEntries, previewFromEntry, windowOp } from "../../context/index.js";
 import { createGuidanceResolver, resolveShippedGuidanceDir } from "../../guidance/index.js";
@@ -246,13 +246,7 @@ export function createSessionWorkerFacet(runtime, extensions = {}, onTrackConver
                 async submit({ text, conversationId, runEpochId, ...options }, ctx) {
                     const id = conversationId ?? root.id;
                     await onTrackConversation?.(id, ctx, false);
-                    const sub = await runtime.submitInput({ conversationId: id, ...options, content: text }, ctx);
-                    if (runEpochId) {
-                        await harness.commit(async (tx) => {
-                            await recordRunEpochSubmission(tx, runEpochId, id, sub.id);
-                            await bindRunEpoch(tx, id, sub.id, runEpochId);
-                        }, ctx);
-                    }
+                    const sub = await runtime.submitInput({ conversationId: id, runEpochId, ...options, content: text }, ctx);
                     if (id === root.id && text.trim()) {
                         void syncCatalogMetadata(pgSql, start.id, {
                             autoTitleText: text, preview: text.replace(/\s+/g, " ").trim().slice(0, 120), conversationId: root.id,
@@ -264,7 +258,7 @@ export function createSessionWorkerFacet(runtime, extensions = {}, onTrackConver
                 withdrawQueuedSubmission: controls.withdrawQueuedSubmission,
                 wakeActorNow: controls.wakeActorNow,
                 wakeActors: (input, ctx) => wakeStandingActors(harness, actors, input, ctx),
-                joinActors: (input, ctx) => joinStandingActors(harness, actors, input, ctx, { waiterConversationId: root.id }),
+                joinActors: (input, ctx) => joinStandingActors(harness, actors, input, ctx),
                 abortEpoch: (input, ctx) => abortRunEpoch(harness, input, ctx),
                 holdScope: controls.holdScope,
                 hotSwapModel: controls.hotSwapModel,

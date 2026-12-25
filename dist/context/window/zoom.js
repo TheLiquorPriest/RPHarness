@@ -1,4 +1,4 @@
-// CONTRACT-SPEC §3.2. Pi Durable supplies fork-aware scans, ContextEdits and
+// CONTRACT-SPEC §§3.2, 8.9. Pi Durable supplies fork-aware scans, ContextEdits and
 // resets. Its active context omits the history a zoomable inventory can restore.
 import { isDeepStrictEqual } from "node:util";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -152,6 +152,9 @@ function projection(options, selected) {
     let head;
     const changes = new Map();
     const groups = new Map();
+    // Direct curation writes no submission receipt. Index the active source
+    // owners in the same newest-first scan, including siblings of a selection.
+    const owners = new Map();
     const targets = new Map();
     const items = [];
     let total = 0;
@@ -172,10 +175,19 @@ function projection(options, selected) {
             return;
         const marker = entry.kind === "rph.window" || entry.kind === "rph.excise";
         const data = entry.data;
+        const inactive = beforeHead || (entry.head !== undefined && entry !== head) || edit?.action === "omit";
+        if (selected && marker && !beforeHead && entry.model?.length && Array.isArray(data?.sources)) {
+            for (const id of data.sources) {
+                if (!owners.has(id))
+                    owners.set(id, inactive ? null : entry.id);
+            }
+        }
         // A later cut of one grouped source overrides the original membership,
         // even if two sources contributed byte-identical messages.
         if (marker && !beforeHead && Array.isArray(data?.released)) {
             for (const id of data.released) {
+                if (selected && !owners.has(id))
+                    owners.set(id, null);
                 if ((!selected || selected.has(id)) && !groups.has(id))
                     groups.set(id, false);
             }
@@ -188,7 +200,6 @@ function projection(options, selected) {
         const effective = messages?.filter(contributes);
         if (messages?.length && !effective?.length)
             return;
-        const inactive = beforeHead || (entry.head !== undefined && entry !== head) || edit?.action === "omit";
         if (!inactive && marker && effective && Array.isArray(data?.sources)) {
             for (const id of data.sources) {
                 if ((!selected || selected.has(id)) && !groups.has(id))
@@ -218,7 +229,7 @@ function projection(options, selected) {
         return { items: items.reverse(), ...(exact ? { tokens: total } : {}),
             ...(options.capacity !== undefined ? { capacity: options.capacity } : {}) };
     }
-    return { visit, inventory, targets };
+    return { visit, inventory, targets, owners };
 }
 export function buildContextInventory(entries, options = {}) {
     const view = projection(options);
@@ -240,7 +251,7 @@ async function selection(read, ids, ctx) {
         tip ??= entry.id;
         view.visit(entry);
     }, ctx);
-    return { tip, targets: view.targets };
+    return { tip, targets: view.targets, owners: view.owners };
 }
 export async function restoreSelection(conversation, ids, ctx) {
     const unique = new Set(ids);
@@ -306,13 +317,13 @@ export async function windowOp(conversation, op, ctx = BACKGROUND_CONTEXT, excis
             if (live.run || live.compactions?.length)
                 throw new Error("actor_busy");
         }
-        const { targets } = latestId === snapshot.tip ? snapshot :
+        const { targets, owners } = latestId === snapshot.tip ? snapshot :
             await selection((limit, cursor) => tx.scanEntries({ conversationId: id }, limit, cursor), requested, ctx);
         if (targets.size !== requested.size)
             throw new Error("entry_missing");
         const checkpoint = op.action === "handoff" || op.housekeepingCheckpoint === true;
-        const selected = new Set(ids.filter(target => op.action !== "bring_back" || !targets.get(target).inContext || checkpoint));
-        if (!selected.size)
+        const selected = new Set(ids.filter(target => op.action !== "bring_back" || !targets.get(target).inContext));
+        if (!selected.size && !checkpoint)
             return true;
         const head = await tx.latestHeadMarker(id);
         const edits = [];
@@ -347,20 +358,28 @@ export async function windowOp(conversation, op, ctx = BACKGROUND_CONTEXT, excis
             if (head && target < head.head) {
                 if (op.action === "let_go")
                     released.push(target);
-                if (previous?.entry && previous.entry >= head.head && !seen.has(previous.entry)) {
-                    seen.add(previous.entry);
+                // A newer direct restore or release supersedes an older live receipt.
+                const owner = owners.has(target) ? owners.get(target) : previous?.entry;
+                if (owner && owner >= head.head && !seen.has(owner)) {
+                    seen.add(owner);
                     // A single admission can restore multiple items. Excising one
                     // must leave every other, still-held item in that group intact.
-                    const group = await tx.entry(previous.entry);
+                    const group = await tx.entry(owner);
+                    if (!group)
+                        throw new Error("entry_missing");
                     const sources = group?.data?.sources;
-                    const remaining = sources?.filter(source => !selected.has(source) && zoom.restored[String(source)] === previous.id) ?? [];
-                    const kept = (await Promise.all(remaining.map(source => tx.entry(source)))).flatMap(e => e?.model ?? []);
-                    if (group?.data?.handoffNote && group?.model?.[0])
+                    const remaining = sources?.filter(source => !selected.has(source) && owners.get(source) === owner) ?? [];
+                    const kept = (await Promise.all(remaining.map(source => tx.entry(source)))).flatMap(e => {
+                        if (!e?.model)
+                            throw new Error("entry_missing");
+                        return e.model;
+                    });
+                    if (group.data?.handoffNote && group.model?.[0])
                         kept.unshift(group.model[0]);
-                    edits.push(kept.length ? { target: previous.entry, action: "replace", messages: kept }
-                        : { target: previous.entry, action: "omit" });
+                    edits.push(kept.length ? { target: owner, action: "replace", messages: kept }
+                        : { target: owner, action: "omit" });
                     if (excise)
-                        zoom.removed[String(previous.entry)] = true;
+                        zoom.removed[String(owner)] = true;
                 }
                 delete zoom.restored[key];
                 if (messages) {
@@ -381,7 +400,7 @@ export async function windowOp(conversation, op, ctx = BACKGROUND_CONTEXT, excis
         // A plain Pi reset carries only a user note. When sources are requested,
         // put the reset and their original roles in one Pi self-headed admission.
         const draft = { kind: excise ? "rph.excise" : "rph.window", edits,
-            ...(checkpoint ? { head: "self" } : {}),
+            ...(handoff ? { head: "self" } : {}),
             ...(restored.length ? { model: restored } : {}),
             ...(checkpoint || restored.length || released.length ? { data: {
                     ...(checkpoint ? { handoff: true } : {}),

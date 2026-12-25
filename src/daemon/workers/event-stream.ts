@@ -1,0 +1,309 @@
+// CONTRACT §8.8. Pi Durable publishes committed records, the task graph and
+// deferred LiveDoc progress. Chord carries the watermark. Neither retains a
+// session's ordered cross-source delta history for a reconnecting reader.
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { ownedSlice, type Op } from "@earendil-works/chord/delta";
+import {
+  AssistantEntry, GenerationTask, LiveDoc, ToolResultEntry, ToolTask,
+  type CommitPublication, type ConversationId, type Harness, type LiveState,
+  type TaskGraph, type TaskGraphNode, type TaskId, type ToolTaskInput, type WatchCall,
+} from "@earendil-works/pi-durable";
+import type { ReadEventsInput, ReadEventsResult, SessionStreamEvent } from "rp-harness/contracts";
+import { Cell } from "./supervisor.ts";
+
+const structural = new Set([
+  "rph.wait-graph", "rph.holds", "rph.actors", "rph.rooms", "rph.pending-approvals",
+  "rph.pending-questions", "mux.artifact", "rph.artifact.amendment",
+]);
+
+export function safeUtf16Chunk(pendingHighSurrogate: string, nextChunk: string): { emit: string; carry: string } {
+  const text = pendingHighSurrogate + nextChunk;
+  const last = text.charCodeAt(text.length - 1);
+  return last >= 0xd800 && last <= 0xdbff
+    ? { emit: text.slice(0, -1), carry: text.slice(-1) }
+    : { emit: text, carry: "" };
+}
+
+type EventInput = Omit<SessionStreamEvent, "eventSeq" | "sourceSeq" | "at"> & {
+  at?: number; reuseSourceSeq?: boolean;
+};
+type State = "pending" | "running" | "waiting" | "sleeping" | "completed" | "failed" | "aborted";
+type Cursor = { block: number; offset: number; carry: string; attempt?: number; output?: string; dropped?: number };
+type Call = { state?: State; cursor?: Cursor };
+type Block = { type: string; text?: string };
+const taskCall = (id: number) => `task:${id}`;
+const outcome = (status: string): State => status === "completed" || status === "aborted" ? status : "failed";
+
+export function createSessionEventStream(harness: Harness, rootId: ConversationId, options?: { ringCapacity?: number }) {
+  const capacity = options?.ringCapacity ?? 1024;
+  if (!Number.isSafeInteger(capacity) || capacity < 1) throw new RangeError("invalid_ring_capacity");
+  const ring: SessionStreamEvent[] = [];
+  const headEventSeq = new Cell(0);
+  const sourceSeq = new Map<string, number>();
+  const calls = new Map<string, Call>();
+  let droppedBeforeSeq = 0;
+  let closed = false;
+
+  function emit({ at = Date.now(), reuseSourceSeq, ...event }: EventInput): SessionStreamEvent {
+    if (closed) throw new Error("event_stream_closed");
+    const eventSeq = headEventSeq.value + 1;
+    const previous = sourceSeq.get(event.sourceId) ?? 0;
+    const seq = reuseSourceSeq && previous ? previous : previous + 1;
+    sourceSeq.set(event.sourceId, seq);
+    const item = { ...event, eventSeq, sourceSeq: seq, at };
+    ring[(eventSeq - 1) % capacity] = item;
+    droppedBeforeSeq = Math.max(0, eventSeq - capacity);
+    // Publish last so a synchronous follower can already read through this head.
+    headEventSeq.set(eventSeq);
+    return item;
+  }
+
+  function readEvents(input: ReadEventsInput): ReadEventsResult {
+    const limit = Math.min(Math.max(1, input.limit ?? 200), 200);
+    const gapDetected = Boolean(droppedBeforeSeq > 0 && input.afterEventSeq < droppedBeforeSeq);
+    const head = headEventSeq.value;
+    const events: SessionStreamEvent[] = [];
+    for (let seq = Math.max(droppedBeforeSeq, input.afterEventSeq) + 1; seq <= head && events.length < limit; seq++) {
+      events.push(ring[(seq - 1) % capacity]);
+    }
+    return { events, headEventSeq: head, gapDetected };
+  }
+
+  function transition(sourceId: string, callId: string, state: State) {
+    const key = sourceId + ":" + callId;
+    const call = calls.get(key);
+    if (call?.state === state) return;
+    emit({ sourceId, callId, kind: "call_state", state, reuseSourceSeq: !!call });
+    if (state === "completed" || state === "failed" || state === "aborted") calls.delete(key);
+    else calls.set(key, { ...call, state });
+  }
+
+  // Only visit the unfinished block and newly arrived blocks. Keep the raw
+  // UTF-16 offset even when the last code unit is waiting for its other half.
+  function text(sourceId: string, callId: string, blocks: readonly Block[], attempt?: number, dropped?: number) {
+    const key = sourceId + ":" + callId;
+    const call = calls.get(key);
+    const cursor: Cursor = call?.cursor ?? { block: 0, offset: 0, carry: "" };
+    if (attempt !== undefined && cursor.attempt !== attempt) {
+      cursor.attempt = attempt;
+      cursor.block = cursor.offset = 0;
+      cursor.carry = "";
+    }
+    if (dropped !== undefined) {
+      // Pi bounds a tool's running output by dropping a UTF-8 prefix. Charge
+      // only that prefix against the previous cursor, including astral text.
+      let bytes = dropped - (cursor.dropped ?? 0);
+      const old = cursor.output ?? "";
+      let removed = 0;
+      while (bytes > 0 && removed < old.length) {
+        const cp = old.codePointAt(removed)!;
+        bytes -= cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+        removed += cp < 0x10000 ? 1 : 2;
+      }
+      cursor.offset = bytes === 0 ? Math.max(0, cursor.offset - removed) : 0;
+      if (bytes !== 0) cursor.carry = "";
+      cursor.output = blocks[0]?.text;
+      cursor.dropped = dropped;
+    }
+    const parts: string[] = [];
+    for (let i = cursor.block; i < blocks.length; i++) {
+      const block = blocks[i];
+      const value = block.type === "text" ? block.text ?? "" : "";
+      if (i !== cursor.block || value.length < cursor.offset) cursor.offset = 0;
+      if (value.length > cursor.offset) parts.push(ownedSlice(value, cursor.offset));
+      cursor.block = i;
+      cursor.offset = value.length;
+    }
+    const chunk = safeUtf16Chunk(cursor.carry, parts.join(""));
+    cursor.carry = chunk.carry;
+    if (chunk.emit) emit({ sourceId, callId, kind: "delta", text: chunk.emit, reuseSourceSeq: !!call });
+    calls.set(key, { ...call, cursor });
+  }
+
+  const unassigned = new Map<ConversationId, Set<string>>();
+  function progress(id: ConversationId, live: Readonly<LiveState>, ops?: readonly Op[]) {
+    const source = String(id);
+    const full = !ops?.length || ops.some(op => op[0] === "r");
+    if (full || ops.some(op => op[0] !== "r" && op[1][0] === "generation")) {
+      const message = live.generation?.message;
+      if (message && live.run) text(source, taskCall(live.run.taskId), message.content, live.generation?.attempt);
+    }
+    // A sequential round can be interrupted before Pi assigns tasks to
+    // every pending slot. Such calls never publish a terminal task record.
+    if (!live.tools && unassigned.has(id)) {
+      for (const callId of unassigned.get(id)!) transition(source, callId, "aborted");
+      unassigned.delete(id);
+    }
+    for (const field of ["tools", "nestedTools"] as const) {
+      const list = live[field];
+      if (!list) continue;
+      // A single output append need not revisit the other parallel calls.
+      const changed = new Set<number>();
+      let all = full;
+      if (!all) for (const op of ops!) {
+        if (op[0] === "r" || op[1][0] !== field) continue;
+        if (typeof op[1][1] !== "number") { all = true; break; }
+        changed.add(op[1][1]);
+      }
+      for (const index of all ? list.keys() : changed) {
+        const slot = list[index];
+        if (!slot) continue;
+        if (slot.taskId === undefined && slot.status === "pending") {
+          const pending = unassigned.get(id) ?? new Set<string>();
+          pending.add(slot.callId);
+          unassigned.set(id, pending);
+        } else unassigned.get(id)?.delete(slot.callId);
+        if (slot.status === "done") continue; // The durable outcome distinguishes failure and abort.
+        if (slot.taskId === undefined || !calls.has(source + ":" + slot.callId))
+          transition(source, slot.callId, slot.status);
+        if (slot.output !== undefined) {
+          text(source, slot.callId, [{ type: "text", text: slot.output }], undefined, slot.droppedBytes ?? 0);
+        }
+      }
+    }
+  }
+
+  // Deferred partials can be folded into the terminal storage commit. Follow
+  // just pi.live while a generation owns it, never a growing transcript.
+  type Mount = { detach?: () => void; advanced: boolean };
+  const mounts = new Map<ConversationId, Mount>();
+  function unmount(id: ConversationId) {
+    const mount = mounts.get(id);
+    mounts.delete(id);
+    mount?.detach?.();
+  }
+  function followLive(id: ConversationId) {
+    if (closed || mounts.has(id)) return;
+    const mount: Mount = { advanced: false };
+    mounts.set(id, mount);
+    // A Durable observer must return before making another Session call.
+    queueMicrotask(async () => {
+      if (mounts.get(id) !== mount) return;
+      try {
+        const observation = await harness.observeDoc(LiveDoc, id, {
+          advance(call) {
+            if (call.kind === "value" && mounts.get(id) === mount) {
+              mount.advanced = true;
+              progress(id, call.value, call.ops);
+            }
+          },
+          end() { if (mounts.get(id) === mount) mounts.delete(id); },
+        }, BACKGROUND_CONTEXT);
+        if (mounts.get(id) !== mount) observation?.detach();
+        else if (!observation) mounts.delete(id);
+        else {
+          mount.detach = observation.detach;
+          if (!mount.advanced) progress(id, observation.value);
+        }
+      } catch (error) {
+        if (mounts.get(id) !== mount) return;
+        unmount(id);
+        emit({ kind: "structural", sourceId: String(id), callId: LiveDoc.definition.kind,
+          data: { kind: LiveDoc.definition.kind, error: error instanceof Error ? error.name : "observe_failed" } });
+      }
+    });
+  }
+
+  function graphTask(task: TaskGraphNode) {
+    if (task.kind === GenerationTask.definition.name) followLive(task.conversationId);
+    // Task graph nodes omit tool inputs and terminal outcomes. The matching
+    // table commit supplies the real call ID and the authoritative outcome.
+    if (task.kind !== ToolTask.definition.name && task.state.status !== "completing") {
+      transition(String(task.conversationId), taskCall(task.id), task.state.status);
+    }
+  }
+  function graphChanged(call: WatchCall<TaskGraph>) {
+    if (closed || call.kind !== "value") return;
+    if (!advanced || !call.ops.length || call.ops.some(op => op[0] === "r" || op[1].length < 2)) {
+      advanced = true;
+      for (const task of Object.values(call.value.tasks)) graphTask(task);
+      return;
+    }
+    for (const op of call.ops) {
+      if (op[0] === "r") continue;
+      const task = call.value.tasks[String(op[1][1])];
+      if (task) graphTask(task);
+    }
+  }
+
+  function committed({ changes, seq }: CommitPublication) {
+    if (closed) return;
+    // Pi does not order changes within a publication. Flush the final text
+    // and tool results before retiring the corresponding task cursors.
+    const failedTools = new Set<TaskId>();
+    for (const change of changes) {
+      if (change.type === "entry") {
+        const entry = change.value;
+        const message = entry.model?.[0];
+        if (AssistantEntry.is(entry) && message?.role === "assistant") {
+          const source = String(entry.conversationId);
+          const callId = entry.byTaskId !== undefined ? taskCall(entry.byTaskId) : `entry:${entry.id}`;
+          text(source, callId, message.content);
+          const key = source + ":" + callId;
+          const call = calls.get(key);
+          if (call?.state) delete call.cursor;
+          else calls.delete(key);
+        } else if (ToolResultEntry.is(entry) && message?.role === "toolResult" && message.isError && entry.byTaskId) {
+          failedTools.add(entry.byTaskId);
+        }
+      } else if (change.type === "document" || change.type === "document.copy") {
+        const { record } = change;
+        const id = change.conversationId ?? rootId;
+        if (record.kind === LiveDoc.definition.kind && change.type === "document" && change.kind === "change") {
+          const live = change.value as LiveState;
+          if (!mounts.get(id)?.detach) progress(id, live);
+          if (live.run) followLive(id);
+          else unmount(id);
+        } else if (structural.has(record.kind)) {
+          const value = change.type === "document" && change.kind === "change" ? change.value : undefined;
+          emit({ sourceId: String(id), callId: `document:${record.id}`, kind: "structural",
+            data: { kind: record.kind, documentId: record.id, seq,
+              operation: change.type === "document" ? change.kind : "copy",
+              ...(record.key !== undefined && { key: record.key }),
+              ...(typeof value?.revision === "number" && { revision: value.revision }) } });
+        }
+      }
+    }
+    for (const change of changes) {
+      if (change.type !== "task") continue;
+      const task = change.value;
+      const state = task.state;
+      const input = task.kind === ToolTask.definition.name ? task.input as ToolTaskInput : undefined;
+      const callId = input ? input.kind === "nested" ? input.call.id : input.callId : taskCall(task.id);
+      if (state.status === "completing") continue;
+      const status = state.status !== "terminal" ? state.status
+        : state.outcome.status === "completed" && failedTools.has(task.id) ? "failed" : outcome(state.outcome.status);
+      transition(String(task.conversationId), callId, status);
+    }
+  }
+
+  let detachGraph: (() => void) | undefined;
+  const commits = harness.observeCommits({ advance: committed, end: close });
+  function close() {
+    if (closed) return;
+    closed = true;
+    commits.detach();
+    detachGraph?.();
+    for (const id of mounts.keys()) unmount(id);
+    unassigned.clear();
+    calls.clear();
+    sourceSeq.clear();
+  }
+  let advanced = false;
+  const ready = harness.observeTaskGraph({
+    advance: graphChanged,
+    end: close,
+  }, BACKGROUND_CONTEXT).then(graph => {
+    if (closed) return graph.detach();
+    detachGraph = graph.detach;
+    if (!advanced) {
+      advanced = true;
+      for (const task of Object.values(graph.value.tasks)) graphTask(task);
+    }
+  }).catch(error => {
+    close();
+    throw error;
+  });
+
+  return { headEventSeq, emit, readEvents, close, ready };
+}

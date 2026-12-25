@@ -4,11 +4,16 @@ import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { constant, defineFacet, type Host, type Static } from "@earendil-works/chord";
-import { BACKGROUND_CONTEXT as ctx, type Context } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT as ctx, withCancel, type Context } from "@earendil-works/chord/context";
 import { Authenticators, createHttp, Http, HttpFailure, type Authenticator, type HttpResponse } from "@earendil-works/chord/http";
 import { compile } from "@earendil-works/pi-schema";
 import {
   CatalogContract,
+  CurateWindowDirectInputSchema,
+  ReadDocumentSliceInputSchema,
+  SessionContract,
+  type CurateWindowDirectInput,
+  type CurateWindowDirectResult,
   ConfigStateSchema,
   MultiplexQuerySchema,
   SessionBranchSchema,
@@ -47,6 +52,8 @@ const UI_CSP = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-
 
 const create = compile(sessionCreate);
 const list = compile(sessionList);
+const curation = compile(CurateWindowDirectInputSchema);
+const slice = compile(ReadDocumentSliceInputSchema);
 const branch = compile(SessionBranchSchema);
 const viewQuery = compile(MultiplexQuerySchema);
 export type HostToolsProvider = {
@@ -155,6 +162,66 @@ export async function serve(services: Services, listen: { host: string; port: nu
     return models.map(({ auth, apiKey, authKind, env, baseUrl, headers, fallback, ...info }: HostModelResolved) => info);
   }
 
+  // Storage mints IDs in the worker. Never insert behind its live session
+  // line, including when it starts while an idle curation waits on the lock.
+  const curations = new Map<string, Promise<void>>();
+  async function curate(input: CurateWindowDirectInput, callCtx: Context): Promise<CurateWindowDirectResult> {
+    const { id, expectedHeadEntryId, entryIds, ...op } = input;
+    const previous = curations.get(id);
+    const { promise, resolve } = Promise.withResolvers<void>();
+    curations.set(id, promise);
+    try {
+      await previous;
+      callCtx.abortSignal?.throwIfAborted();
+      const active = () => {
+        const state = workers.state()[id]?.status;
+        return state === "running" || state === "starting";
+      };
+      if (!active()) {
+        const started = new Error("worker_started");
+        const idle = withCancel(callCtx);
+        const watch = await workers.changes.follow({
+          advance() { if (active()) idle.cancel(started); },
+          end() { idle.cancel(new Error("supervisor_closed")); },
+        });
+        try {
+          if (!active()) return await readPlane.curateWindowDirect(input, idle.context);
+        } catch (error) {
+          // Only an explicit rollback on worker startup is safe to reroute.
+          if (error !== started || !active()) throw error;
+        } finally {
+          watch.detach();
+          idle.cancel();
+        }
+      }
+      const ref = await host.get(SessionContract, { id }, callCtx);
+      try {
+        const conversationId = input.conversationId ?? ref.view.value.conversation.id;
+        const head = async () => {
+          const page = await ref.entries({ conversationId, limit: 1, order: "descending" }, callCtx);
+          const tip = page.items[0];
+          return tip?.conversationId === conversationId ? tip.id : 0;
+        };
+        const tokens = async () => {
+          const inventory = await readPlane.readContextInventory({ id, conversationId }, callCtx);
+          if (inventory?.tokens === undefined) throw new Error("inventory_unavailable");
+          return inventory.tokens;
+        };
+        const before = await head();
+        if (before !== expectedHeadEntryId) {
+          return { ok: false, conflict: true, newHeadEntryId: before, tokens: await tokens() };
+        }
+        const ok = await ref.windowOp({ ...op, conversationId, ...(entryIds && { entryIds: [...entryIds] }) }, callCtx);
+        if (ok) readPlane.invalidateInventories(id);
+        const newHeadEntryId = await head();
+        return { ok, ...(!ok && newHeadEntryId !== before && { conflict: true }), newHeadEntryId, tokens: await tokens() };
+      } finally { ref.release(); }
+    } finally {
+      if (curations.get(id) === promise) curations.delete(id);
+      resolve();
+    }
+  }
+
   const facet = defineFacet((server, plugin) => {
     server.serve(CatalogContract, (_params, _principal, self) => ({
       sessions: self.follow(sessions.follow),
@@ -177,7 +244,7 @@ export async function serve(services: Services, listen: { host: string; port: nu
       readStandingSummary: (args, callCtx) => readPlane.readStandingSummary(args, callCtx),
       listCompactions: args => readPlane.listCompactions(args),
       readUsageWindow: (args, callCtx) => readPlane.readUsageWindow(args, callCtx),
-      curateWindowDirect: (args, callCtx) => readPlane.curateWindowDirect(args, callCtx),
+      curateWindowDirect: curate,
       readDocumentSlice: (args, callCtx) => readPlane.readDocumentSlice(args, callCtx),
     }));
     server.serve(ConfigContract, (_params, _principal, self) => ({
@@ -303,6 +370,41 @@ export async function serve(services: Services, listen: { host: string; port: nu
           return { kind: "json", status: ok ? 200 : 404, value: { ok } };
         },
         // Worker-free PostgreSQL Read-Plane HTTP endpoints (< 5 ms, 0 worker spawns)
+        "POST /api/v2/sessions/:id/window-curate": async (request, callCtx) => {
+          const body = await request.json();
+          const { id } = request.params;
+          if (!body || typeof body !== "object" || Array.isArray(body) || ("id" in body && body.id !== id))
+            throw new HttpFailure(400, "invalid_window_curation");
+          const input = curation.validate({ ...body, id });
+          if (!input.ok) throw new HttpFailure(400, "invalid_window_curation");
+          try {
+            const result = await curate(input.value, callCtx);
+            return { kind: "json", value: { ...result } };
+          } catch (error) {
+            if (error instanceof Error) {
+              if (["session_missing", "conversation_missing", "entry_missing"].includes(error.message))
+                throw new HttpFailure(404, error.message);
+              if (["session_uninitialized", "entry_retracted", "window_pending"].includes(error.message))
+                throw new HttpFailure(409, error.message);
+            }
+            throw error;
+          }
+        },
+        "GET /api/v2/sessions/:id/documents/:docId/slice": async ({ params, query }, callCtx) => {
+          const args: Record<string, number> = {};
+          for (const [key, raw] of query) {
+            if (!["seq", "byteOffset", "maxBytes"].includes(key) || key in args || !/^\d+$/.test(raw)
+              || !Number.isSafeInteger(Number(raw))) throw new HttpFailure(400, "invalid_query");
+            args[key] = Number(raw);
+          }
+          const documentId = Number(params.docId);
+          if (!/^\d+$/.test(params.docId) || !Number.isSafeInteger(documentId)) throw new HttpFailure(400, "invalid_document");
+          const input = slice.validate({ id: params.id, documentId, ...args });
+          if (!input.ok) throw new HttpFailure(400, "invalid_query");
+          const result = await readPlane.readDocumentSlice(input.value, callCtx);
+          if (!result) throw new HttpFailure(404, "document_missing");
+          return { kind: "json", value: { ...result } };
+        },
         "GET /api/v2/sessions/:id/read": async ({ params, query }) => {
           const q = Object.fromEntries(query);
           const result = await readPlane.readConversation({

@@ -13,6 +13,7 @@ type RoomArgs<M extends keyof Reference<typeof RoomContract>> =
   Reference<typeof RoomContract>[M] extends (args: infer A, ctx: Context) => unknown ? A : never;
 
 export interface SessionClient extends RphSessionClient {
+  getSnapshot(): SessionSnapshot & { lastEventSeq: number };
   openRoom(roomId: string): Promise<RoomClient>;
   openChild(conversationId: number, transcript?: SessionTranscript): Promise<SessionClient>;
 }
@@ -48,13 +49,16 @@ export function lifetime(parent: Context = BACKGROUND_CONTEXT) {
     const watches = await Promise.all(sources.map(source => source.watch(context)));
     signal.throwIfAborted();
     let snapshot = read();
+    // A failed watch belongs only to the binding that acquired it. Successful
+    // updates to another property cannot conceal a still-failed watch.
+    const failed = new Set<number>();
     // Keep the last complete snapshot through short browser rebinds.
     // Failures publish immediately and repeated notifications cannot extend it.
     let grace: ReturnType<typeof setTimeout> | undefined;
     own(() => clearTimeout(grace));
     function refresh(expired = false) {
       if (signal.aborted) return;
-      const next = read();
+      const next = failed.size ? { ...snapshot, status: "failed" as const } : read();
       if (!expired && typeof document !== "undefined" && snapshot.status === "live"
           && (next.status === "disconnected" || next.status === "connecting")) {
         grace ??= setTimeout(() => refresh(true), 1500);
@@ -71,7 +75,18 @@ export function lifetime(parent: Context = BACKGROUND_CONTEXT) {
     }
     // Read a complete revision after attaching. Several properties can change in
     // one Chord batch, and their callbacks must not publish mixed revisions.
-    for (const watch of watches) watch.start(async () => refresh());
+    watches.forEach((watch, index) => {
+      watch.start(async call => {
+        if (call.kind === "failed") failed.add(index);
+        else failed.delete(index);
+        refresh();
+      });
+      void watch.closed.then(end => {
+        if (signal.aborted || end.kind === "stopped" || end.kind === "aborted") return;
+        failed.add(index);
+        refresh();
+      });
+    });
     return {
       refresh,
       getSnapshot: () => snapshot,
@@ -129,13 +144,20 @@ async function bindSession(host: Host, id: string, scope: ReturnType<typeof life
     ref.pid, ref.headEventSeq, ref.taskGraph, ref.waitGraph, ref.holds,
     ref.actors, ref.rooms, ref.multiplexSummary, ref.pendingApprovals, ref.pendingQuestions,
   ];
-  const read = (): SessionSnapshot => {
+  // Each binding owns its replay cursor. Child views share the session's
+  // published head but consuming events in one view never advances another.
+  let lastEventSeq = 0;
+  let headEventSeq = 0;
+  let complete: SessionSnapshot | undefined;
+  const read = (): SessionSnapshot & { lastEventSeq: number } => {
     const source = child?.parent.getSnapshot();
-    return {
+    const status = source && source.status !== "live" ? source.status : statusOf(current);
+    headEventSeq = Math.max(headEventSeq, source?.headEventSeq ?? ref.headEventSeq.value);
+    if (complete && status !== "live") return { ...complete, status, headEventSeq, lastEventSeq };
+    complete = {
       id, pid: source?.pid ?? ref.pid.value,
-      headEventSeq: source?.headEventSeq ?? ref.headEventSeq.value,
+      headEventSeq, status,
       view: current.view.value, contextInventory: current.contextInventory.value,
-      status: source && source.status !== "live" ? source.status : statusOf(current),
       taskGraph: source?.taskGraph ?? ref.taskGraph.value,
       waitGraph: source?.waitGraph ?? ref.waitGraph.value,
       holds: source?.holds ?? ref.holds.value,
@@ -145,12 +167,16 @@ async function bindSession(host: Host, id: string, scope: ReturnType<typeof life
       pendingQuestions: source?.pendingQuestions ?? ref.pendingQuestions.value,
       pendingApprovals: source?.pendingApprovals ?? ref.pendingApprovals.value,
     };
+    return { ...complete, lastEventSeq };
   };
   const transcript = sharedTranscript ?? createTranscriptHandle((query, limit, ctx) =>
     ref.entries({ ...target, ...query, limit }, ctx), current.view.value, undefined, context);
   const store = await observe([...shared, current.state, current.view, current.contextInventory], read,
     (next, prev) => { if (next.view !== prev.view) transcript.merge(next.view); });
-  if (child) own(child.parent.subscribe(store.refresh));
+  if (child) {
+    own(child.parent.subscribe(store.refresh));
+    store.refresh();
+  }
   transcript.merge(store.getSnapshot().view);
 
   const client: SessionClient = {
@@ -179,7 +205,14 @@ async function bindSession(host: Host, id: string, scope: ReturnType<typeof life
     abortEpoch: args => ref.abortEpoch(args, context),
     holdScope: args => ref.holdScope(args, context),
     hotSwapModel: args => ref.hotSwapModel(args, context),
-    readEvents: args => ref.readEvents(args, context),
+    async readEvents(args) {
+      const result = await ref.readEvents(args, context);
+      context.abortSignal?.throwIfAborted();
+      headEventSeq = Math.max(headEventSeq, result.headEventSeq);
+      lastEventSeq = Math.max(lastEventSeq, result.events.at(-1)?.eventSeq ?? 0);
+      store.refresh();
+      return result;
+    },
     entries: args => ref.entries({ ...target, ...args }, context),
     configure: args => ref.configure({ ...target, ...args }, context),
     ensureActor: args => ref.ensureActor(args, context),

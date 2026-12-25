@@ -1,10 +1,8 @@
 // CONTRACT §8.2. Read Pi Durable checkpoints directly, without spawning a worker.
 // Reads conversations, full-window context inventories, actors, rooms, standing summaries,
 // compactions, usage windows, and AI provenance directly from the daemon's PostgreSQL pool.
-import { apply } from "@earendil-works/chord/delta";
 import type { Context } from "@earendil-works/chord/context";
 import {
-  ROOT_CONVERSATION_ID,
   type ConversationRecord,
   type ConversationView,
   type EntryRecord,
@@ -33,14 +31,18 @@ import type {
   StandingSummaryRead,
   UsageWindowRead,
 } from "rp-harness/contracts";
-import type { ISql, Sql } from "postgres";
+import type { Sql } from "postgres";
 import { buildContextInventory, previewFromEntry } from "../../context/window/zoom.ts";
+import {
+  curateWindowDirect, loadConversationChain, materializeDoc, queryFullWindowEntries, readDocumentSlice, resolveConversationId,
+} from "./windows.ts";
+export { loadConversationChain, materializeDocById, queryFullWindowEntries } from "./windows.ts";
 import { multiplexReads } from "./multiplex.ts";
 import { seatId } from "../../multiplex/adapter/index.ts";
 import { seatTurnKind } from "../../multiplex/adapter/turns.ts";
 import { asMessage, asRoom, type ViewQuery } from "../../multiplex/adapter/views.ts";
 import { visibleRoom } from "../../core/rooms/engine.ts";
-import { canonicalModel, canonicalProvider, matchModel, normalizeModelProviders } from "../../models/provider.ts";
+import { canonicalModel, canonicalProvider, matchModel } from "../../models/provider.ts";
 import type { SessionCatalog } from "../catalog/index.ts";
 
 export type ReadPlaneOptions = {
@@ -50,78 +52,6 @@ export type ReadPlaneOptions = {
 };
 
 const parse = <T>(raw: string): T => JSON.parse(raw) as T;
-
-async function materializeDoc(
-  sql: Sql,
-  sessionId: string,
-  kind: string,
-  scopeKind: "session" | "conversation" | "task",
-  ownerId: number,
-  key?: string,
-): Promise<JsonObject | undefined> {
-  const family = key === undefined ? 0 : 1;
-  const keyValue = key ?? "";
-  const [doc] = await sql<{ id: string }[]>`
-    SELECT id FROM rph_documents
-    WHERE session_id = ${sessionId}
-      AND kind = ${kind}
-      AND scope_kind = ${scopeKind}
-      AND owner_id = ${ownerId}
-      AND family = ${family}
-      AND key_value = ${keyValue}
-      AND retired_at IS NULL
-    ORDER BY created_at DESC LIMIT 1
-  `;
-  if (!doc) return undefined;
-  const current = await materializeDocById(sql, sessionId, doc.id);
-  if (current && kind === "pi.agent") normalizeModelProviders(current.value);
-  return current?.value;
-}
-
-// Fetch base and deltas in one MVCC snapshot, even when a writer checkpoints.
-export async function materializeDocById(sql: ISql, sessionId: string, docId: string) {
-  const [base, ...tail] = await sql<{ version: number; content: string }[]>`
-    SELECT version, content FROM rph_document_revisions
-    WHERE session_id = ${sessionId} AND document_id = ${docId} AND seq >= (
-      SELECT seq FROM rph_document_revisions
-      WHERE session_id = ${sessionId} AND document_id = ${docId} AND kind = 'base'
-      ORDER BY seq DESC LIMIT 1
-    ) ORDER BY seq
-  `;
-  if (!base) return undefined;
-  let value = parse<JsonObject>(base.content);
-  for (const rev of tail) {
-    if (rev.version !== base.version) throw new Error("invalid_document_delta");
-    value = apply(value, parse(rev.content));
-  }
-  return { value, version: base.version };
-}
-
-export async function loadConversationChain(
-  sql: Sql,
-  sessionId: string,
-  conversationId: number,
-): Promise<{ root: ConversationRecord; segments: Array<{ conversationId: number; upper?: number }> } | undefined> {
-  const [firstRow] = await sql<{ record: string }[]>`
-    SELECT record FROM rph_conversations WHERE session_id = ${sessionId} AND id = ${conversationId}
-  `;
-  if (!firstRow) return undefined;
-  const root = parse<ConversationRecord>(firstRow.record);
-  const segments: Array<{ conversationId: number; upper?: number }> = [];
-  let conv: ConversationRecord | undefined = root;
-  let upper: number | undefined;
-  while (conv) {
-    segments.push({ conversationId: conv.id, upper });
-    if (!conv.parent) break;
-    upper = upper === undefined ? conv.parent.at : Math.min(upper, conv.parent.at);
-    const parentRows: Array<{ record: string }> = await sql<{ record: string }[]>`
-      SELECT record FROM rph_conversations WHERE session_id = ${sessionId} AND id = ${conv.parent.conversationId}
-    `;
-    const parentRow = parentRows[0];
-    conv = parentRow ? parse<ConversationRecord>(parentRow.record) : undefined;
-  }
-  return { root, segments };
-}
 
 async function queryEntryPage(
   sql: Sql,
@@ -160,62 +90,6 @@ async function queryEntryPage(
     }
   }
   return { items: values, hasMore: false };
-}
-
-export async function queryFullWindowEntries(
-  sql: Sql,
-  sessionId: string,
-  segments: Array<{ conversationId: number; upper?: number }>,
-): Promise<EntryRecord[]> {
-  // Locate the newest head marker across the ancestry chain.
-  let headLowerBound = 1;
-  for (const seg of segments) {
-    const rows = seg.upper === undefined
-      ? await sql<{ head: string }[]>`
-          SELECT head FROM rph_entries
-          WHERE session_id = ${sessionId} AND conversation_id = ${seg.conversationId} AND head IS NOT NULL
-          ORDER BY id DESC LIMIT 1
-        `
-      : await sql<{ head: string }[]>`
-          SELECT head FROM rph_entries
-          WHERE session_id = ${sessionId} AND conversation_id = ${seg.conversationId} AND head IS NOT NULL AND id <= ${seg.upper}
-          ORDER BY id DESC LIMIT 1
-        `;
-    if (rows[0]) {
-      headLowerBound = Number(rows[0].head);
-      break;
-    }
-  }
-  const collected: EntryRecord[] = [];
-  for (const seg of [...segments].reverse()) {
-    if (seg.upper !== undefined && seg.upper < headLowerBound) continue;
-    const rows = seg.upper === undefined
-      ? await sql<{ record: string }[]>`
-          SELECT record FROM rph_entries
-          WHERE session_id = ${sessionId} AND conversation_id = ${seg.conversationId} AND id >= ${headLowerBound}
-          ORDER BY id ASC
-        `
-      : await sql<{ record: string }[]>`
-          SELECT record FROM rph_entries
-          WHERE session_id = ${sessionId} AND conversation_id = ${seg.conversationId} AND id >= ${headLowerBound} AND id <= ${seg.upper}
-          ORDER BY id ASC
-        `;
-    for (const r of rows) collected.push(parse<EntryRecord>(r.record));
-  }
-  return collected;
-}
-
-async function resolveConversationId(sql: Sql, sessionId: string, explicit?: number, catalogConvId?: number): Promise<number> {
-  if (explicit !== undefined) return explicit;
-  if (catalogConvId !== undefined) return catalogConvId;
-  const bindings = await materializeDoc(sql, sessionId, "rph.session.bindings", "session", 0);
-  const bySession = bindings?.bySession as Record<string, unknown> | undefined;
-  const bound = bySession?.[sessionId];
-  if (typeof bound === "number") return bound;
-  const [first] = await sql<{ id: string }[]>`
-    SELECT id FROM rph_conversations WHERE session_id = ${sessionId} ORDER BY id ASC LIMIT 1
-  `;
-  return first ? Number(first.id) : ROOT_CONVERSATION_ID;
 }
 
 async function readTaskGraph(sql: Sql, sessionId: string): Promise<TaskGraph> {
@@ -425,6 +299,14 @@ export function createReadPlane(options: ReadPlaneOptions) {
   // conversation tip, never the raw messages or mutable model capacity.
   const inventories = new Map<string, ContextInventory>();
   let cachedItems = 0;
+  function invalidateInventories(id: string) {
+    const prefix = `[${JSON.stringify(id)},`;
+    for (const [key, projection] of inventories) {
+      if (!key.startsWith(prefix)) continue;
+      cachedItems -= projection.items.length;
+      inventories.delete(key);
+    }
+  }
   async function inventoryFor(id: string, chain: NonNullable<Awaited<ReturnType<typeof loadConversationChain>>>,
     capacity?: number, complete?: EntryRecord[]): Promise<ContextInventory> {
     const [tip] = await sql`SELECT id, xmin FROM rph_entries
@@ -483,7 +365,8 @@ export function createReadPlane(options: ReadPlaneOptions) {
     const limit = args.limit ?? 50;
 
     const head = multiplex({ id: args.id, viewerSeatId: "lead", limit: 0 });
-    const [agentDoc, liveDoc, inboxDoc, usageDoc, actorStateDoc, provenanceDoc, actors, roomsRes, coordination, approvalsDoc, questionsDoc, taskGraph, models] =
+    const [agentDoc, liveDoc, inboxDoc, usageDoc, actorStateDoc, provenanceDoc, actors, roomsRes, coordination, approvalsDoc, questionsDoc,
+      waitGraph, holds, taskGraph, models] =
       await Promise.all([
         materializeDoc(sql, args.id, "pi.agent", "conversation", convId),
         materializeDoc(sql, args.id, "pi.live", "conversation", convId),
@@ -496,6 +379,8 @@ export function createReadPlane(options: ReadPlaneOptions) {
         head,
         materializeDoc(sql, args.id, "rph.pending-approvals", "session", 0),
         materializeDoc(sql, args.id, "rph.pending-questions", "session", 0),
+        materializeDoc(sql, args.id, "rph.wait-graph", "session", 0),
+        materializeDoc(sql, args.id, "rph.holds", "session", 0),
         readTaskGraph(sql, args.id),
         resolveModels(args.id, session.scope, ctx),
       ]);
@@ -522,6 +407,8 @@ export function createReadPlane(options: ReadPlaneOptions) {
     if (inboxDoc) docs["pi.inbox"] = inboxDoc;
     if (usageDoc) docs["pi.usage"] = usageDoc;
     if (provenanceDoc) docs["rph.provenance"] = provenanceDoc;
+    if (waitGraph) docs["rph.wait-graph"] = waitGraph;
+    if (holds) docs["rph.holds"] = holds;
 
     const conversation: ConversationRecord = chain?.root ?? { id: convId as ConversationRecord["id"] };
     const view: ConversationView = {
@@ -673,11 +560,15 @@ export function createReadPlane(options: ReadPlaneOptions) {
     readStandingSummary,
     listCompactions,
     readUsageWindow,
-    curateWindowDirect: async (_args: CurateWindowDirectInput, _ctx: Context): Promise<CurateWindowDirectResult> => {
-      throw new Error("curate_window_direct_unwired");
+    async curateWindowDirect(input: CurateWindowDirectInput, ctx: Context): Promise<CurateWindowDirectResult> {
+      const result = await curateWindowDirect(sql, catalog, input, ctx);
+      if (result.ok) invalidateInventories(input.id);
+      return result;
     },
-    readDocumentSlice: async (_args: ReadDocumentSliceInput, _ctx: Context): Promise<ReadDocumentSliceResult | null> => {
-      throw new Error("read_document_slice_unwired");
+    invalidateInventories,
+    readDocumentSlice(input: ReadDocumentSliceInput, ctx: Context): Promise<ReadDocumentSliceResult | null> {
+      ctx.abortSignal?.throwIfAborted();
+      return readDocumentSlice(sql, input);
     },
   };
 }

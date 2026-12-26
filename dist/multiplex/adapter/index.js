@@ -11,7 +11,7 @@ import { createPostgresStorageResolver } from "./postgres.js";
 import { seatTurns } from "./turns.js";
 import { project, summaryOf } from "./views.js";
 import { canonicalizeActorId, seatId } from "./ids.js";
-export { canonicalizeActorId, seatId } from "./ids.js";
+export { canonicalizeActorId, canonicalizeActorId as actorIdOf, seatId } from "./ids.js";
 export async function openMultiplex(harness, actors, rootId, rootActor, ctx, options) {
     const existing = await harness.snapshot(MuxLineageDocToken, "header", ctx);
     const id = options?.id ?? existing?.sessionId ?? crypto.randomUUID();

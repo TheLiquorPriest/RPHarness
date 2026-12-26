@@ -17,7 +17,7 @@ import { project, summaryOf } from "./views.ts";
 import { canonicalizeActorId, seatId } from "./ids.ts";
 
 export type MuxOptions = { id: string; storage: Storage; sql?: Sql };
-export { canonicalizeActorId, seatId } from "./ids.ts";
+export { canonicalizeActorId, canonicalizeActorId as actorIdOf, seatId } from "./ids.ts";
 
 export async function openMultiplex(harness: Harness, actors: ActorRegistry, rootId: ConversationId,
   rootActor: string, ctx: Context, options?: MuxOptions) {

@@ -8,7 +8,7 @@ export type MuxOptions = {
     storage: Storage;
     sql?: Sql;
 };
-export { canonicalizeActorId, seatId } from "./ids.ts";
+export { canonicalizeActorId, canonicalizeActorId as actorIdOf, seatId } from "./ids.ts";
 export declare function openMultiplex(harness: Harness, actors: ActorRegistry, rootId: ConversationId, rootActor: string, ctx: Context, options?: MuxOptions): Promise<{
     id: string;
     source: Map<string, Storage> | Storage | undefined;

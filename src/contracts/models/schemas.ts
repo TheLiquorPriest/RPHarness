@@ -11,6 +11,7 @@ import type { ActorLimits, ActorSampling, ActorToolsSpec, Effort, HoldScopeKind,
   HostToolCall, HostToolContentBlock, HostToolResult, HostToolSpec } from "../host-types.ts";
 import type {
   AbortEpochInput, AbortEpochResult, ActiveHoldsSummary, ActorSummary, AnswerApprovalInput, AnswerQuestionInput,
+  CutoffActorsInput, CutoffActorsResult, ReadActorEventsInput, ReadActorEventsResult, RphActorStreamEvent,
   CurateWindowDirectInput, CurateWindowDirectResult, EditQueuedSubmissionInput, EditQueuedSubmissionResult,
   HoldsDoc, HotSwapModelInput, HotSwapModelResult, HumanGateResolveOutcome, JoinStandingActorsInput,
   JoinStandingActorsResult, MuxArtifactLockState, MuxPartReadiness, PendingApprovalView, PendingQuestionView,
@@ -383,7 +384,14 @@ export const JoinStandingActorsResultSchema: Schema<JoinStandingActorsResult> = 
   cyclePath: opt(arr(str())),
   brokenEdge: opt(obj({ fromNodeId: name, toNodeId: name })),
 });
+export const CutoffActorsInputSchema: Schema<CutoffActorsInput> = obj({
+  sessionId: opt(name), actorIds: arr(name, { minItems: 1 }), reason: opt(name),
+});
+export const CutoffActorsResultSchema: Schema<CutoffActorsResult> = obj({
+  ok: bool(), tasksAborted: natural, submissionsAborted: natural,
+});
 export const AbortEpochInputSchema: Schema<AbortEpochInput> = obj({
+  sessionId: opt(name),
   runEpochId: name,
   silent: opt(bool()),
 });
@@ -465,6 +473,25 @@ export const HotSwapModelResultSchema: Schema<HotSwapModelResult> = obj({
   handleRescueTokensEstimated: natural,
   prefixCacheResetRequired: lit(true),
   configGeneration: natural,
+});
+
+const actorEvent = { conversationId: name, eventSeq: positive };
+const actorCall = { ...actorEvent, callIndex: natural };
+const toolEvent = { ...actorCall, toolCallId: str(), toolName: str() };
+export const RphActorStreamEventSchema: Schema<RphActorStreamEvent> = union([
+  obj({ kind: lit("reasoning_delta"), ...actorCall, textDelta: str() }),
+  obj({ kind: lit("reasoning_done"), ...actorCall, durationMs: num({ minimum: 0 }) }),
+  obj({ kind: lit("tool_call"), ...toolEvent, argsPreviewJson: str() }),
+  obj({ kind: lit("tool_result"), ...toolEvent, isError: bool(), durationMs: num({ minimum: 0 }), summaryText: str() }),
+  obj({ kind: lit("room_message"), ...actorEvent, roomId: name, fromActorId: name, toActorIds: opt(arr(name)), bodyPreview: str() }),
+  obj({ kind: lit("output_delta"), ...actorCall, textDelta: str() }),
+  obj({ kind: lit("error"), ...actorEvent, code: name, message: str(), recoverable: bool() }),
+]);
+const actorCursor = { conversationId: opt(name), afterEventSeq: natural, limit: opt(int({ minimum: 1, maximum: 200 })) };
+export const ReadActorEventsInputSchema: Schema<ReadActorEventsInput> = obj(actorCursor);
+export const CatalogActorEventsInputSchema = obj({ id: name, ...actorCursor });
+export const ReadActorEventsResultSchema: Schema<ReadActorEventsResult> = obj({
+  events: arr(RphActorStreamEventSchema), headEventSeq: natural, gapDetected: bool(),
 });
 
 export const SessionStreamEventSchema: Schema<SessionStreamEvent> = obj({

@@ -3,12 +3,13 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { createWriteStream, existsSync } from "node:fs";
-import { chmod, mkdir, readdir, rename, rm } from "node:fs/promises";
+import { chmod, mkdir, readdir, readFile, rename, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
+import { meetsPgVectorMinimum } from "./pgvector.ts";
 import { withFileLock } from "./cache-lock.ts";
 import { installPgVectorCompanion, pgVectorCompanionSpec, type PgVectorCompanionSpec } from "./pgvector-bundle.ts";
 
@@ -111,6 +112,17 @@ function systemCandidates(): string[] {
   ];
   for (const dir of extra) dirs.add(dir);
   return [...dirs];
+}
+
+async function hasVector(binaries: ResolvedPgBinaries) {
+  try {
+    const { stdout } = await execFileAsync(join(binaries.binDir, exe("pg_config")), ["--sharedir"], { timeout: 3_000 });
+    const control = await readFile(join(stdout.trim(), "extension", "vector.control"), "utf8");
+    const version = /^\s*default_version\s*=\s*'([^']+)'/m.exec(control)?.[1];
+    return Boolean(version && meetsPgVectorMinimum(version));
+  } catch {
+    return false; // Server-only installations may omit pg_config.
+  }
 }
 
 export function defaultPgCacheDir(): string {
@@ -228,6 +240,7 @@ let cachedResolution: Promise<ResolvedPgBinaries> | undefined;
 let cachedKey = "";
 
 export async function resolvePostgresBinaries(options: {
+  clusterMajor?: number;
   pgBinDir?: string;
   cacheDir?: string;
   companionSpec?: PgVectorCompanionSpec;
@@ -236,7 +249,7 @@ export async function resolvePostgresBinaries(options: {
   const explicit = options.pgBinDir || process.env.RPE_PG_BIN || process.env.RPH_PG_BIN;
   const cacheDir = options.cacheDir ? resolve(options.cacheDir) : defaultPgCacheDir();
   const companionSpec = pgVectorCompanionSpec(options);
-  const key = JSON.stringify([explicit, cacheDir, companionSpec]);
+  const key = JSON.stringify([explicit, cacheDir, companionSpec, options.clusterMajor]);
   if (cachedResolution && cachedKey === key) return cachedResolution;
 
   const task = (async (): Promise<ResolvedPgBinaries> => {
@@ -246,15 +259,24 @@ export async function resolvePostgresBinaries(options: {
       if (!found) throw new Error(`PostgreSQL 16+ binaries not found at configured path: ${explicit}`);
       return found;
     }
+    let system: ResolvedPgBinaries | undefined;
     for (const dir of systemCandidates()) {
       const found = await probeBinDir(dir, "system");
-      if (found) return found;
+      if (!found || (options.clusterMajor && found.major !== options.clusterMajor)) continue;
+      if (await hasVector(found)) return found;
+      system ??= found;
     }
+    // Never launch a different major against an existing data directory.
+    if (options.clusterMajor && options.clusterMajor !== 17) {
+      if (system) return system;
+      throw new Error(`PostgreSQL ${options.clusterMajor} required for existing cluster`);
+    }
+    if (!companionSpec && system) return system;
     const binaries = await resolvePortablePostgres(cacheDir, options.onProgress);
     if (companionSpec) {
       const result = await installPgVectorCompanion(resolve(binaries.binDir, ".."), { companionSpec });
       if (!result.installed) {
-        options.onProgress?.({ phase: "resolving", message: `Optional pgvector unavailable: ${result.reason}` });
+        throw new Error(`Portable pgvector installation failed: ${result.reason}`);
       }
     }
     return binaries;

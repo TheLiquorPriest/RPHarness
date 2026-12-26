@@ -14,15 +14,10 @@ import { createPostgresStorageResolver } from "./postgres.ts";
 import { seatTurns } from "./turns.ts";
 import { project, summaryOf } from "./views.ts";
 
-export type MuxOptions = { id: string; storage: Storage; sql?: Sql };
-// Pi reserves ':' inside composite mailbox keys. Legacy actors can contain it.
-export function seatId(id: string) {
-  return id.includes(":") || id.startsWith("actor%") ? "actor%" + encodeURIComponent(id) : id;
-}
+import { canonicalizeActorId, seatId } from "./ids.ts";
 
-export function actorIdOf(key: string) {
-  return key.startsWith("actor%") ? decodeURIComponent(key.slice(6)) : key;
-}
+export type MuxOptions = { id: string; storage: Storage; sql?: Sql };
+export { canonicalizeActorId, seatId } from "./ids.ts";
 
 export async function openMultiplex(harness: Harness, actors: ActorRegistry, rootId: ConversationId,
   rootActor: string, ctx: Context, options?: MuxOptions) {
@@ -106,7 +101,7 @@ export async function openMultiplex(harness: Harness, actors: ActorRegistry, roo
       await bind(tx, callCtx);
       const roster = await tx.doc(MuxSeatsDocToken, "roster", inherited ?? { seats: {}, waitSeq: 0 });
       const listed = (await tx.doc(Actors)).byId;
-      const targets = only ? [listed["actor:" + only]] : Object.values(listed);
+      const targets = only ? [listed["actor:" + canonicalizeActorId(only)]] : Object.values(listed);
       if (!only) await Promise.all(targets.map(async actor => {
         const id = actor.conversationId as ConversationId;
         if ((await tx.doc(LiveDoc, id)).run) active.add(id);
@@ -215,13 +210,14 @@ export async function openMultiplex(harness: Harness, actors: ActorRegistry, roo
   async function register(input: RegisterSeatInput, context: Context) {
     return harness.commit(async tx => {
       await bind(tx, context);
-      const { id: key, kind, name } = input;
-      if (key !== seatId(key)) throw new Error("invalid_seat_id");
+      const { kind, name } = input;
+      const actorId = canonicalizeActorId(input.id);
+      const key = seatId(actorId);
       const roster = await tx.doc(MuxSeatsDocToken, "roster", inherited ?? { seats: {}, waitSeq: 0 });
       const existing = roster.seats[key];
       if (kind !== "pi_agent") {
         if (!existing || !Object.hasOwn(roster.seats, key)) {
-          const seat = await registerSeat(tx, input);
+          const seat = await registerSeat(tx, { ...input, id: key });
           return { ...seat, capabilities: [...seat.capabilities] };
         }
         if ((existing.kind === "human") !== (kind === "human")) throw new Error("seat_kind_mismatch");
@@ -238,14 +234,14 @@ export async function openMultiplex(harness: Harness, actors: ActorRegistry, roo
         const seat = await updateSeatStatus(tx, key, nextStatus, nextFault);
         return { ...seat, capabilities: [...seat.capabilities] };
       }
-      const listed = (await tx.doc(Actors)).byId["actor:" + key];
+      const listed = (await tx.doc(Actors)).byId["actor:" + actorId];
       if (input.conversationId !== undefined && input.conversationId !== listed?.conversationId) throw new Error("actor_mismatch");
       const model = (await tx.doc(AgentDoc, rootId)).model;
       const conversationId = listed?.conversationId as ConversationId | undefined ??
         (await tx.createConversation({ ownership: { kind: "ownerless" } })).id;
       if (!listed) {
         if (model) await configure(tx, conversationId, { model });
-        await registerActor(tx, conversationId, { id: key, name });
+        await registerActor(tx, conversationId, { id: actorId, name });
       }
       const seat = await promoteToPiAgent(tx, roster, key, name, conversationId, {
         capabilities: input.capabilities, toolAllowlist: input.toolAllowlist, status: input.status, lastFault: input.lastFault,
@@ -257,6 +253,7 @@ export async function openMultiplex(harness: Harness, actors: ActorRegistry, roo
     }, context);
   }
   async function fault(input: SeatFaultRecord, context: Context) {
+    input = { ...input, seatId: seatId(input.seatId) };
     const count = await harness.commit(async tx => {
       await bind(tx, context);
       const finished = await reportSeatFault(tx, input);
@@ -270,6 +267,7 @@ export async function openMultiplex(harness: Harness, actors: ActorRegistry, roo
     return count;
   }
   async function retrySeat(key: string, context: Context) {
+    key = seatId(key);
     return harness.commit(async tx => {
       await bind(tx, context);
       const { seats } = await tx.doc(MuxSeatsDocToken, "roster", null);

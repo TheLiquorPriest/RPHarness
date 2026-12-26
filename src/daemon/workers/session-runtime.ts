@@ -8,7 +8,7 @@ import { loadQuickJSWasm } from "@earendil-works/pi-codemode";
 import { compile } from "@earendil-works/pi-schema";
 import { constant, defineFacet, type Host, type Implementation, type Self } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import { abortRunEpoch, Actors, ActorState, createHoldGateExtension, Holds, joinStandingActors,
+import { Actors, ActorState, createHoldGateExtension, Holds, joinStandingActors,
   Rooms, WaitGraph, wakeStandingActors, createCoreSessionExtensions, registerActor, visibleRoom,
   type CoreSession, type CoreDependencies } from "../../core/index.ts";
 import { actorSummary, configureSeat, isActorToolMap } from "../../core/actors/state.ts";
@@ -27,7 +27,7 @@ import { openPostgresStorage } from "../../storage/postgres/index.ts";
 import { createSpendLimitGate, pendingViews } from "../../tools/room/gates.ts";
 import { createToolAllowlistGuardExtension } from "../../tools/files/search.ts";
 import { createRphFitImagesExtension } from "../../tools/images/processor.ts";
-import { seatId } from "../../multiplex/adapter/index.ts";
+import { canonicalizeActorId, canonicalRoom, seatId } from "../../multiplex/adapter/ids.ts";
 import { seatTurnKind } from "../../multiplex/adapter/turns.ts";
 import { changeArtifact, promote, listArtifacts, readArtifact } from "../../multiplex/adapter/artifacts.ts";
 import { followMultiplex } from "./rooms.ts";
@@ -271,7 +271,7 @@ export function createSessionWorkerFacet(
         view,
         taskGraph,
         actors: self.derive([roster], ([a]) => Object.values(a.byId)),
-        rooms: self.derive([index], ([r]) => Object.values(r.byId).filter(room => visibleRoom(room, seatId(rootActorId)))),
+        rooms: self.derive([index], ([r]) => Object.values(r.byId).filter(room => visibleRoom(room, seatId(rootActorId))).map(canonicalRoom)),
         pendingApprovals: pending.pendingApprovals,
         pendingQuestions: pending.pendingQuestions,
         contextInventory: makeInventoryCell(self, root.id, view),
@@ -292,9 +292,11 @@ export function createSessionWorkerFacet(
         wakeActorNow: controls.wakeActorNow,
         wakeActors: (input, ctx) => wakeStandingActors(harness, actors, input, ctx),
         joinActors: (input, ctx) => joinStandingActors(harness, actors, input, ctx),
-        abortEpoch: (input, ctx) => abortRunEpoch(harness, input, ctx),
+        abortEpoch: controls.abortEpoch,
+        cutoffActors: controls.cutoffActors,
         holdScope: controls.holdScope,
         hotSwapModel: controls.hotSwapModel,
+        readActorEvents: async input => eventStream.readActorEvents(input),
         readEvents: async input => eventStream.readEvents(input),
         async continueRun({ conversationId, requestId }, ctx) {
           const conversation = await target(conversationId, ctx);
@@ -375,6 +377,7 @@ export function createSessionWorkerFacet(
         },
         async windowOp(op, ctx) { return windowOp(await target(op.conversationId, ctx), op, ctx); },
         async excise({ actorId, entryIds, replacement, conversationId }, ctx) {
+          actorId = canonicalizeActorId(actorId);
           const listed = await actors.find(actorId, ctx);
           if (listed && (conversationId === undefined || conversationId === listed.id)) {
             return exciseActorEntries(harness, listed.id, entryIds, replacement, ctx);
@@ -414,7 +417,7 @@ export function createSessionWorkerFacet(
         },
         async listRoomsForActor({ actorId }, ctx) {
           const all = (await harness.snapshot(Rooms, ctx))?.byId ?? {};
-          return Object.values(all).filter(room => visibleRoom(room, seatId(actorId)));
+          return Object.values(all).filter(room => visibleRoom(room, seatId(actorId))).map(canonicalRoom);
         },
         answerApproval: controls.answerApproval,
         answerQuestion: controls.answerQuestion,
@@ -585,14 +588,14 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
     storage = extensions.storage;
   } else if (start.pgUrl) {
     pgSql = createPostgresPool(start.pgUrl, { max: 4 });
-    storage = await openPostgresStorage(pgSql, start.id, { ownsPool: true });
+    storage = await openPostgresStorage(pgSql, start.id, { workerLeasePool: pgSql, ownsPool: true });
   } else if (start.dbPath) {
     // Pluggable non-default SQLite storage path for isolated unit callers.
     storage = await openNodeSqliteStorage(start.dbPath, { busyTimeoutMs: 30_000 });
   } else {
     ownedPgHandle = await ensurePostgresConnection({ dataDir: start.dataDir });
     pgSql = ownedPgHandle.sql;
-    storage = await openPostgresStorage(pgSql, start.id, { ownsPool: false });
+    storage = await openPostgresStorage(pgSql, start.id, { workerLeasePool: pgSql, ownsPool: false });
   }
 
   const defaults = { ...core.options, telemetry: ctx.telemetry };

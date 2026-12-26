@@ -5,6 +5,7 @@ import type { Tx } from "@earendil-works/pi-durable";
 import { arr, bool, int, num, obj, opt, str } from "@earendil-works/pi-schema";
 import { muxFamily, type MuxMessageDoc } from "pi-multiplex";
 import type { MuxLeaseDoc, RoomMessage } from "rp-harness/contracts";
+import { seatId as mailboxSeatId } from "../../multiplex/adapter/ids.ts";
 import type { Multiplex } from "../../multiplex/adapter/index.ts";
 import { preserveOverlay, resolveOverlay } from "../../multiplex/adapter/overlays.ts";
 
@@ -34,6 +35,7 @@ export function filterMessagesByLease(messages: readonly RoomMessage[], lease?: 
 }
 
 export async function leaseOf(tx: Tx, channelId: string, seatId: string, mux?: Multiplex, ctx?: Context, joining = false) {
+  seatId = mailboxSeatId(seatId);
   const key = channelId + ":" + seatId;
   const inherited = mux?.source && mux.lineage.ancestry.length && ctx
     ? await resolveOverlay(mux.source, mux.lineage, MuxLeaseDocFamily, key, ctx, true) : undefined;

@@ -10,7 +10,7 @@ import { promisify } from "node:util";
 import postgres, { type Sql } from "postgres";
 import { resolvePostgresBinaries, type PostgresProgress } from "./binaries.ts";
 import { probePgVector, type PgVectorProbeResult } from "./pgvector.ts";
-import type { PgVectorCompanionSpec } from "./pgvector-bundle.ts";
+import { pgVectorCompanionSpec, type PgVectorCompanionSpec } from "./pgvector-bundle.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -252,15 +252,17 @@ export async function ensurePostgresConnection(options: PostgresConnectionOption
     throw new Error("ensurePostgresConnection requires dataDir when DATABASE_URL is not set");
   }
 
+  const pgRoot = resolve(options.dataDir, "pg");
+  const pgData = join(pgRoot, "data");
+  const versionFile = join(pgData, "PG_VERSION");
   const bins = await resolvePostgresBinaries({
+    clusterMajor: existsSync(versionFile) ? Number(await readFile(versionFile, "utf8")) : undefined,
     pgBinDir: options.pgBinDir,
     cacheDir: options.pgCacheDir,
     companionSpec: options.companionSpec,
     onProgress: report,
   });
 
-  const pgRoot = resolve(options.dataDir, "pg");
-  const pgData = join(pgRoot, "data");
   const pgRun = join(pgRoot, "run");
   await mkdir(pgRoot, { recursive: true, mode: 0o700 });
   await mkdir(pgRun, { recursive: true, mode: 0o700 });
@@ -342,13 +344,17 @@ export async function ensurePostgresConnection(options: PostgresConnectionOption
     sql = createPostgresPool(connectionUrl, { max: options.maxConnections ?? 16 });
     const [row] = await sql<{ server_version: string }[]>`SHOW server_version`;
     const pgVersion = row?.server_version ?? bins.version;
-    const pgvector = await probePgVector(sql);
+    const managed = bins.source !== "env";
+    const pgvector = await probePgVector(sql, managed);
+    if (bins.source === "portable" && pgVectorCompanionSpec(options) && !pgvector.halfvecSupported)
+      throw new Error(`Portable pgvector probe failed: ${pgvector.reason ?? pgvector.version ?? "unsupported"}`);
     await writeFile(
       join(pgRoot, "connection.json"),
       JSON.stringify({ mode: "local", connectionUrl, transport: useUnixSocket ? "unix-socket" : "tcp", port, pgVersion }),
       { mode: 0o600 },
     );
-    report({ phase: "ready", message: "Local PostgreSQL is healthy." });
+    report({ phase: "ready", message: pgvector.halfvecSupported ? "Local PostgreSQL is healthy." :
+      `Local PostgreSQL connected without halfvec: ${pgvector.reason ?? pgvector.version ?? "unsupported"}` });
 
     const close = async () => {
       if (closed) return;

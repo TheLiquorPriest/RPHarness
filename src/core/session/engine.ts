@@ -6,6 +6,7 @@ import { createRegistry, defineExtension, section, type Conversation, type Exten
 import { createContextExtension, type ContextOptions, type AttachmentLimits } from "../../context/index.ts";
 import { createGuidanceResolver, renderTemplate, type GuidanceResolver, type Selector } from "../../guidance/index.ts";
 import { createRetryExtension, createRphModels, type RetryPolicy, type RphModels } from "../../models/index.ts";
+import { activeToolSection } from "../../prompts/zones/tools.ts";
 import { ActorState, createActorRegistry, type Actor } from "../actors/registry.ts";
 import { createDelegationManager, DelegationTask } from "../delegation/manager.ts";
 import { SeatTurnTask } from "../../multiplex/adapter/turns.ts";
@@ -55,6 +56,7 @@ export function createCoreSessionExtensions(deps: CoreDependencies = {}): {
     promptMap: deps.promptMap });
   const retry = createRetryExtension(getHarness, deps.retry);
   const core = defineExtension({ name: "rph.core", tasks: [RoomDelivery, DelegationTask, SeatTurnTask], sections: [
+    activeToolSection,
     section("rph.actor", async ({ read, conversationId }, ctx) => {
       const actor = await read.snapshot(ActorState, conversationId, ctx);
       if (!actor?.id) return;

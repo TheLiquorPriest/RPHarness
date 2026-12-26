@@ -5,6 +5,7 @@ import { readMultiplexView } from "pi-multiplex/read-plane";
 import type { MuxChannelDoc, MuxLineageDoc, MuxMessageDoc, ReadMultiplexViewResult,
   StorageResolver } from "pi-multiplex";
 import type { MultiplexSummary, MuxLeaseDoc, RoomMessage, RoomSummary } from "rp-harness/contracts";
+import { canonicalizeActorId } from "./ids.ts";
 import { canReadMessage } from "../../core/rooms/leases.ts";
 import { ArtifactAmendments, artifactView } from "./amendments.ts";
 import { resolveOverlay } from "./overlays.ts";
@@ -21,7 +22,7 @@ export function asMessage(message: MuxMessageDoc): RoomMessage {
   const text = typeof payload === "string" ? payload
     : payload && typeof payload === "object" && "text" in payload && typeof payload.text === "string"
       ? payload.text : JSON.stringify(payload);
-  return { id, roomId, actorId, text, at, delivery, ...(stage && { stage }) };
+  return { id, roomId, actorId: canonicalizeActorId(actorId), text, at, delivery, ...(stage && { stage }) };
 }
 
 export function asRoom(channel: MuxChannelDoc, previous?: RoomSummary): RoomSummary {

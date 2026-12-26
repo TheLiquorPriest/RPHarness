@@ -12,6 +12,7 @@ import type { McpDomainAction, McpServerBackend } from "../protocols/index.ts";
 import { SessionCatalog } from "./catalog/index.ts";
 import { serve, type HostGuidanceProvider, type HostModelsProvider, type HostToolsProvider } from "./http/server.ts";
 import { migrateSqliteTreeToPostgres } from "./migrate/pg-migrator.ts";
+import { sweepOrphanTasks } from "./migrate/orphan-tasks.ts";
 import { repairAgentProviders } from "./migrate/pg-providers.ts";
 import { openLegacyReader, readLegacyDoc } from "./migrate/sqlite-migrator.ts";
 import {
@@ -187,6 +188,8 @@ export async function createRphDaemon(options: RphDaemonOptions) {
 
   try {
     catalog = await SessionCatalog.open(options.dataDir, { pg, ownsPg: false });
+    const swept = await sweepOrphanTasks(pg);
+    process.stderr.write(JSON.stringify({ event: "rph.orphan_tasks_swept", count: swept }) + "\n");
     await repairAgentProviders(pg.sql);
     const readPlane = createReadPlane({
       sql: pg.sql,

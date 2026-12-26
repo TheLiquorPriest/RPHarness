@@ -4,7 +4,7 @@ import type { Context } from "@earendil-works/chord/context";
 import type { Tx } from "@earendil-works/pi-durable";
 import { drainStage, MuxBarrierDocFamily, MuxMessageDocFamily, MuxStageDocFamily, resolveLineageDocument,
   type DrainStageOptions, type MuxMessageDoc, type MuxSeatsDoc, type MuxStageDoc } from "pi-multiplex";
-import { actorIdOf, type Multiplex } from "../../multiplex/adapter/index.ts";
+import { canonicalizeActorId, type Multiplex } from "../../multiplex/adapter/index.ts";
 import { canReadMessage, leaseOf } from "./leases.ts";
 import { Waiters } from "./wait-graph.ts";
 
@@ -22,7 +22,7 @@ export async function drainLeasedStage(tx: Tx, mux: Multiplex, input: DrainStage
   // ahead of Pi, which would corrupt the preimage used by older forks.
   const restore: (() => void)[] = [];
   for (const seatId of input.seatIds ?? Object.keys(seats)) {
-    const wait = byNode["actor:" + actorIdOf(seatId)]?.room;
+    const wait = byNode["actor:" + canonicalizeActorId(seatId)]?.room;
     if (!wait) continue;
     const key = input.stage + ":" + seatId;
     const queue = mux.source ? await resolveLineageDocument<MuxStageDoc>(mux.source, mux.lineage, { kind: "mux.stage", key }, ctx)

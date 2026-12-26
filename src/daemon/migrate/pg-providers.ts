@@ -27,7 +27,7 @@ export async function repairAgentProviders(sql: Sql): Promise<number> {
             AND d.id = r.document_id AND d.retired_at IS NULL
           )
         UNION ALL
-        SELECT session_id, id, true FROM rph_tasks WHERE status <> 'terminal' AND record LIKE '%"connection:%'
+        SELECT session_id, id, true FROM rph_tasks WHERE status NOT IN ('terminal', 'cancelled') AND record LIKE '%"connection:%'
       ) candidates
       ${after ? sql`WHERE (session_id, id) > (${after.session_id}, ${after.id})` : sql``}
       ORDER BY session_id, id LIMIT ${MAX_ROWS}
@@ -40,7 +40,7 @@ export async function repairAgentProviders(sql: Sql): Promise<number> {
         if (!meta) return false;
         if (task) {
           const [row] = await tx`
-            SELECT record FROM rph_tasks WHERE session_id = ${session_id} AND id = ${id} AND status <> 'terminal' FOR UPDATE
+            SELECT record FROM rph_tasks WHERE session_id = ${session_id} AND id = ${id} AND status NOT IN ('terminal', 'cancelled') FOR UPDATE
           `;
           if (!row) return false;
           const record = JSON.parse(row.record);

@@ -1,7 +1,7 @@
 // CONTRACT §1.3. Keep the library unbundled so hosts share Pi's peer instances.
 // Only the daemon, isolated workers and browser app ship as standalone bundles.
 import { execFileSync } from "node:child_process";
-import { chmodSync, copyFileSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire, isBuiltin } from "node:module";
 import { relative, resolve } from "node:path";
 import { build as esbuild } from "esbuild";
@@ -66,6 +66,8 @@ function verify() {
 rmSync(outDir, { recursive: true, force: true });
 mkdirSync(dist("workers"), { recursive: true });
 mkdirSync(dist("ui"), { recursive: true });
+const vectorAssets = resolve(root, "assets/pgvector");
+if (existsSync(vectorAssets)) cpSync(vectorAssets, dist("pgvector"), { recursive: true });
 
 // Stage the WASM runtimes before compiling their entry points. Resolve
 // QuickJS from Pi Codemode itself, including on non-hoisted installs.

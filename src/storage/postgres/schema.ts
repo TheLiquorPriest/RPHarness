@@ -43,12 +43,30 @@ const DDL_STATEMENTS = [
     id BIGINT NOT NULL,
     conversation_id BIGINT NOT NULL,
     kind TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'waiting', 'sleeping', 'completing', 'terminal')),
+    status TEXT NOT NULL,
     abort_requested BOOLEAN NOT NULL,
     background BOOLEAN NOT NULL,
     record TEXT NOT NULL,
     PRIMARY KEY (session_id, id)
   )`,
+  `DO $$ BEGIN
+    IF NOT EXISTS (SELECT FROM pg_constraint
+        WHERE conrelid = 'rph_tasks'::regclass AND conname = 'rph_tasks_status_v2') THEN
+      ALTER TABLE rph_durable_metadata ADD COLUMN IF NOT EXISTS worker_pid INTEGER;
+      ALTER TABLE rph_tasks
+        ADD COLUMN IF NOT EXISTS finished_at BIGINT,
+        ADD COLUMN IF NOT EXISTS error_code TEXT,
+        ADD COLUMN IF NOT EXISTS worker_lease INTEGER,
+        ADD COLUMN IF NOT EXISTS draining_status TEXT,
+        DROP CONSTRAINT IF EXISTS rph_tasks_status_check,
+        ADD CONSTRAINT rph_tasks_status_v2 CHECK (status IN
+          ('queued', 'pending', 'running', 'waiting', 'sleeping', 'completing', 'terminal', 'cancelled'));
+    END IF;
+  END $$`,
+  `CREATE INDEX IF NOT EXISTS rph_tasks_to_sweep ON rph_tasks (session_id, id)
+    WHERE status NOT IN ('terminal', 'cancelled') OR draining_status IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS rph_tasks_draining ON rph_tasks (session_id, draining_status, id)
+    WHERE draining_status IS NOT NULL`,
   `CREATE INDEX IF NOT EXISTS rph_tasks_by_status ON rph_tasks (session_id, status, id)`,
   `CREATE INDEX IF NOT EXISTS rph_tasks_by_conv ON rph_tasks (session_id, conversation_id, id)`,
   `CREATE INDEX IF NOT EXISTS rph_tasks_by_kind ON rph_tasks (session_id, kind, id)`,

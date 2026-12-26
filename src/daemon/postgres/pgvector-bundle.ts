@@ -5,7 +5,8 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream, existsSync } from "node:fs";
 import { copyFile, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import { withFileLock } from "./cache-lock.ts";
@@ -19,14 +20,19 @@ const pgdg = "https://apt-archive.postgresql.org/pub/repos/apt/pool/main/p/pgvec
 // Formula/p/pgvector.rb. Its 0.8.7 bottles contain both PG17 and PG18.
 // Intel macOS needs a configured PG17 companion (no 0.8.7 bottle).
 export const PGVECTOR_PLATFORMS = {
-  "darwin-arm64": { library: "vector.dylib", sha256: "01dc0c82b633a46b651ca07ef6f46e2ebee35d73bc690163ac58b0514fc3e0d1" },
+  "darwin-arm64": {
+    library: "vector.dylib", sha256: "01dc0c82b633a46b651ca07ef6f46e2ebee35d73bc690163ac58b0514fc3e0d1",
+    directorySha256: "369b59899e225d681f4746061b3f042fe88f103db4d05efe7e5fc084e06c6ee5",
+  },
   "darwin-x64": { library: "vector.dylib" },
   "linux-x64": {
     library: "vector.so", sha256: "c19b2990a748acfd11ece70fff7024b52baa1a27e72de3958467a3d97810b044",
+    directorySha256: "fefc8be0ffeeab74a7031a367cf11d826d1796a322bbe4bb5c3669df0e77578d",
     deb: { url: pgdg + "amd64.deb", expectedSha256: "b193e61064e9b9d3535c7ab6b12ce0db004418ef2f7e48f8addc61f6c0bad9f7" },
   },
   "linux-arm64": {
     library: "vector.so", sha256: "069cd51a35f872f1baa4e4cc14e11f37732f92e0c7bad8e95b75358f6316d333",
+    directorySha256: "c42a2afe3f10598e4a86b09f9bf8016aacefd5c7fc72c3fc21793ec152041de7",
     deb: { url: pgdg + "arm64.deb", expectedSha256: "32585a7231734cc022086c44d94e1f7fe27600596eb32186fa673ed3064453ab" },
   },
 } as const;
@@ -52,6 +58,17 @@ export function pgVectorCompanionSpec(options: PgVectorInstallOptions = {}): PgV
   const key = options.platform ?? nativePlatform;
   const platform = PGVECTOR_PLATFORMS[key];
   if (!platform) return;
+  // §10.1. The PG17 files come from the pinned PGDG packages on Linux
+  // and the pinned bottle on macOS. Pin the extracted manifests separately.
+  if ("directorySha256" in platform) {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const root = basename(here) === "postgres" ? resolve(here, "../../..")
+      : resolve(here, basename(here) === "workers" ? "../.." : "..");
+    for (const base of ["dist", "assets"]) {
+      const directory = join(root, base, "pgvector", key);
+      if (existsSync(directory)) return { directory, expectedSha256: platform.directorySha256 };
+    }
+  }
   const expectedSha256 = options.expectedSha256 ?? process.env.RPH_PGVECTOR_SHA256 ?? "";
   const { RPH_PGVECTOR_ARCHIVE: archive, RPH_PGVECTOR_DIR: directory, RPH_PGVECTOR_BASE_URL: base } = process.env;
   if (archive) return { archive, expectedSha256 };
@@ -68,7 +85,7 @@ export function pgVectorCompanionSpec(options: PgVectorInstallOptions = {}): PgV
 }
 
 async function download(url: string) {
-  const signal = AbortSignal.timeout(5_000);
+  const signal = AbortSignal.timeout(30_000);
   const headers = new Headers();
   if (url.startsWith(registry)) {
     // Anonymous public package pull. Never send registry headers to a mirror.
@@ -193,9 +210,10 @@ async function versionOf(controlFile: string) {
 
 // Keep older upgrade scripts in place. Only recheck the files covered by the
 // pinned archive, so a previous installation cannot cause repeated downloads.
-async function cachedVersion(receipt: string, expected: string, target: Layout, library: string) {
+async function cachedVersion(receipt: string, expected: string, target: Layout, library: string, directory: boolean) {
   const [pin, digest, ...scripts] = (await readFile(receipt, "utf8")).trim().split("\n");
   if (pin !== expected || !digest || !scripts.every(name => script.test(name))) return;
+  if (directory && digest !== pin) return;
   const version = await versionOf(join(target.extension, control));
   if (!scripts.includes("vector--" + version + ".sql")) return;
   if (await manifest(await filesFor(target, library, scripts)) === digest) return version;
@@ -238,8 +256,8 @@ export async function installPgVectorCompanion(
     return await withFileLock(join(root, ".pgvector.lock"), async () => {
       const target = await targetLayout(root);
       const receipt = join(root, ".pgvector.sha256");
-      if ("url" in spec) {
-        const version = await cachedVersion(receipt, expected, target, library).catch(() => undefined);
+      if ("url" in spec || ("directory" in spec && "directorySha256" in platform && expected === platform.directorySha256)) {
+        const version = await cachedVersion(receipt, expected, target, library, "directory" in spec).catch(() => undefined);
         if (version) return { installed: true, version };
       }
       const stage = await mkdtemp(join(root, ".pgvector-"));
@@ -270,7 +288,7 @@ export async function installPgVectorCompanion(
       } finally {
         await rm(stage, { recursive: true, force: true });
       }
-    }, 6_000);
+    }, 30_000);
   } catch (error) {
     return { installed: false, reason: error instanceof Error ? error.message : String(error) };
   }

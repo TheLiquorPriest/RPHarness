@@ -4,6 +4,7 @@ import type {
   ContextInventory, HoldsDoc, MultiplexSummary, RphCatalogClient, RphSessionClient, RoomSummary,
   SessionSnapshot, WaitGraphDoc,
 } from "rp-harness/client";
+import { canonicalizeActorId, seatId as actorSeatId } from "../../multiplex/adapter/ids.ts";
 import { cleanDisplayName, formatTimestamp } from "./entry-helpers.ts";
 
 export type View = NonNullable<Awaited<ReturnType<RphCatalogClient["readMultiplexView"]>>>;
@@ -12,10 +13,6 @@ export type Channel = View["visibleChannels"][number];
 export type Artifact = View["artifacts"][number];
 export const seatKinds = { pi_agent: "AI Agent", human: "Human", external: "External (ACP)" };
 export const channelKinds = { public: "Public", private: "Private Whisper", backstage: "Backstage", ruling: "Artifact / Ruling" };
-
-function actorSeatId(id: string) {
-  return id.includes(":") || id.startsWith("actor%") ? "actor%" + encodeURIComponent(id) : id;
-}
 
 export function defaultSeat(session: SessionSnapshot) {
   const actor = session.actors.find(a => a.conversationId === session.view.conversation.id);
@@ -37,7 +34,7 @@ export function channelName(room: Pick<Channel, "id" | "archetype" | "metadata">
 }
 
 export function roomSummary(channel: Channel): RoomSummary {
-  return { id: channel.id, archetype: channel.archetype, members: channel.members,
+  return { id: channel.id, archetype: channel.archetype, members: channel.members.map(canonicalizeActorId),
     messageCount: channel.headMsgSeq, parts: {}, revision: 1 };
 }
 

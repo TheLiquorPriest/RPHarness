@@ -131,7 +131,7 @@ export const Admission = defineDoc<{ claimed?: SubmissionId; refresh?: TaskId; s
 // The child checks all scopes and registers its key in the same commit as
 // its sleep. A concurrent resume either sees that key or precedes the check.
 type Wait = { taskId: TaskId; conversationId: ConversationId; key: string; runEpochId?: string };
-const Parked = defineDoc<{ byTask: Record<string, Wait> }>({
+export const Parked = defineDoc<{ byTask: Record<string, Wait> }>({
   kind: "rph.hold.waiters", version: 1, scope: "session", initial: () => ({ byTask: {} }), checkpointWhen: () => true,
 });
 const HoldWait = defineTask<{ admit?: true; runEpochId?: string }, { phase: "gate"; sequence: number }, null>({

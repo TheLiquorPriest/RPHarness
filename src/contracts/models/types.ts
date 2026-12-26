@@ -177,7 +177,20 @@ export interface JoinStandingActorsResult {
   readonly brokenEdge?: { readonly fromNodeId: string; readonly toNodeId: string };
 }
 
+export interface CutoffActorsInput {
+  readonly sessionId?: string;
+  readonly actorIds: string[];
+  readonly reason?: string;
+}
+
+export interface CutoffActorsResult {
+  readonly ok: boolean;
+  readonly tasksAborted: number;
+  readonly submissionsAborted: number;
+}
+
 export interface AbortEpochInput {
+  readonly sessionId?: string;
   readonly runEpochId: string;
   readonly silent?: boolean;
 }
@@ -208,6 +221,25 @@ export interface HotSwapModelResult {
   readonly handleRescueTokensEstimated: number;
   readonly prefixCacheResetRequired: true;
   readonly configGeneration: number;
+}
+
+export type RphActorStreamEvent =
+  | { kind: "reasoning_delta"; conversationId: string; callIndex: number; eventSeq: number; textDelta: string }
+  | { kind: "reasoning_done"; conversationId: string; callIndex: number; eventSeq: number; durationMs: number }
+  | { kind: "tool_call"; conversationId: string; callIndex: number; eventSeq: number; toolCallId: string; toolName: string; argsPreviewJson: string }
+  | { kind: "tool_result"; conversationId: string; callIndex: number; eventSeq: number; toolCallId: string; toolName: string; isError: boolean; durationMs: number; summaryText: string }
+  | { kind: "room_message"; conversationId: string; eventSeq: number; roomId: string; fromActorId: string; toActorIds?: string[]; bodyPreview: string }
+  | { kind: "output_delta"; conversationId: string; callIndex: number; eventSeq: number; textDelta: string }
+  | { kind: "error"; conversationId: string; eventSeq: number; code: string; message: string; recoverable: boolean };
+
+export interface ReadActorEventsInput extends ReadEventsInput {
+  readonly conversationId?: string;
+}
+
+export interface ReadActorEventsResult {
+  readonly events: RphActorStreamEvent[];
+  readonly headEventSeq: number;
+  readonly gapDetected: boolean;
 }
 
 export interface SessionStreamEvent {

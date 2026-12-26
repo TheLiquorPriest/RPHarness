@@ -8,6 +8,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { arr, int, obj, oneOf, opt, str, union } from "@earendil-works/pi-schema";
 import { buildFullContextInventory, restoreSelection, windowOp as editWindow } from "../../context/window/zoom.ts";
+import { canonicalizeActorId } from "../../multiplex/adapter/ids.ts";
 import { zonedPromptHook } from "../../prompts/zones/requests.ts";
 import { createCodemodeExtension, type CodemodeOptions } from "../codemode/extension.ts";
 import { createDelegateExtension, type DelegateOptions } from "../delegate/tools.ts";
@@ -105,7 +106,7 @@ export function createWindowTool({ harness, windowOp = editWindow, listWindow, c
           rooms: visibleRooms.map(r => ({
             id: r.id,
             revision: r.revision,
-            members: r.members,
+            members: r.members.map(canonicalizeActorId),
             partNames: Object.keys(r.parts),
             messageCount: r.messageCount,
           })),
@@ -119,7 +120,7 @@ export function createWindowTool({ harness, windowOp = editWindow, listWindow, c
         const views = await Promise.all(openNames.map(async roomName => {
           const found = actor && room?.readRoom ? await room.readRoom(actor, roomName, ctx) : null;
           return found
-            ? { id: found.id, revision: found.revision, members: found.members, parts: found.parts, messageCount: found.messageCount }
+            ? { id: found.id, revision: found.revision, members: found.members.map(canonicalizeActorId), parts: found.parts, messageCount: found.messageCount }
             : { name: roomName, exists: false };
         }));
         return result(Array.isArray(open) ? { rooms: views } : views[0]!);

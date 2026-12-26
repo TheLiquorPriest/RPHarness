@@ -21,7 +21,7 @@ import { configureSeat } from "../../core/actors/state.ts";
 import { mapping, type GuidanceResolver } from "../../guidance/index.ts";
 import { clampThinkingLevel, createRetryExtension, type RetryPolicy, type RphModels } from "../../models/index.ts";
 import { canonicalModel } from "../../models/provider.ts";
-import { seatId } from "../../multiplex/adapter/index.ts";
+import { canonicalizeActorId, canonicalRoom, seatId } from "../../multiplex/adapter/ids.ts";
 import { thinkingAtDispatch } from "../../prompts/zones/requests.ts";
 import { recordCodemodeRunSpan, recordToolCallSpan, RPH_SPAN_NAMES } from "../../telemetry/index.ts";
 import type { createRphFitImagesExtension } from "../../tools/images/processor.ts";
@@ -35,7 +35,7 @@ function resolveModel(models: RphModels, ref?: ModelRef | null) {
 
 export function normalizeEnsureActor(input: Static<typeof EnsureActorInputSchema>): Actor {
   const { id, actorId, model, systemPrompt, ...fields } = input;
-  const resolvedId = id ?? actorId;
+  const resolvedId = canonicalizeActorId(id ?? actorId ?? "");
   if (!resolvedId) throw new Error("actor_id");
   return { id: resolvedId, ...fields, agent: {
     ...(systemPrompt !== undefined && { instructions: systemPrompt }),
@@ -83,7 +83,7 @@ type Input = Omit<Extract<SubmissionDraft, { type: "input" }>, "type"> & { conve
 
 async function preemptListen(tx: Tx, id: ConversationId, content: Input["content"]) {
   const actor = await tx.doc(ActorState, id);
-  const node = "actor:" + actor.id;
+  const node = "actor:" + canonicalizeActorId(actor.id);
   const edge = (await tx.doc(WaitGraph)).edges[node];
   if (edge?.kind !== "room_listen") return false;
   const waiter = (await tx.doc(Waiters)).byNode[node];
@@ -279,15 +279,11 @@ export function createSessionRoomRouter(getSession: () => CoreSession | undefine
     if (!bound) throw new Error("session_unbound");
     return bound;
   };
-  const norm = (who: string) => (who.startsWith("@") ? who.slice(1) : who);
+  const norm = (who: string) => canonicalizeActorId(who.startsWith("@") ? who.slice(1) : who);
   return {
     actorId: (api, callCtx) => resolveEffectiveActorId(api, api.conversationId, callCtx),
     say: (actor, args, callCtx) => requireSession().rooms.say(actor, args, callCtx),
     listen: (args, api, callCtx) => requireSession().rooms.listen(args, api, callCtx),
-    cancel: async (_args, api, callCtx) => {
-      const effectiveId = await resolveEffectiveActorId(api, api.conversationId, callCtx);
-      if (effectiveId) await api.commit(tx => clearWaitEdge(tx, "actor:" + effectiveId, "wait:" + api.taskId), callCtx);
-    },
     makeRoom: async (actor, args, callCtx) => {
       const bound = requireSession();
       const existing = (await bound.harness.snapshot(Rooms, callCtx))?.byId["room:" + args.name];
@@ -302,7 +298,7 @@ export function createSessionRoomRouter(getSession: () => CoreSession | undefine
         const ok = await bound.rooms.updatePart(args.name, actor, part.name, part.text, current.revision, callCtx);
         if (!ok) throw new Error("room_part_conflict");
       }
-      return bound.rooms.view(args.name, actor, callCtx);
+      return canonicalRoom(await bound.rooms.view(args.name, actor, callCtx));
     },
     changeMembers: async (actor, args, callCtx) => {
       const bound = requireSession();
@@ -315,7 +311,7 @@ export function createSessionRoomRouter(getSession: () => CoreSession | undefine
         const target = norm(who);
         if (target) await bound.rooms.removeMember(args.name, target, callCtx);
       }
-      return bound.rooms.view(args.name, actor, callCtx);
+      return canonicalRoom(await bound.rooms.view(args.name, actor, callCtx));
     },
     writePart: async (actor, args, callCtx) => {
       const bound = requireSession();
@@ -340,14 +336,14 @@ export function createSessionRoomRouter(getSession: () => CoreSession | undefine
       const bound = requireSession();
       const all = (await bound.harness.snapshot(Rooms, callCtx))?.byId ?? {};
       const key = seatId(actor);
-      return Object.values(all).filter(room => visibleRoom(room, key));
+      return Object.values(all).filter(room => visibleRoom(room, key)).map(canonicalRoom);
     },
     readRoom: async (actor, name, callCtx) => {
       const bound = requireSession();
       const all = (await bound.harness.snapshot(Rooms, callCtx))?.byId ?? {};
       const direct = all[name] ?? all["room:" + name]
         ?? Object.values(all).find(r => r.id === name || r.id === "room:" + name || r.id.endsWith("/" + name));
-      return direct && visibleRoom(direct, seatId(actor)) ? direct : null;
+      return direct && visibleRoom(direct, seatId(actor)) ? canonicalRoom(direct) : null;
     },
   };
 }

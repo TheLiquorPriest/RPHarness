@@ -3,15 +3,17 @@
 import { isChordError, type Host } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { InboxDoc, LiveDoc, type Conversation, type ConversationId, type Harness, type TaskId, type Tx } from "@earendil-works/pi-durable";
-import { HostToolsContract, type AnswerApprovalInput, type AnswerQuestionInput, type EditQueuedSubmissionInput,
+import { HostToolsContract, type AbortEpochInput, type CutoffActorsInput, type AnswerApprovalInput, type AnswerQuestionInput, type EditQueuedSubmissionInput,
   type EditQueuedSubmissionResult, type HotSwapModelInput, type ScopedHoldInput, type WakeActorNowInput,
   type WakeActorNowResult, type WithdrawQueuedSubmissionInput, type WithdrawQueuedSubmissionResult } from "rp-harness/contracts";
 import { Admission, applyScopedHold, isActorHeldInTx, observeFailedRuns, releaseSubmissionEpoch } from "../../core/actors/holds.ts";
-import type { ActorRegistry } from "../../core/actors/registry.ts";
+import { cutoffActors } from "../../core/actors/cancellation.ts";
+import { abortRunEpoch, type ActorRegistry } from "../../core/actors/registry.ts";
 import { Actors } from "../../core/actors/state.ts";
 import { executeHotSwapModel } from "../../models/hotswap.ts";
 import type { RphModels } from "../../models/index.ts";
 import { guardProviderAuth } from "../../models/retry/refusal.ts";
+import { canonicalizeActorId } from "../../multiplex/adapter/ids.ts";
 import type { Multiplex } from "../../multiplex/adapter/index.ts";
 import { resolvePendingApproval, resolvePendingQuestion } from "../../tools/room/gates.ts";
 import type { HostModelBridge } from "./host-bridge.ts";
@@ -23,7 +25,7 @@ type Dependencies = {
 
 async function queued(tx: Tx, root: Conversation, input: WithdrawQueuedSubmissionInput) {
   const { actorId, conversationId, requestId } = input;
-  const named = actorId === undefined ? undefined : (await tx.doc(Actors)).byId["actor:" + actorId];
+  const named = actorId === undefined ? undefined : (await tx.doc(Actors)).byId["actor:" + canonicalizeActorId(actorId)];
   if (actorId !== undefined && (!named || (conversationId !== undefined && named.conversationId !== conversationId)))
     return "not_found";
   const id = (conversationId ?? named?.conversationId ?? root.id) as ConversationId;
@@ -66,6 +68,14 @@ export function createSessionControls(deps: Dependencies) {
   observeFailedRuns(harness);
   guardProviderAuth(deps.models, harness, deps.mux);
   return {
+    abortEpoch(input: AbortEpochInput, ctx: Context) {
+      if (input.sessionId !== undefined && input.sessionId !== sessionId) throw new Error("session_mismatch");
+      return abortRunEpoch(harness, input, ctx);
+    },
+    cutoffActors(input: CutoffActorsInput, ctx: Context) {
+      if (input.sessionId !== undefined && input.sessionId !== sessionId) throw new Error("session_mismatch");
+      return cutoffActors(harness, input, ctx);
+    },
     editQueuedSubmission(input: EditQueuedSubmissionInput, ctx: Context): Promise<EditQueuedSubmissionResult> {
       return harness.commit(async tx => {
         const target = await queued(tx, root, input);
@@ -116,7 +126,7 @@ export function createSessionControls(deps: Dependencies) {
       if (!conversation) return { ok: false };
       return harness.commit(async tx => {
         const { id } = conversation;
-        if ((await tx.doc(Actors)).byId["actor:" + actorId]?.conversationId !== id ||
+        if ((await tx.doc(Actors)).byId["actor:" + canonicalizeActorId(actorId)]?.conversationId !== id ||
             (await isActorHeldInTx(tx, id)).held || (await tx.doc(LiveDoc, id)).run) return { ok: false };
         if (requestId !== undefined) {
           const existing = await tx.submissionByRequest(id, requestId);
@@ -135,6 +145,8 @@ export function createSessionControls(deps: Dependencies) {
       }, ctx);
     },
     async holdScope(input: ScopedHoldInput, ctx: Context) {
+      if (input.targetId && (input.scope === "actor" || input.scope === "standing_actor"))
+        input = { ...input, targetId: canonicalizeActorId(input.targetId) };
       let tools: ReturnType<typeof hostTools> | undefined;
       let acquired: Awaited<ReturnType<typeof hostTools>>;
       try {

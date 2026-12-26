@@ -32,15 +32,16 @@ Minimal upstreamable patch files under `patches/@earendil-works%2F*.patch` modif
 | Photon (`photon_rs_bg.wasm`) | bundled via `@earendil-works/pi-images` | Apache-2.0 | WASM image processing runtime in `dist/workers/photon_rs_bg.wasm` |
 | `re2-wasm` | 1.0.2 | Apache-2.0 | Copyright 2021 Google LLC — linear-time RE2 WASM wrapper in `dist/workers/re2.wasm` and `dist/ui/re2.wasm` |
 | Google RE2 | bundled via `re2-wasm` | BSD-3-Clause | The RE2 Authors — linear-time regular expression engine compiled into `re2.wasm` |
+| `pgvector` (`assets/pgvector/`, `dist/pgvector/`) | 0.8.7 | PostgreSQL License | `pgvector/pgvector` — bundled PostgreSQL 17 extension binaries and SQL scripts for `darwin-arm64`, `linux-arm64`, and `linux-x64` (`assets/pgvector/LICENSE`, `dist/pgvector/LICENSE`) |
 
 ## Optional Downloaded Local Database Binaries (Zero-DBA Mode)
 
-When no external `DATABASE_URL` or system PostgreSQL 16+ binary is configured, RPHarness may download SHA-256-verified prebuilt binaries into the user's local cache directory at runtime (never committed into this repository):
+When no external `DATABASE_URL` or system PostgreSQL 16+ binary is configured, RPHarness may download SHA-256-verified prebuilt PostgreSQL binaries into the user's local cache directory at runtime (never committed into this repository) and install the bundled `pgvector 0.8.7` extension artifacts from `assets/pgvector/` / `dist/pgvector/`:
 
 | Binary Component | Version | License | Source |
 |---|---|---|---|
 | PostgreSQL (`theseus-rs/postgresql-binaries`) | 17.12.0 | PostgreSQL License | `theseus-rs/postgresql-binaries` |
-| `pgvector` companion extension | >= 0.8.0 | PostgreSQL License | `pgvector/pgvector` |
+| `pgvector` extension (bundled offline + optional fallback) | 0.8.7 | PostgreSQL License | `pgvector/pgvector` |
 
 ## Development Dependencies
 

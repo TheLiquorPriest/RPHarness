@@ -2,6 +2,16 @@
 
 All notable changes to `rp-harness` are documented here, newest first.
 
+## 2.1.1.16.00 "Long Cleeve" (alpha), 25 Dec 2026
+
+### Added
+
+- **Bundled `pgvector 0.8.7` Offline Provisioning & Graceful Fallback:** Shipped pinned `pgvector 0.8.7` PostgreSQL 17 extension artifacts under `assets/pgvector/{darwin-arm64,linux-arm64,linux-x64}` and `dist/pgvector/` with SHA-256 manifest verification, automatic `CREATE EXTENSION IF NOT EXISTS vector` + `halfvec` probing on startup, and non-fatal degradation when running against an external PostgreSQL server without `pgvector`.
+- **Canonical `%3A -> :` `ActorId` Normalization:** Exported `canonicalizeActorId` (alongside the `actorIdOf` alias) from `src/multiplex/adapter` so colon-bearing actor identifiers are canonicalized consistently across HTTP paths, room leases, mailboxes, and session tools.
+- **Compact Inline `z0.tools` Serialization:** Stripped redundant `$schema` declarations and compacted tool manifest JSON inside `src/prompts/zones/tools.ts` to reduce Zone 0 token overhead without altering tool contracts.
+- **Unclipped Typed `RphActorStreamEvent` Streaming:** Added full unclipped `RphActorStreamEvent` recording (`thinking`, `tool_call`, `tool_result`, `assistant_text`, `status`) and `readActorEvents` across `SessionContract`, `CatalogContract`, and the daemon HTTP/Chord server.
+- **Atomic `'cancelled'` `cutoffActors` & Startup Orphan Sweep:** Implemented atomic task cancellation (`rph_tasks.status = 'cancelled'`) with advisory lease handoff via `SessionContract.cutoffActors` (`src/core/actors/cancellation.ts`, `src/storage/postgres/lease.ts`) and an idempotent startup orphan-task sweep (`src/daemon/migrate/orphan-tasks.ts`, logging `rph.orphan_tasks_swept`).
+
 ## 2.1.1.15.01 "Hardbottle" (alpha), 25 Dec 2026
 
 ### Mended

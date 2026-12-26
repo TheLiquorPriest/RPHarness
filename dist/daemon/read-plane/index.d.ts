@@ -21,6 +21,11 @@ export declare function createReadPlane(options: ReadPlaneOptions): {
         maxEntryId?: number;
         order?: "ascending" | "descending";
     }, ctx: Context) => Promise<ReadConversationResult | null>;
+    idleActorEvents(id: string, afterEventSeq: number): Promise<{
+        events: never[];
+        headEventSeq: number;
+        gapDetected: boolean;
+    }>;
     readContextInventory: (args: {
         id: string;
         conversationId?: number;

@@ -18,6 +18,7 @@ import { ServerKind, SessionContract } from "rp-harness/contracts";
 import { SessionCatalog } from "./catalog/index.js";
 import { serve } from "./http/server.js";
 import { migrateSqliteTreeToPostgres } from "./migrate/pg-migrator.js";
+import { sweepOrphanTasks } from "./migrate/orphan-tasks.js";
 import { repairAgentProviders } from "./migrate/pg-providers.js";
 import { openLegacyReader, readLegacyDoc } from "./migrate/sqlite-migrator.js";
 import { createPostgresPool, ensurePostgresConnection, resolvePostgresBinaries, } from "./postgres/index.js";
@@ -155,6 +156,8 @@ export async function createRphDaemon(options) {
     }
     try {
         catalog = await SessionCatalog.open(options.dataDir, { pg, ownsPg: false });
+        const swept = await sweepOrphanTasks(pg);
+        process.stderr.write(JSON.stringify({ event: "rph.orphan_tasks_swept", count: swept }) + "\n");
         await repairAgentProviders(pg.sql);
         const readPlane = createReadPlane({
             sql: pg.sql,

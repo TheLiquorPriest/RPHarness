@@ -1,7 +1,7 @@
 import { type Sql } from "postgres";
 import { type PostgresProgress } from "./binaries.ts";
 import { type PgVectorProbeResult } from "./pgvector.ts";
-import type { PgVectorCompanionSpec } from "./pgvector-bundle.ts";
+import { type PgVectorCompanionSpec } from "./pgvector-bundle.ts";
 export type PostgresConnectionOptions = {
     dataDir?: string;
     databaseUrl?: string;

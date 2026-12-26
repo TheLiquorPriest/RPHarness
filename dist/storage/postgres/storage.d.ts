@@ -4,6 +4,8 @@ import { type CommitResult, type ConversationId, type ConversationQuery, type Co
 import type { Sql } from "postgres";
 export type OpenPostgresStorageOptions = {
     ownsPool?: boolean;
+    /** Reserve one connection for the exclusive worker, never for passive reads. */
+    workerLeasePool?: Sql;
 };
 export declare class PostgresStorage implements Storage {
     #private;

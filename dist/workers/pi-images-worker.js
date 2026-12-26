@@ -2,7 +2,7 @@
 import { readFile } from "node:fs/promises";
 import { parentPort, workerData } from "node:worker_threads";
 
-// node_modules/@earendil-works/pi-images/dist/index.js
+// ../../node_modules/@earendil-works/pi-images/dist/index.js
 function compileImages(bytes) {
   return WebAssembly.compile(bytes);
 }
@@ -69,7 +69,7 @@ function output(exports, length) {
   return length < 0 ? undefined : new Uint8Array(exports.memory.buffer, exports.output_ptr(), length);
 }
 
-// node_modules/@earendil-works/pi-durable/dist/tools/image.js
+// ../../node_modules/@earendil-works/pi-durable/dist/tools/image.js
 var PNG_SIGNATURE = [137, 80, 78, 71, 13, 10, 26, 10];
 var BLOCK_BYTES = 64 * 1024;
 function detectSupportedImageMimeType(buffer) {
@@ -197,7 +197,7 @@ function startsWithAscii(buffer, offset, text) {
   return true;
 }
 
-// node_modules/@earendil-works/pi-durable/dist/tools/image-processor.js
+// ../../node_modules/@earendil-works/pi-durable/dist/tools/image-processor.js
 var DEFAULT_IMAGE_LIMITS = { maxWidth: 2000, maxHeight: 2000, maxBytes: 4.5 * 1024 * 1024 };
 var INLINE_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 function toBase64(bytes) {
@@ -211,7 +211,7 @@ function base64Length(byteLength) {
   return Math.ceil(byteLength / 3) * 4;
 }
 
-// node_modules/@earendil-works/pi-durable/dist/images/encode.js
+// ../../node_modules/@earendil-works/pi-durable/dist/images/encode.js
 var JPEG_QUALITIES = [80, 70, 55, 40];
 function mayReturnAsIs(bytes, mimeType, orientation, limits) {
   return INLINE_IMAGE_TYPES.has(mimeType) && detectSupportedImageMimeType(bytes) === mimeType && orientation === 1 && base64Length(bytes.byteLength) <= limits.maxBytes;
@@ -249,7 +249,7 @@ function encodeWithin(encoder, maxBytes, jpegFirst) {
   return;
 }
 
-// node_modules/@earendil-works/pi-durable/dist/images/exif.js
+// ../../node_modules/@earendil-works/pi-durable/dist/images/exif.js
 function exifOrientation(bytes) {
   const tiff = tiffStart(bytes);
   if (tiff < 0 || tiff + 8 > bytes.length)
@@ -309,7 +309,7 @@ function ascii(bytes, offset, text) {
   return true;
 }
 
-// node_modules/@earendil-works/pi-durable/dist/images/pi-images/processor.js
+// ../../node_modules/@earendil-works/pi-durable/dist/images/pi-images/processor.js
 var DEFAULT_IDLE_MS = 1000;
 
 class PiImages {
@@ -395,7 +395,7 @@ function prepare(job, bytes, mimeType, limits) {
   return encodeToFit(job, fitted.from, size, mimeType, limits.maxBytes);
 }
 
-// node_modules/@earendil-works/pi-durable/dist/images/pi-images/index.js
+// ../../node_modules/@earendil-works/pi-durable/dist/images/pi-images/index.js
 function createPiImages(module, options = {}) {
   return new PiImages(module, { kind: "idle", ms: options.idleMs ?? DEFAULT_IDLE_MS }, options.onDropped);
 }

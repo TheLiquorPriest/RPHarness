@@ -1,5 +1,5 @@
 import { drainStage, MuxBarrierDocFamily, MuxMessageDocFamily, MuxStageDocFamily, resolveLineageDocument } from "pi-multiplex";
-import { actorIdOf } from "../../multiplex/adapter/index.js";
+import { canonicalizeActorId } from "../../multiplex/adapter/index.js";
 import { canReadMessage, leaseOf } from "./leases.js";
 import { Waiters } from "./wait-graph.js";
 export async function drainLeasedStage(tx, mux, input, seats, ctx) {
@@ -16,7 +16,7 @@ export async function drainLeasedStage(tx, mux, input, seats, ctx) {
     // ahead of Pi, which would corrupt the preimage used by older forks.
     const restore = [];
     for (const seatId of input.seatIds ?? Object.keys(seats)) {
-        const wait = byNode["actor:" + actorIdOf(seatId)]?.room;
+        const wait = byNode["actor:" + canonicalizeActorId(seatId)]?.room;
         if (!wait)
             continue;
         const key = input.stage + ":" + seatId;

@@ -17,6 +17,7 @@ export type ResolvedPgBinaries = {
 export declare function defaultPgCacheDir(): string;
 export declare function resolvePortablePostgres(cacheDir: string, onProgress?: (progress: PostgresProgress) => void): Promise<ResolvedPgBinaries>;
 export declare function resolvePostgresBinaries(options?: {
+    clusterMajor?: number;
     pgBinDir?: string;
     cacheDir?: string;
     companionSpec?: PgVectorCompanionSpec;

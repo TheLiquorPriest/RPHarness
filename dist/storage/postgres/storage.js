@@ -1,4 +1,5 @@
 import { apply } from "@earendil-works/chord/delta";
+import { acquireWorkerLease } from "./lease.js";
 import { StorageRequestError, } from "@earendil-works/pi-durable";
 import { claimOf, PgCommitState, PgPendingWrites, prepareDocumentActions, } from "./commit.js";
 import { addressParts, buildPage, cursorAfterId, isCurrentOnly, parseJson, scanStart, scopeColumns, } from "./rows.js";
@@ -12,6 +13,7 @@ export class PostgresStorage {
     sql;
     sessionId;
     #ownsPool;
+    #lease;
     #nextId;
     #closed = false;
     #closing;
@@ -27,6 +29,7 @@ export class PostgresStorage {
         if (!sessionId)
             throw new Error("PostgresStorage requires a non-empty sessionId");
         const ownsPool = options.ownsPool ?? false;
+        let lease;
         try {
             await ensurePostgresDurableSchema(sql);
             await sql `
@@ -34,14 +37,19 @@ export class PostgresStorage {
         VALUES (${sessionId}, 2, 1)
         ON CONFLICT (session_id) DO NOTHING
       `;
+            if (options.workerLeasePool)
+                lease = await acquireWorkerLease(options.workerLeasePool, sessionId);
             const [meta] = await sql `
         SELECT next_id, next_seq FROM rph_durable_metadata WHERE session_id = ${sessionId}
       `;
             if (!meta)
                 throw new Error(`Durable PostgreSQL metadata is missing for session ${sessionId}`);
-            return new PostgresStorage(sql, sessionId, Number(meta.next_id), ownsPool);
+            const storage = new PostgresStorage(sql, sessionId, Number(meta.next_id), ownsPool);
+            storage.#lease = lease;
+            return storage;
         }
         catch (error) {
+            await lease?.close();
             if (ownsPool)
                 await sql.end({ timeout: 2 }).catch(() => { });
             throw error;
@@ -54,15 +62,17 @@ export class PostgresStorage {
         let candidateNextId = this.#nextId;
         await this.sql.begin(async (tx) => {
             const [meta] = await tx `
-        SELECT next_id, next_seq FROM rph_durable_metadata
+        SELECT next_id, next_seq, worker_pid FROM rph_durable_metadata
         WHERE session_id = ${this.sessionId}
         FOR UPDATE
       `;
             if (!meta)
                 throw new Error(`Durable PostgreSQL metadata is missing for session ${this.sessionId}`);
+            if (this.#lease && meta.worker_pid !== this.#lease.pid)
+                throw new Error("session_worker_lease_lost");
             let nextSeq = Number(meta.next_seq);
             const state = await PgCommitState.read(tx, this.sessionId, batches);
-            const pending = new PgPendingWrites(this.sessionId);
+            const pending = new PgPendingWrites(this.sessionId, this.#lease?.pid);
             for (const writes of batches) {
                 const checked = await this.#checkBatch(tx, state, pending, writes);
                 if (checked.kind === "refused") {
@@ -166,7 +176,12 @@ export class PostgresStorage {
             params.push(query.kind);
         }
         if (query.status !== undefined) {
-            clauses.push(`status = $${params.length + 1}`);
+            // Keep Pi's scheduler view until its abort hook drains. Public active
+            // queries already see the terminal cancellation in that same commit.
+            const status = `$${params.length + 1}`;
+            clauses.push(query.status === "terminal"
+                ? `(status = ${status} OR (status = 'cancelled' AND draining_status IS NULL))`
+                : `(status = ${status} OR draining_status = ${status}${query.status === "pending" ? " OR status = 'queued'" : ""})`);
             params.push(query.status);
         }
         if (query.abortRequested !== undefined) {
@@ -283,8 +298,13 @@ export class PostgresStorage {
         if (this.#admittedReads > 0) {
             await new Promise(resolve => { this.#readsDrained = resolve; });
         }
-        if (this.#ownsPool)
-            await this.sql.end({ timeout: 5 });
+        try {
+            await this.#lease?.close();
+        }
+        finally {
+            if (this.#ownsPool)
+                await this.sql.end({ timeout: 5 });
+        }
     }
     async #admitRead(read) {
         this.#assertOpen();

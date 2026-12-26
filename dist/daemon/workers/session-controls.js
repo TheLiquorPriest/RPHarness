@@ -5,13 +5,16 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { InboxDoc, LiveDoc } from "@earendil-works/pi-durable";
 import { HostToolsContract } from "rp-harness/contracts";
 import { Admission, applyScopedHold, isActorHeldInTx, observeFailedRuns, releaseSubmissionEpoch } from "../../core/actors/holds.js";
+import { cutoffActors } from "../../core/actors/cancellation.js";
+import { abortRunEpoch } from "../../core/actors/registry.js";
 import { Actors } from "../../core/actors/state.js";
 import { executeHotSwapModel } from "../../models/hotswap.js";
 import { guardProviderAuth } from "../../models/retry/refusal.js";
+import { canonicalizeActorId } from "../../multiplex/adapter/ids.js";
 import { resolvePendingApproval, resolvePendingQuestion } from "../../tools/room/gates.js";
 async function queued(tx, root, input) {
     const { actorId, conversationId, requestId } = input;
-    const named = actorId === undefined ? undefined : (await tx.doc(Actors)).byId["actor:" + actorId];
+    const named = actorId === undefined ? undefined : (await tx.doc(Actors)).byId["actor:" + canonicalizeActorId(actorId)];
     if (actorId !== undefined && (!named || (conversationId !== undefined && named.conversationId !== conversationId)))
         return "not_found";
     const id = (conversationId ?? named?.conversationId ?? root.id);
@@ -55,6 +58,16 @@ export function createSessionControls(deps) {
     observeFailedRuns(harness);
     guardProviderAuth(deps.models, harness, deps.mux);
     return {
+        abortEpoch(input, ctx) {
+            if (input.sessionId !== undefined && input.sessionId !== sessionId)
+                throw new Error("session_mismatch");
+            return abortRunEpoch(harness, input, ctx);
+        },
+        cutoffActors(input, ctx) {
+            if (input.sessionId !== undefined && input.sessionId !== sessionId)
+                throw new Error("session_mismatch");
+            return cutoffActors(harness, input, ctx);
+        },
         editQueuedSubmission(input, ctx) {
             return harness.commit(async (tx) => {
                 const target = await queued(tx, root, input);
@@ -115,7 +128,7 @@ export function createSessionControls(deps) {
                 return { ok: false };
             return harness.commit(async (tx) => {
                 const { id } = conversation;
-                if ((await tx.doc(Actors)).byId["actor:" + actorId]?.conversationId !== id ||
+                if ((await tx.doc(Actors)).byId["actor:" + canonicalizeActorId(actorId)]?.conversationId !== id ||
                     (await isActorHeldInTx(tx, id)).held || (await tx.doc(LiveDoc, id)).run)
                     return { ok: false };
                 if (requestId !== undefined) {
@@ -137,6 +150,8 @@ export function createSessionControls(deps) {
             }, ctx);
         },
         async holdScope(input, ctx) {
+            if (input.targetId && (input.scope === "actor" || input.scope === "standing_actor"))
+                input = { ...input, targetId: canonicalizeActorId(input.targetId) };
             let tools;
             let acquired;
             try {

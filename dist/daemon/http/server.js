@@ -187,6 +187,21 @@ export async function serve(services, listen) {
             deleteSession: ({ id }) => remove(id),
             retryWorker: ({ id }) => retry(id),
             migrateLegacy,
+            async readActorEvents({ id, ...cursor }, callCtx) {
+                const active = () => ["running", "starting"].includes(workers.state()[id]?.status);
+                if (!active()) {
+                    const idle = await readPlane.idleActorEvents(id, cursor.afterEventSeq);
+                    if (!active())
+                        return idle;
+                }
+                const ref = await host.get(SessionContract, { id }, callCtx);
+                try {
+                    return await ref.readActorEvents(cursor, callCtx);
+                }
+                finally {
+                    ref.release();
+                }
+            },
             readConversation: (args, callCtx) => readPlane.readConversation(args, callCtx),
             readContextInventory: (args, callCtx) => readPlane.readContextInventory(args, callCtx),
             readActors: ({ id }) => readPlane.readActors(id),

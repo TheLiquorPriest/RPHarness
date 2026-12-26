@@ -38,6 +38,7 @@ export async function catalog(host, scope, close, attached, statusOfLink = (stat
         deleteSession: args => ref.deleteSession(args, context),
         retryWorker: args => ref.retryWorker(args, context),
         migrateLegacy: args => ref.migrateLegacy(args, context),
+        readActorEvents: args => ref.readActorEvents(args, context),
         readConversation: args => ref.readConversation(args, context),
         readContextInventory: args => ref.readContextInventory(args, context),
         readActors: args => ref.readActors(args, context),

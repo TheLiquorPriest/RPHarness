@@ -2,7 +2,8 @@
 // rewindable configuration. Actor identity, sampling and the session roster
 // share its transaction so Pi AI sees the same choices after a restart.
 import { MuxSeatsDocToken } from "pi-multiplex";
-import { seatId } from "../../multiplex/adapter/index.js";
+import { canonicalizeActorId, seatId } from "../../multiplex/adapter/ids.js";
+import { cancellationScope, drainCancelled, markCancelled } from "./cancellation.js";
 import { clearRunEpochHolds } from "./holds.js";
 import { AgentDoc, configure, defineDoc, InboxDoc, LiveDoc } from "@earendil-works/pi-durable";
 import { withAbortSignal } from "@earendil-works/chord/context";
@@ -22,9 +23,9 @@ const CORE_EXT_NAMES = ["rph.context", "rph.retry", "rph.core", "rph.seat.tools"
 // actor's seat for room and artifact access.
 function namedActorId(state) {
     if (state.id && !state.id.startsWith("branch:"))
-        return state.id;
+        return canonicalizeActorId(state.id);
     if (state.parentActorId && !state.parentActorId.startsWith("branch:"))
-        return state.parentActorId;
+        return canonicalizeActorId(state.parentActorId);
 }
 export async function resolveEffectiveActorIdInTx(tx, conversationId) {
     const state = await tx.doc(ActorState, conversationId);
@@ -81,11 +82,18 @@ export async function ensureRootActor(tx, conversationId, actor, models) {
     const actors = await tx.doc(Actors);
     const state = await tx.doc(ActorState, conversationId);
     if (state.id) {
-        const existingKey = "actor:" + state.id;
-        const listed = actors.byId[existingKey];
-        await registerActor(tx, conversationId, { ...actor, id: state.id }, !listed || listed.conversationId === conversationId, false, models);
+        const id = canonicalizeActorId(state.id);
+        const listed = actors.byId["actor:" + id];
+        const previous = "actor:" + state.id;
+        if (state.id !== id && actors.byId[previous]?.conversationId === conversationId) {
+            if (listed && listed.conversationId !== conversationId)
+                throw new Error("actor_exists");
+            delete actors.byId[previous];
+        }
+        await registerActor(tx, conversationId, { ...actor, id }, !listed || listed.conversationId === conversationId, false, models);
         return state.id;
     }
+    actor = { ...actor, id: canonicalizeActorId(actor.id) };
     const primaryKey = "actor:" + actor.id;
     const primary = actors.byId[primaryKey];
     if (!primary || primary.conversationId === conversationId) {
@@ -103,6 +111,7 @@ export async function ensureRootActor(tx, conversationId, actor, models) {
     return scopedId;
 }
 export async function registerActor(tx, conversationId, actor, listed = true, rebind = false, models) {
+    actor = { ...actor, id: canonicalizeActorId(actor.id) };
     if (!actor.id || actor.id.includes("/") || actor.id.includes("+"))
         throw new Error("actor_id");
     // Named actors are the room roster. Historical branches and task-owned
@@ -114,7 +123,7 @@ export async function registerActor(tx, conversationId, actor, listed = true, re
     if (existing && existing.conversationId !== conversationId && !rebind)
         throw new Error("actor_exists");
     const state = await tx.doc(ActorState, conversationId);
-    if (state.id && state.id !== actor.id && !rebind)
+    if (state.id && canonicalizeActorId(state.id) !== actor.id && !rebind)
         throw new Error("actor_mismatch");
     state.name = actor.name ?? (state.id ? state.name : actor.id);
     state.id = actor.id;
@@ -160,6 +169,7 @@ export async function registerActor(tx, conversationId, actor, listed = true, re
 }
 export function createActorRegistry(harness, root, models) {
     async function ensure(actor, ctx) {
+        actor = { ...actor, id: canonicalizeActorId(actor.id) };
         const id = await harness.commit(async (tx) => {
             const existing = (await tx.doc(Actors)).byId["actor:" + actor.id];
             if (existing) {
@@ -178,7 +188,7 @@ export function createActorRegistry(harness, root, models) {
         return (await harness.conversation(id, ctx));
     }
     async function find(id, ctx) {
-        const actor = (await harness.snapshot(Actors, ctx))?.byId["actor:" + id];
+        const actor = (await harness.snapshot(Actors, ctx))?.byId["actor:" + canonicalizeActorId(id)];
         return actor && harness.conversation(actor.conversationId, ctx);
     }
     async function ensureRoot(actor, ctx) {
@@ -186,6 +196,7 @@ export function createActorRegistry(harness, root, models) {
     }
     return { ensure, ensureRoot, find,
         async standing(tx, actorId) {
+            actorId = canonicalizeActorId(actorId);
             const actor = (await tx.doc(Actors)).byId["actor:" + actorId];
             if (!actor)
                 throw new Error("actor_missing");
@@ -196,6 +207,7 @@ export function createActorRegistry(harness, root, models) {
             return id;
         },
         async stretch(actorId, ctx) {
+            actorId = canonicalizeActorId(actorId);
             const actor = await find(actorId, ctx);
             if (!actor)
                 throw new Error("actor_missing");
@@ -283,6 +295,7 @@ export async function wakeStandingActors(harness, actors, input, ctx) {
     // Pi permits one admission per Tx. Check the live binding again inside
     // each admission so an intervening fork cannot receive a stale delivery.
     const woken = await Promise.all(input.targets.map(async ({ actorId, text, purpose, sliceTag, requestId }) => {
+        actorId = canonicalizeActorId(actorId);
         for (;;) {
             ctx.abortSignal?.throwIfAborted();
             const conversation = await actors.find(actorId, ctx);
@@ -327,6 +340,7 @@ function joined(actorId, conversationId, record, faulted = false) {
         ...(record?.answer && { answer: record.answer }) };
 }
 export async function joinStandingActors(harness, actors, input, ctx, options = {}) {
+    const submissionIds = new Map(Object.entries(input.submissionIds ?? {}).map(([id, value]) => [canonicalizeActorId(id), value]));
     const settled = [];
     const pending = new Map();
     const deadline = input.timeoutMs === undefined ? undefined : Date.now() + input.timeoutMs;
@@ -367,10 +381,10 @@ export async function joinStandingActors(harness, actors, input, ctx, options = 
                 : state?.id ? "actor:" + state.id : "task:" + signalKey);
             const { seats } = await tx.doc(MuxSeatsDocToken, "roster", { seats: {}, waitSeq: 0 });
             const targets = [];
-            for (const actorId of new Set(input.actorIds)) {
+            for (const actorId of new Set(input.actorIds.map(canonicalizeActorId))) {
                 const conversationId = await actors.standing(tx, actorId);
                 targets.push(conversationId);
-                const submissionId = (input.submissionIds?.[actorId] ?? (await tx.doc(LiveDoc, conversationId)).run?.inputs.at(-1)
+                const submissionId = (submissionIds.get(actorId) ?? (await tx.doc(LiveDoc, conversationId)).run?.inputs.at(-1)
                     ?? (await tx.doc(InboxDoc, conversationId)).items.at(-1)?.id);
                 const record = submissionId !== undefined ? await tx.submission(submissionId) : undefined;
                 if (submissionId !== undefined && (!record || !await ownsSubmission(tx, actorId, conversationId, record.conversationId)))
@@ -448,14 +462,10 @@ export async function abortRunEpoch(harness, input, ctx) {
                     ids.add(run.taskId);
             }
         }
-        const tasks = [];
-        for (const id of ids) {
-            const task = await tx.task(id);
-            if (task && !task.abortRequested && task.state.status !== "terminal" && task.state.status !== "completing")
-                tasks.push(task.id);
-        }
+        const tasks = await cancellationScope(tx, { roots: ids, runEpochId });
         // Resuming held tasks reads their signal targets before settlement writes.
         await clearRunEpochHolds(tx, runEpochId);
+        await markCancelled(tx, tasks, "epoch_aborted");
         // Withdraw while holding the same commit as the epoch fence so no
         // boundary can place a queued input between selection and cancellation.
         for (const { conv, id } of queued) {
@@ -466,9 +476,9 @@ export async function abortRunEpoch(harness, input, ctx) {
             items.splice(index, 1);
             tx.settleSubmission(id, { status: "unanswered", reason: "aborted" });
         }
-        return { tasks, submissionsAborted: queued.length };
+        return { tasks: tasks.map(task => task.id), submissionsAborted: queued.length };
     }, ctx);
-    const aborted = await Promise.all(tasks.map(id => harness.abortTask(id, ctx)));
-    return { ok: true, runEpochId, tasksAborted: aborted.filter(status => status === "marked").length, submissionsAborted };
+    await drainCancelled(harness, tasks);
+    return { ok: true, runEpochId, tasksAborted: tasks.length, submissionsAborted };
 }
 //# sourceMappingURL=registry.js.map

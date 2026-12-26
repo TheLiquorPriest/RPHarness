@@ -123,7 +123,7 @@ export const Admission = defineDoc({
     kind: "rph.admission", version: 1, scope: "conversation", history: "latest", fork: "initial",
     initial: () => ({}), checkpointWhen: () => true,
 });
-const Parked = defineDoc({
+export const Parked = defineDoc({
     kind: "rph.hold.waiters", version: 1, scope: "session", initial: () => ({ byTask: {} }), checkpointWhen: () => true,
 });
 const HoldWait = defineTask({

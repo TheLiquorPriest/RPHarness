@@ -49,8 +49,9 @@ const CATALOG_DDL = [
     // document and checkpoint history on every daemon startup.
     `CREATE INDEX IF NOT EXISTS rph_carried_refs ON rph_document_revisions (session_id, document_id, seq DESC)
     WHERE content LIKE '%"connection:%'`,
-    `CREATE INDEX IF NOT EXISTS rph_carried_tasks ON rph_tasks (session_id, id)
-    WHERE status <> 'terminal' AND record LIKE '%"connection:%'`,
+    `DROP INDEX IF EXISTS rph_carried_tasks`,
+    `CREATE INDEX IF NOT EXISTS rph_carried_active_tasks ON rph_tasks (session_id, id)
+    WHERE status NOT IN ('terminal', 'cancelled') AND record LIKE '%"connection:%'`,
     `CREATE TABLE IF NOT EXISTS rph_catalog_sessions (
     id TEXT PRIMARY KEY,
     kind TEXT NOT NULL,
@@ -236,7 +237,7 @@ export class SessionCatalog {
             await tx `INSERT INTO rph_documents (session_id, id, kind, family, key_value, scope_kind, owner_id, created_at, retired_at, record)
         SELECT ${id}, id, kind, family, key_value, scope_kind, owner_id, created_at, retired_at, record
         FROM rph_documents WHERE session_id = ${from} AND scope_kind <> 'task'
-          AND kind NOT IN ('pi.live', 'pi.inbox', 'rph.pending-approvals', 'rph.pending-questions', 'rph.delegate', 'rph.delegate.job')`;
+          AND kind NOT IN ('pi.live', 'pi.inbox', 'rph.task-cancellation', 'rph.pending-approvals', 'rph.pending-questions', 'rph.delegate', 'rph.delegate.job')`;
             await tx `INSERT INTO rph_document_revisions (session_id, document_id, seq, kind, version, content)
         SELECT ${id}, r.document_id, r.seq, r.kind, r.version, r.content FROM rph_document_revisions r
         JOIN rph_documents d ON d.session_id = ${id} AND d.id = r.document_id WHERE r.session_id = ${from}`;

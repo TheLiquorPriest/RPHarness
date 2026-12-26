@@ -34,7 +34,7 @@ var __toESM = (mod, isNodeMode, target) => {
 var __commonJS = (cb, mod) => () => (mod || cb((mod = { exports: {} }).exports, mod), mod.exports);
 var __require = /* @__PURE__ */ createRequire(import.meta.url);
 
-// node_modules/ws/lib/constants.js
+// ../../node_modules/ws/lib/constants.js
 var require_constants = __commonJS(function(exports, module) {
   var BINARY_TYPES = ["nodebuffer", "arraybuffer", "fragments"];
   var hasBlob = typeof Blob !== "undefined";
@@ -54,7 +54,7 @@ var require_constants = __commonJS(function(exports, module) {
   };
 });
 
-// node_modules/ws/lib/buffer-util.js
+// ../../node_modules/ws/lib/buffer-util.js
 var require_buffer_util = __commonJS(function(exports, module) {
   var { websocketMask, websocketUnmask } = __require("http");
   var { EMPTY_BUFFER } = require_constants();
@@ -146,7 +146,7 @@ var require_buffer_util = __commonJS(function(exports, module) {
   }
 });
 
-// node_modules/ws/lib/limiter.js
+// ../../node_modules/ws/lib/limiter.js
 var require_limiter = __commonJS(function(exports, module) {
   var kDone = Symbol("kDone");
   var kRun = Symbol("kRun");
@@ -178,7 +178,7 @@ var require_limiter = __commonJS(function(exports, module) {
   module.exports = Limiter;
 });
 
-// node_modules/ws/lib/permessage-deflate.js
+// ../../node_modules/ws/lib/permessage-deflate.js
 var require_permessage_deflate = __commonJS(function(exports, module) {
   var zlib = __require("zlib");
   var bufferUtil = require_buffer_util();
@@ -442,7 +442,7 @@ var require_permessage_deflate = __commonJS(function(exports, module) {
   }
 });
 
-// node_modules/ws/lib/validation.js
+// ../../node_modules/ws/lib/validation.js
 var require_validation = __commonJS(function(exports, module) {
   var { isUtf8 } = __require("buffer");
   var { hasBlob } = require_constants();
@@ -629,7 +629,7 @@ var require_validation = __commonJS(function(exports, module) {
   }
 });
 
-// node_modules/ws/lib/receiver.js
+// ../../node_modules/ws/lib/receiver.js
 var require_receiver = __commonJS(function(exports, module) {
   var { Writable } = __require("stream");
   var PerMessageDeflate = require_permessage_deflate();
@@ -1024,7 +1024,7 @@ var require_receiver = __commonJS(function(exports, module) {
   module.exports = Receiver;
 });
 
-// node_modules/ws/lib/sender.js
+// ../../node_modules/ws/lib/sender.js
 var require_sender = __commonJS(function(exports, module) {
   var { Duplex } = __require("stream");
   var { randomFillSync } = __require("crypto");
@@ -1386,7 +1386,7 @@ var require_sender = __commonJS(function(exports, module) {
   }
 });
 
-// node_modules/ws/lib/event-target.js
+// ../../node_modules/ws/lib/event-target.js
 var require_event_target = __commonJS(function(exports, module) {
   var { kForOnEventAttribute, kListener } = require_constants();
   var kCode = Symbol("kCode");
@@ -1537,7 +1537,7 @@ var require_event_target = __commonJS(function(exports, module) {
   }
 });
 
-// node_modules/ws/lib/extension.js
+// ../../node_modules/ws/lib/extension.js
 var require_extension = __commonJS(function(exports, module) {
   var { tokenChars } = require_validation();
   function push(dest, name, elem) {
@@ -1702,7 +1702,7 @@ var require_extension = __commonJS(function(exports, module) {
   module.exports = { format, parse };
 });
 
-// node_modules/ws/lib/websocket.js
+// ../../node_modules/ws/lib/websocket.js
 var require_websocket = __commonJS(function(exports, module) {
   var EventEmitter = __require("events");
   var https = __require("https");
@@ -2513,7 +2513,7 @@ var require_websocket = __commonJS(function(exports, module) {
   }
 });
 
-// node_modules/ws/lib/stream.js
+// ../../node_modules/ws/lib/stream.js
 var require_stream = __commonJS(function(exports, module) {
   var WebSocket = require_websocket();
   var { Duplex } = __require("stream");
@@ -2616,7 +2616,7 @@ var require_stream = __commonJS(function(exports, module) {
   module.exports = createWebSocketStream;
 });
 
-// node_modules/ws/lib/subprotocol.js
+// ../../node_modules/ws/lib/subprotocol.js
 var require_subprotocol = __commonJS(function(exports, module) {
   var { tokenChars } = require_validation();
   function parse(header) {
@@ -2661,7 +2661,7 @@ var require_subprotocol = __commonJS(function(exports, module) {
   module.exports = { parse };
 });
 
-// node_modules/ws/lib/websocket-server.js
+// ../../node_modules/ws/lib/websocket-server.js
 var require_websocket_server = __commonJS(function(exports, module) {
   var EventEmitter = __require("events");
   var http = __require("http");
@@ -2974,9 +2974,9 @@ var require_websocket_server = __commonJS(function(exports, module) {
 
 // src/daemon/index.ts
 import { existsSync as existsSync6 } from "node:fs";
-import { fileURLToPath as fileURLToPath2 } from "node:url";
+import { fileURLToPath as fileURLToPath3 } from "node:url";
 
-// node_modules/@earendil-works/chord/dist/contracts/cache-forms.js
+// ../../node_modules/@earendil-works/chord/dist/contracts/cache-forms.js
 class ByEq {
   kind = "eq";
   columns;
@@ -3008,7 +3008,7 @@ function orderedNormal(form) {
 function whereNormal(where) {
   return Object.entries(where ?? {}).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([column, value]) => [column, value]);
 }
-// node_modules/@earendil-works/chord/dist/json.js
+// ../../node_modules/@earendil-works/chord/dist/json.js
 var DATA_DESCRIPTOR = {
   value: undefined,
   writable: true,
@@ -3124,7 +3124,7 @@ function check(value, ancestors) {
   }
 }
 
-// node_modules/@earendil-works/pi-schema/dist/builders.js
+// ../../node_modules/@earendil-works/pi-schema/dist/builders.js
 function str(options = {}) {
   return { type: "string", ...options };
 }
@@ -3193,7 +3193,7 @@ function obj(properties, options = {}) {
     ...annotations
   };
 }
-// node_modules/@earendil-works/pi-schema/dist/checks.js
+// ../../node_modules/@earendil-works/pi-schema/dist/checks.js
 var ALWAYS = () => true;
 var NEVER = () => false;
 var IS_STRING = (v) => typeof v === "string";
@@ -3699,7 +3699,7 @@ function deepEqual(a, b) {
       return false;
   return true;
 }
-// node_modules/@earendil-works/pi-schema/dist/resolver.js
+// ../../node_modules/@earendil-works/pi-schema/dist/resolver.js
 var DEFAULT_BASE = "https://json-schema.invalid/root.json";
 
 class Resolver {
@@ -3877,7 +3877,7 @@ function documentOf(uri) {
   return hash < 0 ? uri : uri.slice(0, hash);
 }
 
-// node_modules/@earendil-works/pi-schema/dist/shared.js
+// ../../node_modules/@earendil-works/pi-schema/dist/shared.js
 function sharedRegex(source) {
   const hit = regexes.get(source)?.deref();
   if (hit !== undefined)
@@ -3898,7 +3898,7 @@ var regexCleanup = new FinalizationRegistry((source) => {
     regexes.delete(source);
 });
 
-// node_modules/@earendil-works/pi-schema/dist/coerce.js
+// ../../node_modules/@earendil-works/pi-schema/dist/coerce.js
 class Coercer {
   c;
   schema;
@@ -4421,7 +4421,7 @@ function isPlainObject(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-// node_modules/@earendil-works/pi-schema/dist/annotations.js
+// ../../node_modules/@earendil-works/pi-schema/dist/annotations.js
 function newAnnotations() {
   return { props: null, allProps: false, items: 0, allItems: false, indexes: null };
 }
@@ -4598,7 +4598,7 @@ function unevaluatedItems(check) {
   };
 }
 
-// node_modules/@earendil-works/pi-schema/dist/compiler.js
+// ../../node_modules/@earendil-works/pi-schema/dist/compiler.js
 var RESTART = Symbol("restart");
 
 class Compiler {
@@ -5097,7 +5097,7 @@ function entries(value) {
   return isSchemaObject(value) ? Object.entries(value) : [];
 }
 
-// node_modules/@earendil-works/pi-schema/dist/explain.js
+// ../../node_modules/@earendil-works/pi-schema/dist/explain.js
 class Explainer {
   c;
   schema;
@@ -5460,7 +5460,7 @@ function typeName(v) {
   return typeof v;
 }
 
-// node_modules/@earendil-works/pi-schema/dist/validator.js
+// ../../node_modules/@earendil-works/pi-schema/dist/validator.js
 function compile(schema, options = NO_OPTIONS) {
   const check = compileCheck(schema, options);
   return options.coerce === true ? new CoercingValidator(schema, options, check) : new Validator(schema, options, check);
@@ -5512,7 +5512,7 @@ function compiler(schema, options) {
     return new Compiler(schema, options, true);
   }
 }
-// node_modules/@earendil-works/chord/dist/contracts/schema.js
+// ../../node_modules/@earendil-works/chord/dist/contracts/schema.js
 function str2(options = {}) {
   const pattern = options.pattern === undefined ? {} : { pattern: options.pattern };
   return str({
@@ -5612,7 +5612,7 @@ function method(args, result) {
   return new Method(args ?? nul2(), result ?? nul2());
 }
 
-// node_modules/@earendil-works/chord/dist/contracts/snapshot.js
+// ../../node_modules/@earendil-works/chord/dist/contracts/snapshot.js
 function snapshotSchema(source, path) {
   return walk(source, path, "open", new Set);
 }
@@ -5770,7 +5770,7 @@ function compare(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-// node_modules/@earendil-works/chord/dist/contracts/cached.js
+// ../../node_modules/@earendil-works/chord/dist/contracts/cached.js
 var KEY_TYPES = new Set(["string", "integer"]);
 var INDEX_TYPES = new Set(["string", "integer", "boolean"]);
 var TEXT_TYPE = new Set(["string"]);
@@ -5782,7 +5782,7 @@ class CachedMember {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/contracts/images.js
+// ../../node_modules/@earendil-works/chord/dist/contracts/images.js
 function imagesAt(data, index) {
   const { versions } = data;
   if (versions[index] === undefined)
@@ -5826,7 +5826,7 @@ function composeImages(earlier, later) {
   return images;
 }
 
-// node_modules/@earendil-works/chord/dist/contracts/contract.js
+// ../../node_modules/@earendil-works/chord/dist/contracts/contract.js
 function contractData(contract) {
   const data = contracts.get(contract);
   if (data === undefined) {
@@ -5994,7 +5994,7 @@ function createContract(data) {
   return contract;
 }
 
-// node_modules/@earendil-works/chord/dist/contracts/fingerprint.js
+// ../../node_modules/@earendil-works/chord/dist/contracts/fingerprint.js
 var NORMAL_FORM_VERSION = 2;
 function materialize(kind, params, version, members, followed, { ticks, grantable, step }, changes) {
   const normalMembers = membersNormal(members, followed);
@@ -6063,7 +6063,7 @@ function hex(lane) {
   return (lane >>> 0).toString(16).padStart(8, "0");
 }
 
-// node_modules/@earendil-works/chord/dist/contracts/names.js
+// ../../node_modules/@earendil-works/chord/dist/contracts/names.js
 var NAME = /^[a-z0-9@/._-]+$/;
 function checkName(name, what) {
   if (typeof name !== "string" || !NAME.test(name)) {
@@ -6071,7 +6071,7 @@ function checkName(name, what) {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/contracts/params.js
+// ../../node_modules/@earendil-works/chord/dist/contracts/params.js
 function readParams(declared, path) {
   const fields = declared.map(([field, schema]) => {
     const fieldPath = `${path}.${field}`;
@@ -6124,7 +6124,7 @@ function isStringLiteral(branch) {
   return node.type === "string" && typeof node.const === "string" && Object.keys(node).length === 2;
 }
 
-// node_modules/@earendil-works/chord/dist/contracts/host-kind.js
+// ../../node_modules/@earendil-works/chord/dist/contracts/host-kind.js
 function hostKind(name, params) {
   checkName(name, "A host kind's name");
   if (name === "client")
@@ -6214,7 +6214,7 @@ function addressKey(kind, params, values) {
   return joinKey([kind, ...params.fields.map((field) => String(values[field]))]);
 }
 
-// node_modules/@earendil-works/chord/dist/contracts/message.js
+// ../../node_modules/@earendil-works/chord/dist/contracts/message.js
 var MessageSchema = obj2({
   namespace: str2(),
   key: str2(),
@@ -6245,7 +6245,7 @@ function ownData(value, field) {
   return own?.enumerable === true ? own.value : undefined;
 }
 
-// node_modules/@earendil-works/chord/dist/contracts/ordered.js
+// ../../node_modules/@earendil-works/chord/dist/contracts/ordered.js
 class OrderedMember {
   schema;
   data;
@@ -6298,7 +6298,7 @@ function compareValues(a, b) {
 }
 var SCALAR_TYPES = new Set(["string", "integer", "number", "boolean"]);
 
-// node_modules/@earendil-works/chord/dist/contracts/ticks.js
+// ../../node_modules/@earendil-works/chord/dist/contracts/ticks.js
 function versionTicks(declared, members, path) {
   const { state, methods, events } = members;
   for (const [tick, { gives }] of declared) {
@@ -6364,7 +6364,7 @@ function recordGiven(given, { state, methods, events }, grantable, path) {
   return recorded;
 }
 
-// node_modules/@earendil-works/chord/dist/contracts/declare.js
+// ../../node_modules/@earendil-works/chord/dist/contracts/declare.js
 function remote(name, declaration) {
   checkName(name, "A contract name");
   checkKeys(declaration, REMOTE_KEYS, name);
@@ -6603,7 +6603,7 @@ function entriesOf(source, path) {
   }
   return Object.entries(source);
 }
-// node_modules/@earendil-works/chord/dist/data/errors.js
+// ../../node_modules/@earendil-works/chord/dist/data/errors.js
 var PROTOCOL_VERSION = 5;
 var CHORD_ERROR_REASONS = {
   invalid: ["args", "params", "member", "host_address", "reentrant", "read_after_bulk", "cycle"],
@@ -6697,7 +6697,7 @@ var ENVELOPE_KEYS = new Set(["code", "reason", "message", "details"]);
 function envelopeError(problem) {
   return new Error(`Invalid ChordError JSON: ${problem}`);
 }
-// node_modules/@earendil-works/chord/dist/data/failure.js
+// ../../node_modules/@earendil-works/chord/dist/data/failure.js
 function openFailure(thrown, label) {
   if (thrown instanceof BrokenOpen)
     return { kind: "broken", error: asChordError(thrown.cause, label) };
@@ -6749,7 +6749,7 @@ class BrokenOpen extends Error {
     this.name = "BrokenOpen";
   }
 }
-// node_modules/@earendil-works/chord/dist/contracts/accepts.js
+// ../../node_modules/@earendil-works/chord/dist/contracts/accepts.js
 function checkAccepts2(contract, accepts) {
   const data = contractData(contract);
   const versions = entriesOf(accepts, `${data.name} accepts`).map(([key, mappings]) => {
@@ -6861,7 +6861,7 @@ function checkSide(mapping, needed, path) {
     throw new Error(`${path}: expected a function`);
 }
 
-// node_modules/@earendil-works/pi-telemetry/dist/metrics.js
+// ../../node_modules/@earendil-works/pi-telemetry/dist/metrics.js
 function createTypedMetrics(metrics, schemas) {
   const definitions = new Map;
   for (const schema of schemas) {
@@ -6874,7 +6874,7 @@ function createTypedMetrics(metrics, schemas) {
     histogram: (name) => metrics.histogram(name, definitions.get(name))
   };
 }
-// node_modules/@earendil-works/pi-telemetry/dist/noop.js
+// ../../node_modules/@earendil-works/pi-telemetry/dist/noop.js
 async function startNoopSpan(_options, callback) {
   return callback(noopTelemetrySpan);
 }
@@ -6903,11 +6903,11 @@ var noopTelemetrySpan = {
 };
 Object.freeze(noopTelemetrySpan);
 var NOOP_TELEMETRY_CONTEXT = noopTelemetrySpan;
-// node_modules/@earendil-works/pi-telemetry/dist/memory.js
+// ../../node_modules/@earendil-works/pi-telemetry/dist/memory.js
 var anchor = performance.timeOrigin;
 var contextCarriers = new WeakMap;
 
-// node_modules/@earendil-works/pi-telemetry/dist/index.js
+// ../../node_modules/@earendil-works/pi-telemetry/dist/index.js
 function defineTelemetrySchema(schema) {
   return schema;
 }
@@ -6919,7 +6919,7 @@ function createTypedSpanStarter(telemetryContext, _schemas) {
   return bindTypedSpanStarter(telemetryContext);
 }
 
-// node_modules/@earendil-works/chord/dist/telemetry.js
+// ../../node_modules/@earendil-works/chord/dist/telemetry.js
 var type = { type: "string", required: true, description: "The object type's name." };
 var host = {
   type: "string",
@@ -7457,7 +7457,7 @@ function cachedMetrics(typed) {
   };
 }
 
-// node_modules/@earendil-works/chord/dist/data/validator.js
+// ../../node_modules/@earendil-works/chord/dist/data/validator.js
 function validatorFor(owner, context) {
   let validator = validators.get(owner);
   if (validator === undefined) {
@@ -7480,7 +7480,7 @@ function failedCheck(validator, value, reason, context) {
   return invalid(reason, `${reason}${path === "/" ? "" : path}: ${error.message}`, { path });
 }
 
-// node_modules/@earendil-works/chord/dist/data/args.js
+// ../../node_modules/@earendil-works/chord/dist/data/args.js
 function bindProvider(contract, accepts) {
   const { versions: accepted } = checkAccepts2(contract, accepts);
   const { versions } = contractData(contract);
@@ -7546,7 +7546,7 @@ function checkArgs(provider, method, raw, boundVersion, context) {
     result: entry.mapResult
   };
 }
-// node_modules/@earendil-works/chord/dist/data/params.js
+// ../../node_modules/@earendil-works/chord/dist/data/params.js
 function checkParams(contract, raw, context) {
   const { params } = contractData(contract);
   check2(validatorFor(params, context), raw, "params", context);
@@ -7561,7 +7561,7 @@ function checkAddress(kind, params, raw, context) {
   const values = raw;
   return { kind, params: values, key: addressKey(kind, params, values) };
 }
-// node_modules/@earendil-works/chord/dist/data/plain-json.js
+// ../../node_modules/@earendil-works/chord/dist/data/plain-json.js
 var RECURSION_DEPTH = 256;
 function sameJson(kept, value, skip) {
   return sameNode(kept, value, skip, RECURSION_DEPTH, undefined);
@@ -7614,7 +7614,7 @@ function samePending(kept, value) {
   }
   return true;
 }
-// node_modules/@earendil-works/chord/dist/data/principal.js
+// ../../node_modules/@earendil-works/chord/dist/data/principal.js
 function principalKey(principal, context, customKey) {
   const cache = customKey === undefined ? defaultKeys : customKeyCache(customKey);
   let key = cache.get(principal);
@@ -7740,7 +7740,7 @@ function canonical(value, parts, check) {
   }
   parts.push("}");
 }
-// node_modules/@earendil-works/chord/dist/lists.js
+// ../../node_modules/@earendil-works/chord/dist/lists.js
 var NO_ITEMS = [];
 var SHORT = 8;
 function appended(list, item) {
@@ -7752,7 +7752,7 @@ function appended(list, item) {
   return list;
 }
 
-// node_modules/@earendil-works/chord/dist/state/batch.js
+// ../../node_modules/@earendil-works/chord/dist/state/batch.js
 class Batch {
   reportListener;
   #report;
@@ -7870,7 +7870,7 @@ class Batch {
     this.#metrics.counter(counter).add(1);
   }
 }
-// node_modules/@earendil-works/chord/dist/delta/diff.js
+// ../../node_modules/@earendil-works/chord/dist/delta/diff.js
 var DEFAULT_OVERLAP_SCAN = 65536;
 var MAX_DELTA_OPERATIONS = 4096;
 var overflowedBatches = new WeakSet;
@@ -8314,7 +8314,7 @@ function diffRevisions(before, after) {
   const snapshotCost = jsonCost(after) + 6;
   return deltaCost >= snapshotCost ? [["r", after]] : operations;
 }
-// node_modules/@earendil-works/chord/dist/delta/apply-immutable-trusted.js
+// ../../node_modules/@earendil-works/chord/dist/delta/apply-immutable-trusted.js
 var DATA_DESCRIPTOR2 = {
   value: undefined,
   writable: true,
@@ -8436,7 +8436,7 @@ function isContainer2(value) {
   return value !== null && typeof value === "object";
 }
 
-// node_modules/@earendil-works/chord/dist/delta/tracker.js
+// ../../node_modules/@earendil-works/chord/dist/delta/tracker.js
 var NODE = Symbol("chord.delta.overlay.node");
 var PREPARED = new WeakMap;
 var RELEASED = {};
@@ -10467,7 +10467,7 @@ function clearContext(context) {
 function isContainer3(value) {
   return value !== null && typeof value === "object";
 }
-// node_modules/@earendil-works/chord/dist/delta/pending.js
+// ../../node_modules/@earendil-works/chord/dist/delta/pending.js
 var MAX_PENDING_OPS = 1e4;
 var EMPTY = { kind: "empty" };
 var REPLACE = { kind: "replace" };
@@ -10579,7 +10579,7 @@ function merge2(previous, next) {
   return;
 }
 
-// node_modules/@earendil-works/chord/dist/delta/index.js
+// ../../node_modules/@earendil-works/chord/dist/delta/index.js
 var isObj = (value) => value !== null && typeof value === "object";
 function opAt(path, op) {
   switch (op[0]) {
@@ -11144,7 +11144,7 @@ function decoder() {
   };
 }
 
-// node_modules/@earendil-works/chord/dist/context/index.js
+// ../../node_modules/@earendil-works/chord/dist/context/index.js
 var ABORT_SIGNAL_CONTEXT_KEY = Object.freeze({
   token: Symbol("chord.abortSignal")
 });
@@ -11245,7 +11245,7 @@ function abortError(signal) {
   return reason instanceof Error ? reason : new DOMException("The operation was aborted", "AbortError");
 }
 
-// node_modules/@earendil-works/chord/dist/watch.js
+// ../../node_modules/@earendil-works/chord/dist/watch.js
 var STOPPED = { kind: "stopped" };
 var ABORTED = { kind: "aborted" };
 var ENDED = { kind: "ended" };
@@ -11541,7 +11541,7 @@ class NativeWatch extends WatchLifecycle {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/state/dependents.js
+// ../../node_modules/@earendil-works/chord/dist/state/dependents.js
 class Dependents {
   #only;
   #entry = 0;
@@ -11608,7 +11608,7 @@ function mark(dependent) {
   dependent.invalidate();
 }
 
-// node_modules/@earendil-works/chord/dist/state/watchable.js
+// ../../node_modules/@earendil-works/chord/dist/state/watchable.js
 var NONE_START = { kind: "none" };
 function handedOut(error) {
   if (error instanceof Error)
@@ -11787,7 +11787,7 @@ async function openWhenValued(source, open, context) {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/state/native-source.js
+// ../../node_modules/@earendil-works/chord/dist/state/native-source.js
 class NativeSource {
   dependents = new Dependents;
   #batch;
@@ -11968,7 +11968,7 @@ class FollowedSource extends NativeSource {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/state/derive.js
+// ../../node_modules/@earendil-works/chord/dist/state/derive.js
 var DIRTY = { kind: "dirty" };
 var NO_OPS2 = [];
 var NO_SOURCES = [];
@@ -12127,7 +12127,7 @@ class Derive extends Source {
     return false;
   }
 }
-// node_modules/@earendil-works/chord/dist/state/first-outcomes.js
+// ../../node_modules/@earendil-works/chord/dist/state/first-outcomes.js
 class FirstOutcomes {
   #arrived;
   #waits;
@@ -12165,7 +12165,7 @@ class FirstOutcomes {
       source.dependents.delete(this);
   }
 }
-// node_modules/@earendil-works/chord/dist/state/framed.js
+// ../../node_modules/@earendil-works/chord/dist/state/framed.js
 var NO_VALUE2 = Symbol("no value");
 var TOLD2 = Symbol("told");
 
@@ -12321,7 +12321,7 @@ class FramedSource extends Source {
     this.dependents.invalidate();
   }
 }
-// node_modules/@earendil-works/chord/dist/state/writable.js
+// ../../node_modules/@earendil-works/chord/dist/state/writable.js
 class WritableSource extends FollowedSource {
   #value;
   #ownership;
@@ -12356,7 +12356,7 @@ class WritableSource extends FollowedSource {
     this.end();
   }
 }
-// node_modules/@earendil-works/chord/dist/host/ref-state.js
+// ../../node_modules/@earendil-works/chord/dist/host/ref-state.js
 var LOADING = { kind: "loading" };
 var LIVE = { kind: "live" };
 
@@ -12417,7 +12417,7 @@ class ReferenceState extends NativeSource {
 }
 var IGNORE = () => {};
 
-// node_modules/@earendil-works/chord/dist/host/dependencies.js
+// ../../node_modules/@earendil-works/chord/dist/host/dependencies.js
 var LIVE2 = { kind: "live" };
 function checkDependencies(dependencies) {
   let failed;
@@ -12528,9 +12528,9 @@ class ParkedLong {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/sqlite/database.js
+// ../../node_modules/@earendil-works/chord/dist/sqlite/database.js
 var BOUND_LIMIT = "LIMIT +?";
-// node_modules/@earendil-works/chord/dist/store/text.js
+// ../../node_modules/@earendil-works/chord/dist/store/text.js
 function compareText(a, b) {
   const length = Math.min(a.length, b.length);
   for (let i = 0;i < length; i++) {
@@ -12563,7 +12563,7 @@ function prefixUpperBound(prefix) {
   return;
 }
 
-// node_modules/@earendil-works/chord/dist/store/columns.js
+// ../../node_modules/@earendil-works/chord/dist/store/columns.js
 var COLUMN_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 function columnRecord(column) {
   const optional = column.optional ? { optional: true } : {};
@@ -12575,7 +12575,7 @@ function columnRecord(column) {
   return { type: column.type, ...optional, ...column.default === undefined ? {} : { default: column.default } };
 }
 
-// node_modules/@earendil-works/chord/dist/store/rows.js
+// ../../node_modules/@earendil-works/chord/dist/store/rows.js
 function versionColumn(column) {
   return `${column}$v`;
 }
@@ -12751,7 +12751,7 @@ function checkScalar(type, value, what) {
   throw invalid("args", `${what}: ${JSON.stringify(value) ?? String(value)} is not a ${type} value`);
 }
 
-// node_modules/@earendil-works/chord/dist/store/expression.js
+// ../../node_modules/@earendil-works/chord/dist/store/expression.js
 class Expression {
   op;
   args;
@@ -13165,12 +13165,12 @@ function operand(column, value, what) {
   return encodeCell(column, value, `${what}: column "${column.name}"`).stored;
 }
 
-// node_modules/@earendil-works/chord/dist/store/table.js
+// ../../node_modules/@earendil-works/chord/dist/store/table.js
 var INDEX_NAME = /^[a-z0-9_]+$/;
 var KEY_COLUMN_TYPES = new Set(["str", "int"]);
 var INDEX_COLUMN_TYPES = new Set(["str", "int", "bool"]);
 
-// node_modules/@earendil-works/chord/dist/store/column-set.js
+// ../../node_modules/@earendil-works/chord/dist/store/column-set.js
 function checkExposedOnce(definition, declared, label) {
   const set = definition.exposes?.name;
   if (set === undefined)
@@ -13189,7 +13189,7 @@ function indexPath(columns, key) {
   return [...columns, ...key.filter((column) => !columns.includes(column))];
 }
 
-// node_modules/@earendil-works/chord/dist/store/sql.js
+// ../../node_modules/@earendil-works/chord/dist/store/sql.js
 function quote(name) {
   return `"${name}"`;
 }
@@ -13413,7 +13413,7 @@ function whereSql(node, params, render = OWN_COLUMNS) {
   return `${name(column)} ${COMPARISONS[op]} ?`;
 }
 
-// node_modules/@earendil-works/chord/dist/store/read-plan.js
+// ../../node_modules/@earendil-works/chord/dist/store/read-plan.js
 var PAIRED_ROWS = 9;
 function identity(columns, row) {
   return columns.length === 1 ? row[columns[0]] : JSON.stringify(columns.map((name) => row[name]));
@@ -14046,7 +14046,7 @@ function keyedBy(table, fixed, columns) {
   });
 }
 
-// node_modules/@earendil-works/chord/dist/store/decoded-rows.js
+// ../../node_modules/@earendil-works/chord/dist/store/decoded-rows.js
 var NO_ROWS = new Map;
 
 class DecodedRows {
@@ -14164,7 +14164,7 @@ function sameRow(a, b) {
   return true;
 }
 
-// node_modules/@earendil-works/chord/dist/store/evaluate.js
+// ../../node_modules/@earendil-works/chord/dist/store/evaluate.js
 function matches(node, row) {
   return truth(node, row) === true;
 }
@@ -14280,7 +14280,7 @@ function evaluate(node, row, table) {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/store/window-rows.js
+// ../../node_modules/@earendil-works/chord/dist/store/window-rows.js
 var NO_ROWS2 = [];
 
 class WindowRows {
@@ -14492,7 +14492,7 @@ function rowsOf(pairing) {
   return pairing instanceof Set ? pairing : [pairing];
 }
 
-// node_modules/@earendil-works/chord/dist/host/list-requests.js
+// ../../node_modules/@earendil-works/chord/dist/host/list-requests.js
 function readKeyOf(target, query) {
   const { table, query: built } = target.spec;
   return { kind: "query", query, table, order: built.order, args: target.sharing.args };
@@ -14573,7 +14573,7 @@ class ListRequests {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/list-lifecycle.js
+// ../../node_modules/@earendil-works/chord/dist/host/list-lifecycle.js
 var NO_MEMORY = { kind: "none" };
 
 class ListLifecycle extends FramedSource {
@@ -14640,7 +14640,7 @@ class ListLifecycle extends FramedSource {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/list-ops.js
+// ../../node_modules/@earendil-works/chord/dist/host/list-ops.js
 function spliceOps(splice, keys, before, put, index, ops) {
   const removed = splice.removed.length;
   if (removed === 0 || put.length === 0) {
@@ -14722,7 +14722,7 @@ function staying(splice, keys) {
   return stays;
 }
 
-// node_modules/@earendil-works/chord/dist/store/skip.js
+// ../../node_modules/@earendil-works/chord/dist/store/skip.js
 var PROBES_PER_READ = 8;
 async function skips(read, changes, step, context) {
   const latest = read.latest(step.executor);
@@ -14776,7 +14776,7 @@ function probed(kept) {
   return past === undefined ? { ...range, limit: 1 } : { ...range, through: past, limit: 1 };
 }
 
-// node_modules/@earendil-works/chord/dist/store/ranged.js
+// ../../node_modules/@earendil-works/chord/dist/store/ranged.js
 class Ranged {
   kind = "ranged";
   plan;
@@ -14867,7 +14867,7 @@ function keptOf(run) {
 }
 var NOTHING_PAIRED = new Map;
 
-// node_modules/@earendil-works/chord/dist/store/window.js
+// ../../node_modules/@earendil-works/chord/dist/store/window.js
 class Window {
   kind = "window";
   #plan;
@@ -15167,7 +15167,7 @@ function assigns2(assigned, columns) {
   return false;
 }
 
-// node_modules/@earendil-works/chord/dist/store/read.js
+// ../../node_modules/@earendil-works/chord/dist/store/read.js
 var BETWEEN = { kind: "between" };
 var UNCHANGED = { kind: "unchanged" };
 var RUN = { kind: "run" };
@@ -15231,7 +15231,7 @@ class Read {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/store/reads.js
+// ../../node_modules/@earendil-works/chord/dist/store/reads.js
 function setsOf(query) {
   const sets = new Set;
   if (query.joined !== undefined)
@@ -15298,7 +15298,7 @@ class ReadRefresh {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/store/open-query.js
+// ../../node_modules/@earendil-works/chord/dist/store/open-query.js
 var NO_WATCHES = [];
 
 class OpenQuery {
@@ -15531,7 +15531,7 @@ class OpenRead {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/list-window.js
+// ../../node_modules/@earendil-works/chord/dist/host/list-window.js
 class ListWindow {
   target;
   read;
@@ -15627,7 +15627,7 @@ class StoredKeys {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/list.js
+// ../../node_modules/@earendil-works/chord/dist/host/list.js
 class List extends ListLifecycle {
   #site;
   #handle;
@@ -15764,7 +15764,7 @@ class List extends ListLifecycle {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/ordered-window.js
+// ../../node_modules/@earendil-works/chord/dist/host/ordered-window.js
 class OrderedWindow {
   source;
   context;
@@ -16092,7 +16092,7 @@ function pageRows(pages, count, total) {
   return pages.kind === "whole" ? total : Math.min(pages.first * count, total);
 }
 
-// node_modules/@earendil-works/chord/dist/host/ordered-list.js
+// ../../node_modules/@earendil-works/chord/dist/host/ordered-list.js
 class OrderedList extends ListLifecycle {
   #member;
   #current;
@@ -16241,7 +16241,7 @@ class OrderedList extends ListLifecycle {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/reference-source.js
+// ../../node_modules/@earendil-works/chord/dist/host/reference-source.js
 var _a;
 var UNBOUND = { kind: "unbound" };
 var ENDED4 = { kind: "ended" };
@@ -16586,7 +16586,7 @@ function keptOf2(source) {
   return start.kind === "failed" ? { kind: "failed", error: handedOut(start.error) } : undefined;
 }
 
-// node_modules/@earendil-works/chord/dist/host/member-reads.js
+// ../../node_modules/@earendil-works/chord/dist/host/member-reads.js
 function checkListRule(members, followed, nodeOf) {
   const visited = new Set;
   const pending = [];
@@ -16661,7 +16661,7 @@ function attemptNodes(readers) {
   };
 }
 
-// node_modules/@earendil-works/chord/dist/registries/contribution.js
+// ../../node_modules/@earendil-works/chord/dist/registries/contribution.js
 class RegistryContribution {
   record;
   contributor;
@@ -16763,7 +16763,7 @@ class RegistryContribution {
     });
   }
 }
-// node_modules/@earendil-works/chord/dist/registries/value.js
+// ../../node_modules/@earendil-works/chord/dist/registries/value.js
 var USABLE = { kind: "usable" };
 function sameError(a, b) {
   if (a === b)
@@ -16936,7 +16936,7 @@ class RegistryValueSource extends FollowedSource {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/registries/record.js
+// ../../node_modules/@earendil-works/chord/dist/registries/record.js
 var NEVER2 = { good: undefined, failure: undefined };
 function checkProvider(name, provider) {
   if (typeof provider?.compose !== "function")
@@ -17154,7 +17154,7 @@ function compareContributors(a, b) {
     return 0;
   return leftType < rightType ? -1 : 1;
 }
-// node_modules/@earendil-works/chord/dist/store/cache-check.js
+// ../../node_modules/@earendil-works/chord/dist/store/cache-check.js
 var VIEW_AT = Symbol("chord.cache.viewAt");
 function stageCheck(check, refused) {
   return {
@@ -17186,7 +17186,7 @@ function isThenable(value) {
   return (typeof value === "object" || typeof value === "function") && value !== null && typeof value.then === "function";
 }
 
-// node_modules/@earendil-works/chord/dist/host/cached-member.js
+// ../../node_modules/@earendil-works/chord/dist/host/cached-member.js
 function checkCached(cached, value, own) {
   const checked = new Map;
   for (const [member, facts] of cached) {
@@ -17280,7 +17280,7 @@ class ReferenceCache {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/events.js
+// ../../node_modules/@earendil-works/chord/dist/host/events.js
 class HostEvents {
   metrics;
   #report;
@@ -17428,7 +17428,7 @@ class OwnEventSource extends EventNode {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/store/query.js
+// ../../node_modules/@earendil-works/chord/dist/store/query.js
 var _a2;
 var NOTHING_EXPECTED = new Map;
 
@@ -17581,7 +17581,7 @@ function sameColumns(o, columns) {
   return true;
 }
 
-// node_modules/@earendil-works/chord/dist/store/page.js
+// ../../node_modules/@earendil-works/chord/dist/store/page.js
 async function readPage(store, plan, limit, after, context) {
   const { query, table, order } = plan;
   if (!Number.isSafeInteger(limit) || limit < 1)
@@ -17599,7 +17599,7 @@ async function readPage(store, plan, limit, after, context) {
   };
 }
 
-// node_modules/@earendil-works/chord/dist/small-set.js
+// ../../node_modules/@earendil-works/chord/dist/small-set.js
 class SmallSet {
   #only;
   #entry = 0;
@@ -17702,7 +17702,7 @@ class SmallSet {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/store/shared-read.js
+// ../../node_modules/@earendil-works/chord/dist/store/shared-read.js
 function sharedRead(site, shape, target, context) {
   const sharing = target.sharing;
   if (sharing === undefined)
@@ -17822,7 +17822,7 @@ class SharedRead {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/named-query.js
+// ../../node_modules/@earendil-works/chord/dist/host/named-query.js
 class NamedQueryHandle {
   provided() {
     const resolved = this.resolve();
@@ -18045,7 +18045,7 @@ function resolveQueries(value) {
   return { kind: "own", queries: new Map(entries) };
 }
 
-// node_modules/@earendil-works/chord/dist/host/follow.js
+// ../../node_modules/@earendil-works/chord/dist/host/follow.js
 var NO_OPS3 = [];
 var ENDED5 = { kind: "ended" };
 
@@ -18251,7 +18251,7 @@ class FollowSource extends Source {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/query-reader.js
+// ../../node_modules/@earendil-works/chord/dist/host/query-reader.js
 var IN_GAP = { kind: "gap" };
 
 class Reader {
@@ -18544,7 +18544,7 @@ function throwsOnRead(source) {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/ordered-member.js
+// ../../node_modules/@earendil-works/chord/dist/host/ordered-member.js
 class ReferenceOrdered {
   #binding;
   member;
@@ -18609,7 +18609,7 @@ class GivenOrdered {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/backoff.js
+// ../../node_modules/@earendil-works/chord/dist/host/backoff.js
 var FIRST_DELAY = 1000;
 var MAX_DELAY = 60000;
 function nextDelay(previous) {
@@ -18660,7 +18660,7 @@ class Backoff {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/ordered-source.js
+// ../../node_modules/@earendil-works/chord/dist/host/ordered-source.js
 var _a3;
 function orderedOver(over, label) {
   if (over instanceof WritableSource)
@@ -19077,7 +19077,7 @@ function ascendingSplices(ops, rows) {
     splice.inserted = rows.slice(start, end);
   return splices;
 }
-// node_modules/@earendil-works/chord/dist/context/abort-origin.js
+// ../../node_modules/@earendil-works/chord/dist/context/abort-origin.js
 var origins = new WeakMap;
 function abortFrom(linked, source) {
   origins.set(linked.signal, source);
@@ -19090,7 +19090,7 @@ function abortOrigin(signal) {
   return origin;
 }
 
-// node_modules/@earendil-works/chord/dist/documents/fence.js
+// ../../node_modules/@earendil-works/chord/dist/documents/fence.js
 class SealToken {
   #sealed = false;
   #ends;
@@ -19109,7 +19109,7 @@ class SealToken {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/documents/handles.js
+// ../../node_modules/@earendil-works/chord/dist/documents/handles.js
 class Singleton {
   slot;
   token;
@@ -19170,7 +19170,7 @@ class Keyed {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/store/schema.js
+// ../../node_modules/@earendil-works/chord/dist/store/schema.js
 var TABLES = {
   meta: "chord_meta",
   tables: "chord_tables",
@@ -19243,7 +19243,7 @@ var STORE_SCHEMA = MIGRATIONS.at(-1).version;
 var CURRENT_META = `SELECT s.version, e.encoding, m.last_seq, m.next_id, m.outbox, m.outbox_floor
 	FROM chord_store_schema s, pragma_encoding e, ${TABLES.meta} m WHERE s.singleton = 1 AND m.singleton = 1`;
 
-// node_modules/@earendil-works/chord/dist/store/engine.js
+// ../../node_modules/@earendil-works/chord/dist/store/engine.js
 function createDocument(address, base, text, created) {
   return {
     order: "create",
@@ -19437,7 +19437,7 @@ function recordOf(row) {
   };
 }
 
-// node_modules/@earendil-works/chord/dist/documents/address-source.js
+// ../../node_modules/@earendil-works/chord/dist/documents/address-source.js
 var NO_OPS4 = [];
 
 class AddressSource extends Source {
@@ -19468,7 +19468,7 @@ class AddressSource extends Source {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/documents/persistence.js
+// ../../node_modules/@earendil-works/chord/dist/documents/persistence.js
 class Persistence {
   store;
   #address;
@@ -19570,7 +19570,7 @@ function storedAfter(change) {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/documents/residency.js
+// ../../node_modules/@earendil-works/chord/dist/documents/residency.js
 class Resident {
   slot;
   key;
@@ -19643,7 +19643,7 @@ class Residency {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/documents/slot.js
+// ../../node_modules/@earendil-works/chord/dist/documents/slot.js
 class SlotDefinition {
   #current;
   #hydrated = false;
@@ -19786,7 +19786,7 @@ class SingletonSlot extends AddressSource {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/documents/keyed-slot.js
+// ../../node_modules/@earendil-works/chord/dist/documents/keyed-slot.js
 var KEYS_PAGE = 100;
 
 class KeyedSlot {
@@ -20153,7 +20153,7 @@ class KeySource extends AddressSource {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/documents/line.js
+// ../../node_modules/@earendil-works/chord/dist/documents/line.js
 var FREE = Promise.resolve();
 
 class Line {
@@ -20166,7 +20166,7 @@ class Line {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/store/cache-commit.js
+// ../../node_modules/@earendil-works/chord/dist/store/cache-commit.js
 function tellOwners(changed) {
   let owners;
   for (let at = 0;at < changed.length; at++) {
@@ -20233,7 +20233,7 @@ class Commit {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/store/cache-index.js
+// ../../node_modules/@earendil-works/chord/dist/store/cache-index.js
 var NO_ROWS4 = new Map;
 var SEPARATOR2 = "/";
 
@@ -20529,7 +20529,7 @@ function mirroredIndex(definition, leading, then) {
   return;
 }
 
-// node_modules/@earendil-works/chord/dist/store/cache-step.js
+// ../../node_modules/@earendil-works/chord/dist/store/cache-step.js
 function stageChangedKeys(table, key, where, assigned) {
   return {
     order: "write",
@@ -20642,7 +20642,7 @@ async function readBack(cache, keys, step, changes, context) {
   chordMetrics(context.telemetry.metrics).counter("chord.cache.read_back").add(keys.size);
 }
 
-// node_modules/@earendil-works/chord/dist/store/refusal.js
+// ../../node_modules/@earendil-works/chord/dist/store/refusal.js
 var SQLITE_CONSTRAINT_CHECK = 275;
 function refusalOf(error, label) {
   if (isChordError(error, "released") || isChordError(error, "unavailable") && error.reason === "storage_failed") {
@@ -20666,7 +20666,7 @@ function isCheck(error, message) {
   return message.includes("CHECK constraint failed");
 }
 
-// node_modules/@earendil-works/chord/dist/store/table-writes.js
+// ../../node_modules/@earendil-works/chord/dist/store/table-writes.js
 function jsonVersions(definition, set) {
   const versions = new Map;
   for (const name of Object.keys(set)) {
@@ -20810,7 +20810,7 @@ function recorded(step, table) {
   return record;
 }
 
-// node_modules/@earendil-works/chord/dist/store/table-changes.js
+// ../../node_modules/@earendil-works/chord/dist/store/table-changes.js
 class TableChanges {
   handle;
   #staged;
@@ -20916,7 +20916,7 @@ class TableChanges {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/store/table-handle.js
+// ../../node_modules/@earendil-works/chord/dist/store/table-handle.js
 async function* pagedRows(q, read) {
   const limit = rowsPage(q);
   let after;
@@ -20992,7 +20992,7 @@ class TableHandle {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/documents/transaction.js
+// ../../node_modules/@earendil-works/chord/dist/documents/transaction.js
 var IMMEDIATE = { kind: "immediate" };
 
 class Transaction {
@@ -21363,7 +21363,7 @@ function checkFound(found, persisted, slot) {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/documents/documents.js
+// ../../node_modules/@earendil-works/chord/dist/documents/documents.js
 var NO_PINS = [];
 var NO_SLOTS = new Map;
 
@@ -21559,7 +21559,7 @@ class Documents {
     return new Persistence(store, owner, "chord", definition.name, definition.host);
   }
 }
-// node_modules/@earendil-works/chord/dist/link/message.js
+// ../../node_modules/@earendil-works/chord/dist/link/message.js
 var id = int2({ min: 0 });
 var origin = int2({ min: 1 });
 var index = int2({ min: 0 });
@@ -21686,7 +21686,7 @@ function originOf(message) {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/link/channel.js
+// ../../node_modules/@earendil-works/chord/dist/link/channel.js
 var SENT = { direction: "sent" };
 var RECEIVED = { direction: "received" };
 
@@ -21885,7 +21885,7 @@ class Channel {
     this.#handler.closed(this.#closing ?? "peer");
   }
 }
-// node_modules/@earendil-works/chord/dist/link/errors.js
+// ../../node_modules/@earendil-works/chord/dist/link/errors.js
 function wireError2(error) {
   if (isChordError(error))
     return { kind: "chord", error: error.toJSON() };
@@ -21900,7 +21900,7 @@ function errorFromWire(error) {
     return chordErrorFromJson(error.error);
   return new PluginError(error.code, error.message, error.details);
 }
-// node_modules/@earendil-works/chord/dist/link/part.js
+// ../../node_modules/@earendil-works/chord/dist/link/part.js
 class DeflatedPart {
   bytes;
   inflated;
@@ -22022,7 +22022,7 @@ function tooLarge(size, limit, measure) {
   const message = `${what} is over the ${measure} limit of ${limit} bytes`;
   return new ChordError({ code: "too_large", reason: "part", message });
 }
-// node_modules/@earendil-works/chord/dist/link/values.js
+// ../../node_modules/@earendil-works/chord/dist/link/values.js
 var STRICT_UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 function jsonPart(value) {
   return JSON.stringify(value) ?? "null";
@@ -22077,7 +22077,7 @@ function resolveSegments(value, segments) {
   }
   return node;
 }
-// node_modules/@earendil-works/chord/dist/host/old-work.js
+// ../../node_modules/@earendil-works/chord/dist/host/old-work.js
 var CALL_CHAIN = createContextKey("chord.callChain");
 var OPENING = createContextKey("chord.opening");
 
@@ -22114,7 +22114,7 @@ function chainAttempts(context) {
   return attempts;
 }
 
-// node_modules/@earendil-works/chord/dist/host/ctx.js
+// ../../node_modules/@earendil-works/chord/dist/host/ctx.js
 class CallContext {
   principal;
   incarnation;
@@ -22274,7 +22274,7 @@ function withLinkedAbortSignal(signal, context) {
 }
 var NOTHING3 = () => {};
 
-// node_modules/@earendil-works/chord/dist/host/parked.js
+// ../../node_modules/@earendil-works/chord/dist/host/parked.js
 class ParkedCalls {
   #calls = new Set;
   #timeout;
@@ -22335,7 +22335,7 @@ class ParkedCalls {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/reference-events.js
+// ../../node_modules/@earendil-works/chord/dist/host/reference-events.js
 class ReferenceEvents {
   binding;
   member;
@@ -22442,7 +22442,7 @@ function deliver(taps, entry, flush) {
     node.deliver(entry, flush);
 }
 
-// node_modules/@earendil-works/chord/dist/host/reference-keys.js
+// ../../node_modules/@earendil-works/chord/dist/host/reference-keys.js
 class ReferenceKeys {
   #holder;
   #entries = new Map;
@@ -22585,7 +22585,7 @@ class ReferenceKeys {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/reference.js
+// ../../node_modules/@earendil-works/chord/dist/host/reference.js
 function retryWalk(hops = RETRY_HOPS) {
   return { visited: new Set, hops };
 }
@@ -23536,7 +23536,7 @@ function keptFrom2(followed, attached) {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/members.js
+// ../../node_modules/@earendil-works/chord/dist/host/members.js
 var NO_MEMBERS = Object.freeze(Object.create(null));
 function grantedImplementation(contract, implementation, granted) {
   const { grantable, members } = currentVersion(contract);
@@ -23800,7 +23800,7 @@ function contentOf(value) {
   return source === undefined ? { kind: "plain", value } : { kind: "json", source };
 }
 
-// node_modules/@earendil-works/chord/dist/store/live-query.js
+// ../../node_modules/@earendil-works/chord/dist/store/live-query.js
 function checkLiveQuery(table, q, limit, label) {
   if (q.table !== table) {
     throw invalid("args", `${label}: self.query: a query of table "${q.table.name}" over "${table.name}"`);
@@ -23878,7 +23878,7 @@ class LiveQuery extends FramedSource {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/read-declarations.js
+// ../../node_modules/@earendil-works/chord/dist/host/read-declarations.js
 var READY = { kind: "ready" };
 var SUPERSEDED = { kind: "parked", shown: LOADING, firstPass: false, cause: undefined };
 async function openReaders(readers, wake, long, label, context, current) {
@@ -24063,7 +24063,7 @@ class ReaderOwner {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/admission.js
+// ../../node_modules/@earendil-works/chord/dist/host/admission.js
 var NO_MEMBERS2 = new Map;
 var NO_WAKE = { invalidate: () => {}, sourceRetired: () => {} };
 
@@ -24508,7 +24508,7 @@ function loading(label) {
   return { kind: "parked", shown: LOADING, firstPass: false, cause: waitingFor(label, error) };
 }
 
-// node_modules/@earendil-works/chord/dist/host/facet.js
+// ../../node_modules/@earendil-works/chord/dist/host/facet.js
 function defineFacet(setup) {
   return { setup };
 }
@@ -24552,7 +24552,7 @@ function setUp(name, facet, host) {
   }
   return { served, contributions };
 }
-// node_modules/@earendil-works/chord/dist/link/binary.js
+// ../../node_modules/@earendil-works/chord/dist/link/binary.js
 var UTF82 = new TextEncoder;
 var KINDS = [
   "hello",
@@ -25368,7 +25368,7 @@ function uuid(bytes, at) {
   }
   return readUtf8(UUID_TEXT);
 }
-// node_modules/@earendil-works/chord/dist/link/link.js
+// ../../node_modules/@earendil-works/chord/dist/link/link.js
 class LinkEnd {
   #closed = false;
   #listener;
@@ -25413,7 +25413,7 @@ class LinkEnd {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/link/telling.js
+// ../../node_modules/@earendil-works/chord/dist/link/telling.js
 class TellingLink {
   #inner;
   #events;
@@ -25461,7 +25461,7 @@ class TellingLink {
       this.#listener = listener;
   }
 }
-// node_modules/@earendil-works/chord/dist/link/websocket.js
+// ../../node_modules/@earendil-works/chord/dist/link/websocket.js
 var CONNECTING = 0;
 var OPEN = 1;
 function webSocketLink(socket) {
@@ -25537,7 +25537,7 @@ class WebSocketLink extends LinkEnd {
     this.ended();
   }
 }
-// node_modules/@earendil-works/chord/dist/host/uuid.js
+// ../../node_modules/@earendil-works/chord/dist/host/uuid.js
 var MAX_SEQUENCE = 2 ** 41 - 1;
 var lastTimestamp = -1;
 var sequence;
@@ -25581,7 +25581,7 @@ function uuidText(bytes) {
   return String.fromCharCode.apply(null, codes);
 }
 var TEXT = new Array(36).fill(0);
-// node_modules/@earendil-works/chord/dist/remote/calls.js
+// ../../node_modules/@earendil-works/chord/dist/remote/calls.js
 class CallWindow {
   #limit = 0;
   #inFlight = 0;
@@ -25634,7 +25634,7 @@ class CallWindow {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/remote/relay.js
+// ../../node_modules/@earendil-works/chord/dist/remote/relay.js
 var NEW = { kind: "new" };
 var ENDED6 = { kind: "ended" };
 
@@ -25882,7 +25882,7 @@ function unmarked(message) {
   return rest;
 }
 
-// node_modules/@earendil-works/chord/dist/remote/hold.js
+// ../../node_modules/@earendil-works/chord/dist/remote/hold.js
 var NO_TAPS = [];
 var PENDING = { kind: "pending" };
 var BINDING2 = { kind: "binding" };
@@ -26582,7 +26582,7 @@ function actingFor(link, { principal, incarnation }) {
   return link.role === "route" && principal !== undefined ? { principal, incarnation } : NOBODY;
 }
 
-// node_modules/@earendil-works/chord/dist/remote/bindings.js
+// ../../node_modules/@earendil-works/chord/dist/remote/bindings.js
 class Bindings {
   #first;
   #later;
@@ -26620,7 +26620,7 @@ class Bindings {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/remote/replica.js
+// ../../node_modules/@earendil-works/chord/dist/remote/replica.js
 var NO_SNAPSHOT = { kind: "none" };
 var NONE3 = { kind: "none" };
 var NO_OPS5 = [];
@@ -26756,7 +26756,7 @@ function notSent() {
   });
 }
 
-// node_modules/@earendil-works/chord/dist/remote/remote-object.js
+// ../../node_modules/@earendil-works/chord/dist/remote/remote-object.js
 var _a4;
 function eventNodes(members) {
   if (members.length === 0)
@@ -27504,7 +27504,7 @@ class RemoteObject {
 }
 _a4 = RemoteObject;
 
-// node_modules/@earendil-works/chord/dist/remote/consumer.js
+// ../../node_modules/@earendil-works/chord/dist/remote/consumer.js
 var NO_FIELDS = {};
 var ONCE = { once: true };
 
@@ -27918,7 +27918,7 @@ class ConsumerSide {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/remote/provider.js
+// ../../node_modules/@earendil-works/chord/dist/remote/provider.js
 var REBOUND = (hold) => stackless({ code: "unavailable", message: `hold ${hold.id}: rebound` });
 var LOCAL = { kind: "local" };
 var WINDOW = 2;
@@ -28533,7 +28533,7 @@ class ProviderSide {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/remote/host-link.js
+// ../../node_modules/@earendil-works/chord/dist/remote/host-link.js
 class HostLink {
   host;
   role;
@@ -28678,7 +28678,7 @@ class HostLink {
     provider.message(message);
   }
 }
-// node_modules/@earendil-works/chord/dist/remote/path.js
+// ../../node_modules/@earendil-works/chord/dist/remote/path.js
 var RELEASED2 = { kind: "released" };
 var DROPPED = { kind: "dropped" };
 var NEVER3 = () => false;
@@ -28813,7 +28813,7 @@ class Path {
     return [...this.#holders];
   }
 }
-// node_modules/@earendil-works/chord/dist/store/applier.js
+// ../../node_modules/@earendil-works/chord/dist/store/applier.js
 class Diverged extends Error {
 }
 async function applyWrite(step, write, what) {
@@ -29149,7 +29149,7 @@ function putParams(record, write, physical, what) {
   return physical.map((name) => name === ROW_VERSION ? version : cells.get(name) ?? null);
 }
 
-// node_modules/@earendil-works/chord/dist/store/archive.js
+// ../../node_modules/@earendil-works/chord/dist/store/archive.js
 var ARCHIVE_FORMAT = 1;
 function safe(min) {
   return int2({ min, max: Number.MAX_SAFE_INTEGER });
@@ -29267,7 +29267,7 @@ function checkPart(part, position, context) {
   return part;
 }
 
-// node_modules/@earendil-works/chord/dist/store/export.js
+// ../../node_modules/@earendil-works/chord/dist/store/export.js
 var EXPORT_PAGE = 100;
 var ALL2 = { kind: "all" };
 
@@ -29436,7 +29436,7 @@ async function* revisions(store, id, context) {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/store/import.js
+// ../../node_modules/@earendil-works/chord/dist/store/import.js
 async function each(parts, context, take) {
   const iterator = Symbol.asyncIterator in parts ? parts[Symbol.asyncIterator]() : parts[Symbol.iterator]();
   let done = false;
@@ -29462,7 +29462,7 @@ async function each(parts, context, take) {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/store/table-history.js
+// ../../node_modules/@earendil-works/chord/dist/store/table-history.js
 function planTable(definition, recorded, what) {
   if (recorded === undefined)
     return { kind: "create" };
@@ -29496,7 +29496,7 @@ function historyOf(definition) {
   return versions;
 }
 
-// node_modules/@earendil-works/chord/dist/store/table-migration.js
+// ../../node_modules/@earendil-works/chord/dist/store/table-migration.js
 async function prepareTables(tables, store, fence, what, context) {
   const created = [];
   const migrations = [];
@@ -29647,7 +29647,7 @@ async function commit2(writes, target, context) {
   await target.store.commit(writes, target.fence, withoutAbortSignal(context));
 }
 
-// node_modules/@earendil-works/chord/dist/store/import-migration.js
+// ../../node_modules/@earendil-works/chord/dist/store/import-migration.js
 function migrateRows(write, puts, history, recorded, context) {
   const what = `importHostData: table ${write.table}`;
   const versions = historyOf(history);
@@ -29745,7 +29745,7 @@ function sqliteRow(state, table) {
   return stored;
 }
 
-// node_modules/@earendil-works/chord/dist/store/host-data.js
+// ../../node_modules/@earendil-works/chord/dist/store/host-data.js
 function exportHostData(store, address, context) {
   const chord = store;
   chord.assertUsable();
@@ -30064,7 +30064,7 @@ function hostTables(step, kind) {
   });
 }
 
-// node_modules/@earendil-works/chord/dist/host/activity.js
+// ../../node_modules/@earendil-works/chord/dist/host/activity.js
 class Activity extends Source {
   #counts = { references: 0, calls: 0, jobs: 0, lingering: 0 };
   #value;
@@ -30090,7 +30090,7 @@ class Activity extends Source {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/jobs/job.js
+// ../../node_modules/@earendil-works/chord/dist/jobs/job.js
 var FINISH_ATTEMPTS = 5;
 
 class Job {
@@ -30384,7 +30384,7 @@ class JobSpanContext extends SpanCtx {
     return new JobSpanContext(this, span, this.jobId, this.state);
   }
 }
-// node_modules/@earendil-works/chord/dist/jobs/stored.js
+// ../../node_modules/@earendil-works/chord/dist/jobs/stored.js
 var RUN_RECORD = { version: 1, fingerprint: "chord.job-run.1" };
 function storedRun(run, fields = {}) {
   const { version, fingerprint, args, key, trace } = run;
@@ -30426,7 +30426,7 @@ function recordOf4(value) {
   return value;
 }
 
-// node_modules/@earendil-works/chord/dist/jobs/persisted.js
+// ../../node_modules/@earendil-works/chord/dist/jobs/persisted.js
 var KEYS_PAGE2 = 100;
 
 class PersistedRuns {
@@ -30498,7 +30498,7 @@ class PersistedRuns {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/jobs/run.js
+// ../../node_modules/@earendil-works/chord/dist/jobs/run.js
 class JobRun {
   id;
   version;
@@ -30652,7 +30652,7 @@ class Joins {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/jobs/run-states.js
+// ../../node_modules/@earendil-works/chord/dist/jobs/run-states.js
 var DEFAULT_WITHIN_MS = 1000;
 
 class RunStates {
@@ -30826,7 +30826,7 @@ function heldOps(held) {
 }
 var NO_HELD_OPS_BASE = { ops: [], base: true };
 
-// node_modules/@earendil-works/chord/dist/jobs/running.js
+// ../../node_modules/@earendil-works/chord/dist/jobs/running.js
 var EMPTY2 = [];
 
 class Running extends Source {
@@ -30901,7 +30901,7 @@ class Running extends Source {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/jobs/records.js
+// ../../node_modules/@earendil-works/chord/dist/jobs/records.js
 var RESTART2 = { kind: "failed", error: { kind: "aborted", reason: "restart" } };
 var RELOAD = { kind: "failed", error: { kind: "aborted", reason: "reload" } };
 var ABORTED3 = { kind: "failed", error: { kind: "aborted", reason: "abort" } };
@@ -31564,7 +31564,7 @@ function recordFields(change) {
       return { phase: change.phase, blocked: undefined, finishFailures: 0 };
   }
 }
-// node_modules/@earendil-works/chord/dist/host/adapted.js
+// ../../node_modules/@earendil-works/chord/dist/host/adapted.js
 function refusal(served, version) {
   const { contract, provider } = served;
   if (version === contract.version)
@@ -31778,7 +31778,7 @@ function ended2(label) {
   return new ChordError({ code: "released", reason: "ended", message: `${label}: ended` });
 }
 
-// node_modules/@earendil-works/chord/dist/store/cache-ordered.js
+// ../../node_modules/@earendil-works/chord/dist/store/cache-ordered.js
 var NO_ORDERED_ROWS = [];
 
 class OrderedIndex {
@@ -31934,7 +31934,7 @@ class OrderedIndex {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/store/cache-overlay.js
+// ../../node_modules/@earendil-works/chord/dist/store/cache-overlay.js
 class Overlay {
   transaction;
   #rows = new Map;
@@ -32102,7 +32102,7 @@ class PatchedRows {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/store/cache.js
+// ../../node_modules/@earendil-works/chord/dist/store/cache.js
 var SCALARS = { str: () => str2(), int: () => int2(), num: () => num2(), bool: () => bool2() };
 var LOAD_PAGE = 1000;
 var SLOT_BYTES = 8;
@@ -32649,7 +32649,7 @@ function valueIn(row, column, optional) {
   return optional && !Object.hasOwn(row, column) ? undefined : row[column];
 }
 
-// node_modules/@earendil-works/chord/dist/store/interner.js
+// ../../node_modules/@earendil-works/chord/dist/store/interner.js
 class Interner {
   #values = new Map;
   #next = 0;
@@ -32675,7 +32675,7 @@ class Interner {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/cached-table.js
+// ../../node_modules/@earendil-works/chord/dist/host/cached-table.js
 class AttemptCaches {
   #store;
   #interner = new Interner;
@@ -32707,7 +32707,7 @@ class AttemptCaches {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/deadline.js
+// ../../node_modules/@earendil-works/chord/dist/host/deadline.js
 class Deadline {
   #expired;
   #remaining;
@@ -32741,7 +32741,7 @@ class Deadline {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/follow-over.js
+// ../../node_modules/@earendil-works/chord/dist/host/follow-over.js
 function followedOver(source, label) {
   if (source instanceof FollowedSource)
     return source;
@@ -33017,7 +33017,7 @@ function folded(held, call) {
   return { kind: "failed", error: call.error, last };
 }
 
-// node_modules/@earendil-works/chord/dist/host/native.js
+// ../../node_modules/@earendil-works/chord/dist/host/native.js
 class NativeHandle {
   #open;
   #close;
@@ -33121,7 +33121,7 @@ async function drained(drain, size, ms) {
   return size === 0 ? "settled" : within2(Promise.allSettled(drain), ms);
 }
 
-// node_modules/@earendil-works/chord/dist/host/own-query.js
+// ../../node_modules/@earendil-works/chord/dist/host/own-query.js
 class OwnLiveQuery {
   live;
   #target;
@@ -33161,7 +33161,7 @@ class OwnLiveQuery {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/query-facade.js
+// ../../node_modules/@earendil-works/chord/dist/host/query-facade.js
 class QueryFacade {
   members;
   #forwarders;
@@ -33212,7 +33212,7 @@ class QueryForwarder {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/retry-on.js
+// ../../node_modules/@earendil-works/chord/dist/host/retry-on.js
 function retrySource(source, label) {
   if (source instanceof RegistryValueSource || source instanceof Constant)
     return source;
@@ -33246,7 +33246,7 @@ class RetryWakes {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/sleep.js
+// ../../node_modules/@earendil-works/chord/dist/host/sleep.js
 var MAX_TIMER = 2 ** 31 - 1;
 function sleep(ms, context) {
   const signal = context.abortSignal;
@@ -33271,7 +33271,7 @@ function sleep(ms, context) {
   return promise;
 }
 
-// node_modules/@earendil-works/chord/dist/host/routines.js
+// ../../node_modules/@earendil-works/chord/dist/host/routines.js
 var DONE2 = { kind: "done" };
 var FAILING = { kind: "failed" };
 var LONG_RUN = 60000;
@@ -33567,7 +33567,7 @@ class OnRoutine {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/attempt.js
+// ../../node_modules/@earendil-works/chord/dist/host/attempt.js
 var READY2 = { kind: "ready" };
 var DROPPED2 = Symbol("dropped");
 var RECHECK = { kind: "parked", shown: LOADING, firstPass: false, cause: undefined };
@@ -34962,7 +34962,7 @@ async function pinned(slot, key, context) {
   return { source: slot.source(key), release };
 }
 
-// node_modules/@earendil-works/chord/dist/host/destination.js
+// ../../node_modules/@earendil-works/chord/dist/host/destination.js
 class Destination {
   #address;
   #routes;
@@ -35023,7 +35023,7 @@ function sameAddress(own, address) {
   return Object.keys(values).length === fields.length && fields.every((field) => values[field] === own.params[field]);
 }
 
-// node_modules/@earendil-works/chord/dist/host/host-data.js
+// ../../node_modules/@earendil-works/chord/dist/host/host-data.js
 class HostDataGate {
   #tail = Promise.resolve();
   #readers = 0;
@@ -35198,7 +35198,7 @@ async function acquire(documents, context) {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/member-demand.js
+// ../../node_modules/@earendil-works/chord/dist/host/member-demand.js
 class MemberDemand {
   #owner;
   #counts = new Map;
@@ -35289,7 +35289,7 @@ function plainIn(version, followed) {
   return plain ?? NO_ITEMS;
 }
 
-// node_modules/@earendil-works/chord/dist/host/readiness.js
+// ../../node_modules/@earendil-works/chord/dist/host/readiness.js
 class Readiness {
   #host;
   #caller;
@@ -35387,7 +35387,7 @@ function versionSkew(binding) {
   return error.code === "contract_mismatch" || error.code === "unavailable" && error.reason === "version";
 }
 
-// node_modules/@earendil-works/chord/dist/host/object.js
+// ../../node_modules/@earendil-works/chord/dist/host/object.js
 var END = { kind: "end" };
 var CLOSE = { kind: "close" };
 var RELOAD2 = { kind: "reload" };
@@ -36573,7 +36573,7 @@ function sameState(a, b) {
   return a.kind === "failed" && b.kind === "failed" && a.retryAt === b.retryAt && sameCause(a.cause, b.cause);
 }
 
-// node_modules/@earendil-works/chord/dist/host/presence.js
+// ../../node_modules/@earendil-works/chord/dist/host/presence.js
 class References extends Source {
   #entries = new Map;
   #list;
@@ -36665,7 +36665,7 @@ class References extends Source {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/reload-cycle.js
+// ../../node_modules/@earendil-works/chord/dist/host/reload-cycle.js
 class ReloadCycles {
   #waits = new Set;
   wait(waiting, target, contract, chain) {
@@ -36729,7 +36729,7 @@ function cycleFrom(start, contract, chain) {
   return rest === undefined ? undefined : [start.label, ...rest];
 }
 
-// node_modules/@earendil-works/chord/dist/host/revocation.js
+// ../../node_modules/@earendil-works/chord/dist/host/revocation.js
 class RevocationKeys {
   #revokedBy;
   #keys = new WeakMap;
@@ -36749,7 +36749,7 @@ class RevocationKeys {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/root.js
+// ../../node_modules/@earendil-works/chord/dist/host/root.js
 class RootScopes {
   #host;
   #open = new Set;
@@ -36796,7 +36796,7 @@ class RootScopes {
 }
 var SETTLED2 = new ChordError({ code: "released", reason: "settled", message: "host.root: its fn settled" });
 
-// node_modules/@earendil-works/chord/dist/host/route-admission.js
+// ../../node_modules/@earendil-works/chord/dist/host/route-admission.js
 var ADMITTING = createContextKey("chord.route.admitting");
 var NO_REPORT = { blockedBy: () => {} };
 var WAITING2 = { kind: "waiting" };
@@ -36974,7 +36974,7 @@ function held(verdict) {
   return verdict.shown.kind === "failed" ? verdict.shown.cause : undefined;
 }
 
-// node_modules/@earendil-works/chord/dist/host/route.js
+// ../../node_modules/@earendil-works/chord/dist/host/route.js
 class Route {
   kind;
   #params;
@@ -37208,7 +37208,7 @@ function suspended(routed) {
   return new ChordError({ code: "unavailable", message: `${routed.address.key}: suspended` });
 }
 
-// node_modules/@earendil-works/chord/dist/host/staging.js
+// ../../node_modules/@earendil-works/chord/dist/host/staging.js
 var NAME_SEGMENT = /^[A-Za-z0-9._-]+$/;
 function isPluginName(name) {
   return name.split("/").every((segment, index) => {
@@ -37606,7 +37606,7 @@ class RecordingSelf {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/unbound.js
+// ../../node_modules/@earendil-works/chord/dist/host/unbound.js
 class UnboundIndex {
   #byName = new Map;
   #clock;
@@ -37674,7 +37674,7 @@ class UnboundIndex {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/unbound-clock.js
+// ../../node_modules/@earendil-works/chord/dist/host/unbound-clock.js
 var REPORTED_AFTER = 5000;
 
 class UnboundClock {
@@ -37722,7 +37722,7 @@ class UnboundClock {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/host.js
+// ../../node_modules/@earendil-works/chord/dist/host/host.js
 function createHost(options) {
   return new ChordHost(options);
 }
@@ -38795,7 +38795,7 @@ function registryServes(served, version) {
   const provided = served.registry.version;
   return provided === version || provided > version && served.provider.accepts?.[version]?.value !== undefined;
 }
-// node_modules/@earendil-works/chord/dist/registries/registry.js
+// ../../node_modules/@earendil-works/chord/dist/registries/registry.js
 function defineRegistry(name, options) {
   checkName(name, "registry");
   const { version } = options;
@@ -38803,7 +38803,7 @@ function defineRegistry(name, options) {
     throw new Error(`${name}.version: expected a positive integer`);
   return { kind: "registry", name, version };
 }
-// node_modules/@earendil-works/chord/dist/node/compression.js
+// ../../node_modules/@earendil-works/chord/dist/node/compression.js
 import { constants as buffer } from "node:buffer";
 import { deflateRawSync, inflateRawSync } from "node:zlib";
 var nodeCompression = {
@@ -38820,7 +38820,7 @@ var nodeCompression = {
   }
 };
 
-// node_modules/pi-multiplex/dist/schemas.js
+// ../../node_modules/pi-multiplex/dist/schemas.js
 var text = str({ minLength: 1, pattern: "^[^\\u0000]+$" });
 var names = arr(text, { uniqueItems: true });
 var natural = int({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER });
@@ -39550,7 +39550,18 @@ var JoinStandingActorsResultSchema = obj({
   cyclePath: opt(arr(str())),
   brokenEdge: opt(obj({ fromNodeId: name2, toNodeId: name2 }))
 });
+var CutoffActorsInputSchema = obj({
+  sessionId: opt(name2),
+  actorIds: arr(name2, { minItems: 1 }),
+  reason: opt(name2)
+});
+var CutoffActorsResultSchema = obj({
+  ok: bool(),
+  tasksAborted: natural2,
+  submissionsAborted: natural2
+});
 var AbortEpochInputSchema = obj({
+  sessionId: opt(name2),
   runEpochId: name2,
   silent: opt(bool())
 });
@@ -39630,6 +39641,26 @@ var HotSwapModelResultSchema = obj({
   handleRescueTokensEstimated: natural2,
   prefixCacheResetRequired: lit(true),
   configGeneration: natural2
+});
+var actorEvent = { conversationId: name2, eventSeq: positive2 };
+var actorCall = { ...actorEvent, callIndex: natural2 };
+var toolEvent = { ...actorCall, toolCallId: str(), toolName: str() };
+var RphActorStreamEventSchema = union([
+  obj({ kind: lit("reasoning_delta"), ...actorCall, textDelta: str() }),
+  obj({ kind: lit("reasoning_done"), ...actorCall, durationMs: num({ minimum: 0 }) }),
+  obj({ kind: lit("tool_call"), ...toolEvent, argsPreviewJson: str() }),
+  obj({ kind: lit("tool_result"), ...toolEvent, isError: bool(), durationMs: num({ minimum: 0 }), summaryText: str() }),
+  obj({ kind: lit("room_message"), ...actorEvent, roomId: name2, fromActorId: name2, toActorIds: opt(arr(name2)), bodyPreview: str() }),
+  obj({ kind: lit("output_delta"), ...actorCall, textDelta: str() }),
+  obj({ kind: lit("error"), ...actorEvent, code: name2, message: str(), recoverable: bool() })
+]);
+var actorCursor = { conversationId: opt(name2), afterEventSeq: natural2, limit: opt(int({ minimum: 1, maximum: 200 })) };
+var ReadActorEventsInputSchema = obj(actorCursor);
+var CatalogActorEventsInputSchema = obj({ id: name2, ...actorCursor });
+var ReadActorEventsResultSchema = obj({
+  events: arr(RphActorStreamEventSchema),
+  headEventSeq: natural2,
+  gapDetected: bool()
 });
 var SessionStreamEventSchema = obj({
   eventSeq: positive2,
@@ -39734,6 +39765,7 @@ var CatalogContract = remote("rph.catalog", {
     deleteSession: method(byId, bool2()),
     retryWorker: method(byId, bool2()),
     migrateLegacy: method(empty, unknown2()),
+    readActorEvents: method(CatalogActorEventsInputSchema, ReadActorEventsResultSchema),
     readConversation: method(obj2({
       ...readTarget,
       limit,
@@ -39814,6 +39846,8 @@ var SessionContract = remote("rph.session", {
     continueRun: method(obj2({ ...target2, requestId: opt(str2()) }), receipt),
     abort: method(obj2({ ...target2, submissionId: opt(int2()) }), bool2()),
     abortEpoch: method(AbortEpochInputSchema, AbortEpochResultSchema),
+    cutoffActors: method(CutoffActorsInputSchema, CutoffActorsResultSchema),
+    readActorEvents: method(ReadActorEventsInputSchema, ReadActorEventsResultSchema),
     holdScope: method(ScopedHoldInputSchema, ScopedHoldResultSchema),
     hotSwapModel: method(HotSwapModelInputSchema, HotSwapModelResultSchema),
     readEvents: method(ReadEventsInputSchema, ReadEventsResultSchema),
@@ -39976,8 +40010,8 @@ function formatShortDate(timestamp) {
 }
 // src/daemon/catalog/index.ts
 import { randomUUID } from "node:crypto";
-import { resolve as resolve4 } from "node:path";
-// node_modules/@earendil-works/pi-durable/dist/ids.js
+import { resolve as resolve5 } from "node:path";
+// ../../node_modules/@earendil-works/pi-durable/dist/ids.js
 function idFromNumber(value) {
   return value;
 }
@@ -39998,7 +40032,7 @@ function checkIdentity(what, value) {
     throw new TypeError(problem);
 }
 
-// node_modules/@earendil-works/pi-durable/dist/documents.js
+// ../../node_modules/@earendil-works/pi-durable/dist/documents.js
 function defineDoc(definition) {
   validateDefinition(definition);
   return { definition };
@@ -40084,7 +40118,7 @@ function materializeDocumentValue(definition, record, version, value) {
     return value;
   return copyJson(definition.migrate(value, version));
 }
-// node_modules/@earendil-works/pi-durable/dist/errors.js
+// ../../node_modules/@earendil-works/pi-durable/dist/errors.js
 class ReadAfterWrite extends Error {
   constructor(operation) {
     super(`${operation} cannot read tables after the first table write`);
@@ -40112,7 +40146,7 @@ class ReadOnlySession extends Error {
     this.name = "ReadOnlySession";
   }
 }
-// node_modules/@earendil-works/pi-durable/dist/timers.js
+// ../../node_modules/@earendil-works/pi-durable/dist/timers.js
 var MAX_TIMER_DELAY = 2147483647;
 var inWorkers = typeof navigator !== "undefined" && navigator.userAgent === "Cloudflare-Workers";
 var nativeTimer = (callback, delayMs, options) => {
@@ -40168,7 +40202,7 @@ function hostTimers(setTimer, report) {
   };
 }
 
-// node_modules/@earendil-works/pi-durable/dist/session/cached-storage.js
+// ../../node_modules/@earendil-works/pi-durable/dist/session/cached-storage.js
 class CachedStorage {
   #storage;
   #conversations = new Lru(4096);
@@ -40393,7 +40427,7 @@ function freeze(value) {
   return Object.freeze(value);
 }
 
-// node_modules/@earendil-works/pi-durable/dist/session/conversation-tails.js
+// ../../node_modules/@earendil-works/pi-durable/dist/session/conversation-tails.js
 var LATEST_CAPACITY = 4096;
 var MARKER_CAPACITY = 256;
 
@@ -40469,7 +40503,7 @@ function freeze2(value) {
   return Object.freeze(value);
 }
 
-// node_modules/@earendil-works/pi-durable/dist/session/keys.js
+// ../../node_modules/@earendil-works/pi-durable/dist/session/keys.js
 function taskKey(id) {
   return `task:${id}`;
 }
@@ -40597,7 +40631,7 @@ class GatedStorage {
   }
 }
 
-// node_modules/@earendil-works/pi-durable/dist/signals.js
+// ../../node_modules/@earendil-works/pi-durable/dist/signals.js
 var internals = new WeakMap;
 function defineSignal(definition) {
   const { name, version, schema } = definition;
@@ -40731,10 +40765,10 @@ function memoOf(memos, name) {
   return memos !== undefined && Object.hasOwn(memos, name) ? memos[name] : undefined;
 }
 
-// node_modules/@earendil-works/pi-durable/dist/types.js
+// ../../node_modules/@earendil-works/pi-durable/dist/types.js
 var ROOT_CONVERSATION_ID = 1;
 
-// node_modules/@earendil-works/pi-durable/dist/session/forks.js
+// ../../node_modules/@earendil-works/pi-durable/dist/session/forks.js
 var SCAN_PAGE_SIZE = 256;
 async function prepareForkDocumentCopies(storage, parentConversationId, at, childConversationId, context) {
   const entry = await storage.entry(parentConversationId, at, context);
@@ -40773,7 +40807,7 @@ async function collectCopies(storage, scope, at, policy, childConversationId, co
   } while (cursor !== undefined);
 }
 
-// node_modules/@earendil-works/pi-durable/dist/session/transaction.js
+// ../../node_modules/@earendil-works/pi-durable/dist/session/transaction.js
 function applySubmissionChange(current, change) {
   if (current.status === "done" || current.status === "unanswered")
     return current;
@@ -41682,7 +41716,7 @@ function publishes(plan) {
   return plan.retire || plan.change?.loaded === undefined || plan.content !== undefined;
 }
 
-// node_modules/@earendil-works/pi-durable/dist/session/writer.js
+// ../../node_modules/@earendil-works/pi-durable/dist/session/writer.js
 var SESSION_FAILED = { kind: "failed" };
 
 class Writer2 {
@@ -41904,7 +41938,7 @@ function hop() {
   });
 }
 
-// node_modules/@earendil-works/pi-durable/dist/session/session.js
+// ../../node_modules/@earendil-works/pi-durable/dist/session/session.js
 var NO_HOLDS = [];
 var NO_OPERATIONS = [];
 var NO_KEYS3 = [];
@@ -43209,7 +43243,7 @@ function checkReadIdentity(what, value) {
     throw new StorageRequestError(problem);
 }
 
-// node_modules/@earendil-works/pi-ai/dist/utils/text.js
+// ../../node_modules/@earendil-works/pi-ai/dist/utils/text.js
 function contentText2(content, separator = `
 `) {
   if (typeof content === "string")
@@ -43227,13 +43261,13 @@ function getSystemMessageText(message) {
 `);
 }
 
-// node_modules/@earendil-works/pi-durable/dist/tasks.js
+// ../../node_modules/@earendil-works/pi-durable/dist/tasks.js
 function defineTask(definition) {
   checkIdentity("Task kind", definition.name);
   return { definition };
 }
 
-// node_modules/@earendil-works/pi-durable/dist/harness/inbox.js
+// ../../node_modules/@earendil-works/pi-durable/dist/harness/inbox.js
 var InboxDoc = defineDoc({
   kind: "pi.inbox",
   version: 1,
@@ -43244,7 +43278,7 @@ var InboxDoc = defineDoc({
   checkpointWhen: (value) => value.items.length === 0
 });
 
-// node_modules/@earendil-works/pi-durable/dist/harness/live.js
+// ../../node_modules/@earendil-works/pi-durable/dist/harness/live.js
 var LiveDoc = defineDoc({
   kind: "pi.live",
   version: 4,
@@ -43278,7 +43312,7 @@ var RUN_TASK_KINDS = new Set(["pi.generation"]);
 var TOOL_TASK_KIND = "pi.tool";
 var COMPACTION_TASK_KIND = "pi.compaction";
 var LIMITS_RESTARTS = new Set([...RUN_TASK_KINDS, TOOL_TASK_KIND, COMPACTION_TASK_KIND]);
-// node_modules/@earendil-works/pi-durable/dist/storage/scan.js
+// ../../node_modules/@earendil-works/pi-durable/dist/storage/scan.js
 function scanStart(requested, cursor, fallback) {
   if (requested !== undefined && requested !== "ascending" && requested !== "descending") {
     throw new StorageRequestError(`Invalid scan order: ${String(requested)}`);
@@ -43301,7 +43335,7 @@ function nextCursor(id, order) {
   return { after: id, order };
 }
 
-// node_modules/@earendil-works/pi-durable/dist/storage/memory.js
+// ../../node_modules/@earendil-works/pi-durable/dist/storage/memory.js
 function* documentDeltaBatches(id, version, revisions, start) {
   for (let index = start;index < revisions.length; index++) {
     const revision = revisions[index];
@@ -44018,7 +44052,7 @@ class MemoryStorage {
       throw new Error("MemoryStorage is closed");
   }
 }
-// node_modules/pi-multiplex/dist/docs.js
+// ../../node_modules/pi-multiplex/dist/docs.js
 function muxFamily(kind, schema) {
   const validator = compile(schema);
   function parse(value) {
@@ -44055,7 +44089,7 @@ var MuxBarrierDocFamily = muxFamily("mux.barrier", MuxBarrierDocSchema);
 var SeatTurnSignal = defineSignal({ name: "mux.seat.turn", version: 1, schema: SeatTurnSignalPayloadSchema });
 var SeatFaultSignal = defineSignal({ name: "mux.seat.fault", version: 1, schema: SeatFaultSignalPayloadSchema });
 var MuxWaitSignal = defineSignal({ name: "mux.wait", version: 1, schema: MuxWaitWakePayloadSchema });
-// node_modules/pi-multiplex/dist/membrane.js
+// ../../node_modules/pi-multiplex/dist/membrane.js
 function canSeatObserve(seat, membrane) {
   return !membrane.denySeats?.includes(seat.id) && (membrane.allowSeats === undefined || membrane.allowSeats.includes(seat.id)) && (membrane.requireCapabilities ?? []).every((cap) => seat.capabilities.includes(cap));
 }
@@ -44073,7 +44107,7 @@ function canSeatObserveChannel(seat, channel) {
 function canSeatObserveMessage(seat, message) {
   return seat.id === message.fromSeatId || canSeatObserve(seat, { allowSeats: message.toSeatIds });
 }
-// node_modules/pi-multiplex/dist/persistence.js
+// ../../node_modules/pi-multiplex/dist/persistence.js
 var scope2 = { kind: "session" };
 var ids = arr(str());
 var catalogSchema = obj({
@@ -44243,7 +44277,7 @@ async function put2(tx, token, key, input) {
   return value;
 }
 
-// node_modules/pi-multiplex/dist/lineage.js
+// ../../node_modules/pi-multiplex/dist/lineage.js
 async function initialize(tx, header) {
   const doc = await get(tx, MuxLineageDocToken, "header", MuxLineageDocToken.parse(header));
   if (!deepEqual(doc, header))
@@ -44330,7 +44364,7 @@ async function compactLineageBase(source, sessionId, ctx = BACKGROUND_CONTEXT, o
     });
   }, ctx);
 }
-// node_modules/pi-multiplex/dist/read-plane.js
+// ../../node_modules/pi-multiplex/dist/read-plane.js
 function summarize({ seats, artifacts, activeBarriers }) {
   const names = new Map(seats.map((s) => [s.id, s.name]));
   const label = (id) => {
@@ -44699,12 +44733,30 @@ var DDL_STATEMENTS = [
     id BIGINT NOT NULL,
     conversation_id BIGINT NOT NULL,
     kind TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'waiting', 'sleeping', 'completing', 'terminal')),
+    status TEXT NOT NULL,
     abort_requested BOOLEAN NOT NULL,
     background BOOLEAN NOT NULL,
     record TEXT NOT NULL,
     PRIMARY KEY (session_id, id)
   )`,
+  `DO $$ BEGIN
+    IF NOT EXISTS (SELECT FROM pg_constraint
+        WHERE conrelid = 'rph_tasks'::regclass AND conname = 'rph_tasks_status_v2') THEN
+      ALTER TABLE rph_durable_metadata ADD COLUMN IF NOT EXISTS worker_pid INTEGER;
+      ALTER TABLE rph_tasks
+        ADD COLUMN IF NOT EXISTS finished_at BIGINT,
+        ADD COLUMN IF NOT EXISTS error_code TEXT,
+        ADD COLUMN IF NOT EXISTS worker_lease INTEGER,
+        ADD COLUMN IF NOT EXISTS draining_status TEXT,
+        DROP CONSTRAINT IF EXISTS rph_tasks_status_check,
+        ADD CONSTRAINT rph_tasks_status_v2 CHECK (status IN
+          ('queued', 'pending', 'running', 'waiting', 'sleeping', 'completing', 'terminal', 'cancelled'));
+    END IF;
+  END $$`,
+  `CREATE INDEX IF NOT EXISTS rph_tasks_to_sweep ON rph_tasks (session_id, id)
+    WHERE status NOT IN ('terminal', 'cancelled') OR draining_status IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS rph_tasks_draining ON rph_tasks (session_id, draining_status, id)
+    WHERE draining_status IS NOT NULL`,
   `CREATE INDEX IF NOT EXISTS rph_tasks_by_status ON rph_tasks (session_id, status, id)`,
   `CREATE INDEX IF NOT EXISTS rph_tasks_by_conv ON rph_tasks (session_id, conversation_id, id)`,
   `CREATE INDEX IF NOT EXISTS rph_tasks_by_kind ON rph_tasks (session_id, kind, id)`,
@@ -44774,6 +44826,63 @@ async function deletePostgresSessionData(sql, sessionId) {
     await tx`DELETE FROM rph_durable_metadata WHERE session_id = ${sessionId}`;
   });
 }
+// src/storage/postgres/lease.ts
+class WorkerLeaseBusy extends Error {
+  constructor() {
+    super("session_worker_busy");
+  }
+}
+async function acquireWorkerLease(pool, sessionId) {
+  const connection = await pool.reserve();
+  let acquired = false;
+  const release = async () => {
+    try {
+      if (acquired)
+        await connection`SELECT pg_advisory_unlock(hashtextextended(${sessionId}, 7241093))`;
+    } finally {
+      connection.release();
+    }
+  };
+  try {
+    const [row] = await connection`
+      SELECT pg_try_advisory_lock(hashtextextended(${sessionId}, 7241093)) AS acquired,
+        pg_backend_pid() AS pid
+    `;
+    if (!row?.acquired)
+      throw new WorkerLeaseBusy;
+    acquired = true;
+    const pid = row.pid;
+    await connection`
+      WITH claimed AS (
+        UPDATE rph_durable_metadata SET worker_pid = ${pid} WHERE session_id = ${sessionId}
+        RETURNING session_id
+      )
+      UPDATE rph_tasks SET worker_lease = ${pid} WHERE session_id IN (SELECT session_id FROM claimed)
+        AND status NOT IN ('terminal', 'cancelled')
+    `;
+    return {
+      pid,
+      async close() {
+        try {
+          await connection`
+            WITH released AS (
+              UPDATE rph_durable_metadata SET worker_pid = NULL
+              WHERE session_id = ${sessionId} AND worker_pid = ${pid} RETURNING session_id
+            )
+            UPDATE rph_tasks SET worker_lease = NULL WHERE session_id IN (SELECT session_id FROM released)
+              AND status NOT IN ('terminal', 'cancelled')
+          `;
+        } finally {
+          await release();
+        }
+      }
+    };
+  } catch (error) {
+    await release();
+    throw error;
+  }
+}
+
 // src/storage/postgres/rows.ts
 var parseJson2 = (value) => JSON.parse(value);
 var encodeJson = (value) => JSON.stringify(value);
@@ -45113,13 +45222,16 @@ class PgPendingWrites {
   #recordIds = new Map;
   #conversations = [];
   #entries = [];
+  #workerPid;
   #tasks = new Map;
+  #cancellations = [];
   #submissions = new Map;
   #documents = new Map;
   #cleared = new Set;
   #revisions = new Map;
-  constructor(sessionId) {
+  constructor(sessionId, workerPid) {
     this.#sessionId = sessionId;
+    this.#workerPid = workerPid;
   }
   add(writes, actions, seq, state) {
     for (const write of writes)
@@ -45160,6 +45272,7 @@ class PgPendingWrites {
           kind: write.value.kind,
           status: write.value.state.status,
           abort_requested: Boolean(write.value.abortRequested),
+          worker_lease: write.value.state.status === "terminal" ? null : this.#workerPid ?? null,
           background: Boolean(write.value.background),
           record: encodeJson(write.value)
         });
@@ -45196,6 +45309,14 @@ class PgPendingWrites {
     }
     const content = action.content;
     if (content !== undefined) {
+      if (record.kind === "rph.task-cancellation" && record.scope.kind === "session") {
+        if (content.kind !== "base")
+          throw new Error("cancellation_checkpoint_required");
+        const receipt = content.value;
+        if (receipt.taskIds.some((id) => !this.#tasks.get(id)?.abort_requested))
+          throw new Error("cancellation_mark_missing");
+        this.#cancellations.push(receipt);
+      }
       if (content.kind === "base" && isCurrentOnly2(record))
         this.#clear(id);
       const encoded = content.kind === "base" ? encodeJson(content.value) : encodeJson(content.ops);
@@ -45234,15 +45355,25 @@ class PgPendingWrites {
       const slice = this.#entries.slice(i, i + CHUNK);
       await tx`INSERT INTO rph_entries ${tx(slice, "session_id", "id", "conversation_id", "head", "commit_seq", "record")}`;
     }
+    for (const { taskIds, finishedAt, reason } of this.#cancellations) {
+      await tx`
+        UPDATE rph_tasks SET status = 'cancelled', finished_at = ${finishedAt}, error_code = ${reason},
+          worker_lease = NULL, abort_requested = true
+        WHERE session_id = ${this.#sessionId} AND id = ANY(${taskIds}::bigint[])
+          AND status NOT IN ('terminal', 'cancelled')
+      `;
+    }
     const taskRows = [...this.#tasks.values()];
     for (let i = 0;i < taskRows.length; i += CHUNK) {
       const slice = taskRows.slice(i, i + CHUNK);
       await tx`
-        INSERT INTO rph_tasks ${tx(slice, "session_id", "id", "conversation_id", "kind", "status", "abort_requested", "background", "record")}
+        INSERT INTO rph_tasks ${tx(slice, "session_id", "id", "conversation_id", "kind", "status", "abort_requested", "worker_lease", "background", "record")}
         ON CONFLICT (session_id, id) DO UPDATE SET
           conversation_id = EXCLUDED.conversation_id,
           kind = EXCLUDED.kind,
-          status = EXCLUDED.status,
+          status = CASE WHEN rph_tasks.status = 'cancelled' THEN 'cancelled' ELSE EXCLUDED.status END,
+          worker_lease = CASE WHEN rph_tasks.status = 'cancelled' THEN NULL ELSE EXCLUDED.worker_lease END,
+          draining_status = CASE WHEN rph_tasks.status = 'cancelled' THEN NULLIF(EXCLUDED.status, 'terminal') END,
           abort_requested = EXCLUDED.abort_requested,
           background = EXCLUDED.background,
           record = EXCLUDED.record
@@ -45286,6 +45417,7 @@ class PgPendingWrites {
     this.#conversations.length = 0;
     this.#entries.length = 0;
     this.#tasks.clear();
+    this.#cancellations.length = 0;
     this.#submissions.clear();
     this.#documents.clear();
     this.#cleared.clear();
@@ -45304,6 +45436,7 @@ class PostgresStorage {
   sql;
   sessionId;
   #ownsPool;
+  #lease;
   #nextId;
   #closed = false;
   #closing;
@@ -45319,6 +45452,7 @@ class PostgresStorage {
     if (!sessionId)
       throw new Error("PostgresStorage requires a non-empty sessionId");
     const ownsPool = options.ownsPool ?? false;
+    let lease;
     try {
       await ensurePostgresDurableSchema(sql);
       await sql`
@@ -45326,13 +45460,18 @@ class PostgresStorage {
         VALUES (${sessionId}, 2, 1)
         ON CONFLICT (session_id) DO NOTHING
       `;
+      if (options.workerLeasePool)
+        lease = await acquireWorkerLease(options.workerLeasePool, sessionId);
       const [meta] = await sql`
         SELECT next_id, next_seq FROM rph_durable_metadata WHERE session_id = ${sessionId}
       `;
       if (!meta)
         throw new Error(`Durable PostgreSQL metadata is missing for session ${sessionId}`);
-      return new PostgresStorage(sql, sessionId, Number(meta.next_id), ownsPool);
+      const storage = new PostgresStorage(sql, sessionId, Number(meta.next_id), ownsPool);
+      storage.#lease = lease;
+      return storage;
     } catch (error) {
+      await lease?.close();
       if (ownsPool)
         await sql.end({ timeout: 2 }).catch(() => {});
       throw error;
@@ -45345,15 +45484,17 @@ class PostgresStorage {
     let candidateNextId = this.#nextId;
     await this.sql.begin(async (tx) => {
       const [meta] = await tx`
-        SELECT next_id, next_seq FROM rph_durable_metadata
+        SELECT next_id, next_seq, worker_pid FROM rph_durable_metadata
         WHERE session_id = ${this.sessionId}
         FOR UPDATE
       `;
       if (!meta)
         throw new Error(`Durable PostgreSQL metadata is missing for session ${this.sessionId}`);
+      if (this.#lease && meta.worker_pid !== this.#lease.pid)
+        throw new Error("session_worker_lease_lost");
       let nextSeq = Number(meta.next_seq);
       const state = await PgCommitState.read(tx, this.sessionId, batches);
-      const pending = new PgPendingWrites(this.sessionId);
+      const pending = new PgPendingWrites(this.sessionId, this.#lease?.pid);
       for (const writes of batches) {
         const checked = await this.#checkBatch(tx, state, pending, writes);
         if (checked.kind === "refused") {
@@ -45453,7 +45594,8 @@ class PostgresStorage {
       params.push(query.kind);
     }
     if (query.status !== undefined) {
-      clauses.push(`status = $${params.length + 1}`);
+      const status = `$${params.length + 1}`;
+      clauses.push(query.status === "terminal" ? `(status = ${status} OR (status = 'cancelled' AND draining_status IS NULL))` : `(status = ${status} OR draining_status = ${status}${query.status === "pending" ? " OR status = 'queued'" : ""})`);
       params.push(query.status);
     }
     if (query.abortRequested !== undefined) {
@@ -45568,8 +45710,12 @@ class PostgresStorage {
         this.#readsDrained = resolve;
       });
     }
-    if (this.#ownsPool)
-      await this.sql.end({ timeout: 5 });
+    try {
+      await this.#lease?.close();
+    } finally {
+      if (this.#ownsPool)
+        await this.sql.end({ timeout: 5 });
+    }
   }
   async#admitRead(read) {
     this.#assertOpen();
@@ -46188,6 +46334,43 @@ async function readDocumentSlice(sql, input) {
     seq: Number(row.seq)
   };
 }
+// src/multiplex/adapter/ids.ts
+function canonicalizeActorId(raw) {
+  let id = raw;
+  for (;; ) {
+    if (id.startsWith("actor%")) {
+      id = id.slice(6);
+      if (id.startsWith("actor%")) {
+        id = id.replace(/^actor%(?:25)+/, "actor%");
+        continue;
+      }
+    }
+    if (!id.includes("%"))
+      return id;
+    const decoded = id.replace(/(?:%[0-9a-f]{2})+/gi, (escape) => {
+      try {
+        return decodeURIComponent(escape);
+      } catch {
+        return escape.replace(/%3a/gi, ":");
+      }
+    });
+    if (decoded === id)
+      return id;
+    id = decoded;
+  }
+}
+function seatId(raw) {
+  const id = canonicalizeActorId(raw);
+  return id.includes(":") ? "actor%" + encodeURIComponent(id) : id;
+}
+function canonicalRoom(room) {
+  return {
+    ...room,
+    members: room.members.map(canonicalizeActorId),
+    ...room.observers && { observers: room.observers.map(canonicalizeActorId) }
+  };
+}
+
 // src/multiplex/adapter/overlays.ts
 var Clock2 = muxFamily("rph.mux.clock", obj({ count: int({ minimum: 0 }) }));
 var Head2 = muxFamily("rph.mux.head", obj({}));
@@ -46290,17 +46473,18 @@ function inLease(seq, partitionKey, lease) {
 function canReadMessage(message, lease) {
   return inLease(message.seq, partitionOf(message), lease);
 }
-async function leaseOf(tx, channelId, seatId, mux, ctx, joining = false) {
-  const key = channelId + ":" + seatId;
+async function leaseOf(tx, channelId, seatId2, mux, ctx, joining = false) {
+  seatId2 = seatId(seatId2);
+  const key = channelId + ":" + seatId2;
   const inherited = mux?.source && mux.lineage.ancestry.length && ctx ? await resolveOverlay(mux.source, mux.lineage, MuxLeaseDocFamily, key, ctx, true) : undefined;
   const lease = await tx.doc(MuxLeaseDocFamily, key, inherited ?? {
     channelId,
-    seatId,
+    seatId: seatId2,
     intervals: joining ? [] : [{ joinedAtSeq: 1 }],
     active: !joining,
     updatedAt: Date.now()
   });
-  if (lease.channelId !== channelId || lease.seatId !== seatId)
+  if (lease.channelId !== channelId || lease.seatId !== seatId2)
     throw new Error("lease_mismatch");
   return lease;
 }
@@ -46497,7 +46681,7 @@ function summaryOf(view, lineage) {
 function asMessage(message) {
   const { seq: id, channelId: roomId, fromSeatId: actorId, payload, createdAt: at, delivery, stage } = message;
   const text = typeof payload === "string" ? payload : payload && typeof payload === "object" && ("text" in payload) && typeof payload.text === "string" ? payload.text : JSON.stringify(payload);
-  return { id, roomId, actorId, text, at, delivery, ...stage && { stage } };
+  return { id, roomId, actorId: canonicalizeActorId(actorId), text, at, delivery, ...stage && { stage } };
 }
 function asRoom(channel, previous) {
   return {
@@ -46623,6 +46807,44 @@ function multiplexReads(sql) {
   return read;
 }
 
+// src/multiplex/adapter/turns.ts
+var Turns = defineDocFamily({
+  scope: "session",
+  kind: "rph.seat.turns",
+  family: true,
+  version: 1,
+  initial: () => ({ pending: [] }),
+  checkpointWhen: () => true
+});
+var complete = { status: "terminal", outcome: { status: "completed", result: null } };
+var seatTurnKind = "rph.seat.turn";
+var SeatTurnTask = defineTask({
+  name: seatTurnKind,
+  version: 1,
+  initial: () => ({ phase: "start" }),
+  phases: {
+    async start({ input: { seatId, key, answer } }, runtime, ctx) {
+      await runtime.commit(async (tx) => {
+        if (!answer)
+          return { status: "sleeping", signals: [SeatTurnSignal.key(key)], checkpoint: { phase: "receive" } };
+        const sent = await tx.signal(answer.taskId, SeatTurnSignal, key, { seatId, value: answer.value });
+        if (sent !== "delivered" && sent !== "closed")
+          throw new Error("seat_turn_" + sent);
+        return complete;
+      }, ctx);
+    },
+    async receive({ input }, runtime, ctx) {
+      const reply = await runtime.readSignal(SeatTurnSignal, input.key, ctx);
+      if (reply?.kind !== "value" || reply.value.seatId !== input.seatId)
+        throw new Error("seat_turn_mismatch");
+      await runtime.commit(() => reply.value.value === null ? { status: "terminal", outcome: { status: "aborted" } } : complete, ctx);
+    }
+  },
+  async abort(_, runtime, ctx) {
+    await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), ctx);
+  }
+});
+
 // src/core/actors/state.ts
 var Actors = defineDoc({
   kind: "rph.actors",
@@ -46676,6 +46898,60 @@ var Interrupted = defineDocFamily({
   family: true,
   initial: (seed) => seed
 });
+async function cancelBarrier(tx, id) {
+  const barrier = await tx.doc(MuxBarrierDocFamily, id, null);
+  if (barrier.status === "waiting")
+    barrier.status = "cancelled";
+  const seat = (await tx.doc(MuxSeatsDocToken, "roster", null)).seats[barrier.waitingSeatId];
+  if (seat?.status === "parked" || seat?.status === "idle") {
+    const run = seat.conversationId && (await tx.doc(LiveDoc, seat.conversationId)).run;
+    seat.status = run ? "running" : "idle";
+  }
+}
+async function clearWaitEdge(tx, waiterNodeId, signalKey) {
+  const graph = await tx.doc(WaitGraph);
+  const edge = graph.edges[waiterNodeId];
+  if (!edge || signalKey !== undefined && edge.signalKey !== signalKey)
+    return false;
+  const { byNode } = await tx.doc(Waiters2);
+  const room = byNode[waiterNodeId]?.room;
+  if (room)
+    await cancelBarrier(tx, room.barrierId);
+  delete byNode[waiterNodeId];
+  delete graph.edges[waiterNodeId];
+  graph.revision++;
+  return true;
+}
+
+// src/core/actors/cancellation.ts
+var TaskCancellation = defineDoc({
+  kind: "rph.task-cancellation",
+  version: 1,
+  scope: "session",
+  initial: () => ({ taskIds: [], reason: "", finishedAt: 0 }),
+  checkpointWhen: () => true
+});
+function requireTaskWriter(tx) {
+  if (!("setTask" in tx) || typeof tx.setTask !== "function")
+    throw new Error("transaction_task_write_unavailable");
+}
+async function markCancelled(tx, tasks, reason, orphaned = false) {
+  if (!tasks.length)
+    return;
+  requireTaskWriter(tx);
+  const receipt = await tx.doc(TaskCancellation);
+  receipt.reason = reason;
+  receipt.finishedAt = Date.now();
+  receipt.taskIds = tasks.map((task) => task.id);
+  for (const task of tasks) {
+    const { abortReason: _, restarts: _restarts, ...record } = task;
+    if (orphaned) {
+      const { memos: _memos, ...terminal } = record;
+      tx.setTask({ ...terminal, abortRequested: true, state: { status: "terminal", outcome: { status: "aborted", reason } } });
+    } else
+      tx.setTask({ ...record, abortRequested: true });
+  }
+}
 
 // src/core/actors/registry.ts
 var rewind = {
@@ -46756,7 +47032,6 @@ async function activeRunEpoch(tx, conversationId) {
       return byInput[id];
 }
 var faultReasons = new Set(["faulted", "orphaned", "model_error", "no_model", "restart_limit"]);
-
 // src/core/actors/holds.ts
 var Holds = defineDoc({
   kind: "rph.holds",
@@ -46772,6 +47047,27 @@ var HoldResumeSignal = defineSignal({
 });
 async function currentRunEpoch(tx, conversationId) {
   return activeRunEpoch(tx, conversationId);
+}
+async function releaseSubmissionEpoch(tx, ...submissionIds) {
+  return releaseEndedHolds(tx, new Set(submissionIds));
+}
+async function releaseEndedHolds(tx, settling, answered) {
+  const doc = await tx.doc(Holds);
+  const scoped = new Set([doc.sessionHold, ...Object.values(doc.actorHolds), ...Object.values(doc.roomHolds)].flatMap((hold) => hold?.runEpochId ? [hold.runEpochId] : []));
+  if (!scoped.size)
+    return;
+  const { epochs } = await tx.doc(RunEpochRegistry);
+  const ended = new Set;
+  for (const id of scoped) {
+    const inputs = epochs[id]?.submissions;
+    if (!inputs?.some((s) => settling.has(s.submissionId) || s.conversationId === answered))
+      continue;
+    const records = await Promise.all(inputs.filter((s) => !settling.has(s.submissionId)).map((s) => tx.submission(s.submissionId)));
+    if (!records.some((s) => s?.status === "queued" || s?.status === "placed"))
+      ended.add(id);
+  }
+  if (ended.size)
+    await clearEpochs(tx, ended);
 }
 var observing = new WeakSet;
 async function isActorHeldInTx(tx, conversationId, incomingEpoch) {
@@ -46848,6 +47144,43 @@ var HoldWait = defineTask({
     }, ctx);
   }
 });
+async function wakeEligible(tx, scope, revision) {
+  const { byTask } = await tx.doc(Parked);
+  const waits = Object.values(byTask);
+  const states = await Promise.all(waits.map((wait) => isActorHeldInTx(tx, wait.conversationId, wait.runEpochId)));
+  const ready = waits.filter((_, i) => !states[i].held);
+  const results = await Promise.all(ready.map(({ taskId, key }) => tx.signal(taskId, HoldResumeSignal, key, { scope, revision })));
+  for (const [i, result] of results.entries()) {
+    if (result === "invalid")
+      throw new Error("invalid_hold_signal");
+    delete byTask[ready[i].taskId];
+  }
+}
+function remainingEpoch(doc) {
+  return doc.sessionHold?.runEpochId ?? Object.values(doc.actorHolds)[0]?.runEpochId ?? Object.values(doc.roomHolds)[0]?.runEpochId ?? "";
+}
+async function clearEpochs(tx, epochs) {
+  const doc = await tx.doc(Holds);
+  const matches = (value) => !epochs || epochs.has(value.runEpochId ?? "");
+  let changed = false;
+  if (doc.sessionHold && matches(doc.sessionHold)) {
+    delete doc.sessionHold;
+    changed = true;
+  }
+  for (const group of [doc.roomHolds, doc.actorHolds]) {
+    for (const [key, record] of Object.entries(group)) {
+      if (matches(record)) {
+        delete group[key];
+        changed = true;
+      }
+    }
+  }
+  if (changed) {
+    doc.runEpochId = remainingEpoch(doc);
+    await wakeEligible(tx, "session", ++doc.revision);
+  }
+  return changed;
+}
 // src/context/attachments/fidelity.ts
 var Evidence = defineDocFamily({
   kind: "rph.evidence",
@@ -46918,7 +47251,7 @@ var RoomInbox = defineDocFamily({
   initial: () => ({ received: 0 })
 });
 var inboxKey = (id) => "actor:" + id;
-var complete = { status: "terminal", outcome: { status: "completed", result: null } };
+var complete2 = { status: "terminal", outcome: { status: "completed", result: null } };
 var RoomDelivery = defineTask({
   name: "rph.room.delivery",
   version: 1,
@@ -46937,7 +47270,7 @@ var RoomDelivery = defineTask({
           return { status: "terminal", outcome: { status: "aborted" } };
         }
         if (recipientSeatId) {
-          const current = (await tx.doc(Actors)).byId["actor:" + actorIdOf(recipientSeatId)];
+          const current = (await tx.doc(Actors)).byId["actor:" + canonicalizeActorId(recipientSeatId)];
           if (!current)
             throw new Error("actor_missing");
           if (current.conversationId !== recipient) {
@@ -46979,7 +47312,7 @@ var RoomDelivery = defineTask({
         delete byTask[taskId];
         inbox.received++;
         await recordEvidence(tx, recipient, String(receipt), evidence);
-        return complete;
+        return complete2;
       }, ctx);
     }
   },
@@ -46991,53 +47324,8 @@ var RoomDelivery = defineTask({
   }
 });
 function visibleRoom(room, actor) {
-  return (room.observers ?? room.members).includes(actor);
-}
-
-// src/multiplex/adapter/turns.ts
-var Turns = defineDocFamily({
-  scope: "session",
-  kind: "rph.seat.turns",
-  family: true,
-  version: 1,
-  initial: () => ({ pending: [] }),
-  checkpointWhen: () => true
-});
-var complete2 = { status: "terminal", outcome: { status: "completed", result: null } };
-var seatTurnKind = "rph.seat.turn";
-var SeatTurnTask = defineTask({
-  name: seatTurnKind,
-  version: 1,
-  initial: () => ({ phase: "start" }),
-  phases: {
-    async start({ input: { seatId, key, answer } }, runtime, ctx) {
-      await runtime.commit(async (tx) => {
-        if (!answer)
-          return { status: "sleeping", signals: [SeatTurnSignal.key(key)], checkpoint: { phase: "receive" } };
-        const sent = await tx.signal(answer.taskId, SeatTurnSignal, key, { seatId, value: answer.value });
-        if (sent !== "delivered" && sent !== "closed")
-          throw new Error("seat_turn_" + sent);
-        return complete2;
-      }, ctx);
-    },
-    async receive({ input }, runtime, ctx) {
-      const reply = await runtime.readSignal(SeatTurnSignal, input.key, ctx);
-      if (reply?.kind !== "value" || reply.value.seatId !== input.seatId)
-        throw new Error("seat_turn_mismatch");
-      await runtime.commit(() => reply.value.value === null ? { status: "terminal", outcome: { status: "aborted" } } : complete2, ctx);
-    }
-  },
-  async abort(_, runtime, ctx) {
-    await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), ctx);
-  }
-});
-
-// src/multiplex/adapter/index.ts
-function seatId(id) {
-  return id.includes(":") || id.startsWith("actor%") ? "actor%" + encodeURIComponent(id) : id;
-}
-function actorIdOf(key) {
-  return key.startsWith("actor%") ? decodeURIComponent(key.slice(6)) : key;
+  const key = seatId(actor);
+  return (room.observers ?? room.members).some((member) => seatId(member) === key);
 }
 
 // src/daemon/read-plane/index.ts
@@ -47076,7 +47364,7 @@ async function queryEntryPage(sql, sessionId, segments, opts) {
 async function readTaskGraph(sql, sessionId) {
   const rows = await sql`
     SELECT record FROM rph_tasks
-    WHERE session_id = ${sessionId} AND status <> 'terminal'
+    WHERE session_id = ${sessionId} AND status NOT IN ('terminal', 'cancelled')
     ORDER BY id ASC
   `;
   const tasks = {};
@@ -47225,11 +47513,11 @@ function createReadPlane(options) {
     if (projected) {
       const rooms = projected.view.visibleChannels.map((c) => {
         const saved = byId?.["room:" + c.id];
-        return { ...asRoom(c, saved), ...!args.roomId && saved && { messageCount: saved.messageCount } };
+        return { ...canonicalRoom(asRoom(c, saved)), ...!args.roomId && saved && { messageCount: saved.messageCount } };
       });
       return { rooms, ...args.roomId && { messages: projected.view.messages.map(asMessage) } };
     }
-    const rooms = Object.values(byId ?? {}).filter((r) => !r.archetype && visibleRoom(r, viewerSeatId));
+    const rooms = Object.values(byId ?? {}).filter((r) => !r.archetype && visibleRoom(r, viewerSeatId)).map(canonicalRoom);
     if (!args.roomId)
       return { rooms };
     const target = rooms.find((r) => r.id === args.roomId);
@@ -47238,7 +47526,7 @@ function createReadPlane(options) {
     const end = Math.min(target.messageCount + 1, args.before ?? Infinity);
     const start = Math.max(1, end - (args.limit ?? 50));
     const messages = await Promise.all(Array.from({ length: end - start }, (_, i) => materializeDoc(sql, args.id, "rph.room.message", "session", 0, "room:" + target.id + ":" + (start + i))));
-    return { rooms, messages: messages.filter(Boolean) };
+    return { rooms, messages: messages.filter(Boolean).map((m) => ({ ...m, actorId: canonicalizeActorId(m.actorId) })) };
   }
   const inventories = new Map;
   let cachedItems = 0;
@@ -47398,7 +47686,7 @@ function createReadPlane(options) {
       readActors(args.id),
       resolveModels(args.id, session.scope, ctx),
       sql`SELECT 1 FROM rph_tasks WHERE session_id = ${args.id} AND conversation_id = ${conversationId}
-        AND status <> 'terminal' LIMIT 1`
+        AND status NOT IN ('terminal', 'cancelled') LIMIT 1`
     ]);
     const modelRef = agentDoc?.model;
     const { capacity, connectionName } = findCapacity(agentDoc, models);
@@ -47477,11 +47765,16 @@ function createReadPlane(options) {
   }
   return {
     readConversation,
+    async idleActorEvents(id, afterEventSeq) {
+      const seq = await materializeDoc(sql, id, "rph.event-seq", "session", 0);
+      const headEventSeq = Number(seq?.reservedUntil ?? 0);
+      return { events: [], headEventSeq, gapDetected: afterEventSeq < headEventSeq };
+    },
     readContextInventory,
     readActors,
     readRooms,
     async readMultiplexView(args) {
-      return structuredClone((await multiplex(args))?.view ?? null);
+      return structuredClone((await multiplex({ ...args, viewerSeatId: seatId(args.viewerSeatId) }))?.view ?? null);
     },
     readStandingSummary,
     listCompactions,
@@ -47504,12 +47797,81 @@ function createReadPlane(options) {
 import { execFile as execFile2 } from "node:child_process";
 import { createHash as createHash2, randomBytes } from "node:crypto";
 import { createWriteStream as createWriteStream2, existsSync as existsSync2 } from "node:fs";
-import { chmod, mkdir as mkdir2, readdir as readdir2, rename as rename2, rm as rm2 } from "node:fs/promises";
+import { chmod, mkdir as mkdir2, readdir as readdir2, readFile as readFile2, rename as rename2, rm as rm2 } from "node:fs/promises";
 import { homedir } from "node:os";
-import { delimiter, join as join2, resolve as resolve2 } from "node:path";
+import { delimiter, join as join2, resolve as resolve3 } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline as pipeline2 } from "node:stream/promises";
 import { promisify as promisify2 } from "node:util";
+
+// src/daemon/postgres/pgvector.ts
+var PORTABLE_PGVECTOR_VERSION = "0.8.0";
+function meetsPgVectorMinimum(version) {
+  const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[\w.-]+)?(?:\+[\w.-]+)?$/.exec(version);
+  if (!match)
+    return false;
+  const minimum = PORTABLE_PGVECTOR_VERSION.split(".");
+  for (let i = 0;i < minimum.length; i++) {
+    const difference = Number(match[i + 1]) - Number(minimum[i]);
+    if (difference)
+      return difference > 0;
+  }
+  return !match[4];
+}
+function enabledPgVector(version, halfvec) {
+  return { available: true, enabled: true, version, halfvecSupported: halfvec && meetsPgVectorMinimum(version) };
+}
+var extension2 = (sql) => sql`
+  SELECT default_version, installed_version FROM pg_catalog.pg_available_extensions WHERE name = 'vector'
+`;
+async function probePgVector(sql, managed = false) {
+  let available = false;
+  let version;
+  try {
+    const probe = async (tx) => {
+      const [row] = await extension2(tx);
+      if (!row) {
+        return { available: false, enabled: false, halfvecSupported: false, reason: "extension_not_installed" };
+      }
+      available = true;
+      version = row.installed_version ?? row.default_version ?? undefined;
+      let installed = row.installed_version;
+      const upgrade = managed && installed && !meetsPgVectorMinimum(installed) && row.default_version && meetsPgVectorMinimum(row.default_version);
+      if (!installed && row.default_version || upgrade) {
+        const [prior] = await tx`SHOW statement_timeout`;
+        await tx`SET LOCAL statement_timeout = '30s'`;
+        if (upgrade)
+          await tx`ALTER EXTENSION vector UPDATE`;
+        else
+          await tx`CREATE EXTENSION IF NOT EXISTS vector`;
+        await tx`SELECT set_config('statement_timeout', ${prior.statement_timeout}, true)`;
+        installed = (await extension2(tx))[0]?.installed_version;
+      }
+      if (!installed) {
+        return { available, enabled: false, version, halfvecSupported: false, reason: "extension_not_enabled" };
+      }
+      const [type] = await tx`
+        SELECT EXISTS (
+          SELECT 1 FROM pg_catalog.pg_type t
+          JOIN pg_catalog.pg_depend d ON d.classid = 'pg_catalog.pg_type'::regclass AND d.objid = t.oid
+          JOIN pg_catalog.pg_extension e ON d.refclassid = 'pg_catalog.pg_extension'::regclass AND d.refobjid = e.oid
+          WHERE t.typname = 'halfvec' AND d.deptype = 'e' AND e.extname = 'vector'
+        ) AS halfvec
+      `;
+      return enabledPgVector(installed, type.halfvec);
+    };
+    return await ("savepoint" in sql ? sql.savepoint(probe) : sql.begin((tx) => tx.savepoint(probe)));
+  } catch (error) {
+    const code = error?.code;
+    return {
+      available,
+      enabled: false,
+      ...version && { version },
+      halfvecSupported: false,
+      reason: code || error instanceof Error && error.message || "extension_probe_failed"
+    };
+  }
+}
 
 // src/daemon/postgres/cache-lock.ts
 import { open, stat, unlink } from "node:fs/promises";
@@ -47549,87 +47911,30 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream, existsSync } from "node:fs";
 import { copyFile, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve as resolve2 } from "node:path";
+import { fileURLToPath } from "node:url";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
-
-// src/daemon/postgres/pgvector.ts
-var PORTABLE_PGVECTOR_VERSION = "0.8.0";
-function meetsPgVectorMinimum(version) {
-  const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[\w.-]+)?(?:\+[\w.-]+)?$/.exec(version);
-  if (!match)
-    return false;
-  const minimum = PORTABLE_PGVECTOR_VERSION.split(".");
-  for (let i = 0;i < minimum.length; i++) {
-    const difference = Number(match[i + 1]) - Number(minimum[i]);
-    if (difference)
-      return difference > 0;
-  }
-  return !match[4];
-}
-function enabledPgVector(version, halfvec) {
-  return { available: true, enabled: true, version, halfvecSupported: halfvec && meetsPgVectorMinimum(version) };
-}
-var extension2 = (sql) => sql`
-  SELECT default_version, installed_version FROM pg_catalog.pg_available_extensions WHERE name = 'vector'
-`;
-async function probePgVector(sql) {
-  let available = false;
-  let version;
-  try {
-    const probe = async (tx) => {
-      const [row] = await extension2(tx);
-      if (!row) {
-        return { available: false, enabled: false, halfvecSupported: false, reason: "extension_not_installed" };
-      }
-      available = true;
-      version = row.installed_version ?? row.default_version ?? undefined;
-      let installed = row.installed_version;
-      if (!installed && row.default_version) {
-        await tx`CREATE EXTENSION IF NOT EXISTS vector`;
-        installed = (await extension2(tx))[0]?.installed_version;
-      }
-      if (!installed) {
-        return { available, enabled: false, version, halfvecSupported: false, reason: "extension_not_enabled" };
-      }
-      const [type] = await tx`
-        SELECT EXISTS (
-          SELECT 1 FROM pg_catalog.pg_type t
-          JOIN pg_catalog.pg_depend d ON d.classid = 'pg_catalog.pg_type'::regclass AND d.objid = t.oid
-          JOIN pg_catalog.pg_extension e ON d.refclassid = 'pg_catalog.pg_extension'::regclass AND d.refobjid = e.oid
-          WHERE t.typname = 'halfvec' AND d.deptype = 'e' AND e.extname = 'vector'
-        ) AS halfvec
-      `;
-      return enabledPgVector(installed, type.halfvec);
-    };
-    return await ("savepoint" in sql ? sql.savepoint(probe) : sql.begin(probe));
-  } catch (error) {
-    const code = error?.code;
-    return {
-      available,
-      enabled: false,
-      ...version && { version },
-      halfvecSupported: false,
-      reason: code || error instanceof Error && error.message || "extension_probe_failed"
-    };
-  }
-}
-
-// src/daemon/postgres/pgvector-bundle.ts
 var exec = promisify(execFile);
 var registry = "https://ghcr.io/v2/homebrew/core/pgvector/blobs/sha256:";
 var pgdg = "https://apt-archive.postgresql.org/pub/repos/apt/pool/main/p/pgvector/postgresql-17-pgvector_0.8.7-2.pgdg22.04%2B1_";
 var PGVECTOR_PLATFORMS = {
-  "darwin-arm64": { library: "vector.dylib", sha256: "01dc0c82b633a46b651ca07ef6f46e2ebee35d73bc690163ac58b0514fc3e0d1" },
+  "darwin-arm64": {
+    library: "vector.dylib",
+    sha256: "01dc0c82b633a46b651ca07ef6f46e2ebee35d73bc690163ac58b0514fc3e0d1",
+    directorySha256: "369b59899e225d681f4746061b3f042fe88f103db4d05efe7e5fc084e06c6ee5"
+  },
   "darwin-x64": { library: "vector.dylib" },
   "linux-x64": {
     library: "vector.so",
     sha256: "c19b2990a748acfd11ece70fff7024b52baa1a27e72de3958467a3d97810b044",
+    directorySha256: "fefc8be0ffeeab74a7031a367cf11d826d1796a322bbe4bb5c3669df0e77578d",
     deb: { url: pgdg + "amd64.deb", expectedSha256: "b193e61064e9b9d3535c7ab6b12ce0db004418ef2f7e48f8addc61f6c0bad9f7" }
   },
   "linux-arm64": {
     library: "vector.so",
     sha256: "069cd51a35f872f1baa4e4cc14e11f37732f92e0c7bad8e95b75358f6316d333",
+    directorySha256: "c42a2afe3f10598e4a86b09f9bf8016aacefd5c7fc72c3fc21793ec152041de7",
     deb: { url: pgdg + "arm64.deb", expectedSha256: "32585a7231734cc022086c44d94e1f7fe27600596eb32186fa673ed3064453ab" }
   }
 };
@@ -47641,6 +47946,15 @@ function pgVectorCompanionSpec(options = {}) {
   const platform = PGVECTOR_PLATFORMS[key];
   if (!platform)
     return;
+  if ("directorySha256" in platform) {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const root = basename(here) === "postgres" ? resolve2(here, "../../..") : resolve2(here, basename(here) === "workers" ? "../.." : "..");
+    for (const base of ["dist", "assets"]) {
+      const directory = join(root, base, "pgvector", key);
+      if (existsSync(directory))
+        return { directory, expectedSha256: platform.directorySha256 };
+    }
+  }
   const expectedSha256 = options.expectedSha256 ?? process.env.RPH_PGVECTOR_SHA256 ?? "";
   const { RPH_PGVECTOR_ARCHIVE: archive, RPH_PGVECTOR_DIR: directory, RPH_PGVECTOR_BASE_URL: base } = process.env;
   if (archive)
@@ -47659,7 +47973,7 @@ function pgVectorCompanionSpec(options = {}) {
     return { url: registry + platform.sha256, expectedSha256: platform.sha256 };
 }
 async function download(url) {
-  const signal = AbortSignal.timeout(5000);
+  const signal = AbortSignal.timeout(30000);
   const headers = new Headers;
   if (url.startsWith(registry)) {
     const auth = await fetch("https://ghcr.io/token?service=ghcr.io&scope=repository:homebrew/core/pgvector:pull", { signal });
@@ -47774,10 +48088,12 @@ async function versionOf(controlFile) {
     throw new Error("pgvector requires version >= " + PORTABLE_PGVECTOR_VERSION);
   return version;
 }
-async function cachedVersion(receipt, expected, target, library) {
+async function cachedVersion(receipt, expected, target, library, directory) {
   const [pin, digest, ...scripts] = (await readFile(receipt, "utf8")).trim().split(`
 `);
   if (pin !== expected || !digest || !scripts.every((name) => script.test(name)))
+    return;
+  if (directory && digest !== pin)
     return;
   const version = await versionOf(join(target.extension, control));
   if (!scripts.includes("vector--" + version + ".sql"))
@@ -47825,8 +48141,8 @@ async function installPgVectorCompanion(pgRoot, options = {}) {
     return await withFileLock(join(root, ".pgvector.lock"), async () => {
       const target = await targetLayout(root);
       const receipt = join(root, ".pgvector.sha256");
-      if ("url" in spec) {
-        const version = await cachedVersion(receipt, expected, target, library).catch(() => {
+      if ("url" in spec || "directory" in spec && "directorySha256" in platform && expected === platform.directorySha256) {
+        const version = await cachedVersion(receipt, expected, target, library, "directory" in spec).catch(() => {
           return;
         });
         if (version)
@@ -47866,7 +48182,7 @@ async function installPgVectorCompanion(pgRoot, options = {}) {
       } finally {
         await rm(stage, { recursive: true, force: true });
       }
-    }, 6000);
+    }, 30000);
   } catch (error) {
     return { installed: false, reason: error instanceof Error ? error.message : String(error) };
   }
@@ -47909,7 +48225,7 @@ var PORTABLE_SPECS = {
 };
 var exe = (name) => process.platform === "win32" ? `${name}.exe` : name;
 async function probeBinDir(binDir, source) {
-  const dir = resolve2(binDir);
+  const dir = resolve3(binDir);
   const initdb = join2(dir, exe("initdb"));
   const postgres = join2(dir, exe("postgres"));
   const pgCtl = join2(dir, exe("pg_ctl"));
@@ -47951,8 +48267,18 @@ function systemCandidates() {
     dirs.add(dir);
   return [...dirs];
 }
+async function hasVector(binaries) {
+  try {
+    const { stdout } = await execFileAsync(join2(binaries.binDir, exe("pg_config")), ["--sharedir"], { timeout: 3000 });
+    const control = await readFile2(join2(stdout.trim(), "extension", "vector.control"), "utf8");
+    const version = /^\s*default_version\s*=\s*'([^']+)'/m.exec(control)?.[1];
+    return Boolean(version && meetsPgVectorMinimum(version));
+  } catch {
+    return false;
+  }
+}
 function defaultPgCacheDir() {
-  return resolve2(process.env.RPE_PG_CACHE_DIR || process.env.RPH_PG_CACHE_DIR || join2(homedir(), ".local", "share", "rpe", "pg-bin"));
+  return resolve3(process.env.RPE_PG_CACHE_DIR || process.env.RPH_PG_CACHE_DIR || join2(homedir(), ".local", "share", "rpe", "pg-bin"));
 }
 async function findExtractedBinDir(root) {
   if (existsSync2(join2(root, "bin", exe("postgres"))))
@@ -48036,7 +48362,7 @@ async function resolvePortablePostgres(cacheDir, onProgress) {
       const extractedBin = await findExtractedBinDir(stageDir);
       if (!extractedBin)
         throw new Error("Downloaded PostgreSQL archive is missing bin/postgres");
-      const extractedRoot = resolve2(extractedBin, "..");
+      const extractedRoot = resolve3(extractedBin, "..");
       if (process.platform !== "win32") {
         for (const name of ["initdb", "postgres", "pg_ctl"]) {
           const p = join2(extractedBin, name);
@@ -48060,9 +48386,9 @@ var cachedResolution;
 var cachedKey = "";
 async function resolvePostgresBinaries(options = {}) {
   const explicit = options.pgBinDir || process.env.RPE_PG_BIN || process.env.RPH_PG_BIN;
-  const cacheDir = options.cacheDir ? resolve2(options.cacheDir) : defaultPgCacheDir();
+  const cacheDir = options.cacheDir ? resolve3(options.cacheDir) : defaultPgCacheDir();
   const companionSpec = pgVectorCompanionSpec(options);
-  const key = JSON.stringify([explicit, cacheDir, companionSpec]);
+  const key = JSON.stringify([explicit, cacheDir, companionSpec, options.clusterMajor]);
   if (cachedResolution && cachedKey === key)
     return cachedResolution;
   const task = (async () => {
@@ -48073,16 +48399,27 @@ async function resolvePostgresBinaries(options = {}) {
         throw new Error(`PostgreSQL 16+ binaries not found at configured path: ${explicit}`);
       return found;
     }
+    let system;
     for (const dir of systemCandidates()) {
       const found = await probeBinDir(dir, "system");
-      if (found)
+      if (!found || options.clusterMajor && found.major !== options.clusterMajor)
+        continue;
+      if (await hasVector(found))
         return found;
+      system ??= found;
     }
+    if (options.clusterMajor && options.clusterMajor !== 17) {
+      if (system)
+        return system;
+      throw new Error(`PostgreSQL ${options.clusterMajor} required for existing cluster`);
+    }
+    if (!companionSpec && system)
+      return system;
     const binaries = await resolvePortablePostgres(cacheDir, options.onProgress);
     if (companionSpec) {
-      const result = await installPgVectorCompanion(resolve2(binaries.binDir, ".."), { companionSpec });
+      const result = await installPgVectorCompanion(resolve3(binaries.binDir, ".."), { companionSpec });
       if (!result.installed) {
-        options.onProgress?.({ phase: "resolving", message: `Optional pgvector unavailable: ${result.reason}` });
+        throw new Error(`Portable pgvector installation failed: ${result.reason}`);
       }
     }
     return binaries;
@@ -48100,16 +48437,16 @@ async function resolvePostgresBinaries(options = {}) {
 // src/daemon/postgres/cluster.ts
 import { execFile as execFile3, spawn } from "node:child_process";
 import { existsSync as existsSync3 } from "node:fs";
-import { chmod as chmod2, mkdir as mkdir3, readFile as readFile2, rm as rm3, writeFile as writeFile2 } from "node:fs/promises";
+import { chmod as chmod2, mkdir as mkdir3, readFile as readFile3, rm as rm3, writeFile as writeFile2 } from "node:fs/promises";
 import { createServer } from "node:net";
-import { join as join3, resolve as resolve3 } from "node:path";
+import { join as join3, resolve as resolve4 } from "node:path";
 import { promisify as promisify3 } from "node:util";
 
-// node_modules/postgres/src/index.js
+// ../../node_modules/postgres/src/index.js
 import os from "os";
 import fs2 from "fs";
 
-// node_modules/postgres/src/errors.js
+// ../../node_modules/postgres/src/errors.js
 class PostgresError extends Error {
   constructor(x) {
     super(typeof x === "string" ? x : x && x.message);
@@ -48161,7 +48498,7 @@ function queryError(error, q, debug) {
   return error;
 }
 
-// node_modules/postgres/src/types.js
+// ../../node_modules/postgres/src/types.js
 var number2 = (x) => +x;
 var bool3 = (x) => x === "t";
 var json2 = (x) => JSON.parse(x);
@@ -48652,7 +48989,7 @@ fromKebab.column = { to: fromKebab };
 var kebab = { ...toKebab };
 kebab.column.to = fromKebab;
 
-// node_modules/postgres/src/build.js
+// ../../node_modules/postgres/src/build.js
 var isQuery = Symbol("query");
 
 class NotTagged {
@@ -49027,10 +49364,10 @@ function notTagged() {
   throw Errors.generic("NOT_TAGGED_CALL", "Query not called as a tagged template literal");
 }
 
-// node_modules/postgres/src/query.js
+// ../../node_modules/postgres/src/query.js
 import util from "util";
 
-// node_modules/postgres/src/diagnostics.js
+// ../../node_modules/postgres/src/diagnostics.js
 import dc from "diagnostics_channel";
 var channels = {
   query: tracing("postgres:query"),
@@ -49086,7 +49423,7 @@ function plain2(name) {
   }
 }
 
-// node_modules/postgres/src/result.js
+// ../../node_modules/postgres/src/result.js
 class Result extends Array {
   #count = null;
   #state = null;
@@ -49138,7 +49475,7 @@ function statement(item) {
   };
 }
 
-// node_modules/postgres/src/query.js
+// ../../node_modules/postgres/src/query.js
 var noop = () => {};
 var CLOSE2 = {};
 async function chained(error) {
@@ -49417,11 +49754,11 @@ function traced(q, error, result) {
   finish(channels.query, x, error, result);
 }
 
-// node_modules/postgres/src/startup.js
+// ../../node_modules/postgres/src/startup.js
 import crypto2 from "crypto";
 import fs from "fs";
 
-// node_modules/postgres/src/protocol.js
+// ../../node_modules/postgres/src/protocol.js
 class Out {
   constructor(size) {
     this.size = size;
@@ -49828,7 +50165,7 @@ function backendKeyData(x, start) {
   return { pid: x.readInt32BE(start + 5), secret: x.readInt32BE(start + 9) };
 }
 
-// node_modules/postgres/src/socket.js
+// ../../node_modules/postgres/src/socket.js
 import net from "net";
 import tls from "tls";
 var noop2 = () => {};
@@ -49981,7 +50318,7 @@ function wrap(socket, host) {
   }
 }
 
-// node_modules/postgres/src/startup.js
+// ../../node_modules/postgres/src/startup.js
 var noop3 = () => {};
 var R = 82;
 var S2 = 83;
@@ -50345,7 +50682,7 @@ function split(line) {
   return fields;
 }
 
-// node_modules/postgres/src/connection.js
+// ../../node_modules/postgres/src/connection.js
 import Stream from "stream";
 var slow = 100;
 var notable = 5;
@@ -51638,7 +51975,7 @@ function compile2(columns, array, text, from) {
 }`)(columns, text, from);
 }
 
-// node_modules/postgres/src/pool.js
+// ../../node_modules/postgres/src/pool.js
 var begins = /\bbegin\b/i;
 var noop5 = () => {};
 var starts = /\bstart\b/gi;
@@ -52432,7 +52769,7 @@ function backlog(c, t) {
   return c.weight - e + (elapsed < e ? e - elapsed : elapsed);
 }
 
-// node_modules/postgres/src/subscribe.js
+// ../../node_modules/postgres/src/subscribe.js
 var noop6 = () => {};
 var statusInterval = 1e4;
 var epoch = BigInt(Date.UTC(2000, 0, 1)) * 1000n;
@@ -52735,7 +53072,7 @@ function parseEvent(x) {
   return (command ? command.toLowerCase() : "*") + (path ? ":" + (path.indexOf(".") === -1 ? "public." + path : path) : "") + (key ? "=" + key : "");
 }
 
-// node_modules/postgres/src/large.js
+// ../../node_modules/postgres/src/large.js
 import Stream2 from "stream";
 function largeObject(sql, oid, mode = 131072 | 262144) {
   return new Promise(async (resolve, reject) => {
@@ -52802,7 +53139,7 @@ function largeObject(sql, oid, mode = 131072 | 262144) {
   });
 }
 
-// node_modules/postgres/src/index.js
+// ../../node_modules/postgres/src/index.js
 Object.assign(Postgres, {
   PostgresError,
   toPascal,
@@ -53541,7 +53878,7 @@ async function cleanStalePostmasterPid(pgData) {
   const pidFile = join3(pgData, "postmaster.pid");
   if (!existsSync3(pidFile))
     return;
-  const text = await readFile2(pidFile, "utf8").catch(() => "");
+  const text = await readFile3(pidFile, "utf8").catch(() => "");
   const pid = Number(text.split(/\r?\n/)[0]?.trim());
   if (await isMatchingPostgresProcess(pid, pgData)) {
     try {
@@ -53616,14 +53953,16 @@ async function ensurePostgresConnection(options = {}) {
   if (!options.dataDir) {
     throw new Error("ensurePostgresConnection requires dataDir when DATABASE_URL is not set");
   }
+  const pgRoot = resolve4(options.dataDir, "pg");
+  const pgData = join3(pgRoot, "data");
+  const versionFile = join3(pgData, "PG_VERSION");
   const bins = await resolvePostgresBinaries({
+    clusterMajor: existsSync3(versionFile) ? Number(await readFile3(versionFile, "utf8")) : undefined,
     pgBinDir: options.pgBinDir,
     cacheDir: options.pgCacheDir,
     companionSpec: options.companionSpec,
     onProgress: report
   });
-  const pgRoot = resolve3(options.dataDir, "pg");
-  const pgData = join3(pgRoot, "data");
   const pgRun = join3(pgRoot, "run");
   await mkdir3(pgRoot, { recursive: true, mode: 448 });
   await mkdir3(pgRun, { recursive: true, mode: 448 });
@@ -53698,9 +54037,12 @@ async function ensurePostgresConnection(options = {}) {
     sql = createPostgresPool(connectionUrl, { max: options.maxConnections ?? 16 });
     const [row] = await sql`SHOW server_version`;
     const pgVersion = row?.server_version ?? bins.version;
-    const pgvector = await probePgVector(sql);
+    const managed = bins.source !== "env";
+    const pgvector = await probePgVector(sql, managed);
+    if (bins.source === "portable" && pgVectorCompanionSpec(options) && !pgvector.halfvecSupported)
+      throw new Error(`Portable pgvector probe failed: ${pgvector.reason ?? pgvector.version ?? "unsupported"}`);
     await writeFile2(join3(pgRoot, "connection.json"), JSON.stringify({ mode: "local", connectionUrl, transport: useUnixSocket ? "unix-socket" : "tcp", port, pgVersion }), { mode: 384 });
-    report({ phase: "ready", message: "Local PostgreSQL is healthy." });
+    report({ phase: "ready", message: pgvector.halfvecSupported ? "Local PostgreSQL is healthy." : `Local PostgreSQL connected without halfvec: ${pgvector.reason ?? pgvector.version ?? "unsupported"}` });
     const close = async () => {
       if (closed)
         return;
@@ -53780,8 +54122,9 @@ var CATALOG_DDL = [
     WHERE kind = 'base' AND content LIKE '%"ancestry"%'`,
   `CREATE INDEX IF NOT EXISTS rph_carried_refs ON rph_document_revisions (session_id, document_id, seq DESC)
     WHERE content LIKE '%"connection:%'`,
-  `CREATE INDEX IF NOT EXISTS rph_carried_tasks ON rph_tasks (session_id, id)
-    WHERE status <> 'terminal' AND record LIKE '%"connection:%'`,
+  `DROP INDEX IF EXISTS rph_carried_tasks`,
+  `CREATE INDEX IF NOT EXISTS rph_carried_active_tasks ON rph_tasks (session_id, id)
+    WHERE status NOT IN ('terminal', 'cancelled') AND record LIKE '%"connection:%'`,
   `CREATE TABLE IF NOT EXISTS rph_catalog_sessions (
     id TEXT PRIMARY KEY,
     kind TEXT NOT NULL,
@@ -53834,7 +54177,7 @@ class SessionCatalog {
     this.#ownsPg = ownsPg;
   }
   static async open(dataDir, options = {}) {
-    const absDir = resolve4(dataDir);
+    const absDir = resolve5(dataDir);
     const ownsPg = options.pg ? options.ownsPg ?? false : true;
     const pg = options.pg ?? await ensurePostgresConnection({ ...options, dataDir: absDir });
     try {
@@ -53908,7 +54251,7 @@ class SessionCatalog {
     if (!row)
       throw new Error("session_missing");
     const meta = parseObj(row.meta);
-    const dbPath = typeof meta.dbPath === "string" ? meta.dbPath : resolve4(this.dataDir, "pg");
+    const dbPath = typeof meta.dbPath === "string" ? meta.dbPath : resolve5(this.dataDir, "pg");
     return {
       dbPath,
       pgUrl: this.pg.connectionUrl,
@@ -53928,7 +54271,7 @@ class SessionCatalog {
       createdAt: now,
       updatedAt: now
     };
-    await this.upsertSession({ ...value, dbPath: resolve4(this.dataDir, "pg"), meta: {} });
+    await this.upsertSession({ ...value, dbPath: resolve5(this.dataDir, "pg"), meta: {} });
     return value;
   }
   async cloneSession(source, target) {
@@ -53962,7 +54305,7 @@ class SessionCatalog {
       await tx`INSERT INTO rph_documents (session_id, id, kind, family, key_value, scope_kind, owner_id, created_at, retired_at, record)
         SELECT ${id}, id, kind, family, key_value, scope_kind, owner_id, created_at, retired_at, record
         FROM rph_documents WHERE session_id = ${from} AND scope_kind <> 'task'
-          AND kind NOT IN ('pi.live', 'pi.inbox', 'rph.pending-approvals', 'rph.pending-questions', 'rph.delegate', 'rph.delegate.job')`;
+          AND kind NOT IN ('pi.live', 'pi.inbox', 'rph.task-cancellation', 'rph.pending-approvals', 'rph.pending-questions', 'rph.delegate', 'rph.delegate.job')`;
       await tx`INSERT INTO rph_document_revisions (session_id, document_id, seq, kind, version, content)
         SELECT ${id}, r.document_id, r.seq, r.kind, r.version, r.content FROM rph_document_revisions r
         JOIN rph_documents d ON d.session_id = ${id} AND d.id = r.document_id WHERE r.session_id = ${from}`;
@@ -54205,10 +54548,10 @@ class SessionCatalog {
 
 // src/daemon/http/server.ts
 import { existsSync as existsSync4 } from "node:fs";
-import { readFile as readFile3 } from "node:fs/promises";
-import { fileURLToPath } from "node:url";
+import { readFile as readFile4 } from "node:fs/promises";
+import { fileURLToPath as fileURLToPath2 } from "node:url";
 
-// node_modules/@earendil-works/chord/dist/node/http/authenticate.js
+// ../../node_modules/@earendil-works/chord/dist/node/http/authenticate.js
 var Authenticators = defineRegistry("chord.http.authenticators", {
   version: 1
 });
@@ -54229,7 +54572,7 @@ async function authenticate(authenticators, request, failed, context) {
   }
   return;
 }
-// node_modules/@earendil-works/chord/dist/node/http/admission.js
+// ../../node_modules/@earendil-works/chord/dist/node/http/admission.js
 function admit2(request, connection, hosts, relays) {
   const host = request.header("host")?.toLowerCase();
   if (host === undefined || host === "" || host.includes(","))
@@ -54334,7 +54677,7 @@ function isOrigin(text) {
 var FRAMES = new Set(["iframe", "frame", "embed", "object", "fencedframe"]);
 var SAFE3 = new Set(["GET", "HEAD", "OPTIONS"]);
 
-// node_modules/@earendil-works/chord/dist/node/http/headers.js
+// ../../node_modules/@earendil-works/chord/dist/node/http/headers.js
 import { randomFillSync } from "node:crypto";
 
 class AnswerHeaders {
@@ -54438,7 +54781,7 @@ function scriptSources(admitted, router) {
 }
 var NONCE = "\x00nonce\x00";
 
-// node_modules/@earendil-works/chord/dist/node/http/incoming.js
+// ../../node_modules/@earendil-works/chord/dist/node/http/incoming.js
 function webIncoming(request) {
   return {
     method: request.method,
@@ -54464,10 +54807,10 @@ function isForwarding(name) {
   return name === "forwarded" || name.startsWith("x-forwarded-");
 }
 
-// node_modules/@earendil-works/chord/dist/node/http/node.js
+// ../../node_modules/@earendil-works/chord/dist/node/http/node.js
 import { createServer as createServer2 } from "node:http";
 
-// node_modules/@earendil-works/chord/dist/node/http/router.js
+// ../../node_modules/@earendil-works/chord/dist/node/http/router.js
 var Http = defineRegistry("chord.http", { version: 1 });
 var DEFAULT_MAX_PAYLOAD = 1024 * 1024;
 var UNCARRIED = new Set(["CONNECT", "TRACE", "TRACK"]);
@@ -54699,7 +55042,7 @@ function resolveWraps(table, routes, report) {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/node/http/node.js
+// ../../node_modules/@earendil-works/chord/dist/node/http/node.js
 class NodeListener {
   address;
   #server;
@@ -54927,7 +55270,7 @@ function declared(message) {
   return Number.isFinite(length) ? length : Number.POSITIVE_INFINITY;
 }
 
-// node_modules/@earendil-works/chord/dist/node/http/request.js
+// ../../node_modules/@earendil-works/chord/dist/node/http/request.js
 class HttpFailure extends Error {
   status;
   constructor(status, message) {
@@ -55028,7 +55371,7 @@ function splitUrl(url) {
   };
 }
 
-// node_modules/@earendil-works/chord/dist/node/http/response.js
+// ../../node_modules/@earendil-works/chord/dist/node/http/response.js
 import { STATUS_CODES } from "node:http";
 
 class ResponseFailure extends Error {
@@ -55193,7 +55536,7 @@ function disposition(response) {
   return `${kind}; filename="${ascii}"; filename*=UTF-8''${encoded}`;
 }
 
-// node_modules/ws/wrapper.mjs
+// ../../node_modules/ws/wrapper.mjs
 var import_stream3 = __toESM(require_stream(), 1);
 var import_extension = __toESM(require_extension(), 1);
 var import_permessage_deflate = __toESM(require_permessage_deflate(), 1);
@@ -55203,7 +55546,7 @@ var import_subprotocol = __toESM(require_subprotocol(), 1);
 var import_websocket2 = __toESM(require_websocket(), 1);
 var import_websocket_server = __toESM(require_websocket_server(), 1);
 
-// node_modules/@earendil-works/chord/dist/node/http/upgrades.js
+// ../../node_modules/@earendil-works/chord/dist/node/http/upgrades.js
 var DEFAULT_LINK_PAYLOAD = 1024 * 1024;
 
 class Upgrades {
@@ -55348,7 +55691,7 @@ function limitedSocket(socket) {
   };
 }
 
-// node_modules/@earendil-works/chord/dist/node/http/http.js
+// ../../node_modules/@earendil-works/chord/dist/node/http/http.js
 function createHttp(host, options, context) {
   return new Component(host, options, context);
 }
@@ -55773,7 +56116,7 @@ function tagged(route, plugin, ctx) {
     }
   };
 }
-// node_modules/@earendil-works/pi-mcp/dist/protocol/jsonrpc.js
+// ../../node_modules/@earendil-works/pi-mcp/dist/protocol/jsonrpc.js
 class McpError extends Error {
   code;
   data;
@@ -55797,7 +56140,7 @@ function isJsonRpcNotification(message) {
   return isObject2(message) && message.jsonrpc === "2.0" && !("id" in message) && typeof message.method === "string";
 }
 
-// node_modules/@earendil-works/pi-mcp/dist/protocol/types.js
+// ../../node_modules/@earendil-works/pi-mcp/dist/protocol/types.js
 var LATEST_PROTOCOL_VERSION = "2025-11-25";
 var STATELESS_PROTOCOL_VERSION = "2026-07-28";
 // src/protocols/rpc.ts
@@ -57108,11 +57451,11 @@ var branch = compile(SessionBranchSchema);
 var viewQuery = compile(MultiplexQuerySchema);
 var cachedBundles = new Map;
 async function loadStandaloneBundle(bundlePath) {
-  const resolved = bundlePath ?? ["./rph-app.js", "../../rph-app.js"].map((path) => fileURLToPath(new URL(path, import.meta.url))).find((path) => existsSync4(path));
+  const resolved = bundlePath ?? ["./rph-app.js", "../../rph-app.js"].map((path) => fileURLToPath2(new URL(path, import.meta.url))).find((path) => existsSync4(path));
   if (resolved) {
     let pending = cachedBundles.get(resolved);
     if (!pending) {
-      pending = readFile3(resolved).then((buf) => new Uint8Array(buf)).catch((err) => {
+      pending = readFile4(resolved).then((buf) => new Uint8Array(buf)).catch((err) => {
         cachedBundles.delete(resolved);
         throw err;
       });
@@ -57257,6 +57600,20 @@ async function serve(services, listen) {
       deleteSession: ({ id }) => remove(id),
       retryWorker: ({ id }) => retry(id),
       migrateLegacy,
+      async readActorEvents({ id, ...cursor }, callCtx) {
+        const active = () => ["running", "starting"].includes(workers.state()[id]?.status);
+        if (!active()) {
+          const idle = await readPlane.idleActorEvents(id, cursor.afterEventSeq);
+          if (!active())
+            return idle;
+        }
+        const ref = await host.get(SessionContract, { id }, callCtx);
+        try {
+          return await ref.readActorEvents(cursor, callCtx);
+        } finally {
+          ref.release();
+        }
+      },
       readConversation: (args, callCtx) => readPlane.readConversation(args, callCtx),
       readContextInventory: (args, callCtx) => readPlane.readContextInventory(args, callCtx),
       readActors: ({ id }) => readPlane.readActors(id),
@@ -57546,8 +57903,8 @@ async function serve(services, listen) {
 // src/daemon/migrate/pg-migrator.ts
 import { createHash as createHash4 } from "node:crypto";
 import { existsSync as existsSync5 } from "node:fs";
-import { opendir, readFile as readFile4, stat as stat3 } from "node:fs/promises";
-import { basename as basename2, dirname as dirname3, join as join4, relative, resolve as resolve5, sep } from "node:path";
+import { opendir, readFile as readFile5, stat as stat3 } from "node:fs/promises";
+import { basename as basename2, dirname as dirname3, join as join4, relative, resolve as resolve6, sep } from "node:path";
 
 // src/daemon/migrate/pg-pages.ts
 var MAX_ROWS = 250;
@@ -57660,7 +58017,7 @@ async function insertRows(tx, table, sessionId, rows) {
 import { stat as stat2 } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 
-// node_modules/@earendil-works/chord/dist/sqlite/node.js
+// ../../node_modules/@earendil-works/chord/dist/sqlite/node.js
 import { mkdir as mkdir4 } from "node:fs/promises";
 import { dirname as dirname2 } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -58560,7 +58917,7 @@ async function* walkFiles(dir, depth = 0) {
   }
 }
 async function migrateSqliteTreeToPostgres(dataDir, catalog, signal) {
-  const root = resolve5(dataDir);
+  const root = resolve6(dataDir);
   const report = { discovered: 0, indexed: 0, imported: 0, skipped: 0, errors: [] };
   await ensurePostgresDurableSchema(catalog.sql);
   const indexPath = join4(root, "index.sqlite");
@@ -58592,7 +58949,7 @@ async function migrateSqliteTreeToPostgres(dataDir, catalog, signal) {
           const rows = await idxDb.all("SELECT id, kind, title, scope_json, db_path, archived, created_at, updated_at, meta_json FROM sessions");
           const byDb = new Map;
           for (const row of rows) {
-            const path = resolve5(row.db_path);
+            const path = resolve6(row.db_path);
             const list = byDb.get(path) ?? [];
             list.push(row);
             byDb.set(path, list);
@@ -58685,7 +59042,7 @@ async function migrateSqliteTreeToPostgres(dataDir, catalog, signal) {
     if (!type || !file.endsWith(".json") && type !== "talks")
       continue;
     try {
-      const value = JSON.parse(await readFile4(file, "utf8"));
+      const value = JSON.parse(await readFile5(file, "utf8"));
       const id = value.session ?? value.id ?? segment(basename2(file, ".json").split("~").at(-1));
       if (type === "talks" && parts.at(-2) !== "talks" && parts.at(-2) !== "_") {
         value.chat ??= segment(parts.at(-2));
@@ -58699,7 +59056,7 @@ async function migrateSqliteTreeToPostgres(dataDir, catalog, signal) {
   for (const dbPath of databases) {
     if (signal?.aborted)
       return report;
-    const absPath = resolve5(dbPath);
+    const absPath = resolve6(dbPath);
     if (importedDbPaths.has(absPath))
       continue;
     const sourceKey = `seat:${absPath}`;
@@ -58835,7 +59192,7 @@ async function migrateSqliteTreeToPostgres(dataDir, catalog, signal) {
   for (const row of registered) {
     if (typeof row.meta.dbPath !== "string")
       continue;
-    const path = resolve5(row.meta.dbPath);
+    const path = resolve6(row.meta.dbPath);
     if (importedDbPaths.has(path) || receipts.has(`seat:${path}#${row.id}`) || receipts.has(indexSeatKey(path)) || receipts.has(`seat:${path}`))
       continue;
     const group = pending.get(path) ?? [];
@@ -58883,6 +59240,105 @@ async function migrateSqliteTreeToPostgres(dataDir, catalog, signal) {
   return report;
 }
 
+// src/daemon/migrate/orphan-tasks.ts
+async function retire2(tx, tasks) {
+  const ids = new Set(tasks.map((t) => t.id));
+  const approvals = await tx.doc(PendingApprovals);
+  const questions = await tx.doc(PendingQuestions);
+  const parked = await tx.doc(Parked);
+  await reconcileRoomDeliveries(tx, tasks.map((task) => task.id));
+  for (const id of ids) {
+    delete approvals.byTask[id];
+    delete questions.byTask[id];
+    delete parked.byTask[id];
+  }
+  const settling = [];
+  for (const conversation of new Set(tasks.map((t) => t.conversationId))) {
+    const live = await tx.doc(LiveDoc, conversation);
+    const run = live.run;
+    if (run && ids.has(run.taskId)) {
+      if (run.afterRun === undefined) {
+        const inputs = [...run.inputs];
+        settling.push(...inputs);
+        live.runFailure = {
+          inputs,
+          taskId: run.taskId,
+          reason: "aborted",
+          ...run.first !== undefined && { first: run.first }
+        };
+      }
+      delete live.run;
+      delete live.generation;
+      delete live.tools;
+      delete live.nestedTools;
+    }
+    if (live.compactions) {
+      live.compactions = live.compactions.filter((c) => !ids.has(c.taskId));
+      if (!live.compactions.length)
+        delete live.compactions;
+    }
+  }
+  const { byNode } = await tx.doc(Waiters2);
+  for (const [node, waiter] of Object.entries(byNode)) {
+    if (waiter.taskId !== undefined && ids.has(waiter.taskId))
+      await clearWaitEdge(tx, node);
+  }
+  if (settling.length)
+    await releaseSubmissionEpoch(tx, ...settling);
+  await markCancelled(tx, tasks, "startup_orphan_sweep", true);
+  for (const id of settling)
+    tx.settleSubmission(id, { status: "unanswered", reason: "aborted" });
+}
+async function sweepSession(sql, workerLeasePool, sessionId) {
+  const storage = await openPostgresStorage(sql, sessionId, { workerLeasePool });
+  const session = createSession(storage);
+  let count = 0;
+  try {
+    for (;; ) {
+      const rows = await sql`
+        SELECT record, status FROM rph_tasks WHERE session_id = ${sessionId}
+          AND (status NOT IN ('terminal', 'cancelled') OR draining_status IS NOT NULL)
+        ORDER BY id LIMIT ${MAX_ROWS}
+      `;
+      if (!rows.length)
+        return count;
+      const tasks = rows.map((row) => JSON.parse(row.record));
+      await session.commit((tx) => retire2(tx, tasks), BACKGROUND_CONTEXT);
+      count += rows.filter((row) => row.status !== "cancelled").length;
+      if (rows.length < MAX_ROWS)
+        return count;
+    }
+  } finally {
+    await session.close(BACKGROUND_CONTEXT);
+  }
+}
+async function sweepOrphanTasks(pg) {
+  const locks = createPostgresPool(pg.connectionUrl, { max: 1 });
+  let count = 0, after = "";
+  try {
+    for (;; ) {
+      const sessions = await pg.sql`
+        SELECT DISTINCT session_id FROM rph_tasks WHERE session_id > ${after}
+          AND (status NOT IN ('terminal', 'cancelled') OR draining_status IS NOT NULL)
+        ORDER BY session_id LIMIT ${MAX_ROWS}
+      `;
+      for (const { session_id } of sessions) {
+        after = session_id;
+        try {
+          count += await sweepSession(pg.sql, locks, session_id);
+        } catch (error) {
+          if (!(error instanceof WorkerLeaseBusy))
+            throw error;
+        }
+      }
+      if (sessions.length < MAX_ROWS)
+        return count;
+    }
+  } finally {
+    await locks.end({ timeout: 5 });
+  }
+}
+
 // src/daemon/migrate/pg-providers.ts
 async function repairAgentProviders(sql) {
   let repaired = 0;
@@ -58902,7 +59358,7 @@ async function repairAgentProviders(sql) {
             AND d.id = r.document_id AND d.retired_at IS NULL
           )
         UNION ALL
-        SELECT session_id, id, true FROM rph_tasks WHERE status <> 'terminal' AND record LIKE '%"connection:%'
+        SELECT session_id, id, true FROM rph_tasks WHERE status NOT IN ('terminal', 'cancelled') AND record LIKE '%"connection:%'
       ) candidates
       ${after ? sql`WHERE (session_id, id) > (${after.session_id}, ${after.id})` : sql``}
       ORDER BY session_id, id LIMIT ${MAX_ROWS}
@@ -58916,7 +59372,7 @@ async function repairAgentProviders(sql) {
           return false;
         if (task) {
           const [row] = await tx`
-            SELECT record FROM rph_tasks WHERE session_id = ${session_id} AND id = ${id} AND status <> 'terminal' FOR UPDATE
+            SELECT record FROM rph_tasks WHERE session_id = ${session_id} AND id = ${id} AND status NOT IN ('terminal', 'cancelled') FOR UPDATE
           `;
           if (!row)
             return false;
@@ -59260,7 +59716,7 @@ async function supervisor(mode, options) {
 }
 async function createRphDaemon(options) {
   const started = performance.now();
-  const workerBundlePath = options.workerBundlePath ?? ["./workers/rph-worker.js", "./rph-worker.js", "../workers/rph-worker.js"].map((path) => fileURLToPath2(new URL(path, import.meta.url))).find((path) => existsSync6(path));
+  const workerBundlePath = options.workerBundlePath ?? ["./workers/rph-worker.js", "./rph-worker.js", "../workers/rph-worker.js"].map((path) => fileURLToPath3(new URL(path, import.meta.url))).find((path) => existsSync6(path));
   const { workerMode = workerBundlePath ? "prebuilt" : "plugins", onError = () => {} } = options;
   const source = options.hostModels;
   if (source?.listModels)
@@ -59370,6 +59826,9 @@ async function createRphDaemon(options) {
   }
   try {
     catalog = await SessionCatalog.open(options.dataDir, { pg, ownsPg: false });
+    const swept = await sweepOrphanTasks(pg);
+    process.stderr.write(JSON.stringify({ event: "rph.orphan_tasks_swept", count: swept }) + `
+`);
     await repairAgentProviders(pg.sql);
     const readPlane = createReadPlane({
       sql: pg.sql,

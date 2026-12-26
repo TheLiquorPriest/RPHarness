@@ -1,0 +1,1 @@
+{"version":3,"file":"lease.d.ts","sourceRoot":"","sources":["../../../src/storage/postgres/lease.ts"],"names":[],"mappings":"AAGA,OAAO,KAAK,EAAE,GAAG,EAAE,MAAM,UAAU,CAAC;AAEpC,qBAAa,eAAgB,SAAQ,KAAK;IACxC,cAA+C;CAChD;AAED,wBAAsB,kBAAkB,CAAC,IAAI,EAAE,GAAG,EAAE,SAAS,EAAE,MAAM;;;GA+CpE"}

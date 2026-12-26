@@ -169,6 +169,12 @@ export declare const CatalogContract: import("@earendil-works/chord").Contract<{
                     id: string;
                 }>, import("@earendil-works/chord").BooleanSchema>;
                 readonly migrateLegacy: import("@earendil-works/chord").Method<Schema<{}>, Schema<MigrationReport>>;
+                readonly readActorEvents: import("@earendil-works/chord").Method<Schema<{
+                    conversationId?: string | undefined;
+                    afterEventSeq: number;
+                    limit?: number | undefined;
+                    id: string;
+                }>, Schema<import("./index.ts").ReadActorEventsResult>>;
                 readonly readConversation: import("@earendil-works/chord").Method<Schema<{
                     id: string;
                     conversationId?: number | undefined;
@@ -436,6 +442,8 @@ export declare const SessionContract: import("@earendil-works/chord").Contract<{
                     submissionId?: number | undefined;
                 }>, import("@earendil-works/chord").BooleanSchema>;
                 readonly abortEpoch: import("@earendil-works/chord").Method<Schema<import("./index.ts").AbortEpochInput>, Schema<import("./index.ts").AbortEpochResult>>;
+                readonly cutoffActors: import("@earendil-works/chord").Method<Schema<import("./index.ts").CutoffActorsInput>, Schema<import("./index.ts").CutoffActorsResult>>;
+                readonly readActorEvents: import("@earendil-works/chord").Method<Schema<import("./index.ts").ReadActorEventsInput>, Schema<import("./index.ts").ReadActorEventsResult>>;
                 readonly holdScope: import("@earendil-works/chord").Method<Schema<import("./index.ts").ScopedHoldInput>, Schema<import("./index.ts").ScopedHoldResult>>;
                 readonly hotSwapModel: import("@earendil-works/chord").Method<Schema<import("./index.ts").HotSwapModelInput>, Schema<import("./index.ts").HotSwapModelResult>>;
                 readonly readEvents: import("@earendil-works/chord").Method<Schema<import("./index.ts").ReadEventsInput>, Schema<import("./index.ts").ReadEventsResult>>;

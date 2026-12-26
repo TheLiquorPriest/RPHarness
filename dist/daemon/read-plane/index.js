@@ -2,7 +2,7 @@ import { buildContextInventory, previewFromEntry } from "../../context/window/zo
 import { conversationTip, curateWindowDirect, loadConversationChain, materializeDoc, queryFullWindowEntries, readDocumentSlice, resolveConversationId, } from "./windows.js";
 export { loadConversationChain, materializeDocById, queryFullWindowEntries } from "./windows.js";
 import { multiplexReads } from "./multiplex.js";
-import { seatId } from "../../multiplex/adapter/index.js";
+import { canonicalizeActorId, canonicalRoom, seatId } from "../../multiplex/adapter/ids.js";
 import { seatTurnKind } from "../../multiplex/adapter/turns.js";
 import { asMessage, asRoom } from "../../multiplex/adapter/views.js";
 import { visibleRoom } from "../../core/rooms/engine.js";
@@ -42,7 +42,7 @@ async function queryEntryPage(sql, sessionId, segments, opts) {
 async function readTaskGraph(sql, sessionId) {
     const rows = await sql `
     SELECT record FROM rph_tasks
-    WHERE session_id = ${sessionId} AND status <> 'terminal'
+    WHERE session_id = ${sessionId} AND status NOT IN ('terminal', 'cancelled')
     ORDER BY id ASC
   `;
     const tasks = {};
@@ -205,11 +205,11 @@ export function createReadPlane(options) {
         if (projected) {
             const rooms = projected.view.visibleChannels.map(c => {
                 const saved = byId?.["room:" + c.id];
-                return { ...asRoom(c, saved), ...(!args.roomId && saved && { messageCount: saved.messageCount }) };
+                return { ...canonicalRoom(asRoom(c, saved)), ...(!args.roomId && saved && { messageCount: saved.messageCount }) };
             });
             return { rooms, ...(args.roomId && { messages: projected.view.messages.map(asMessage) }) };
         }
-        const rooms = Object.values(byId ?? {}).filter(r => !r.archetype && visibleRoom(r, viewerSeatId));
+        const rooms = Object.values(byId ?? {}).filter(r => !r.archetype && visibleRoom(r, viewerSeatId)).map(canonicalRoom);
         if (!args.roomId)
             return { rooms };
         const target = rooms.find(r => r.id === args.roomId);
@@ -218,7 +218,7 @@ export function createReadPlane(options) {
         const end = Math.min(target.messageCount + 1, args.before ?? Infinity);
         const start = Math.max(1, end - (args.limit ?? 50));
         const messages = await Promise.all(Array.from({ length: end - start }, (_, i) => materializeDoc(sql, args.id, "rph.room.message", "session", 0, "room:" + target.id + ":" + (start + i))));
-        return { rooms, messages: messages.filter(Boolean) };
+        return { rooms, messages: messages.filter(Boolean).map(m => ({ ...m, actorId: canonicalizeActorId(m.actorId) })) };
     }
     // Pi entries are immutable. Cache only the compact projection at an indexed
     // conversation tip, never the raw messages or mutable model capacity.
@@ -367,7 +367,7 @@ export function createReadPlane(options) {
             readActors(args.id),
             resolveModels(args.id, session.scope, ctx),
             sql `SELECT 1 FROM rph_tasks WHERE session_id = ${args.id} AND conversation_id = ${conversationId}
-        AND status <> 'terminal' LIMIT 1`,
+        AND status NOT IN ('terminal', 'cancelled') LIMIT 1`,
         ]);
         const modelRef = agentDoc?.model;
         const { capacity, connectionName } = findCapacity(agentDoc, models);
@@ -452,11 +452,18 @@ export function createReadPlane(options) {
     }
     return {
         readConversation,
+        async idleActorEvents(id, afterEventSeq) {
+            // No worker owns this ring. Its unused reservation is a replay gap,
+            // so a subscriber can refresh without starting an idle session.
+            const seq = await materializeDoc(sql, id, "rph.event-seq", "session", 0);
+            const headEventSeq = Number(seq?.reservedUntil ?? 0);
+            return { events: [], headEventSeq, gapDetected: afterEventSeq < headEventSeq };
+        },
         readContextInventory,
         readActors,
         readRooms,
         async readMultiplexView(args) {
-            return structuredClone((await multiplex(args))?.view ?? null);
+            return structuredClone((await multiplex({ ...args, viewerSeatId: seatId(args.viewerSeatId) }))?.view ?? null);
         },
         readStandingSummary,
         listCompactions,

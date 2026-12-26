@@ -58,7 +58,7 @@ var __esm = (fn, res, err) => () => {
 };
 var __require = /* @__PURE__ */ createRequire(import.meta.url);
 
-// node_modules/@earendil-works/pi-telemetry/dist/metrics.js
+// ../../node_modules/@earendil-works/pi-telemetry/dist/metrics.js
 function createTypedMetrics(metrics, schemas) {
   const definitions = new Map;
   for (const schema of schemas) {
@@ -72,7 +72,7 @@ function createTypedMetrics(metrics, schemas) {
   };
 }
 
-// node_modules/@earendil-works/pi-telemetry/dist/noop.js
+// ../../node_modules/@earendil-works/pi-telemetry/dist/noop.js
 async function startNoopSpan(_options, callback) {
   return callback(noopTelemetrySpan);
 }
@@ -105,7 +105,7 @@ var init_noop = __esm(() => {
   NOOP_TELEMETRY_CONTEXT = noopTelemetrySpan;
 });
 
-// node_modules/@earendil-works/pi-telemetry/dist/memory.js
+// ../../node_modules/@earendil-works/pi-telemetry/dist/memory.js
 var anchor, contextCarriers;
 var init_memory = __esm(() => {
   init_noop();
@@ -113,7 +113,7 @@ var init_memory = __esm(() => {
   contextCarriers = new WeakMap;
 });
 
-// node_modules/@earendil-works/pi-telemetry/dist/index.js
+// ../../node_modules/@earendil-works/pi-telemetry/dist/index.js
 function defineTelemetrySchema(schema) {
   return schema;
 }
@@ -129,7 +129,7 @@ var init_dist = __esm(() => {
   init_memory();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/utils/text.js
+// ../../node_modules/@earendil-works/pi-ai/dist/utils/text.js
 function contentText2(content, separator = `
 `) {
   if (typeof content === "string")
@@ -164,7 +164,7 @@ function ownedSlice2(text, start, end = text.length) {
   return `${text.slice(start, end)} `.slice(0, -1);
 }
 
-// node_modules/@earendil-works/pi-ai/dist/utils/estimate.js
+// ../../node_modules/@earendil-works/pi-ai/dist/utils/estimate.js
 function calculateContextTokens(usage) {
   return usage.totalTokens || usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
 }
@@ -249,7 +249,7 @@ function estimateToolsTokens(tools) {
 var CHARS_PER_TOKEN = 3.5, ESTIMATED_IMAGE_CHARS = 4800;
 var init_estimate = () => {};
 
-// node_modules/@earendil-works/pi-ai/dist/utils/transcript.js
+// ../../node_modules/@earendil-works/pi-ai/dist/utils/transcript.js
 function createInitialSystemMessage(systemPrompt, tools) {
   const hasSystemPrompt = systemPrompt !== undefined && systemPrompt.length > 0;
   const hasTools = tools !== undefined && tools.length > 0;
@@ -390,7 +390,7 @@ function resolveTranscriptTools(messages, support) {
 }
 var init_transcript = () => {};
 
-// node_modules/partial-json/dist/options.js
+// ../../node_modules/partial-json/dist/options.js
 var require_options = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.Allow = exports.ALL = exports.COLLECTION = exports.ATOM = exports.SPECIAL = exports.INF = exports._INFINITY = exports.INFINITY = exports.NAN = exports.BOOL = exports.NULL = exports.OBJ = exports.ARR = exports.NUM = exports.STR = undefined;
@@ -412,7 +412,7 @@ var require_options = __commonJS(function(exports) {
   exports.default = exports.Allow;
 });
 
-// node_modules/partial-json/dist/index.js
+// ../../node_modules/partial-json/dist/index.js
 var require_dist = __commonJS(function(exports) {
   var __createBinding = exports && exports.__createBinding || (Object.create ? function(o, m, k, k2) {
     if (k2 === undefined)
@@ -626,7 +626,7 @@ var require_dist = __commonJS(function(exports) {
   exports.parse = parse;
 });
 
-// node_modules/@earendil-works/pi-ai/dist/utils/json-parse.js
+// ../../node_modules/@earendil-works/pi-ai/dist/utils/json-parse.js
 function isControlCharacter(char) {
   const codePoint = char.codePointAt(0);
   return codePoint !== undefined && codePoint >= 0 && codePoint <= 31;
@@ -727,7 +727,7 @@ var init_json_parse = __esm(() => {
   VALID_JSON_ESCAPES = new Set(['"', "\\", "/", "b", "f", "n", "r", "t"]);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/utils/streaming-json.js
+// ../../node_modules/@earendil-works/pi-ai/dist/utils/streaming-json.js
 class StreamingJsonParser {
   #root = undefined;
   #done = false;
@@ -1141,7 +1141,7 @@ var init_streaming_json = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/utils/uuid.js
+// ../../node_modules/@earendil-works/pi-ai/dist/utils/uuid.js
 function uuidv72(timestampMs) {
   const requestedTimestamp = timestampMs ?? Date.now();
   if (!Number.isInteger(requestedTimestamp) || requestedTimestamp < 0 || requestedTimestamp > MAX_UUID_V7_TIMESTAMP) {
@@ -1177,7 +1177,7 @@ var init_uuid = __esm(() => {
   MAX_SEQUENCE2 = (1n << 41n) - 1n;
 });
 
-// node_modules/@earendil-works/pi-ai/dist/session-resources.js
+// ../../node_modules/@earendil-works/pi-ai/dist/session-resources.js
 function registerSessionResourceCleanup(cleanup) {
   sessionResourceCleanups.add(cleanup);
   return () => {
@@ -1202,10 +1202,10 @@ var init_session_resources = __esm(() => {
   sessionResourceCleanups = new Set;
 });
 
-// node_modules/@earendil-works/pi-ai/dist/utils/version.js
+// ../../node_modules/@earendil-works/pi-ai/dist/utils/version.js
 var PI_AI_VERSION = "1.10.0";
 
-// node_modules/@earendil-works/pi-ai/dist/utils/identity.js
+// ../../node_modules/@earendil-works/pi-ai/dist/utils/identity.js
 function mergeClientIdentity(...sources) {
   let merged;
   for (const source of sources) {
@@ -1330,7 +1330,7 @@ var init_identity = __esm(() => {
   PI_ATTRIBUTION = { name: "pi", url: "https://pi.dev", categories: ["cli-agent"] };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/utils/event-stream.js
+// ../../node_modules/@earendil-works/pi-ai/dist/utils/event-stream.js
 class FifoQueue {
   incoming = [];
   outgoing = [];
@@ -1444,7 +1444,7 @@ var init_event_stream = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/lazy.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/lazy.js
 function createSetupErrorMessage(model, error, timestamp, stopReason) {
   return {
     role: "assistant",
@@ -1531,7 +1531,7 @@ var init_lazy = __esm(() => {
   init_event_stream();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/auth/context.js
+// ../../node_modules/@earendil-works/pi-ai/dist/auth/context.js
 function getProcessEnv() {
   const proc = globalThis.process;
   return proc?.env;
@@ -1567,7 +1567,7 @@ var __rewriteRelativeImportExtension = function(path, preserveJsx) {
   return path;
 }, importNodeModule = (specifier) => import(__rewriteRelativeImportExtension(specifier));
 
-// node_modules/@earendil-works/pi-ai/dist/utils/abort.js
+// ../../node_modules/@earendil-works/pi-ai/dist/utils/abort.js
 function abortReason(signal) {
   if (signal.reason !== undefined)
     return signal.reason;
@@ -1612,7 +1612,7 @@ function raceWithAbortSignal(operation, signal) {
   });
 }
 
-// node_modules/@earendil-works/pi-ai/dist/auth/credential-store.js
+// ../../node_modules/@earendil-works/pi-ai/dist/auth/credential-store.js
 class InMemoryCredentialStore {
   credentials = new Map;
   chains = new Map;
@@ -1658,7 +1658,7 @@ class InMemoryCredentialStore {
 }
 var init_credential_store = () => {};
 
-// node_modules/@earendil-works/pi-ai/dist/utils/diagnostics.js
+// ../../node_modules/@earendil-works/pi-ai/dist/utils/diagnostics.js
 function formatThrownValue(value) {
   if (value instanceof Error)
     return value.message || value.name;
@@ -1684,7 +1684,7 @@ function appendAssistantMessageDiagnostic(message, diagnostic) {
   message.diagnostics = [...message.diagnostics ?? [], diagnostic];
 }
 
-// node_modules/@earendil-works/pi-ai/dist/utils/models-error.js
+// ../../node_modules/@earendil-works/pi-ai/dist/utils/models-error.js
 function withCauseDetail(message, cause) {
   if (cause === undefined || cause === null)
     return message;
@@ -1705,7 +1705,7 @@ var init_models_error = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/auth/resolve.js
+// ../../node_modules/@earendil-works/pi-ai/dist/auth/resolve.js
 function resolveProviderAuth(provider, credentials, authContext, overrides) {
   const signal = operationSignal(overrides?.signal);
   return raceWithAbortSignal(resolveProviderAuthWithSignal(provider, credentials, authContext, overrides, signal), signal);
@@ -1810,7 +1810,7 @@ var init_resolve = __esm(() => {
   DEFAULT_OAUTH_MINIMUM_VALIDITY_MS = 5 * 60 * 1000;
 });
 
-// node_modules/@earendil-works/pi-ai/dist/models-store.js
+// ../../node_modules/@earendil-works/pi-ai/dist/models-store.js
 class InMemoryModelsStore {
   entries = new Map;
   async read(providerId, options) {
@@ -1828,7 +1828,7 @@ class InMemoryModelsStore {
   }
 }
 
-// node_modules/@earendil-works/pi-ai/dist/telemetry.js
+// ../../node_modules/@earendil-works/pi-ai/dist/telemetry.js
 function createInstruments(adapter) {
   const metrics = createTypedMetrics(adapter, [AI_TELEMETRY_SCHEMA]);
   return {
@@ -2020,7 +2020,7 @@ var init_telemetry = __esm(() => {
   instrumentCache = new WeakMap;
 });
 
-// node_modules/@earendil-works/pi-ai/dist/utils/model-operations.js
+// ../../node_modules/@earendil-works/pi-ai/dist/utils/model-operations.js
 function getModelType(model) {
   return model.type ?? "chat";
 }
@@ -2073,7 +2073,7 @@ var init_model_operations = __esm(() => {
   init_models_error();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/models.js
 function hasKnownModelType(model) {
   return Object.hasOwn(KNOWN_MODEL_TYPES, getModelType(model));
 }
@@ -2757,7 +2757,7 @@ var init_models = __esm(() => {
   EXTENDED_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/bedrock-converse-stream.lazy.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/bedrock-converse-stream.lazy.js
 function setBedrockProviderModule(module) {
   bedrockModuleLoader = async () => module;
 }
@@ -2776,7 +2776,7 @@ var init_bedrock_converse_stream_lazy = __esm(() => {
   init_lazy();
 });
 
-// node_modules/openai/internal/tslib.mjs
+// ../../node_modules/openai/internal/tslib.mjs
 function __classPrivateFieldSet(receiver, state, value, kind, f) {
   if (kind === "m")
     throw new TypeError("Private method is not writable");
@@ -2795,7 +2795,7 @@ function __classPrivateFieldGet(receiver, state, kind, f) {
 }
 var init_tslib = () => {};
 
-// node_modules/openai/internal/utils/uuid.mjs
+// ../../node_modules/openai/internal/utils/uuid.mjs
 var uuid4 = function() {
   const { crypto: crypto2 } = globalThis;
   if (crypto2?.randomUUID) {
@@ -2807,7 +2807,7 @@ var uuid4 = function() {
   return "10000000-1000-4000-8000-100000000000".replace(/[018]/g, (c) => (+c ^ randomByte() & 15 >> +c / 4).toString(16));
 };
 
-// node_modules/openai/internal/errors.mjs
+// ../../node_modules/openai/internal/errors.mjs
 function isAbortError(err) {
   return typeof err === "object" && err !== null && (("name" in err) && err.name === "AbortError" || ("message" in err) && String(err.message).includes("FetchRequestCanceledException"));
 }
@@ -2835,7 +2835,7 @@ var castToError = (err) => {
   return new Error(err);
 };
 
-// node_modules/openai/core/error.mjs
+// ../../node_modules/openai/core/error.mjs
 var OpenAIError, APIError, APIUserAbortError, APIConnectionError, APIConnectionTimeoutError, BadRequestError, AuthenticationError, PermissionDeniedError, NotFoundError, ConflictError, UnprocessableEntityError, RateLimitError, InternalServerError, LengthFinishReasonError, ContentFilterFinishReasonError, InvalidWebhookSignatureError, OAuthError, SubjectTokenProviderError;
 var init_error = __esm(() => {
   OpenAIError = class OpenAIError extends Error {
@@ -2972,7 +2972,7 @@ var init_error = __esm(() => {
   };
 });
 
-// node_modules/openai/internal/utils/values.mjs
+// ../../node_modules/openai/internal/utils/values.mjs
 function maybeObj(x) {
   if (typeof x !== "object") {
     return {};
@@ -3015,7 +3015,7 @@ var init_values = __esm(() => {
   isReadonlyArray = isArray;
 });
 
-// node_modules/openai/internal/utils/sleep.mjs
+// ../../node_modules/openai/internal/utils/sleep.mjs
 var sleep2 = (ms, ...signals) => new Promise((resolve, reject) => {
   const activeSignals = [...new Set(signals.filter((signal) => signal != null))];
   let timeout;
@@ -3064,7 +3064,7 @@ var sleep2 = (ms, ...signals) => new Promise((resolve, reject) => {
   }
 });
 
-// node_modules/openai/internal/utils/abort.mjs
+// ../../node_modules/openai/internal/utils/abort.mjs
 function subscribeWeakly(signal, reference, registry) {
   let subscription = subscriptions.get(signal);
   if (!subscription) {
@@ -3135,7 +3135,7 @@ var init_abort = __esm(() => {
   subscriptions = new WeakMap;
 });
 
-// node_modules/openai/internal/shims.mjs
+// ../../node_modules/openai/internal/shims.mjs
 function getDefaultFetch() {
   if (typeof fetch !== "undefined") {
     return fetch;
@@ -3206,7 +3206,7 @@ async function CancelReadableStream(stream) {
   await cancelPromise;
 }
 
-// node_modules/openai/internal/utils/bytes.mjs
+// ../../node_modules/openai/internal/utils/bytes.mjs
 function encodeUTF8(str) {
   let encoder;
   return (encodeUTF8_ ?? (encoder = new globalThis.TextEncoder, encodeUTF8_ = encoder.encode.bind(encoder)))(str);
@@ -3217,7 +3217,7 @@ function decodeUTF8(bytes) {
 }
 var encodeUTF8_, decodeUTF8_;
 
-// node_modules/openai/internal/decoders/line.mjs
+// ../../node_modules/openai/internal/decoders/line.mjs
 class LineDecoder {
   constructor() {
     _LineDecoder_instances.add(this);
@@ -3367,7 +3367,7 @@ var init_line = __esm(() => {
   LineDecoder.NEWLINE_REGEXP = /\r\n|[\n\r]/g;
 });
 
-// node_modules/openai/internal/utils/log.mjs
+// ../../node_modules/openai/internal/utils/log.mjs
 function noop() {}
 function makeLogFn(fnLevel, logger, logLevel) {
   if (!logger || levelNumbers[fnLevel] > levelNumbers[logLevel]) {
@@ -3505,7 +3505,7 @@ var init_log = __esm(() => {
   ]);
 });
 
-// node_modules/openai/core/streaming.mjs
+// ../../node_modules/openai/core/streaming.mjs
 function isTransportAbortError(error) {
   return !(error instanceof APIError) && isAbortError(error);
 }
@@ -4061,7 +4061,7 @@ var init_streaming = __esm(() => {
   };
 });
 
-// node_modules/openai/internal/parse.mjs
+// ../../node_modules/openai/internal/parse.mjs
 async function defaultParseResponse(client, props) {
   const { response, requestLogID, retryOfRequestLogID, startTime } = props;
   let jsonBodyLength;
@@ -4133,10 +4133,10 @@ var init_parse = __esm(() => {
   init_log();
 });
 
-// node_modules/openai/version.mjs
+// ../../node_modules/openai/version.mjs
 var VERSION2 = "7.59.0";
 
-// node_modules/openai/internal/detect-platform.mjs
+// ../../node_modules/openai/internal/detect-platform.mjs
 function getDetectedPlatform() {
   if (typeof Deno !== "undefined" && Deno.build != null) {
     return "deno";
@@ -4261,7 +4261,7 @@ var isRunningInBrowser = () => {
 };
 var init_detect_platform = () => {};
 
-// node_modules/openai/internal/request-options.mjs
+// ../../node_modules/openai/internal/request-options.mjs
 function observeJSONRequestBody(body, observer) {
   let observers = jsonRequestBodyObservers.get(body);
   if (!observers) {
@@ -4312,7 +4312,7 @@ var init_request_options = __esm(() => {
   jsonRequestBodyObservers = new WeakMap;
 });
 
-// node_modules/openai/internal/qs/formats.mjs
+// ../../node_modules/openai/internal/qs/formats.mjs
 var default_format = "RFC3986", default_formatter, formatters, RFC1738 = "RFC1738";
 var init_formats = __esm(() => {
   default_formatter = String;
@@ -4322,7 +4322,7 @@ var init_formats = __esm(() => {
   };
 });
 
-// node_modules/openai/internal/qs/utils.mjs
+// ../../node_modules/openai/internal/qs/utils.mjs
 function is_buffer(obj) {
   if (!obj || typeof obj !== "object") {
     return false;
@@ -4403,7 +4403,7 @@ var init_utils = __esm(() => {
   })();
 });
 
-// node_modules/openai/internal/qs/stringify.mjs
+// ../../node_modules/openai/internal/qs/stringify.mjs
 function is_non_nullish_primitive(v) {
   return typeof v === "string" || typeof v === "number" || typeof v === "boolean" || typeof v === "symbol" || typeof v === "bigint";
 }
@@ -4639,7 +4639,7 @@ var init_stringify = __esm(() => {
   sentinel = {};
 });
 
-// node_modules/openai/internal/utils/query.mjs
+// ../../node_modules/openai/internal/utils/query.mjs
 function stringifyQuery(query) {
   return stringify(query, { arrayFormat: "brackets" });
 }
@@ -4647,7 +4647,7 @@ var init_query = __esm(() => {
   init_stringify();
 });
 
-// node_modules/openai/internal/data-residency.mjs
+// ../../node_modules/openai/internal/data-residency.mjs
 function resolveDataResidency(options) {
   if (options.dataResidency === null || options.dataResidency === undefined) {
     return;
@@ -4681,7 +4681,7 @@ var init_data_residency = __esm(() => {
   ]);
 });
 
-// node_modules/openai/core/api-promise.mjs
+// ../../node_modules/openai/core/api-promise.mjs
 var _APIPromise_client, APIPromise;
 var init_api_promise = __esm(() => {
   init_tslib();
@@ -4725,7 +4725,7 @@ var init_api_promise = __esm(() => {
   _APIPromise_client = new WeakMap;
 });
 
-// node_modules/openai/core/pagination.mjs
+// ../../node_modules/openai/core/pagination.mjs
 var _AbstractPage_client, AbstractPage, PagePromise, Page, CursorPage, ConversationCursorPage, NextCursorPage, TokenPage;
 var init_pagination = __esm(() => {
   init_tslib();
@@ -4916,7 +4916,7 @@ var init_pagination = __esm(() => {
   };
 });
 
-// node_modules/openai/auth/workload-identity-auth.mjs
+// ../../node_modules/openai/auth/workload-identity-auth.mjs
 function calculateExpiresAt(expiresIn, exchangeStartedAt) {
   if (typeof expiresIn !== "number" || !Number.isFinite(expiresIn) || expiresIn <= 0) {
     throw new OpenAIError("Token exchange response has invalid 'expires_in' field");
@@ -5111,7 +5111,7 @@ var init_workload_identity_auth = __esm(() => {
   READ_NATIVE_RESPONSE_BODY = NATIVE_RESPONSE_PROTOTYPE.arrayBuffer;
 });
 
-// node_modules/openai/internal/auth/x509-api-origin.mjs
+// ../../node_modules/openai/internal/auth/x509-api-origin.mjs
 function assertX509APIOrigin(value) {
   let target;
   try {
@@ -5135,7 +5135,7 @@ var init_x509_api_origin = __esm(() => {
   init_log();
 });
 
-// node_modules/openai/internal/headers.mjs
+// ../../node_modules/openai/internal/headers.mjs
 function* iterateHeaders(headers) {
   if (!headers)
     return;
@@ -5204,7 +5204,7 @@ var init_headers = __esm(() => {
   httpTokenHeaderName = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 });
 
-// node_modules/openai/internal/auth/x509-transport-state-browser.mjs
+// ../../node_modules/openai/internal/auth/x509-transport-state-browser.mjs
 var exports_x509_transport_state_browser = {};
 __export(exports_x509_transport_state_browser, {
   findRegisteredX509Transport: () => findRegisteredX509Transport,
@@ -5242,7 +5242,7 @@ var init_x509_transport_state_browser = __esm(() => {
   findX509Credential = WeakMap.prototype.get.bind(approvedX509Credentials);
 });
 
-// node_modules/openai/internal/auth/x509-transport-state.js
+// ../../node_modules/openai/internal/auth/x509-transport-state.js
 var require_x509_transport_state = __commonJS(function(exports, module) {
   if (typeof module !== "undefined" && module !== globalThis.module && typeof exports !== "undefined" && exports === exports) {
     Object.defineProperty(exports, "__esModule", { value: true });
@@ -5268,7 +5268,7 @@ var require_x509_transport_state = __commonJS(function(exports, module) {
   }
 });
 
-// node_modules/openai/internal/auth/x509-transport-state.mjs
+// ../../node_modules/openai/internal/auth/x509-transport-state.mjs
 var nodeState, state, findRegisteredX509Transport3, rememberRegisteredX509Transport2, markTransientX509ConnectionError2, isTransientX509ConnectionError2, markRetryableX509IssuerError2, isRetryableX509IssuerError2, markApprovedX509Client2, isApprovedX509Client2, rememberX509OAuthError2, findX509OAuthError2, rememberX509Credential2, findX509Credential2;
 var init_x509_transport_state = __esm(() => {
   init_x509_transport_state_browser();
@@ -5290,7 +5290,7 @@ var init_x509_transport_state = __esm(() => {
   } = state);
 });
 
-// node_modules/openai/internal/auth/x509-transport-registry.mjs
+// ../../node_modules/openai/internal/auth/x509-transport-registry.mjs
 function resolveX509Transport(value) {
   if (!value || typeof value !== "object") {
     throw new OpenAIError("X.509 workload identity requires an approved X.509 transport capability.");
@@ -5322,7 +5322,7 @@ var init_x509_transport_registry = __esm(() => {
   x509TransportBrand = Symbol("X.509 transport capability");
 });
 
-// node_modules/openai/internal/auth/x509-workload-identity-auth.mjs
+// ../../node_modules/openai/internal/auth/x509-workload-identity-auth.mjs
 function assertSafeHeaders(headers) {
   for (const name of Headers.prototype.keys.call(headers)) {
     const canonical = name.toLowerCase().split("_").join("-");
@@ -5969,7 +5969,7 @@ var init_x509_workload_identity_auth = __esm(() => {
   };
 });
 
-// node_modules/openai/internal/auth/x509-credential-options.mjs
+// ../../node_modules/openai/internal/auth/x509-credential-options.mjs
 function normalizeX509CredentialOptions(options) {
   const { credential } = options;
   if (credential === undefined) {
@@ -6075,7 +6075,7 @@ var init_x509_credential_options = __esm(() => {
   init_x509_transport_state();
 });
 
-// node_modules/openai/internal/uploads.mjs
+// ../../node_modules/openai/internal/uploads.mjs
 function toStreamingFile(data, name, options) {
   if (typeof name !== "string" || !name) {
     throw new TypeError("toStreamingFile requires a non-empty file name");
@@ -6444,7 +6444,7 @@ var init_uploads = __esm(() => {
   streamingFormFinalizers = new WeakMap;
 });
 
-// node_modules/openai/internal/to-file.mjs
+// ../../node_modules/openai/internal/to-file.mjs
 async function toFile(value, name, options) {
   checkFileSupport();
   value = await value;
@@ -6506,20 +6506,20 @@ var init_to_file = __esm(() => {
   init_uploads();
 });
 
-// node_modules/openai/core/uploads.mjs
+// ../../node_modules/openai/core/uploads.mjs
 var init_uploads2 = __esm(() => {
   init_uploads();
   init_to_file();
 });
 
-// node_modules/openai/core/resource.mjs
+// ../../node_modules/openai/core/resource.mjs
 class APIResource {
   constructor(client) {
     this._client = client;
   }
 }
 
-// node_modules/openai/internal/utils/path.mjs
+// ../../node_modules/openai/internal/utils/path.mjs
 function encodeURIPath(str) {
   return str.replace(/[^A-Za-z0-9\-._~!$&'()*+,;=:@]+/g, encodeURIComponent);
 }
@@ -6583,7 +6583,7 @@ var init_path = __esm(() => {
   path = /* @__PURE__ */ createPathTagFunction(encodeURIPath);
 });
 
-// node_modules/openai/resources/chat/completions/messages.mjs
+// ../../node_modules/openai/resources/chat/completions/messages.mjs
 function resolveResourceRequestOptions(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -6650,12 +6650,12 @@ var init_messages = __esm(() => {
   };
 });
 
-// node_modules/openai/error.mjs
+// ../../node_modules/openai/error.mjs
 var init_error2 = __esm(() => {
   init_error();
 });
 
-// node_modules/openai/lib/parser.mjs
+// ../../node_modules/openai/lib/parser.mjs
 function isChatCompletionFunctionTool(tool) {
   return tool !== undefined && "function" in tool && tool.function !== undefined;
 }
@@ -6780,10 +6780,10 @@ var init_parser = __esm(() => {
   init_error2();
 });
 
-// node_modules/openai/lib/chatCompletionUtils.mjs
+// ../../node_modules/openai/lib/chatCompletionUtils.mjs
 var isAssistantMessage = (message) => message?.role === "assistant", isToolMessage = (message) => message?.role === "tool";
 
-// node_modules/openai/lib/EventStream.mjs
+// ../../node_modules/openai/lib/EventStream.mjs
 function captureNativeProxyDetector() {
   if (typeof process === "undefined") {
     return;
@@ -8182,12 +8182,12 @@ var init_EventStream = __esm(() => {
   };
 });
 
-// node_modules/openai/lib/RunnableFunction.mjs
+// ../../node_modules/openai/lib/RunnableFunction.mjs
 function isRunnableFunctionWithParse(fn) {
   return typeof fn.parse === "function";
 }
 
-// node_modules/openai/lib/AbstractChatCompletionRunner.mjs
+// ../../node_modules/openai/lib/AbstractChatCompletionRunner.mjs
 function normalizeToolCallIds(chatCompletion) {
   for (const choice of chatCompletion.choices) {
     for (const toolCall of choice.message.tool_calls ?? []) {
@@ -8608,7 +8608,7 @@ var init_AbstractChatCompletionRunner = __esm(() => {
   };
 });
 
-// node_modules/openai/lib/ChatCompletionRunner.mjs
+// ../../node_modules/openai/lib/ChatCompletionRunner.mjs
 var ChatCompletionRunner;
 var init_ChatCompletionRunner = __esm(() => {
   init_AbstractChatCompletionRunner();
@@ -8631,7 +8631,7 @@ var init_ChatCompletionRunner = __esm(() => {
   };
 });
 
-// node_modules/openai/_vendor/partial-json-parser/parser.mjs
+// ../../node_modules/openai/_vendor/partial-json-parser/parser.mjs
 function parseJSON(jsonString, allowPartial = Allow.ALL) {
   if (typeof jsonString !== "string") {
     throw new TypeError(`expecting str, got ${typeof jsonString}`);
@@ -8848,12 +8848,12 @@ var init_parser2 = __esm(() => {
   };
 });
 
-// node_modules/openai/streaming.mjs
+// ../../node_modules/openai/streaming.mjs
 var init_streaming2 = __esm(() => {
   init_streaming();
 });
 
-// node_modules/openai/lib/chat-completions/streaming.mjs
+// ../../node_modules/openai/lib/chat-completions/streaming.mjs
 function normalizeChatCompletionChunk(chunk) {
   if (!Array.isArray(chunk?.choices)) {
     return chunk;
@@ -8874,7 +8874,7 @@ function normalizeChatCompletionStream(stream) {
   return stream;
 }
 
-// node_modules/openai/lib/ChatCompletionStream.mjs
+// ../../node_modules/openai/lib/ChatCompletionStream.mjs
 function parseStructuredStreamingJSON(content) {
   try {
     return partialParse2(content);
@@ -10394,7 +10394,7 @@ var init_ChatCompletionStream = __esm(() => {
   };
 });
 
-// node_modules/openai/lib/ChatCompletionStreamingRunner.mjs
+// ../../node_modules/openai/lib/ChatCompletionStreamingRunner.mjs
 var ChatCompletionStreamingRunner;
 var init_ChatCompletionStreamingRunner = __esm(() => {
   init_ChatCompletionStream();
@@ -10449,7 +10449,7 @@ var init_ChatCompletionStreamingRunner = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/chat/completions/completions.mjs
+// ../../node_modules/openai/resources/chat/completions/completions.mjs
 function resolveResourceRequestOptions2(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -10565,7 +10565,7 @@ var init_completions = __esm(() => {
   Completions.Messages = Messages;
 });
 
-// node_modules/openai/resources/chat/chat.mjs
+// ../../node_modules/openai/resources/chat/chat.mjs
 var Chat;
 var init_chat = __esm(() => {
   init_completions();
@@ -10579,22 +10579,22 @@ var init_chat = __esm(() => {
   Chat.Completions = Completions;
 });
 
-// node_modules/openai/resources/chat/completions/index.mjs
+// ../../node_modules/openai/resources/chat/completions/index.mjs
 var init_completions2 = __esm(() => {
   init_messages();
   init_completions();
 });
 
-// node_modules/openai/resources/chat/index.mjs
+// ../../node_modules/openai/resources/chat/index.mjs
 var init_chat2 = __esm(() => {
   init_chat();
   init_completions2();
 });
 
-// node_modules/openai/resources/shared.mjs
+// ../../node_modules/openai/resources/shared.mjs
 var init_shared = () => {};
 
-// node_modules/openai/resources/admin/organization/admin-api-keys.mjs
+// ../../node_modules/openai/resources/admin/organization/admin-api-keys.mjs
 function resolveResourceRequestOptions3(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -10680,7 +10680,7 @@ var init_admin_api_keys = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/admin/organization/audit-logs.mjs
+// ../../node_modules/openai/resources/admin/organization/audit-logs.mjs
 function resolveResourceRequestOptions4(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -10757,7 +10757,7 @@ var init_audit_logs = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/admin/organization/certificates.mjs
+// ../../node_modules/openai/resources/admin/organization/certificates.mjs
 function resolveResourceRequestOptions5(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -10873,7 +10873,7 @@ var init_certificates = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/admin/organization/data-retention.mjs
+// ../../node_modules/openai/resources/admin/organization/data-retention.mjs
 function resolveResourceRequestOptions6(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -10896,7 +10896,7 @@ var init_data_retention = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/admin/organization/external-keys.mjs
+// ../../node_modules/openai/resources/admin/organization/external-keys.mjs
 function resolveResourceRequestOptions7(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -10988,7 +10988,7 @@ var init_external_keys = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/admin/organization/external-storage.mjs
+// ../../node_modules/openai/resources/admin/organization/external-storage.mjs
 function resolveResourceRequestOptions8(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -11080,7 +11080,7 @@ var init_external_storage = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/admin/organization/invites.mjs
+// ../../node_modules/openai/resources/admin/organization/invites.mjs
 function resolveResourceRequestOptions9(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -11166,7 +11166,7 @@ var init_invites = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/admin/organization/roles.mjs
+// ../../node_modules/openai/resources/admin/organization/roles.mjs
 function resolveResourceRequestOptions10(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -11259,7 +11259,7 @@ var init_roles = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/admin/organization/spend-alerts.mjs
+// ../../node_modules/openai/resources/admin/organization/spend-alerts.mjs
 function resolveResourceRequestOptions11(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -11352,7 +11352,7 @@ var init_spend_alerts = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/admin/organization/spend-limit.mjs
+// ../../node_modules/openai/resources/admin/organization/spend-limit.mjs
 function resolveResourceRequestOptions12(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -11381,7 +11381,7 @@ var init_spend_limit = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/admin/organization/usage.mjs
+// ../../node_modules/openai/resources/admin/organization/usage.mjs
 function resolveResourceRequestOptions13(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -11475,7 +11475,7 @@ var init_usage = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/admin/organization/groups/roles.mjs
+// ../../node_modules/openai/resources/admin/organization/groups/roles.mjs
 function resolveResourceRequestOptions14(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -11563,7 +11563,7 @@ var init_roles2 = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/admin/organization/groups/users.mjs
+// ../../node_modules/openai/resources/admin/organization/groups/users.mjs
 function resolveResourceRequestOptions15(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -11651,7 +11651,7 @@ var init_users = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/admin/organization/groups/groups.mjs
+// ../../node_modules/openai/resources/admin/organization/groups/groups.mjs
 function resolveResourceRequestOptions16(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -11755,7 +11755,7 @@ var init_groups = __esm(() => {
   Groups.Roles = Roles2;
 });
 
-// node_modules/openai/resources/admin/organization/projects/api-keys.mjs
+// ../../node_modules/openai/resources/admin/organization/projects/api-keys.mjs
 function resolveResourceRequestOptions17(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -11844,7 +11844,7 @@ var init_api_keys = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/admin/organization/projects/certificates.mjs
+// ../../node_modules/openai/resources/admin/organization/projects/certificates.mjs
 function resolveResourceRequestOptions18(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -11927,7 +11927,7 @@ var init_certificates2 = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/admin/organization/projects/data-retention.mjs
+// ../../node_modules/openai/resources/admin/organization/projects/data-retention.mjs
 function resolveResourceRequestOptions19(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -11951,7 +11951,7 @@ var init_data_retention2 = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/admin/organization/projects/hosted-tool-permissions.mjs
+// ../../node_modules/openai/resources/admin/organization/projects/hosted-tool-permissions.mjs
 function resolveResourceRequestOptions20(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -11975,7 +11975,7 @@ var init_hosted_tool_permissions = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/admin/organization/projects/model-permissions.mjs
+// ../../node_modules/openai/resources/admin/organization/projects/model-permissions.mjs
 function resolveResourceRequestOptions21(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -12005,7 +12005,7 @@ var init_model_permissions = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/admin/organization/projects/rate-limits.mjs
+// ../../node_modules/openai/resources/admin/organization/projects/rate-limits.mjs
 function resolveResourceRequestOptions22(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -12080,7 +12080,7 @@ var init_rate_limits = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/admin/organization/projects/roles.mjs
+// ../../node_modules/openai/resources/admin/organization/projects/roles.mjs
 function resolveResourceRequestOptions23(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -12176,7 +12176,7 @@ var init_roles3 = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/admin/organization/projects/service-tier-settings.mjs
+// ../../node_modules/openai/resources/admin/organization/projects/service-tier-settings.mjs
 function resolveResourceRequestOptions24(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -12200,7 +12200,7 @@ var init_service_tier_settings = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/admin/organization/projects/spend-alerts.mjs
+// ../../node_modules/openai/resources/admin/organization/projects/spend-alerts.mjs
 function resolveResourceRequestOptions25(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -12296,7 +12296,7 @@ var init_spend_alerts2 = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/admin/organization/projects/spend-limit.mjs
+// ../../node_modules/openai/resources/admin/organization/projects/spend-limit.mjs
 function resolveResourceRequestOptions26(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -12326,7 +12326,7 @@ var init_spend_limit2 = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/admin/organization/projects/groups/roles.mjs
+// ../../node_modules/openai/resources/admin/organization/projects/groups/roles.mjs
 function resolveResourceRequestOptions27(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -12368,7 +12368,7 @@ var init_roles4 = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/admin/organization/projects/groups/groups.mjs
+// ../../node_modules/openai/resources/admin/organization/projects/groups/groups.mjs
 function resolveResourceRequestOptions28(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -12464,7 +12464,7 @@ var init_groups2 = __esm(() => {
   Groups2.Roles = Roles4;
 });
 
-// node_modules/openai/resources/admin/organization/projects/service-accounts/api-keys.mjs
+// ../../node_modules/openai/resources/admin/organization/projects/service-accounts/api-keys.mjs
 function resolveResourceRequestOptions29(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -12483,7 +12483,7 @@ var init_api_keys2 = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/admin/organization/projects/service-accounts/service-accounts.mjs
+// ../../node_modules/openai/resources/admin/organization/projects/service-accounts/service-accounts.mjs
 function resolveResourceRequestOptions30(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -12586,7 +12586,7 @@ var init_service_accounts = __esm(() => {
   ServiceAccounts.APIKeys = APIKeys2;
 });
 
-// node_modules/openai/resources/admin/organization/projects/users/roles.mjs
+// ../../node_modules/openai/resources/admin/organization/projects/users/roles.mjs
 function resolveResourceRequestOptions31(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -12628,7 +12628,7 @@ var init_roles5 = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/admin/organization/projects/users/users.mjs
+// ../../node_modules/openai/resources/admin/organization/projects/users/users.mjs
 function resolveResourceRequestOptions32(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -12731,7 +12731,7 @@ var init_users2 = __esm(() => {
   Users2.Roles = Roles5;
 });
 
-// node_modules/openai/resources/admin/organization/projects/projects.mjs
+// ../../node_modules/openai/resources/admin/organization/projects/projects.mjs
 function resolveResourceRequestOptions33(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -12879,7 +12879,7 @@ var init_projects = __esm(() => {
   Projects.Certificates = Certificates2;
 });
 
-// node_modules/openai/resources/admin/organization/users/roles.mjs
+// ../../node_modules/openai/resources/admin/organization/users/roles.mjs
 function resolveResourceRequestOptions34(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -12967,7 +12967,7 @@ var init_roles6 = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/admin/organization/users/users.mjs
+// ../../node_modules/openai/resources/admin/organization/users/users.mjs
 function resolveResourceRequestOptions35(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -13060,7 +13060,7 @@ var init_users3 = __esm(() => {
   Users3.Roles = Roles6;
 });
 
-// node_modules/openai/resources/admin/organization/workload-identity-providers/federation-rules.mjs
+// ../../node_modules/openai/resources/admin/organization/workload-identity-providers/federation-rules.mjs
 function resolveResourceRequestOptions36(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -13156,7 +13156,7 @@ var init_federation_rules = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/admin/organization/workload-identity-providers/workload-identity-providers.mjs
+// ../../node_modules/openai/resources/admin/organization/workload-identity-providers/workload-identity-providers.mjs
 function resolveResourceRequestOptions37(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -13256,7 +13256,7 @@ var init_workload_identity_providers = __esm(() => {
   WorkloadIdentityProviders.FederationRules = FederationRules;
 });
 
-// node_modules/openai/resources/admin/organization/organization.mjs
+// ../../node_modules/openai/resources/admin/organization/organization.mjs
 var Organization;
 var init_organization = __esm(() => {
   init_admin_api_keys();
@@ -13326,7 +13326,7 @@ var init_organization = __esm(() => {
   Organization.Projects = Projects;
 });
 
-// node_modules/openai/resources/admin/admin.mjs
+// ../../node_modules/openai/resources/admin/admin.mjs
 var Admin;
 var init_admin = __esm(() => {
   init_organization();
@@ -13340,7 +13340,7 @@ var init_admin = __esm(() => {
   Admin.Organization = Organization;
 });
 
-// node_modules/openai/resources/audio/speech.mjs
+// ../../node_modules/openai/resources/audio/speech.mjs
 function resolveResourceRequestOptions38(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -13360,7 +13360,7 @@ var init_speech = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/audio/transcriptions.mjs
+// ../../node_modules/openai/resources/audio/transcriptions.mjs
 function resolveResourceRequestOptions39(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -13382,7 +13382,7 @@ var init_transcriptions = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/audio/translations.mjs
+// ../../node_modules/openai/resources/audio/translations.mjs
 function resolveResourceRequestOptions40(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -13400,7 +13400,7 @@ var init_translations = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/audio/voice-consents.mjs
+// ../../node_modules/openai/resources/audio/voice-consents.mjs
 function resolveResourceRequestOptions41(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -13484,7 +13484,7 @@ var init_voice_consents = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/audio/voices.mjs
+// ../../node_modules/openai/resources/audio/voices.mjs
 function resolveResourceRequestOptions42(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -13502,7 +13502,7 @@ var init_voices = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/audio/audio.mjs
+// ../../node_modules/openai/resources/audio/audio.mjs
 var Audio;
 var init_audio = __esm(() => {
   init_speech();
@@ -13532,7 +13532,7 @@ var init_audio = __esm(() => {
   Audio.VoiceConsents = VoiceConsents;
 });
 
-// node_modules/openai/resources/batches.mjs
+// ../../node_modules/openai/resources/batches.mjs
 function resolveResourceRequestOptions43(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -13612,7 +13612,7 @@ var init_batches = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/beta/assistants.mjs
+// ../../node_modules/openai/resources/beta/assistants.mjs
 function resolveResourceRequestOptions44(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -13711,7 +13711,7 @@ var init_assistants = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/beta/agents/automations/invocations.mjs
+// ../../node_modules/openai/resources/beta/agents/automations/invocations.mjs
 function resolveResourceRequestOptions45(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -13795,7 +13795,7 @@ var init_invocations = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/beta/agents/automations/automations.mjs
+// ../../node_modules/openai/resources/beta/agents/automations/automations.mjs
 function resolveResourceRequestOptions46(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -13915,7 +13915,7 @@ var init_automations = __esm(() => {
   Automations.Invocations = Invocations;
 });
 
-// node_modules/openai/lib/beta/agents/files.mjs
+// ../../node_modules/openai/lib/beta/agents/files.mjs
 function validateAgentFilePath(path) {
   const parts = path.split("/");
   const root = parts[2] ?? "";
@@ -13998,7 +13998,7 @@ var init_files = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/beta/agents/environments/files.mjs
+// ../../node_modules/openai/resources/beta/agents/environments/files.mjs
 function resolveResourceRequestOptions47(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -14034,7 +14034,7 @@ var init_files2 = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/beta/agents/environments/templates.mjs
+// ../../node_modules/openai/resources/beta/agents/environments/templates.mjs
 function resolveResourceRequestOptions48(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -14133,7 +14133,7 @@ var init_templates = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/beta/agents/environments/environments.mjs
+// ../../node_modules/openai/resources/beta/agents/environments/environments.mjs
 function resolveResourceRequestOptions49(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -14243,7 +14243,7 @@ var init_environments = __esm(() => {
   Environments.Templates = Templates;
 });
 
-// node_modules/openai/lib/beta/agents/pages.mjs
+// ../../node_modules/openai/lib/beta/agents/pages.mjs
 async function* agentItems(load) {
   let after;
   while (true) {
@@ -14266,7 +14266,7 @@ var init_pages = __esm(() => {
   init_values();
 });
 
-// node_modules/openai/lib/beta/agents/result-artifacts.mjs
+// ../../node_modules/openai/lib/beta/agents/result-artifacts.mjs
 class AgentResultArtifacts {
   constructor(resource, result) {
     _AgentResultArtifacts_resource.set(this, undefined);
@@ -14321,7 +14321,7 @@ var init_result_artifacts = __esm(() => {
   _AgentResultArtifacts_resource = new WeakMap, _AgentResultArtifacts_sessionID = new WeakMap, _AgentResultArtifacts_turnID = new WeakMap;
 });
 
-// node_modules/openai/resources/beta/agents/sessions/artifacts.mjs
+// ../../node_modules/openai/resources/beta/agents/sessions/artifacts.mjs
 function resolveResourceRequestOptions50(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -14422,7 +14422,7 @@ var init_artifacts = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/beta/agents/sessions/events.mjs
+// ../../node_modules/openai/resources/beta/agents/sessions/events.mjs
 function resolveResourceRequestOptions51(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -14468,7 +14468,7 @@ var init_events = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/beta/agents/sessions/items.mjs
+// ../../node_modules/openai/resources/beta/agents/sessions/items.mjs
 function resolveResourceRequestOptions52(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -14537,7 +14537,7 @@ var init_items = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/beta/agents/sessions/traces.mjs
+// ../../node_modules/openai/resources/beta/agents/sessions/traces.mjs
 function resolveResourceRequestOptions53(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -14606,7 +14606,7 @@ var init_traces = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/beta/agents/sessions/subagents/items.mjs
+// ../../node_modules/openai/resources/beta/agents/sessions/subagents/items.mjs
 function resolveResourceRequestOptions54(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -14628,7 +14628,7 @@ var init_items2 = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/beta/agents/sessions/subagents/turns/items.mjs
+// ../../node_modules/openai/resources/beta/agents/sessions/subagents/turns/items.mjs
 function resolveResourceRequestOptions55(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -14650,7 +14650,7 @@ var init_items3 = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/beta/agents/sessions/subagents/turns/turns.mjs
+// ../../node_modules/openai/resources/beta/agents/sessions/subagents/turns/turns.mjs
 function resolveResourceRequestOptions56(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -14687,7 +14687,7 @@ var init_turns = __esm(() => {
   Turns2.Items = Items3;
 });
 
-// node_modules/openai/resources/beta/agents/sessions/subagents/subagents.mjs
+// ../../node_modules/openai/resources/beta/agents/sessions/subagents/subagents.mjs
 function resolveResourceRequestOptions57(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -14775,7 +14775,7 @@ var init_subagents = __esm(() => {
   Subagents.Turns = Turns2;
 });
 
-// node_modules/openai/resources/beta/agents/sessions/turns/items.mjs
+// ../../node_modules/openai/resources/beta/agents/sessions/turns/items.mjs
 function resolveResourceRequestOptions58(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -14797,7 +14797,7 @@ var init_items4 = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/beta/agents/sessions/turns/turns.mjs
+// ../../node_modules/openai/resources/beta/agents/sessions/turns/turns.mjs
 function resolveResourceRequestOptions59(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -14881,7 +14881,7 @@ var init_turns2 = __esm(() => {
   Turns3.Items = Items4;
 });
 
-// node_modules/openai/lib/agents/turn-state.mjs
+// ../../node_modules/openai/lib/agents/turn-state.mjs
 class TurnState {
   constructor() {
     _TurnState_turnID.set(this, undefined);
@@ -14930,7 +14930,7 @@ var init_turn_state = __esm(() => {
   _TurnState_turnID = new WeakMap, _TurnState_turnEnded = new WeakMap, _TurnState_eventIDs = new WeakMap, _TurnState_calls = new WeakMap;
 });
 
-// node_modules/openai/lib/beta/agents/tool-output.mjs
+// ../../node_modules/openai/lib/beta/agents/tool-output.mjs
 function isInputContent(value) {
   if (!isObj2(value)) {
     return false;
@@ -14950,13 +14950,13 @@ var init_tool_output = __esm(() => {
   init_values();
 });
 
-// node_modules/openai/lib/beta/agents/tool-stages.mjs
+// ../../node_modules/openai/lib/beta/agents/tool-stages.mjs
 var toolStages;
 var init_tool_stages = __esm(() => {
   toolStages = Symbol.for("openai.beta.agents.toolStages");
 });
 
-// node_modules/openai/lib/beta/agents/tool-dispatcher.mjs
+// ../../node_modules/openai/lib/beta/agents/tool-dispatcher.mjs
 function normalizedOutput(value) {
   if (value === null) {
     return null;
@@ -15117,12 +15117,12 @@ var init_tool_dispatcher = __esm(() => {
   };
 });
 
-// node_modules/openai/lib/agents/output-text.mjs
+// ../../node_modules/openai/lib/agents/output-text.mjs
 function outputText(message) {
   return message.content.map((block) => block.type === "output_text" ? block.text : "").join("");
 }
 
-// node_modules/openai/lib/beta/agents/agent-turn-result.mjs
+// ../../node_modules/openai/lib/beta/agents/agent-turn-result.mjs
 class AgentTurnResult {
   constructor(turn, messages) {
     this.turn = turn;
@@ -15140,7 +15140,7 @@ class AgentTurnResult {
 }
 var init_agent_turn_result = () => {};
 
-// node_modules/openai/lib/beta/agents/parsed-agent-turn-result.mjs
+// ../../node_modules/openai/lib/beta/agents/parsed-agent-turn-result.mjs
 var ParsedAgentTurnResult;
 var init_parsed_agent_turn_result = __esm(() => {
   init_agent_turn_result();
@@ -15153,7 +15153,7 @@ var init_parsed_agent_turn_result = __esm(() => {
   };
 });
 
-// node_modules/openai/lib/beta/agents/output-parse-error.mjs
+// ../../node_modules/openai/lib/beta/agents/output-parse-error.mjs
 var _AgentOutputParseError_rawResult, AgentOutputParseError;
 var init_output_parse_error = __esm(() => {
   init_tslib();
@@ -15172,7 +15172,7 @@ var init_output_parse_error = __esm(() => {
   _AgentOutputParseError_rawResult = new WeakMap;
 });
 
-// node_modules/openai/lib/beta/agents/parse-result.mjs
+// ../../node_modules/openai/lib/beta/agents/parse-result.mjs
 function parseAgentResult(result, format) {
   try {
     if (!format) {
@@ -15268,7 +15268,7 @@ var init_parse_result = __esm(() => {
   init_output_parse_error();
 });
 
-// node_modules/openai/lib/beta/agents/agent-turn-result-error.mjs
+// ../../node_modules/openai/lib/beta/agents/agent-turn-result-error.mjs
 var AgentTurnResultError;
 var init_agent_turn_result_error = __esm(() => {
   init_error();
@@ -15289,7 +15289,7 @@ var init_agent_turn_result_error = __esm(() => {
   };
 });
 
-// node_modules/openai/lib/beta/agents/agent-turn-result-collector.mjs
+// ../../node_modules/openai/lib/beta/agents/agent-turn-result-collector.mjs
 class AgentTurnResultCollector {
   constructor(sessionID) {
     _AgentTurnResultCollector_instances.add(this);
@@ -15382,7 +15382,7 @@ var init_agent_turn_result_collector = __esm(() => {
   };
 });
 
-// node_modules/openai/lib/beta/agents/result-collection.mjs
+// ../../node_modules/openai/lib/beta/agents/result-collection.mjs
 class ResultCollection {
   constructor(source, canHandle = () => false, sessionID, signal) {
     _ResultCollection_instances.add(this);
@@ -15480,7 +15480,7 @@ var init_result_collection = __esm(() => {
   };
 });
 
-// node_modules/openai/lib/agents/agent-session-stream.mjs
+// ../../node_modules/openai/lib/agents/agent-session-stream.mjs
 async function cancelBody(response) {
   try {
     await response?.body?.cancel();
@@ -15622,7 +15622,7 @@ var init_agent_session_stream = __esm(() => {
   };
 });
 
-// node_modules/openai/lib/beta/agents/agent-session-create-stream.mjs
+// ../../node_modules/openai/lib/beta/agents/agent-session-create-stream.mjs
 async function* dispatchCreationTools(source, dispatcher, signal) {
   const state = new TurnState;
   let sessionID;
@@ -15706,7 +15706,7 @@ var init_agent_session_create_stream = __esm(() => {
   init_result_collection();
 });
 
-// node_modules/openai/resources/beta/agents/sessions/sessions.mjs
+// ../../node_modules/openai/resources/beta/agents/sessions/sessions.mjs
 function resolveResourceRequestOptions60(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -15846,7 +15846,7 @@ var init_sessions = __esm(() => {
   Sessions.Turns = Turns3;
 });
 
-// node_modules/openai/resources/beta/agents/vaults/credentials.mjs
+// ../../node_modules/openai/resources/beta/agents/vaults/credentials.mjs
 function resolveResourceRequestOptions61(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -15948,7 +15948,7 @@ var init_credentials = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/beta/agents/vaults/vaults.mjs
+// ../../node_modules/openai/resources/beta/agents/vaults/vaults.mjs
 function resolveResourceRequestOptions62(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -16054,7 +16054,7 @@ var init_vaults = __esm(() => {
   Vaults.Credentials = Credentials;
 });
 
-// node_modules/openai/resources/beta/agents/agents.mjs
+// ../../node_modules/openai/resources/beta/agents/agents.mjs
 function resolveResourceRequestOptions63(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -16172,7 +16172,7 @@ var init_agents = __esm(() => {
   Agents.Sessions = Sessions;
 });
 
-// node_modules/openai/resources/beta/chatkit/sessions.mjs
+// ../../node_modules/openai/resources/beta/chatkit/sessions.mjs
 function resolveResourceRequestOptions64(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -16199,7 +16199,7 @@ var init_sessions2 = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/beta/chatkit/threads.mjs
+// ../../node_modules/openai/resources/beta/chatkit/threads.mjs
 function resolveResourceRequestOptions65(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -16296,7 +16296,7 @@ var init_threads = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/beta/chatkit/chatkit.mjs
+// ../../node_modules/openai/resources/beta/chatkit/chatkit.mjs
 var ChatKit;
 var init_chatkit = __esm(() => {
   init_sessions2();
@@ -16314,7 +16314,7 @@ var init_chatkit = __esm(() => {
   ChatKit.Threads = Threads;
 });
 
-// node_modules/openai/resources/beta/responses/input-items.mjs
+// ../../node_modules/openai/resources/beta/responses/input-items.mjs
 function resolveResourceRequestOptions66(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -16387,7 +16387,7 @@ var init_input_items = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/beta/responses/input-tokens.mjs
+// ../../node_modules/openai/resources/beta/responses/input-tokens.mjs
 function resolveResourceRequestOptions67(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -16410,7 +16410,7 @@ var init_input_tokens = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/beta/responses/responses.mjs
+// ../../node_modules/openai/resources/beta/responses/responses.mjs
 function resolveResourceRequestOptions68(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -16547,7 +16547,7 @@ var init_responses = __esm(() => {
   Responses.InputTokens = InputTokens;
 });
 
-// node_modules/openai/resources/beta/threads/messages.mjs
+// ../../node_modules/openai/resources/beta/threads/messages.mjs
 function resolveResourceRequestOptions69(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -16649,7 +16649,7 @@ var init_messages2 = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/beta/threads/runs/steps.mjs
+// ../../node_modules/openai/resources/beta/threads/runs/steps.mjs
 function resolveResourceRequestOptions70(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -16680,7 +16680,7 @@ var init_steps = __esm(() => {
   };
 });
 
-// node_modules/openai/lib/polling.mjs
+// ../../node_modules/openai/lib/polling.mjs
 function sleepUntilAborted(milliseconds, signal) {
   return new Promise((resolve, reject) => {
     let timer;
@@ -16788,7 +16788,7 @@ var init_polling = __esm(() => {
   init_headers();
 });
 
-// node_modules/openai/lib/assistant-run-polling.mjs
+// ../../node_modules/openai/lib/assistant-run-polling.mjs
 function pollAssistantRun(resource, runID, params, options) {
   return pollWithResponse((headers) => resource.retrieve(runID, params, {
     ...options,
@@ -16799,7 +16799,7 @@ var init_assistant_run_polling = __esm(() => {
   init_polling();
 });
 
-// node_modules/openai/internal/utils/base64.mjs
+// ../../node_modules/openai/internal/utils/base64.mjs
 var fromBase64 = (str) => {
   if (typeof globalThis.Buffer !== "undefined") {
     const buf = globalThis.Buffer.from(str, "base64");
@@ -16835,7 +16835,7 @@ var init_base64 = __esm(() => {
   init_error();
 });
 
-// node_modules/openai/internal/utils/env.mjs
+// ../../node_modules/openai/internal/utils/env.mjs
 var readEnv = (env) => {
   try {
     if (typeof globalThis.process !== "undefined") {
@@ -16850,7 +16850,7 @@ var readEnv = (env) => {
   return;
 };
 
-// node_modules/openai/internal/utils.mjs
+// ../../node_modules/openai/internal/utils.mjs
 var init_utils2 = __esm(() => {
   init_values();
   init_base64();
@@ -16858,7 +16858,7 @@ var init_utils2 = __esm(() => {
   init_query();
 });
 
-// node_modules/openai/internal/assistant-stream-delta.mjs
+// ../../node_modules/openai/internal/assistant-stream-delta.mjs
 function getAssistantStreamDiagnosticProperty(property) {
   switch (property) {
     case "value":
@@ -17144,7 +17144,7 @@ var init_assistant_stream_delta = __esm(() => {
   externallyMutableAssistantStreamValues = new WeakSet;
 });
 
-// node_modules/openai/lib/AssistantStream.mjs
+// ../../node_modules/openai/lib/AssistantStream.mjs
 function stabilizeAssistantStreamEvent(event) {
   const eventDescriptor = Object.getOwnPropertyDescriptor(event, "event");
   const dataDescriptor = Object.getOwnPropertyDescriptor(event, "data");
@@ -17796,7 +17796,7 @@ var init_AssistantStream = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/beta/threads/runs/runs.mjs
+// ../../node_modules/openai/resources/beta/threads/runs/runs.mjs
 function resolveResourceRequestOptions71(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -17945,7 +17945,7 @@ var init_runs = __esm(() => {
   Runs.Steps = Steps;
 });
 
-// node_modules/openai/resources/beta/threads/threads.mjs
+// ../../node_modules/openai/resources/beta/threads/threads.mjs
 function resolveResourceRequestOptions72(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -18019,7 +18019,7 @@ var init_threads2 = __esm(() => {
   Threads2.Messages = Messages2;
 });
 
-// node_modules/openai/resources/beta/realtime/sessions.mjs
+// ../../node_modules/openai/resources/beta/realtime/sessions.mjs
 var Sessions3;
 var init_sessions3 = __esm(() => {
   init_headers();
@@ -18035,7 +18035,7 @@ var init_sessions3 = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/beta/realtime/transcription-sessions.mjs
+// ../../node_modules/openai/resources/beta/realtime/transcription-sessions.mjs
 var TranscriptionSessions;
 var init_transcription_sessions = __esm(() => {
   init_headers();
@@ -18051,7 +18051,7 @@ var init_transcription_sessions = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/beta/realtime/realtime.mjs
+// ../../node_modules/openai/resources/beta/realtime/realtime.mjs
 var Realtime;
 var init_realtime = __esm(() => {
   init_sessions3();
@@ -18069,7 +18069,7 @@ var init_realtime = __esm(() => {
   Realtime.TranscriptionSessions = TranscriptionSessions;
 });
 
-// node_modules/openai/resources/beta/beta.mjs
+// ../../node_modules/openai/resources/beta/beta.mjs
 var Beta;
 var init_beta = __esm(() => {
   init_assistants();
@@ -18103,7 +18103,7 @@ var init_beta = __esm(() => {
   Beta.Threads = Threads2;
 });
 
-// node_modules/openai/resources/completions.mjs
+// ../../node_modules/openai/resources/completions.mjs
 function resolveResourceRequestOptions73(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -18119,7 +18119,7 @@ var init_completions3 = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/containers/files/content.mjs
+// ../../node_modules/openai/resources/containers/files/content.mjs
 function resolveResourceRequestOptions74(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -18140,7 +18140,7 @@ var init_content = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/containers/files/files.mjs
+// ../../node_modules/openai/resources/containers/files/files.mjs
 function resolveResourceRequestOptions75(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -18234,7 +18234,7 @@ var init_files3 = __esm(() => {
   Files2.Content = Content;
 });
 
-// node_modules/openai/resources/containers/containers.mjs
+// ../../node_modules/openai/resources/containers/containers.mjs
 function resolveResourceRequestOptions76(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -18326,7 +18326,7 @@ var init_containers = __esm(() => {
   Containers.Files = Files2;
 });
 
-// node_modules/openai/resources/content-provenance-checks.mjs
+// ../../node_modules/openai/resources/content-provenance-checks.mjs
 function resolveResourceRequestOptions77(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -18340,7 +18340,7 @@ var init_content_provenance_checks = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/conversations/items.mjs
+// ../../node_modules/openai/resources/conversations/items.mjs
 function resolveResourceRequestOptions78(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -18428,7 +18428,7 @@ var init_items5 = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/conversations/conversations.mjs
+// ../../node_modules/openai/resources/conversations/conversations.mjs
 function resolveResourceRequestOptions79(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -18466,7 +18466,7 @@ var init_conversations = __esm(() => {
   Conversations.Items = Items5;
 });
 
-// node_modules/openai/resources/decisions.mjs
+// ../../node_modules/openai/resources/decisions.mjs
 function resolveResourceRequestOptions80(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -18483,7 +18483,7 @@ var init_decisions = __esm(() => {
   };
 });
 
-// node_modules/openai/lib/embeddings.mjs
+// ../../node_modules/openai/lib/embeddings.mjs
 function createEmbedding(client, body, options) {
   const hasUserProvidedEncodingFormat = !!body.encoding_format;
   const encodingFormat = hasUserProvidedEncodingFormat ? body.encoding_format : "base64";
@@ -18526,7 +18526,7 @@ var init_embeddings = __esm(() => {
   init_utils2();
 });
 
-// node_modules/openai/resources/embeddings.mjs
+// ../../node_modules/openai/resources/embeddings.mjs
 var Embeddings;
 var init_embeddings2 = __esm(() => {
   init_embeddings();
@@ -18537,7 +18537,7 @@ var init_embeddings2 = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/evals/runs/output-items.mjs
+// ../../node_modules/openai/resources/evals/runs/output-items.mjs
 function resolveResourceRequestOptions81(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -18561,7 +18561,7 @@ var init_output_items = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/evals/runs/runs.mjs
+// ../../node_modules/openai/resources/evals/runs/runs.mjs
 function resolveResourceRequestOptions82(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -18654,7 +18654,7 @@ var init_runs2 = __esm(() => {
   Runs2.OutputItems = OutputItems;
 });
 
-// node_modules/openai/resources/evals/evals.mjs
+// ../../node_modules/openai/resources/evals/evals.mjs
 function resolveResourceRequestOptions83(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -18748,7 +18748,7 @@ var init_evals = __esm(() => {
   Evals.Runs = Runs2;
 });
 
-// node_modules/openai/lib/file-processing.mjs
+// ../../node_modules/openai/lib/file-processing.mjs
 async function waitForFileProcessing(resource, id, pollInterval, maxWait) {
   const terminalStates = new Set(["processed", "error", "deleted"]);
   const start = performance.now();
@@ -18768,7 +18768,7 @@ var init_file_processing = __esm(() => {
   init_error2();
 });
 
-// node_modules/openai/resources/files.mjs
+// ../../node_modules/openai/resources/files.mjs
 function resolveResourceRequestOptions84(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -18858,14 +18858,14 @@ var init_files4 = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/fine-tuning/methods.mjs
+// ../../node_modules/openai/resources/fine-tuning/methods.mjs
 var Methods;
 var init_methods = __esm(() => {
   Methods = class Methods extends APIResource {
   };
 });
 
-// node_modules/openai/resources/fine-tuning/alpha/graders.mjs
+// ../../node_modules/openai/resources/fine-tuning/alpha/graders.mjs
 function resolveResourceRequestOptions85(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -18889,7 +18889,7 @@ var init_graders = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/fine-tuning/alpha/alpha.mjs
+// ../../node_modules/openai/resources/fine-tuning/alpha/alpha.mjs
 var Alpha;
 var init_alpha = __esm(() => {
   init_graders();
@@ -18903,7 +18903,7 @@ var init_alpha = __esm(() => {
   Alpha.Graders = Graders;
 });
 
-// node_modules/openai/resources/fine-tuning/checkpoints/permissions.mjs
+// ../../node_modules/openai/resources/fine-tuning/checkpoints/permissions.mjs
 function resolveResourceRequestOptions86(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -18998,7 +18998,7 @@ var init_permissions = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/fine-tuning/checkpoints/checkpoints.mjs
+// ../../node_modules/openai/resources/fine-tuning/checkpoints/checkpoints.mjs
 var Checkpoints;
 var init_checkpoints = __esm(() => {
   init_permissions();
@@ -19012,7 +19012,7 @@ var init_checkpoints = __esm(() => {
   Checkpoints.Permissions = Permissions;
 });
 
-// node_modules/openai/resources/fine-tuning/jobs/checkpoints.mjs
+// ../../node_modules/openai/resources/fine-tuning/jobs/checkpoints.mjs
 function resolveResourceRequestOptions87(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -19079,7 +19079,7 @@ var init_checkpoints2 = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/fine-tuning/jobs/jobs.mjs
+// ../../node_modules/openai/resources/fine-tuning/jobs/jobs.mjs
 function resolveResourceRequestOptions88(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -19185,7 +19185,7 @@ var init_jobs = __esm(() => {
   Jobs.Checkpoints = Checkpoints2;
 });
 
-// node_modules/openai/resources/fine-tuning/fine-tuning.mjs
+// ../../node_modules/openai/resources/fine-tuning/fine-tuning.mjs
 var FineTuning;
 var init_fine_tuning = __esm(() => {
   init_methods();
@@ -19211,14 +19211,14 @@ var init_fine_tuning = __esm(() => {
   FineTuning.Alpha = Alpha;
 });
 
-// node_modules/openai/resources/graders/grader-models.mjs
+// ../../node_modules/openai/resources/graders/grader-models.mjs
 var GraderModels;
 var init_grader_models = __esm(() => {
   GraderModels = class GraderModels extends APIResource {
   };
 });
 
-// node_modules/openai/resources/graders/graders.mjs
+// ../../node_modules/openai/resources/graders/graders.mjs
 var Graders2;
 var init_graders2 = __esm(() => {
   init_grader_models();
@@ -19232,7 +19232,7 @@ var init_graders2 = __esm(() => {
   Graders2.GraderModels = GraderModels;
 });
 
-// node_modules/openai/resources/images.mjs
+// ../../node_modules/openai/resources/images.mjs
 function resolveResourceRequestOptions89(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -19284,7 +19284,7 @@ var init_images = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/live/sessions.mjs
+// ../../node_modules/openai/resources/live/sessions.mjs
 function resolveResourceRequestOptions90(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -19342,21 +19342,21 @@ var init_sessions4 = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/live/forks/forks.mjs
+// ../../node_modules/openai/resources/live/forks/forks.mjs
 var Forks;
 var init_forks = __esm(() => {
   Forks = class Forks extends APIResource {
   };
 });
 
-// node_modules/openai/resources/live/sideband/sideband.mjs
+// ../../node_modules/openai/resources/live/sideband/sideband.mjs
 var Sideband;
 var init_sideband = __esm(() => {
   Sideband = class Sideband extends APIResource {
   };
 });
 
-// node_modules/openai/resources/live/live.mjs
+// ../../node_modules/openai/resources/live/live.mjs
 function resolveResourceRequestOptions91(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -19388,7 +19388,7 @@ var init_live = __esm(() => {
   Live.Sessions = Sessions4;
 });
 
-// node_modules/openai/resources/models.mjs
+// ../../node_modules/openai/resources/models.mjs
 function resolveResourceRequestOptions92(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -19409,7 +19409,7 @@ var init_models2 = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/moderations.mjs
+// ../../node_modules/openai/resources/moderations.mjs
 function resolveResourceRequestOptions93(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -19426,7 +19426,7 @@ var init_moderations = __esm(() => {
   };
 });
 
-// node_modules/openai/internal/multipart-encoding.mjs
+// ../../node_modules/openai/internal/multipart-encoding.mjs
 async function encodedMultipartFormRequestOptions(options, client, encodings, rawBodyField = null) {
   if (options.body === null || typeof options.body !== "object" || Array.isArray(options.body)) {
     throw new TypeError("Multipart request body must be an object");
@@ -19472,7 +19472,7 @@ var init_multipart_encoding = __esm(() => {
   init_headers();
 });
 
-// node_modules/openai/resources/realtime/calls.mjs
+// ../../node_modules/openai/resources/realtime/calls.mjs
 function resolveResourceRequestOptions94(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -19528,7 +19528,7 @@ var init_calls = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/realtime/client-secrets.mjs
+// ../../node_modules/openai/resources/realtime/client-secrets.mjs
 function resolveResourceRequestOptions95(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -19545,7 +19545,7 @@ var init_client_secrets = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/realtime/translations/client-secrets.mjs
+// ../../node_modules/openai/resources/realtime/translations/client-secrets.mjs
 function resolveResourceRequestOptions96(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -19562,7 +19562,7 @@ var init_client_secrets2 = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/realtime/translations/translations.mjs
+// ../../node_modules/openai/resources/realtime/translations/translations.mjs
 var Translations2;
 var init_translations2 = __esm(() => {
   init_client_secrets2();
@@ -19576,7 +19576,7 @@ var init_translations2 = __esm(() => {
   Translations2.ClientSecrets = ClientSecrets2;
 });
 
-// node_modules/openai/resources/realtime/realtime.mjs
+// ../../node_modules/openai/resources/realtime/realtime.mjs
 var Realtime2;
 var init_realtime2 = __esm(() => {
   init_calls();
@@ -19598,7 +19598,7 @@ var init_realtime2 = __esm(() => {
   Realtime2.Translations = Translations2;
 });
 
-// node_modules/openai/resources/responses/input-items.mjs
+// ../../node_modules/openai/resources/responses/input-items.mjs
 function resolveResourceRequestOptions97(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -19665,7 +19665,7 @@ var init_input_items2 = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/responses/input-tokens.mjs
+// ../../node_modules/openai/resources/responses/input-tokens.mjs
 function resolveResourceRequestOptions98(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -19682,7 +19682,7 @@ var init_input_tokens2 = __esm(() => {
   };
 });
 
-// node_modules/openai/lib/ResponsesParser.mjs
+// ../../node_modules/openai/lib/ResponsesParser.mjs
 function isTextFormat(value) {
   return isObj2(value) && typeof value["type"] === "string";
 }
@@ -19876,7 +19876,7 @@ var init_ResponsesParser = __esm(() => {
   init_parser();
 });
 
-// node_modules/openai/internal/responses/output-text-index.mjs
+// ../../node_modules/openai/internal/responses/output-text-index.mjs
 class OutputTextIndex {
   constructor() {
     this.capacity = 1;
@@ -19943,7 +19943,7 @@ class OutputTextIndex {
   }
 }
 
-// node_modules/openai/internal/responses/canonical-output-text.mjs
+// ../../node_modules/openai/internal/responses/canonical-output-text.mjs
 function createCanonicalResponseContext() {
   return {
     canonicalSnapshot: undefined,
@@ -20060,7 +20060,7 @@ function updateOutputText(context, snapshot, outputIndex, previousText, nextText
 }
 var init_canonical_output_text = () => {};
 
-// node_modules/openai/internal/responses/response-accumulator.mjs
+// ../../node_modules/openai/internal/responses/response-accumulator.mjs
 function validateArrayIndex(collection, index, kind, allowAppend = false) {
   if (!Array.isArray(collection) || !Number.isSafeInteger(index) || index < 0 || index > collection.length || (index === collection.length ? !allowAppend || index in collection : !hasOwn(collection, index))) {
     throw new OpenAIError(`missing ${kind} at index ${index}`);
@@ -21014,7 +21014,7 @@ var init_response_accumulator = __esm(() => {
   ];
 });
 
-// node_modules/openai/lib/responses/ResponseStream.mjs
+// ../../node_modules/openai/lib/responses/ResponseStream.mjs
 async function cancelUnconsumedBody(body) {
   try {
     await CancelReadableStream(body);
@@ -21513,7 +21513,7 @@ var init_ResponseStream = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/responses/responses.mjs
+// ../../node_modules/openai/resources/responses/responses.mjs
 function resolveResourceRequestOptions99(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -21634,7 +21634,7 @@ var init_responses2 = __esm(() => {
   Responses2.InputTokens = InputTokens2;
 });
 
-// node_modules/openai/resources/safety/alerts.mjs
+// ../../node_modules/openai/resources/safety/alerts.mjs
 function resolveResourceRequestOptions100(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -21648,7 +21648,7 @@ var init_alerts = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/safety/cases.mjs
+// ../../node_modules/openai/resources/safety/cases.mjs
 function resolveResourceRequestOptions101(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -21662,7 +21662,7 @@ var init_cases = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/safety/safety.mjs
+// ../../node_modules/openai/resources/safety/safety.mjs
 var Safety;
 var init_safety = __esm(() => {
   init_alerts();
@@ -21680,7 +21680,7 @@ var init_safety = __esm(() => {
   Safety.Alerts = Alerts;
 });
 
-// node_modules/openai/resources/skills/content.mjs
+// ../../node_modules/openai/resources/skills/content.mjs
 function resolveResourceRequestOptions102(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -21700,7 +21700,7 @@ var init_content2 = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/skills/versions/content.mjs
+// ../../node_modules/openai/resources/skills/versions/content.mjs
 function resolveResourceRequestOptions103(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -21721,7 +21721,7 @@ var init_content3 = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/skills/versions/versions.mjs
+// ../../node_modules/openai/resources/skills/versions/versions.mjs
 function resolveResourceRequestOptions104(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -21810,7 +21810,7 @@ var init_versions = __esm(() => {
   Versions.Content = Content3;
 });
 
-// node_modules/openai/resources/skills/skills.mjs
+// ../../node_modules/openai/resources/skills/skills.mjs
 function resolveResourceRequestOptions105(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -21908,7 +21908,7 @@ var init_skills = __esm(() => {
   Skills.Versions = Versions;
 });
 
-// node_modules/openai/resources/uploads/parts.mjs
+// ../../node_modules/openai/resources/uploads/parts.mjs
 function resolveResourceRequestOptions106(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -21923,7 +21923,7 @@ var init_parts = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/uploads/uploads.mjs
+// ../../node_modules/openai/resources/uploads/uploads.mjs
 function resolveResourceRequestOptions107(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -21958,7 +21958,7 @@ var init_uploads3 = __esm(() => {
   Uploads.Parts = Parts;
 });
 
-// node_modules/openai/lib/vector-store-polling.mjs
+// ../../node_modules/openai/lib/vector-store-polling.mjs
 function pollVectorStoreFile(resource, vectorStoreID, fileID, options) {
   return pollWithResponse((headers) => resource.retrieve(fileID, { vector_store_id: vectorStoreID }, { ...options, headers }), ["in_progress"], ["failed", "cancelled", "completed"], options);
 }
@@ -21969,7 +21969,7 @@ var init_vector_store_polling = __esm(() => {
   init_polling();
 });
 
-// node_modules/openai/lib/Util.mjs
+// ../../node_modules/openai/lib/Util.mjs
 var allSettledWithThrow = async (promises) => {
   const results = await Promise.allSettled(promises);
   const rejected = results.filter((result) => result.status === "rejected");
@@ -21989,7 +21989,7 @@ var allSettledWithThrow = async (promises) => {
   return values;
 };
 
-// node_modules/openai/lib/vector-store-upload.mjs
+// ../../node_modules/openai/lib/vector-store-upload.mjs
 async function uploadAndPollVectorStoreFileBatch(resource, client, vectorStoreId, files, fileIds, options) {
   if (files === null || files === undefined || files.length === 0) {
     throw new Error("No `files` provided to process. If you've already uploaded files you should use `.createAndPoll()` instead");
@@ -22017,7 +22017,7 @@ async function uploadAndPollVectorStoreFileBatch(resource, client, vectorStoreId
 }
 var init_vector_store_upload = () => {};
 
-// node_modules/openai/resources/vector-stores/file-batches.mjs
+// ../../node_modules/openai/resources/vector-stores/file-batches.mjs
 function resolveResourceRequestOptions108(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -22075,7 +22075,7 @@ var init_file_batches = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/vector-stores/files.mjs
+// ../../node_modules/openai/resources/vector-stores/files.mjs
 function resolveResourceRequestOptions109(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -22201,7 +22201,7 @@ var init_files5 = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/vector-stores/vector-stores.mjs
+// ../../node_modules/openai/resources/vector-stores/vector-stores.mjs
 function resolveResourceRequestOptions110(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -22320,7 +22320,7 @@ var init_vector_stores = __esm(() => {
   VectorStores.FileBatches = FileBatches;
 });
 
-// node_modules/openai/resources/videos.mjs
+// ../../node_modules/openai/resources/videos.mjs
 function resolveResourceRequestOptions111(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -22431,7 +22431,7 @@ var init_videos = __esm(() => {
   };
 });
 
-// node_modules/openai/resources/webhooks/event-types.mjs
+// ../../node_modules/openai/resources/webhooks/event-types.mjs
 function resolveResourceRequestOptions112(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -22444,7 +22444,7 @@ var init_event_types = __esm(() => {
   };
 });
 
-// node_modules/openai/lib/webhook-signature.mjs
+// ../../node_modules/openai/lib/webhook-signature.mjs
 function webhookSignatureRequiresSigning(signatureHeader) {
   return signatureHeader.split(" ", MAX_DIRECT_WEBHOOK_VERIFICATIONS + 1).length > MAX_DIRECT_WEBHOOK_VERIFICATIONS;
 }
@@ -22542,7 +22542,7 @@ var init_webhook_signature = __esm(() => {
   init_base64();
 });
 
-// node_modules/openai/resources/webhooks/webhooks.mjs
+// ../../node_modules/openai/resources/webhooks/webhooks.mjs
 function resolveResourceRequestOptions113(options, buildOptions) {
   return Promise.resolve(options).then(buildOptions);
 }
@@ -22686,7 +22686,7 @@ var init_webhooks = __esm(() => {
   Webhooks.EventTypes = EventTypes;
 });
 
-// node_modules/openai/resources/index.mjs
+// ../../node_modules/openai/resources/index.mjs
 var init_resources = __esm(() => {
   init_admin();
   init_audio();
@@ -22718,7 +22718,7 @@ var init_resources = __esm(() => {
   init_shared();
 });
 
-// node_modules/openai/internal/bedrock.mjs
+// ../../node_modules/openai/internal/bedrock.mjs
 function assertValidBedrockBearerCredential(credential) {
   if (/^[\t ]|[\t ]$/.test(credential)) {
     throw new TypeError("Bedrock bearer credential contains an invalid HTTP header value.");
@@ -22737,7 +22737,7 @@ var init_bedrock = __esm(() => {
   brand_privateBedrockClient = Symbol.for("openai.privateBedrockClient");
 });
 
-// node_modules/openai/internal/ws.mjs
+// ../../node_modules/openai/internal/ws.mjs
 function mergeWebSocketAuthHeaders(options, authHeaders, removedHeaders) {
   const headers = new Map(Object.entries(authHeaders).map(([name, value]) => [name.toLowerCase(), value]));
   for (const name of removedHeaders) {
@@ -22796,7 +22796,7 @@ var init_ws = __esm(() => {
   preparedWebSocketHeaders = new WeakMap;
 });
 
-// node_modules/openai/internal/realtime-credentials.mjs
+// ../../node_modules/openai/internal/realtime-credentials.mjs
 function getDeferredRealtimeAPIKeyCache(client) {
   const deferred = client[realtimeCacheContext]?.getStore();
   return deferred?.client === client ? deferred : undefined;
@@ -22839,7 +22839,7 @@ var init_realtime_credentials = __esm(() => {
   realtimeCacheContext = Symbol.for("openai.realtimeAPIKeyCacheContext");
 });
 
-// node_modules/openai/internal/provider.mjs
+// ../../node_modules/openai/internal/provider.mjs
 function isProviderTimeoutError(error) {
   return error instanceof APIConnectionTimeoutError || error instanceof Error && providerTimeoutKey in error && error[providerTimeoutKey] === true;
 }
@@ -22863,7 +22863,7 @@ var init_provider = __esm(() => {
   }
 });
 
-// node_modules/openai/client.mjs
+// ../../node_modules/openai/client.mjs
 function isRunningInBrowserOrBrowserWorker() {
   if (isRunningInBrowser())
     return true;
@@ -24427,21 +24427,21 @@ var init_client = __esm(() => {
   OpenAI.TokenPage = TokenPage;
   composedCallerSignals = new WeakMap;
 });
-// node_modules/openai/internal/runner-diagnostics.mjs
+// ../../node_modules/openai/internal/runner-diagnostics.mjs
 var init_runner_diagnostics = () => {};
 
-// node_modules/openai/internal/runner-lifecycle.mjs
+// ../../node_modules/openai/internal/runner-lifecycle.mjs
 var init_runner_lifecycle = __esm(() => {
   init_values();
   init_headers();
 });
 
-// node_modules/openai/internal/native-response-message.mjs
+// ../../node_modules/openai/internal/native-response-message.mjs
 var init_native_response_message = __esm(() => {
   init_values();
 });
 
-// node_modules/openai/helpers/computer.mjs
+// ../../node_modules/openai/helpers/computer.mjs
 var init_computer = __esm(() => {
   init_error2();
   init_runner_diagnostics();
@@ -24450,7 +24450,7 @@ var init_computer = __esm(() => {
   init_values();
 });
 
-// node_modules/openai/azure.mjs
+// ../../node_modules/openai/azure.mjs
 function hasDeploymentPathSegment(baseURL) {
   try {
     return new URL(baseURL).pathname.split("/").includes("deployments");
@@ -24561,7 +24561,7 @@ var init_azure = __esm(() => {
   ]);
 });
 
-// node_modules/openai/bedrock.mjs
+// ../../node_modules/openai/bedrock.mjs
 var _a8;
 var init_bedrock2 = __esm(() => {
   init_error2();
@@ -24576,7 +24576,7 @@ var init_bedrock2 = __esm(() => {
   _a8 = brand_privateBedrockClient;
 });
 
-// node_modules/openai/index.mjs
+// ../../node_modules/openai/index.mjs
 var init_openai = __esm(() => {
   init_client();
   init_uploads2();
@@ -24589,7 +24589,7 @@ var init_openai = __esm(() => {
   init_bedrock2();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/utils/error-body.js
+// ../../node_modules/@earendil-works/pi-ai/dist/utils/error-body.js
 function normalizeProviderError(error) {
   if (!(error instanceof Error)) {
     return { message: safeJsonStringify2(error), messageCarriesBody: false };
@@ -24691,7 +24691,7 @@ function safeJsonStringify2(value) {
 var MAX_PROVIDER_ERROR_BODY_CHARS = 4000, MAX_CAUSE_DEPTH = 5;
 var init_error_body = () => {};
 
-// node_modules/@earendil-works/pi-ai/dist/utils/hash.js
+// ../../node_modules/@earendil-works/pi-ai/dist/utils/hash.js
 function shortHash(str) {
   let h1 = 3735928559;
   let h2 = 1103547991;
@@ -24705,7 +24705,7 @@ function shortHash(str) {
   return (h2 >>> 0).toString(36) + (h1 >>> 0).toString(36);
 }
 
-// node_modules/@earendil-works/pi-ai/dist/utils/headers.js
+// ../../node_modules/@earendil-works/pi-ai/dist/utils/headers.js
 function headersToRecord(headers) {
   const result = {};
   for (const [key, value] of headers.entries()) {
@@ -24726,7 +24726,7 @@ function providerHeadersToRecord(...headerSources) {
   return merged.size > 0 ? Object.fromEntries(merged.values()) : undefined;
 }
 
-// node_modules/@earendil-works/pi-ai/dist/utils/openrouter-cost.js
+// ../../node_modules/@earendil-works/pi-ai/dist/utils/openrouter-cost.js
 function isValidCost(value) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
@@ -24759,7 +24759,7 @@ function applyOpenRouterReportedCost(usage, reported) {
   }
 }
 
-// node_modules/@earendil-works/pi-ai/dist/utils/openrouter-finish-reason.js
+// ../../node_modules/@earendil-works/pi-ai/dist/utils/openrouter-finish-reason.js
 function readOpenRouterNativeFinishReason(choice) {
   const native = choice.native_finish_reason;
   return typeof native === "string" && native.length > 0 ? native : undefined;
@@ -24782,7 +24782,7 @@ function flagOpenRouterEmptyStop(message, nativeReason) {
   message.errorMessage = `OpenRouter returned an empty response (native_finish_reason: ${nativeReason})`;
 }
 
-// node_modules/@earendil-works/pi-ai/dist/utils/provider-env.js
+// ../../node_modules/@earendil-works/pi-ai/dist/utils/provider-env.js
 function getBunSandboxEnvValue(name) {
   if (typeof process === "undefined" || !process.versions?.bun || Object.keys(process.env).length > 0) {
     return;
@@ -24807,7 +24807,7 @@ function getProviderEnvValue(name, env) {
 }
 var procEnvCache = null;
 
-// node_modules/@earendil-works/pi-ai/dist/utils/provider-retry.js
+// ../../node_modules/@earendil-works/pi-ai/dist/utils/provider-retry.js
 function isProviderError(error) {
   if (!(error instanceof Error) || !("status" in error) || !("headers" in error))
     return false;
@@ -24895,12 +24895,12 @@ async function retryProviderRequest(request, options = {}) {
 var DEFAULT_MAX_RETRY_DELAY_MS = 60000;
 var init_provider_retry = () => {};
 
-// node_modules/@earendil-works/pi-ai/dist/utils/sanitize-unicode.js
+// ../../node_modules/@earendil-works/pi-ai/dist/utils/sanitize-unicode.js
 function sanitizeSurrogates(text) {
   return text.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "");
 }
 
-// node_modules/@earendil-works/pi-ai/dist/api/constrained-sampling.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/constrained-sampling.js
 function isJsonSchemaObject(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -25138,7 +25138,7 @@ var init_constrained_sampling = __esm(() => {
   ];
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/github-copilot-headers.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/github-copilot-headers.js
 function inferCopilotInitiator(messages) {
   const last = messages[messages.length - 1];
   return last && last.role !== "user" ? "agent" : "user";
@@ -25165,7 +25165,7 @@ function buildCopilotDynamicHeaders(params) {
   return headers;
 }
 
-// node_modules/@earendil-works/pi-ai/dist/api/openai-completions-reasoning.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/openai-completions-reasoning.js
 function decodeThinkingSignature(signature) {
   if (!signature)
     return;
@@ -25277,7 +25277,7 @@ var init_openai_completions_reasoning = __esm(() => {
   OPENAI_COMPLETIONS_REASONING_FIELDS = ["reasoning_content", "reasoning", "reasoning_text"];
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/openai-prompt-cache.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/openai-prompt-cache.js
 function clampOpenAIPromptCacheKey(key) {
   if (key === undefined)
     return;
@@ -25288,7 +25288,7 @@ function clampOpenAIPromptCacheKey(key) {
 }
 var OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH = 64;
 
-// node_modules/@earendil-works/pi-ai/dist/api/simple-options.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/simple-options.js
 function clampMaxTokensToContext(model, context, maxTokens, m) {
   if (model.contextWindow <= 0)
     return Math.max(MIN_MAX_TOKENS, maxTokens);
@@ -25365,7 +25365,7 @@ var init_simple_options = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/transform-messages.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/transform-messages.js
 function splitErrorToolResultImages(msg) {
   if (!msg.isError)
     return;
@@ -25534,7 +25534,7 @@ function transformMessages(messages, model, normalizeToolCallId) {
 }
 var NON_VISION_USER_IMAGE_PLACEHOLDER = "(image omitted: model does not support images)", NON_VISION_TOOL_IMAGE_PLACEHOLDER = "(tool image omitted: model does not support images)", ERROR_TOOL_IMAGE_PLACEHOLDER = "(image attached after the tool results)";
 
-// node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js
 var exports_openai_completions = {};
 __export(exports_openai_completions, {
   convertMessages: () => convertMessages,
@@ -26649,13 +26649,13 @@ var init_openai_completions = __esm(() => {
   init_simple_options();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/openai-completions.lazy.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/openai-completions.lazy.js
 var openAICompletionsApi = () => lazyApi(() => Promise.resolve().then(() => (init_openai_completions(), exports_openai_completions)));
 var init_openai_completions_lazy = __esm(() => {
   init_lazy();
 });
 
-// node_modules/@smithy/types/dist-cjs/index.js
+// ../../node_modules/@smithy/types/dist-cjs/index.js
 var require_dist_cjs = __commonJS(function(exports) {
   var HttpAuthLocation;
   (function(HttpAuthLocation) {
@@ -26746,7 +26746,7 @@ var require_dist_cjs = __commonJS(function(exports) {
   exports.resolveDefaultRuntimeConfig = resolveDefaultRuntimeConfig;
 });
 
-// node_modules/@smithy/core/dist-cjs/submodules/transport/index.js
+// ../../node_modules/@smithy/core/dist-cjs/submodules/transport/index.js
 var require_transport = __commonJS(function(exports) {
   var { SMITHY_CONTEXT_KEY } = require_dist_cjs();
   var getSmithyContext = (context) => context[SMITHY_CONTEXT_KEY] || (context[SMITHY_CONTEXT_KEY] = {});
@@ -26922,7 +26922,7 @@ var require_transport = __commonJS(function(exports) {
   exports.toEndpointV1 = toEndpointV1;
 });
 
-// node_modules/@smithy/core/dist-cjs/submodules/schema/index.js
+// ../../node_modules/@smithy/core/dist-cjs/submodules/schema/index.js
 var require_schema = __commonJS(function(exports) {
   var { getSmithyContext, HttpResponse, toEndpointV1 } = require_transport();
   var deref = (schemaRef) => {
@@ -27599,7 +27599,7 @@ var require_schema = __commonJS(function(exports) {
   exports.translateTraits = translateTraits;
 });
 
-// node_modules/@smithy/core/dist-cjs/submodules/client/index.js
+// ../../node_modules/@smithy/core/dist-cjs/submodules/client/index.js
 var require_client = __commonJS(function(exports) {
   var { hasOwn } = require_transport();
   var { getSmithyContext, normalizeProvider } = require_transport();
@@ -28750,7 +28750,7 @@ var require_client = __commonJS(function(exports) {
   exports.withBaseException = withBaseException;
 });
 
-// node_modules/@smithy/core/dist-cjs/submodules/config/index.js
+// ../../node_modules/@smithy/core/dist-cjs/submodules/config/index.js
 var require_config = __commonJS(function(exports) {
   var { homedir } = __require("node:os");
   var { sep, join } = __require("node:path");
@@ -29453,7 +29453,7 @@ var require_config = __commonJS(function(exports) {
   exports.resolveRegionConfig = resolveRegionConfig;
 });
 
-// node_modules/@smithy/core/dist-cjs/submodules/endpoints/index.js
+// ../../node_modules/@smithy/core/dist-cjs/submodules/endpoints/index.js
 var require_endpoints = __commonJS(function(exports) {
   var { CONFIG_PREFIX_SEPARATOR, booleanSelector, SelectorType, loadConfig } = require_config();
   var { toEndpointV1, getSmithyContext, normalizeProvider, isValidHostLabel, hasOwn } = require_transport();
@@ -30273,7 +30273,7 @@ var require_endpoints = __commonJS(function(exports) {
   exports.resolveParams = resolveParams;
 });
 
-// node_modules/@smithy/core/dist-cjs/submodules/serde/index.js
+// ../../node_modules/@smithy/core/dist-cjs/submodules/serde/index.js
 var require_serde = __commonJS(function(exports) {
   var { createHmac, createHash, getRandomValues } = __require("node:crypto");
   var { hasOwn, HttpResponse } = require_transport();
@@ -31933,7 +31933,7 @@ ${value}\r
   exports.writeKey = writeKey;
 });
 
-// node_modules/@smithy/core/dist-cjs/submodules/checksum/index.js
+// ../../node_modules/@smithy/core/dist-cjs/submodules/checksum/index.js
 var require_checksum = __commonJS(function(exports) {
   var { createReadStream } = __require("node:fs");
   var { Writable } = __require("node:stream");
@@ -32549,7 +32549,7 @@ var require_checksum = __commonJS(function(exports) {
   exports.readableStreamHasher = readableStreamHasher;
 });
 
-// node_modules/@smithy/core/dist-cjs/submodules/event-streams/index.js
+// ../../node_modules/@smithy/core/dist-cjs/submodules/event-streams/index.js
 var require_event_streams = __commonJS(function(exports) {
   var { Crc32 } = require_checksum();
   var { hasOwn } = require_transport();
@@ -33460,7 +33460,7 @@ var require_event_streams = __commonJS(function(exports) {
   exports.universalEventStreamSerdeProvider = eventStreamSerdeProvider$1;
 });
 
-// node_modules/@smithy/core/dist-cjs/submodules/protocols/index.js
+// ../../node_modules/@smithy/core/dist-cjs/submodules/protocols/index.js
 var require_protocols = __commonJS(function(exports) {
   var { Uint8ArrayBlobAdapter, sdkStreamMixin, splitEvery, splitHeader, fromBase64, _parseEpochTimestamp, _parseRfc7231DateTime, _parseRfc3339DateTimeWithOffset, LazyJsonString, NumericValue, toUtf8, fromUtf8, generateIdempotencyToken, toBase64, dateToUtcString, quoteHeader, writeKey, parseEpochTimestamp, parseRfc7231DateTime, parseRfc3339DateTimeWithOffset } = require_serde();
   var { HttpRequest, HttpResponse, hasOwn, isValidHostname, getSmithyContext } = require_transport();
@@ -36175,7 +36175,7 @@ var require_protocols = __commonJS(function(exports) {
   exports.resolvedPath = resolvedPath;
 });
 
-// node_modules/@aws/lambda-invoke-store/dist-cjs/invoke-store.js
+// ../../node_modules/@aws/lambda-invoke-store/dist-cjs/invoke-store.js
 var require_invoke_store = __commonJS(function(exports) {
   var PROTECTED_KEYS = {
     REQUEST_ID: Symbol.for("_AWS_LAMBDA_REQUEST_ID"),
@@ -36304,7 +36304,7 @@ var require_invoke_store = __commonJS(function(exports) {
   exports.InvokeStoreBase = InvokeStoreBase;
 });
 
-// node_modules/@smithy/core/dist-cjs/index.js
+// ../../node_modules/@smithy/core/dist-cjs/index.js
 var require_dist_cjs2 = __commonJS(function(exports) {
   var { getSmithyContext, hasOwn } = require_transport();
   exports.getSmithyContext = getSmithyContext;
@@ -36634,7 +36634,7 @@ var require_dist_cjs2 = __commonJS(function(exports) {
   exports.setFeature = setFeature;
 });
 
-// node_modules/@smithy/core/dist-cjs/submodules/retry/index.js
+// ../../node_modules/@smithy/core/dist-cjs/submodules/retry/index.js
 var require_retry = __commonJS(function(exports) {
   var { Readable } = __require("node:stream");
   var { NoOpLogger, normalizeProvider } = require_client();
@@ -37471,7 +37471,7 @@ var require_retry = __commonJS(function(exports) {
   exports.retryMiddlewareOptions = retryMiddlewareOptions;
 });
 
-// node_modules/bowser/es5.js
+// ../../node_modules/bowser/es5.js
 var require_es5 = __commonJS(function(exports, module) {
   /*!
    * Bowser - a browser detector
@@ -38296,7 +38296,7 @@ var require_es5 = __commonJS(function(exports, module) {
   });
 });
 
-// node_modules/@aws-sdk/core/dist-cjs/submodules/client/index.js
+// ../../node_modules/@aws-sdk/core/dist-cjs/submodules/client/index.js
 var require_client2 = __commonJS(function(exports) {
   var { HttpRequest, parseUrl } = require_protocols();
   var { InvokeStore } = require_invoke_store();
@@ -39263,7 +39263,7 @@ More information can be found at: https://a.co/c895JFp`);
   exports.userAgentMiddleware = userAgentMiddleware;
 });
 
-// node_modules/@aws-sdk/middleware-eventstream/dist-cjs/index.js
+// ../../node_modules/@aws-sdk/middleware-eventstream/dist-cjs/index.js
 var require_dist_cjs3 = __commonJS(function(exports) {
   var { HttpRequest } = require_protocols();
   function resolveEventStreamConfig(input) {
@@ -39327,7 +39327,7 @@ var require_dist_cjs3 = __commonJS(function(exports) {
   exports.resolveEventStreamConfig = resolveEventStreamConfig;
 });
 
-// node_modules/@aws-sdk/core/dist-cjs/submodules/util/index.js
+// ../../node_modules/@aws-sdk/core/dist-cjs/submodules/util/index.js
 var require_util = __commonJS(function(exports) {
   var { buildQueryString } = require_protocols();
   var validate = (str) => typeof str === "string" && str.indexOf("arn:") === 0 && str.split(":").length >= 6;
@@ -39390,7 +39390,7 @@ var require_util = __commonJS(function(exports) {
   exports.validate = validate;
 });
 
-// node_modules/@smithy/fetch-http-handler/dist-cjs/index.js
+// ../../node_modules/@smithy/fetch-http-handler/dist-cjs/index.js
 var require_dist_cjs4 = __commonJS(function(exports) {
   var { buildQueryString, HttpResponse } = require_protocols();
   var { streamCollector } = require_serde();
@@ -39570,7 +39570,7 @@ var require_dist_cjs4 = __commonJS(function(exports) {
   exports.keepAliveSupport = keepAliveSupport;
 });
 
-// node_modules/@aws-sdk/middleware-websocket/dist-cjs/index.js
+// ../../node_modules/@aws-sdk/middleware-websocket/dist-cjs/index.js
 var require_dist_cjs5 = __commonJS(function(exports) {
   var { formatUrl } = require_util();
   var { iterableToReadableStream, readableStreamToIterable, EventStreamCodec } = require_event_streams();
@@ -39951,7 +39951,7 @@ var require_dist_cjs5 = __commonJS(function(exports) {
   exports.resolveWebSocketConfig = resolveWebSocketConfig;
 });
 
-// node_modules/@smithy/signature-v4/dist-cjs/index.js
+// ../../node_modules/@smithy/signature-v4/dist-cjs/index.js
 var require_dist_cjs6 = __commonJS(function(exports) {
   var { hasOwn, fromUtf8, fromHex, toHex, toUint8Array, writeKey, isArrayBuffer } = require_serde();
   var { normalizeProvider } = require_client();
@@ -40515,7 +40515,7 @@ ${toHex(hashedRequest)}`;
   exports.signatureV4aContainer = signatureV4aContainer;
 });
 
-// node_modules/@aws-sdk/core/dist-cjs/submodules/httpAuthSchemes/index.js
+// ../../node_modules/@aws-sdk/core/dist-cjs/submodules/httpAuthSchemes/index.js
 var require_httpAuthSchemes = __commonJS(function(exports) {
   var { ProviderError, booleanSelector, SelectorType, loadConfig } = require_config();
   var { setCredentialFeature } = require_client2();
@@ -40858,7 +40858,7 @@ var require_httpAuthSchemes = __commonJS(function(exports) {
   exports.validateSigningProperties = validateSigningProperties;
 });
 
-// node_modules/@aws-sdk/credential-provider-env/dist-cjs/index.js
+// ../../node_modules/@aws-sdk/credential-provider-env/dist-cjs/index.js
 var require_dist_cjs7 = __commonJS(function(exports) {
   var { setCredentialFeature } = require_client2();
   var { CredentialsProviderError } = require_config();
@@ -40899,7 +40899,7 @@ var require_dist_cjs7 = __commonJS(function(exports) {
   exports.fromEnv = fromEnv;
 });
 
-// node_modules/@smithy/credential-provider-imds/dist-cjs/index.js
+// ../../node_modules/@smithy/credential-provider-imds/dist-cjs/index.js
 var require_dist_cjs8 = __commonJS(function(exports) {
   var { ProviderError, CredentialsProviderError, loadConfig } = require_config();
   var node_http = __require("node:http");
@@ -41242,7 +41242,7 @@ For more information, please visit: ` + STATIC_STABILITY_DOC_URL);
   exports.providerConfigFromInit = providerConfigFromInit;
 });
 
-// node_modules/@aws-sdk/credential-provider-http/node_modules/@smithy/node-http-handler/dist-cjs/index.js
+// ../../node_modules/@aws-sdk/credential-provider-http/node_modules/@smithy/node-http-handler/dist-cjs/index.js
 var require_dist_cjs9 = __commonJS(function(exports) {
   var { hasOwn } = require_serde();
   var { streamCollector } = require_serde();
@@ -42117,7 +42117,7 @@ or increase socketAcquisitionWarningTimeout=(millis) in the NodeHttpHandler conf
   exports.NodeHttpHandler = NodeHttpHandler;
 });
 
-// node_modules/@aws-sdk/credential-provider-http/dist-cjs/index.js
+// ../../node_modules/@aws-sdk/credential-provider-http/dist-cjs/index.js
 var require_dist_cjs10 = __commonJS(function(exports) {
   var { setCredentialFeature } = require_client2();
   var { CredentialsProviderError } = require_config();
@@ -42274,7 +42274,7 @@ Set AWS_CONTAINER_CREDENTIALS_FULL_URI or AWS_CONTAINER_CREDENTIALS_RELATIVE_URI
   exports.fromHttp = fromHttp;
 });
 
-// node_modules/@aws-sdk/nested-clients/node_modules/@smithy/node-http-handler/dist-cjs/index.js
+// ../../node_modules/@aws-sdk/nested-clients/node_modules/@smithy/node-http-handler/dist-cjs/index.js
 var require_dist_cjs11 = __commonJS(function(exports) {
   var { hasOwn } = require_serde();
   var { streamCollector } = require_serde();
@@ -43149,7 +43149,7 @@ or increase socketAcquisitionWarningTimeout=(millis) in the NodeHttpHandler conf
   exports.NodeHttpHandler = NodeHttpHandler;
 });
 
-// node_modules/@smithy/core/dist-cjs/submodules/cbor/index.js
+// ../../node_modules/@smithy/core/dist-cjs/submodules/cbor/index.js
 var require_cbor = __commonJS(function(exports) {
   var { nv, NumericValue, calculateBodyLength, generateIdempotencyToken, fromBase64, _parseEpochTimestamp } = require_serde();
   var { hasOwn } = require_transport();
@@ -45579,7 +45579,7 @@ var require_cbor = __commonJS(function(exports) {
   exports.tagSymbol = tagSymbol;
 });
 
-// node_modules/@aws-sdk/xml-builder/dist-cjs/index.js
+// ../../node_modules/@aws-sdk/xml-builder/dist-cjs/index.js
 var require_dist_cjs12 = __commonJS(function(exports) {
   var ATTR_ESCAPE_RE = /[&<>"]/g;
   var ATTR_ESCAPE_MAP = {
@@ -45947,7 +45947,7 @@ var require_dist_cjs12 = __commonJS(function(exports) {
   exports.parseXML = parseXML;
 });
 
-// node_modules/@aws-sdk/core/dist-cjs/submodules/protocols/index.js
+// ../../node_modules/@aws-sdk/core/dist-cjs/submodules/protocols/index.js
 var require_protocols2 = __commonJS(function(exports) {
   var { SmithyRpcV2CborProtocol, loadSmithyRpcV2CborErrorCode } = require_cbor();
   var { TypeRegistry, NormalizedSchema, deref } = require_schema();
@@ -47386,7 +47386,7 @@ var require_protocols2 = __commonJS(function(exports) {
   exports.parseXmlErrorBody = parseXmlErrorBody;
 });
 
-// node_modules/@aws-sdk/nested-clients/dist-cjs/submodules/sso-oidc/index.js
+// ../../node_modules/@aws-sdk/nested-clients/dist-cjs/submodules/sso-oidc/index.js
 var require_sso_oidc = __commonJS(function(exports) {
   var { awsEndpointFunctions, emitWarningIfUnsupportedVersion: emitWarningIfUnsupportedVersion$1, createDefaultUserAgentProvider, getDefaultSocketTimeout, NODE_APP_ID_CONFIG_OPTIONS, getAwsRegionExtensionConfiguration, resolveAwsRegionExtensionConfiguration, resolveUserAgentConfig, resolveHostHeaderConfig, getUserAgentPlugin, getHostHeaderPlugin, getLoggerPlugin, getRecursionDetectionPlugin } = require_client2();
   var { NoAuthSigner, getHttpAuthSchemeEndpointRuleSetPlugin, DefaultIdentityProviderConfig, getHttpSigningPlugin } = require_dist_cjs2();
@@ -48154,7 +48154,7 @@ var require_sso_oidc = __commonJS(function(exports) {
   exports.errorTypeRegistries = errorTypeRegistries;
 });
 
-// node_modules/@aws-sdk/credential-provider-sso/node_modules/@aws-sdk/token-providers/dist-cjs/index.js
+// ../../node_modules/@aws-sdk/credential-provider-sso/node_modules/@aws-sdk/token-providers/dist-cjs/index.js
 var require_dist_cjs13 = __commonJS(function(exports) {
   var { setTokenFeature } = require_client2();
   var { getBearerTokenEnvKey } = require_httpAuthSchemes();
@@ -48317,7 +48317,7 @@ var require_dist_cjs13 = __commonJS(function(exports) {
   exports.nodeProvider = nodeProvider;
 });
 
-// node_modules/@aws-sdk/nested-clients/dist-cjs/submodules/sso/index.js
+// ../../node_modules/@aws-sdk/nested-clients/dist-cjs/submodules/sso/index.js
 var require_sso = __commonJS(function(exports) {
   var { awsEndpointFunctions, emitWarningIfUnsupportedVersion: emitWarningIfUnsupportedVersion$1, createDefaultUserAgentProvider, getDefaultSocketTimeout, NODE_APP_ID_CONFIG_OPTIONS, getAwsRegionExtensionConfiguration, resolveAwsRegionExtensionConfiguration, resolveUserAgentConfig, resolveHostHeaderConfig, getUserAgentPlugin, getHostHeaderPlugin, getLoggerPlugin, getRecursionDetectionPlugin } = require_client2();
   var { NoAuthSigner, getHttpAuthSchemeEndpointRuleSetPlugin, DefaultIdentityProviderConfig, getHttpSigningPlugin } = require_dist_cjs2();
@@ -48848,14 +48848,14 @@ var require_sso = __commonJS(function(exports) {
   exports.errorTypeRegistries = errorTypeRegistries;
 });
 
-// node_modules/@aws-sdk/credential-provider-sso/dist-cjs/loadSso-BGYXHf8s.js
+// ../../node_modules/@aws-sdk/credential-provider-sso/dist-cjs/loadSso-BGYXHf8s.js
 var require_loadSso_BGYXHf8s = __commonJS(function(exports) {
   var { GetRoleCredentialsCommand, SSOClient } = require_sso();
   exports.GetRoleCredentialsCommand = GetRoleCredentialsCommand;
   exports.SSOClient = SSOClient;
 });
 
-// node_modules/@aws-sdk/credential-provider-sso/dist-cjs/index.js
+// ../../node_modules/@aws-sdk/credential-provider-sso/dist-cjs/index.js
 var require_dist_cjs14 = __commonJS(function(exports) {
   var { CredentialsProviderError, getSSOTokenFromFile, getProfileName, parseKnownFiles, loadSsoSessionData } = require_config();
   var { setCredentialFeature } = require_client2();
@@ -49032,7 +49032,7 @@ Reference: https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-sso.ht
   exports.validateSsoProfile = validateSsoProfile;
 });
 
-// node_modules/@aws-sdk/signature-v4-multi-region/dist-cjs/index.js
+// ../../node_modules/@aws-sdk/signature-v4-multi-region/dist-cjs/index.js
 var require_dist_cjs15 = __commonJS(function(exports) {
   var { SignatureV4, signatureV4aContainer } = require_dist_cjs6();
   var signatureV4CrtContainer = {
@@ -49164,7 +49164,7 @@ var require_dist_cjs15 = __commonJS(function(exports) {
   exports.signatureV4CrtContainer = signatureV4CrtContainer;
 });
 
-// node_modules/@aws-sdk/nested-clients/dist-cjs/submodules/sts/index.js
+// ../../node_modules/@aws-sdk/nested-clients/dist-cjs/submodules/sts/index.js
 var require_sts = __commonJS(function(exports) {
   var { awsEndpointFunctions, emitWarningIfUnsupportedVersion: emitWarningIfUnsupportedVersion$1, createDefaultUserAgentProvider, getDefaultSocketTimeout, NODE_APP_ID_CONFIG_OPTIONS, getAwsRegionExtensionConfiguration, resolveAwsRegionExtensionConfiguration, resolveUserAgentConfig, resolveHostHeaderConfig, getUserAgentPlugin, getHostHeaderPlugin, getLoggerPlugin, getRecursionDetectionPlugin, setCredentialFeature, stsRegionDefaultResolver } = require_client2();
   var { NoAuthSigner, getHttpAuthSchemeEndpointRuleSetPlugin, DefaultIdentityProviderConfig, getHttpSigningPlugin } = require_dist_cjs2();
@@ -50198,7 +50198,7 @@ var require_sts = __commonJS(function(exports) {
   exports.getDefaultRoleAssumerWithWebIdentity = getDefaultRoleAssumerWithWebIdentity;
 });
 
-// node_modules/@aws-sdk/nested-clients/dist-cjs/submodules/signin/index.js
+// ../../node_modules/@aws-sdk/nested-clients/dist-cjs/submodules/signin/index.js
 var require_signin = __commonJS(function(exports) {
   var { awsEndpointFunctions, emitWarningIfUnsupportedVersion: emitWarningIfUnsupportedVersion$1, createDefaultUserAgentProvider, getDefaultSocketTimeout, NODE_APP_ID_CONFIG_OPTIONS, getAwsRegionExtensionConfiguration, resolveAwsRegionExtensionConfiguration, resolveUserAgentConfig, resolveHostHeaderConfig, getUserAgentPlugin, getHostHeaderPlugin, getLoggerPlugin, getRecursionDetectionPlugin } = require_client2();
   var { NoAuthSigner, getHttpAuthSchemeEndpointRuleSetPlugin, DefaultIdentityProviderConfig, getHttpSigningPlugin } = require_dist_cjs2();
@@ -50943,7 +50943,7 @@ var require_signin = __commonJS(function(exports) {
   exports.errorTypeRegistries = errorTypeRegistries;
 });
 
-// node_modules/@aws-sdk/credential-provider-login/dist-cjs/index.js
+// ../../node_modules/@aws-sdk/credential-provider-login/dist-cjs/index.js
 var require_dist_cjs16 = __commonJS(function(exports) {
   var { setCredentialFeature } = require_client2();
   var { CredentialsProviderError, parseKnownFiles, getProfileName } = require_config();
@@ -51228,7 +51228,7 @@ var require_dist_cjs16 = __commonJS(function(exports) {
   exports.fromLoginCredentials = fromLoginCredentials;
 });
 
-// node_modules/@aws-sdk/credential-provider-process/dist-cjs/index.js
+// ../../node_modules/@aws-sdk/credential-provider-process/dist-cjs/index.js
 var require_dist_cjs17 = __commonJS(function(exports) {
   var { externalDataInterceptor, CredentialsProviderError, parseKnownFiles, getProfileName } = require_config();
   var { exec } = __require("node:child_process");
@@ -51300,7 +51300,7 @@ var require_dist_cjs17 = __commonJS(function(exports) {
   exports.fromProcess = fromProcess;
 });
 
-// node_modules/@aws-sdk/credential-provider-web-identity/dist-cjs/index.js
+// ../../node_modules/@aws-sdk/credential-provider-web-identity/dist-cjs/index.js
 var require_dist_cjs18 = __commonJS(function(exports) {
   var { setCredentialFeature } = require_client2();
   var { CredentialsProviderError, externalDataInterceptor } = require_config();
@@ -51358,7 +51358,7 @@ var require_dist_cjs18 = __commonJS(function(exports) {
   exports.fromWebToken = fromWebToken;
 });
 
-// node_modules/@aws-sdk/credential-provider-ini/dist-cjs/index.js
+// ../../node_modules/@aws-sdk/credential-provider-ini/dist-cjs/index.js
 var require_dist_cjs19 = __commonJS(function(exports) {
   var { CredentialsProviderError, chain, getProfileName, parseKnownFiles } = require_config();
   var { setCredentialFeature } = require_client2();
@@ -51553,7 +51553,7 @@ var require_dist_cjs19 = __commonJS(function(exports) {
   exports.fromIni = fromIni;
 });
 
-// node_modules/@aws-sdk/client-bedrock-runtime/node_modules/@aws-sdk/credential-provider-node/dist-cjs/index.js
+// ../../node_modules/@aws-sdk/client-bedrock-runtime/node_modules/@aws-sdk/credential-provider-node/dist-cjs/index.js
 var require_dist_cjs20 = __commonJS(function(exports) {
   var { ENV_KEY, ENV_SECRET, fromEnv } = require_dist_cjs7();
   var { chain, CredentialsProviderError, ENV_PROFILE } = require_config();
@@ -51706,7 +51706,7 @@ var require_dist_cjs20 = __commonJS(function(exports) {
   exports.defaultProvider = defaultProvider;
 });
 
-// node_modules/@aws-sdk/eventstream-handler-node/dist-cjs/index.js
+// ../../node_modules/@aws-sdk/eventstream-handler-node/dist-cjs/index.js
 var require_dist_cjs21 = __commonJS(function(exports) {
   var { EventStreamCodec } = require_event_streams();
   var { Transform, Readable, PassThrough, pipeline } = __require("node:stream");
@@ -51826,7 +51826,7 @@ var require_dist_cjs21 = __commonJS(function(exports) {
   exports.eventStreamPayloadHandlerProvider = eventStreamPayloadHandlerProvider;
 });
 
-// node_modules/@aws-sdk/token-providers/dist-cjs/index.js
+// ../../node_modules/@aws-sdk/token-providers/dist-cjs/index.js
 var require_dist_cjs22 = __commonJS(function(exports) {
   var { setTokenFeature } = require_client2();
   var { getBearerTokenEnvKey } = require_httpAuthSchemes();
@@ -51972,7 +51972,7 @@ var require_dist_cjs22 = __commonJS(function(exports) {
   exports.nodeProvider = nodeProvider;
 });
 
-// node_modules/@smithy/node-http-handler/dist-cjs/index.js
+// ../../node_modules/@smithy/node-http-handler/dist-cjs/index.js
 var require_dist_cjs23 = __commonJS(function(exports) {
   var { hasOwn } = require_serde();
   var { streamCollector } = require_serde();
@@ -52798,7 +52798,7 @@ or increase socketAcquisitionWarningTimeout=(millis) in the NodeHttpHandler conf
   exports.NodeHttpHandler = NodeHttpHandler;
 });
 
-// node_modules/ms/index.js
+// ../../node_modules/ms/index.js
 var require_ms = __commonJS(function(exports, module) {
   var s = 1000;
   var m = s * 60;
@@ -52908,7 +52908,7 @@ var require_ms = __commonJS(function(exports, module) {
   }
 });
 
-// node_modules/debug/src/common.js
+// ../../node_modules/debug/src/common.js
 var require_common = __commonJS(function(exports, module) {
   function setup(env) {
     createDebug.debug = createDebug;
@@ -53083,7 +53083,7 @@ var require_common = __commonJS(function(exports, module) {
   module.exports = setup;
 });
 
-// node_modules/debug/src/browser.js
+// ../../node_modules/debug/src/browser.js
 var require_browser = __commonJS(function(exports, module) {
   exports.formatArgs = formatArgs;
   exports.save = save;
@@ -53243,7 +53243,7 @@ var require_browser = __commonJS(function(exports, module) {
   };
 });
 
-// node_modules/debug/src/node.js
+// ../../node_modules/debug/src/node.js
 var require_node = __commonJS(function(exports, module) {
   var tty = __require("tty");
   var util = __require("util");
@@ -53414,7 +53414,7 @@ var require_node = __commonJS(function(exports, module) {
   };
 });
 
-// node_modules/debug/src/index.js
+// ../../node_modules/debug/src/index.js
 var require_src = __commonJS(function(exports, module) {
   if (typeof process === "undefined" || process.type === "renderer" || false || process.__nwjs) {
     module.exports = require_browser();
@@ -53423,7 +53423,7 @@ var require_src = __commonJS(function(exports, module) {
   }
 });
 
-// node_modules/@earendil-works/pi-ai/dist/utils/node-http-proxy.js
+// ../../node_modules/@earendil-works/pi-ai/dist/utils/node-http-proxy.js
 function getProxyEnv(key, env) {
   const lowercaseKey = key.toLowerCase();
   const uppercaseKey = key.toUpperCase();
@@ -53551,7 +53551,7 @@ var init_node_http_proxy = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/strict-tool-limits.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/strict-tool-limits.js
 function isStrictToolLimitErrorMessage(message) {
   return STRICT_TOOL_LIMIT_ERROR_MESSAGES.some((limitMessage) => message.includes(limitMessage));
 }
@@ -53585,7 +53585,7 @@ var init_strict_tool_limits = __esm(() => {
   });
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/github-copilot.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/github-copilot.json
 var github_copilot_default;
 var init_github_copilot = __esm(() => {
   github_copilot_default = {
@@ -53597,7 +53597,7 @@ var init_github_copilot = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/model-catalog.js
+// ../../node_modules/@earendil-works/pi-ai/dist/model-catalog.js
 function flattenModelCatalog(groups, type) {
   return Object.fromEntries(Object.values(groups).flatMap((models) => Object.values(models)).filter((model) => model.type === type).map((model) => [model.id, model]));
 }
@@ -53611,7 +53611,7 @@ function flattenClassifierModelCatalog(_provider, groups) {
   return flattenModelCatalog(groups, "classifier");
 }
 
-// node_modules/@earendil-works/pi-ai/dist/providers/github-copilot.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/github-copilot.models.js
 var GITHUB_COPILOT_MODELS, GITHUB_COPILOT_IMAGE_MODELS, GITHUB_COPILOT_CLASSIFIER_MODELS;
 var init_github_copilot_models = __esm(() => {
   init_github_copilot();
@@ -53620,7 +53620,7 @@ var init_github_copilot_models = __esm(() => {
   GITHUB_COPILOT_CLASSIFIER_MODELS = flattenClassifierModelCatalog("github-copilot", github_copilot_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/auth/oauth/load.js
+// ../../node_modules/@earendil-works/pi-ai/dist/auth/oauth/load.js
 function registerBundledOAuthFlowLoaders(loaders) {
   bundledLoaders = loaders;
 }
@@ -53672,7 +53672,7 @@ var __rewriteRelativeImportExtension3 = function(path, preserveJsx) {
   return (await importOAuthModule("./radius.ts")).createRadiusOAuth(options);
 };
 
-// node_modules/@earendil-works/pi-ai/dist/providers/radius-config.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/radius-config.js
 function isRadiusGatewayClassifierModel(value) {
   if (typeof value !== "object" || value === null || Array.isArray(value))
     return false;
@@ -53777,7 +53777,7 @@ async function loadRadiusGatewayConfig(gateway, apiKey, signal) {
 var DEFAULT_RADIUS_GATEWAY = "https://radius.pi.dev";
 var init_radius_config = () => {};
 
-// node_modules/@earendil-works/pi-ai/dist/auth/helpers.js
+// ../../node_modules/@earendil-works/pi-ai/dist/auth/helpers.js
 function envApiKeyAuth(name, envVars) {
   return {
     name,
@@ -53819,7 +53819,7 @@ function lazyOAuth(input) {
   };
 }
 
-// node_modules/@anthropic-ai/sdk/internal/tslib.mjs
+// ../../node_modules/@anthropic-ai/sdk/internal/tslib.mjs
 function __classPrivateFieldSet2(receiver, state, value, kind, f) {
   if (kind === "m")
     throw new TypeError("Private method is not writable");
@@ -53838,7 +53838,7 @@ function __classPrivateFieldGet2(receiver, state, kind, f) {
 }
 var init_tslib2 = () => {};
 
-// node_modules/@anthropic-ai/sdk/internal/errors.mjs
+// ../../node_modules/@anthropic-ai/sdk/internal/errors.mjs
 function isAbortError2(err) {
   return typeof err === "object" && err !== null && (("name" in err) && err.name === "AbortError" || ("message" in err) && String(err.message).includes("FetchRequestCanceledException"));
 }
@@ -53866,7 +53866,7 @@ var castToError2 = (err) => {
   return new Error(err);
 };
 
-// node_modules/@anthropic-ai/sdk/core/error.mjs
+// ../../node_modules/@anthropic-ai/sdk/core/error.mjs
 var AnthropicError, APIError2, APIUserAbortError2, APIConnectionError2, APIConnectionTimeoutError2, RetryableError, BadRequestError2, AuthenticationError2, PermissionDeniedError2, NotFoundError2, ConflictError2, UnprocessableEntityError2, RateLimitError2, InternalServerError2;
 var init_error3 = __esm(() => {
   AnthropicError = /* @__PURE__ */ (() => {
@@ -53973,7 +53973,7 @@ var init_error3 = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/internal/utils/values.mjs
+// ../../node_modules/@anthropic-ai/sdk/internal/utils/values.mjs
 function maybeObj2(x) {
   if (typeof x !== "object") {
     return {};
@@ -54017,7 +54017,7 @@ var init_values2 = __esm(() => {
   isReadonlyArray2 = isArray2;
 });
 
-// node_modules/@anthropic-ai/sdk/internal/utils/sleep.mjs
+// ../../node_modules/@anthropic-ai/sdk/internal/utils/sleep.mjs
 var sleep5 = (ms, signal) => new Promise((resolve) => {
   if (signal?.aborted)
     return resolve();
@@ -54032,10 +54032,10 @@ var sleep5 = (ms, signal) => new Promise((resolve) => {
   signal?.addEventListener("abort", onAbort, { once: true });
 });
 
-// node_modules/@anthropic-ai/sdk/version.mjs
+// ../../node_modules/@anthropic-ai/sdk/version.mjs
 var VERSION3 = "0.129.0";
 
-// node_modules/@anthropic-ai/sdk/internal/detect-platform.mjs
+// ../../node_modules/@anthropic-ai/sdk/internal/detect-platform.mjs
 function getDetectedPlatform2() {
   if (typeof Deno !== "undefined" && Deno.build != null) {
     return "deno";
@@ -54160,7 +54160,7 @@ var isRunningInBrowser2 = () => {
 };
 var init_detect_platform2 = () => {};
 
-// node_modules/@anthropic-ai/sdk/internal/request-signal.mjs
+// ../../node_modules/@anthropic-ai/sdk/internal/request-signal.mjs
 function makeCleanup(signal, listener) {
   return () => signal.removeEventListener("abort", listener);
 }
@@ -54185,7 +54185,7 @@ var init_request_signal = __esm(() => {
   registry = typeof globalThis.FinalizationRegistry === "function" ? new globalThis.FinalizationRegistry((controller) => releaseRequestSignal(controller)) : null;
 });
 
-// node_modules/@anthropic-ai/sdk/internal/shims.mjs
+// ../../node_modules/@anthropic-ai/sdk/internal/shims.mjs
 function getDefaultFetch2() {
   if (typeof fetch !== "undefined") {
     return fetch;
@@ -54256,7 +54256,7 @@ async function CancelReadableStream2(stream) {
   await cancelPromise;
 }
 
-// node_modules/@anthropic-ai/sdk/internal/request-options.mjs
+// ../../node_modules/@anthropic-ai/sdk/internal/request-options.mjs
 var FallbackEncoder2 = ({ headers, body }) => {
   return {
     bodyHeaders: {
@@ -54266,7 +54266,7 @@ var FallbackEncoder2 = ({ headers, body }) => {
   };
 };
 
-// node_modules/@anthropic-ai/sdk/internal/qs/formats.mjs
+// ../../node_modules/@anthropic-ai/sdk/internal/qs/formats.mjs
 var default_format2 = "RFC3986", default_formatter2 = (v) => String(v), formatters2, RFC17382 = "RFC1738";
 var init_formats2 = __esm(() => {
   formatters2 = {
@@ -54275,7 +54275,7 @@ var init_formats2 = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/internal/qs/utils.mjs
+// ../../node_modules/@anthropic-ai/sdk/internal/qs/utils.mjs
 function is_buffer2(obj) {
   if (!obj || typeof obj !== "object") {
     return false;
@@ -54349,7 +54349,7 @@ var init_utils3 = __esm(() => {
   })();
 });
 
-// node_modules/@anthropic-ai/sdk/internal/qs/stringify.mjs
+// ../../node_modules/@anthropic-ai/sdk/internal/qs/stringify.mjs
 function is_non_nullish_primitive2(v) {
   return typeof v === "string" || typeof v === "number" || typeof v === "boolean" || typeof v === "symbol" || typeof v === "bigint";
 }
@@ -54581,7 +54581,7 @@ var init_stringify2 = __esm(() => {
   sentinel2 = {};
 });
 
-// node_modules/@anthropic-ai/sdk/internal/utils/query.mjs
+// ../../node_modules/@anthropic-ai/sdk/internal/utils/query.mjs
 function stringifyQuery2(query) {
   return stringify2(query, { arrayFormat: "brackets" });
 }
@@ -54589,7 +54589,7 @@ var init_query2 = __esm(() => {
   init_stringify2();
 });
 
-// node_modules/@anthropic-ai/sdk/internal/node.mjs
+// ../../node_modules/@anthropic-ai/sdk/internal/node.mjs
 var exports_node = {};
 __export(exports_node, {
   child_process: () => child_process,
@@ -54607,7 +54607,7 @@ import * as stream3 from "node:stream";
 import * as util from "node:util";
 var init_node = () => {};
 
-// node_modules/@anthropic-ai/sdk/lib/credentials/types.mjs
+// ../../node_modules/@anthropic-ai/sdk/lib/credentials/types.mjs
 function requireSecureTokenEndpoint(baseURL) {
   if (!baseURL)
     return;
@@ -54764,12 +54764,12 @@ var init_types = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/internal/utils/time.mjs
+// ../../node_modules/@anthropic-ai/sdk/internal/utils/time.mjs
 function nowAsSeconds() {
   return Math.floor(Date.now() / 1000);
 }
 
-// node_modules/@anthropic-ai/sdk/lib/credentials/token-cache.mjs
+// ../../node_modules/@anthropic-ai/sdk/lib/credentials/token-cache.mjs
 class TokenCache {
   constructor(provider, onAdvisoryRefreshError) {
     this.cached = null;
@@ -54839,7 +54839,7 @@ var init_token_cache = __esm(() => {
   init_types();
 });
 
-// node_modules/@anthropic-ai/sdk/internal/utils/env.mjs
+// ../../node_modules/@anthropic-ai/sdk/internal/utils/env.mjs
 var readEnv2 = (env) => {
   if (typeof globalThis.process !== "undefined") {
     return globalThis.process.env?.[env]?.trim() || undefined;
@@ -54850,7 +54850,7 @@ var readEnv2 = (env) => {
   return;
 };
 
-// node_modules/@anthropic-ai/sdk/internal/utils/bytes.mjs
+// ../../node_modules/@anthropic-ai/sdk/internal/utils/bytes.mjs
 function concatBytes2(buffers) {
   let length = 0;
   for (const buffer of buffers) {
@@ -54874,7 +54874,7 @@ function decodeUTF82(bytes) {
 }
 var encodeUTF8_2, decodeUTF8_2;
 
-// node_modules/@anthropic-ai/sdk/internal/utils/base64.mjs
+// ../../node_modules/@anthropic-ai/sdk/internal/utils/base64.mjs
 var fromBase643 = (str) => {
   if (typeof globalThis.Buffer !== "undefined") {
     const buf = globalThis.Buffer.from(str, "base64");
@@ -54894,7 +54894,7 @@ var init_base642 = __esm(() => {
   init_error3();
 });
 
-// node_modules/@anthropic-ai/sdk/internal/utils/log.mjs
+// ../../node_modules/@anthropic-ai/sdk/internal/utils/log.mjs
 function noop2() {}
 function makeLogFn2(fnLevel, logger, logLevel) {
   if (!logger || levelNumbers2[fnLevel] > levelNumbers2[logLevel]) {
@@ -54985,7 +54985,7 @@ var init_log2 = __esm(() => {
   cachedLoggers2 = /* @__PURE__ */ new WeakMap;
 });
 
-// node_modules/@anthropic-ai/sdk/internal/utils/uuid.mjs
+// ../../node_modules/@anthropic-ai/sdk/internal/utils/uuid.mjs
 var uuid42 = function() {
   const { crypto: crypto2 } = globalThis;
   if (crypto2?.randomUUID) {
@@ -54997,7 +54997,7 @@ var uuid42 = function() {
   return "10000000-1000-4000-8000-100000000000".replace(/[018]/g, (c) => (+c ^ randomByte() & 15 >> +c / 4).toString(16));
 };
 
-// node_modules/@anthropic-ai/sdk/internal/utils.mjs
+// ../../node_modules/@anthropic-ai/sdk/internal/utils.mjs
 var init_utils4 = __esm(() => {
   init_values2();
   init_base642();
@@ -55005,7 +55005,7 @@ var init_utils4 = __esm(() => {
   init_query2();
 });
 
-// node_modules/@anthropic-ai/sdk/core/credentials.mjs
+// ../../node_modules/@anthropic-ai/sdk/core/credentials.mjs
 function validateProfileName(name) {
   if (!name) {
     throw new Error("profile name is empty");
@@ -55172,7 +55172,7 @@ var init_credentials2 = __esm(() => {
   PROFILE_NAME_PATTERN = /^[A-Za-z0-9_.-]+$/;
 });
 
-// node_modules/@anthropic-ai/sdk/lib/credentials/identity-token.mjs
+// ../../node_modules/@anthropic-ai/sdk/lib/credentials/identity-token.mjs
 function identityTokenFromFile(path) {
   if (!path) {
     throw new AnthropicError("Identity token file path is empty");
@@ -55202,7 +55202,7 @@ var init_identity_token = __esm(() => {
   init_error3();
 });
 
-// node_modules/@anthropic-ai/sdk/lib/credentials/oidc-federation.mjs
+// ../../node_modules/@anthropic-ai/sdk/lib/credentials/oidc-federation.mjs
 function oidcFederationProvider(config) {
   return async () => {
     requireSecureTokenEndpoint(config.baseURL);
@@ -55263,7 +55263,7 @@ var init_oidc_federation = __esm(() => {
   init_types();
 });
 
-// node_modules/@anthropic-ai/sdk/lib/credentials/user-oauth.mjs
+// ../../node_modules/@anthropic-ai/sdk/lib/credentials/user-oauth.mjs
 function userOAuthProvider(config) {
   return async (opts) => {
     const { fs } = await Promise.resolve().then(() => (init_node(), exports_node));
@@ -55341,7 +55341,7 @@ var init_user_oauth = __esm(() => {
   init_types();
 });
 
-// node_modules/@anthropic-ai/sdk/lib/credentials/credential-chain.mjs
+// ../../node_modules/@anthropic-ai/sdk/lib/credentials/credential-chain.mjs
 function resolveCredentialsFromConfig(config, options) {
   const credentialsPath = config.authentication.credentials_path ?? null;
   const effectiveBaseURL = (config.base_url || options.baseURL).replace(/\/+$/, "");
@@ -55480,7 +55480,7 @@ var init_credential_chain = __esm(() => {
   init_user_oauth();
 });
 
-// node_modules/@anthropic-ai/sdk/internal/decoders/line.mjs
+// ../../node_modules/@anthropic-ai/sdk/internal/decoders/line.mjs
 function findNewlineIndex2(buffer, startIndex) {
   const newline = 10;
   const carriage = 13;
@@ -55549,7 +55549,7 @@ var init_line2 = __esm(() => {
   })();
 });
 
-// node_modules/@anthropic-ai/sdk/core/streaming.mjs
+// ../../node_modules/@anthropic-ai/sdk/core/streaming.mjs
 async function* _iterSSEMessages2(response, controller) {
   if (!response.body) {
     controller.abort();
@@ -55787,7 +55787,7 @@ var init_streaming3 = __esm(() => {
   })();
 });
 
-// node_modules/@anthropic-ai/sdk/internal/parse.mjs
+// ../../node_modules/@anthropic-ai/sdk/internal/parse.mjs
 async function defaultParseResponse2(client, props) {
   const { response, requestLogID, retryOfRequestLogID, startTime } = props;
   const body = await (async () => {
@@ -55843,7 +55843,7 @@ var init_parse2 = __esm(() => {
   init_request_signal();
 });
 
-// node_modules/@anthropic-ai/sdk/core/middleware.mjs
+// ../../node_modules/@anthropic-ai/sdk/core/middleware.mjs
 function isFetchOriginError(err) {
   return typeof err === "object" && err !== null && fetchOriginErrors.has(err);
 }
@@ -55944,7 +55944,7 @@ var init_middleware = __esm(() => {
   fetchOriginErrors = new WeakSet;
 });
 
-// node_modules/@anthropic-ai/sdk/core/api-promise.mjs
+// ../../node_modules/@anthropic-ai/sdk/core/api-promise.mjs
 var _APIPromise_client2, APIPromise2;
 var init_api_promise2 = __esm(() => {
   init_tslib2();
@@ -55997,7 +55997,7 @@ var init_api_promise2 = __esm(() => {
   })();
 });
 
-// node_modules/@anthropic-ai/sdk/core/pagination.mjs
+// ../../node_modules/@anthropic-ai/sdk/core/pagination.mjs
 var _AbstractPage_client2, AbstractPage2, PagePromise2, Page2, PageCursor, BidirectionalPageCursor;
 var init_pagination2 = __esm(() => {
   init_tslib2();
@@ -56154,7 +56154,7 @@ var init_pagination2 = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/internal/uploads.mjs
+// ../../node_modules/@anthropic-ai/sdk/internal/uploads.mjs
 function makeFile2(fileBits, fileName, options) {
   checkFileSupport2();
   return new File(fileBits, fileName ?? "", options);
@@ -56235,7 +56235,7 @@ var init_uploads4 = __esm(() => {
   supportsFormDataMap2 = /* @__PURE__ */ new WeakMap;
 });
 
-// node_modules/@anthropic-ai/sdk/internal/to-file.mjs
+// ../../node_modules/@anthropic-ai/sdk/internal/to-file.mjs
 async function toFile2(value, name, options) {
   checkFileSupport2();
   value = await value;
@@ -56292,22 +56292,22 @@ var init_to_file2 = __esm(() => {
   init_uploads4();
 });
 
-// node_modules/@anthropic-ai/sdk/core/uploads.mjs
+// ../../node_modules/@anthropic-ai/sdk/core/uploads.mjs
 var init_uploads5 = __esm(() => {
   init_to_file2();
 });
 
-// node_modules/@anthropic-ai/sdk/resources/shared.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/shared.mjs
 var init_shared2 = () => {};
 
-// node_modules/@anthropic-ai/sdk/core/resource.mjs
+// ../../node_modules/@anthropic-ai/sdk/core/resource.mjs
 class APIResource2 {
   constructor(client) {
     this._client = client;
   }
 }
 
-// node_modules/@anthropic-ai/sdk/internal/headers.mjs
+// ../../node_modules/@anthropic-ai/sdk/internal/headers.mjs
 function* iterateHeaders2(headers) {
   if (!headers)
     return;
@@ -56396,7 +56396,7 @@ var init_headers2 = __esm(() => {
   APPEND_HEADERS = new Set(["x-stainless-helper"]);
 });
 
-// node_modules/@anthropic-ai/sdk/internal/utils/path.mjs
+// ../../node_modules/@anthropic-ai/sdk/internal/utils/path.mjs
 function encodeURIPath2(str) {
   return str.replace(/[^A-Za-z0-9\-._~!$&'()*+,;=:@]+/g, encodeURIComponent);
 }
@@ -56454,7 +56454,7 @@ var init_path2 = __esm(() => {
   path3 = /* @__PURE__ */ createPathTagFunction2(encodeURIPath2);
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/deployment-runs.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/deployment-runs.mjs
 var DeploymentRuns;
 var init_deployment_runs = __esm(() => {
   init_pagination2();
@@ -56491,7 +56491,7 @@ var init_deployment_runs = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/deployments.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/deployments.mjs
 var Deployments;
 var init_deployments = __esm(() => {
   init_pagination2();
@@ -56608,7 +56608,7 @@ var init_deployments = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/dreams.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/dreams.mjs
 var Dreams;
 var init_dreams = __esm(() => {
   init_pagination2();
@@ -56685,7 +56685,7 @@ var init_dreams = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/internal/stainless-helper-header.mjs
+// ../../node_modules/@anthropic-ai/sdk/internal/stainless-helper-header.mjs
 function helperHeader(value) {
   return { [STAINLESS_HELPER_HEADER]: value };
 }
@@ -56739,7 +56739,7 @@ var init_stainless_helper_header = __esm(() => {
   SDK_HELPER_SYMBOL = Symbol("anthropic.sdk.stainlessHelper");
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/files.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/files.mjs
 var Files5;
 var init_files6 = __esm(() => {
   init_pagination2();
@@ -56821,7 +56821,7 @@ var init_files6 = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/models.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/models.mjs
 var Models2;
 var init_models3 = __esm(() => {
   init_pagination2();
@@ -56858,7 +56858,7 @@ var init_models3 = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/user-profiles.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/user-profiles.mjs
 var UserProfiles;
 var init_user_profiles = __esm(() => {
   init_pagination2();
@@ -56936,7 +56936,7 @@ var init_user_profiles = __esm(() => {
   };
 });
 
-// node_modules/@stablelib/base64/lib/base64.js
+// ../../node_modules/@stablelib/base64/lib/base64.js
 var require_base64 = __commonJS(function(exports) {
   var __extends = exports && exports.__extends || function() {
     var extendStatics = function(d, b) {
@@ -57142,7 +57142,7 @@ var require_base64 = __commonJS(function(exports) {
   };
 });
 
-// node_modules/fast-sha256/sha256.js
+// ../../node_modules/fast-sha256/sha256.js
 var require_sha256 = __commonJS(function(exports, module) {
   (function(root, factory) {
     var exports2 = {};
@@ -57557,7 +57557,7 @@ var require_sha256 = __commonJS(function(exports, module) {
   });
 });
 
-// node_modules/standardwebhooks/dist/timing_safe_equal.js
+// ../../node_modules/standardwebhooks/dist/timing_safe_equal.js
 var require_timing_safe_equal = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.timingSafeEqual = timingSafeEqual;
@@ -57588,7 +57588,7 @@ var require_timing_safe_equal = __commonJS(function(exports) {
   }
 });
 
-// node_modules/standardwebhooks/dist/index.js
+// ../../node_modules/standardwebhooks/dist/index.js
 var require_dist2 = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.Webhook = exports.WebhookVerificationError = undefined;
@@ -57704,7 +57704,7 @@ var require_dist2 = __commonJS(function(exports) {
   Webhook.prefix = "whsec_";
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/webhooks.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/webhooks.mjs
 var import_standardwebhooks, Webhooks2;
 var init_webhooks2 = __esm(() => {
   import_standardwebhooks = __toESM(require_dist2(), 1);
@@ -57726,7 +57726,7 @@ var init_webhooks2 = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/agents/versions.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/agents/versions.mjs
 var Versions2;
 var init_versions2 = __esm(() => {
   init_pagination2();
@@ -57750,7 +57750,7 @@ var init_versions2 = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/agents/agents.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/agents/agents.mjs
 var Agents2;
 var init_agents2 = __esm(() => {
   init_versions2();
@@ -57840,7 +57840,7 @@ var init_agents2 = __esm(() => {
   })();
 });
 
-// node_modules/@anthropic-ai/sdk/internal/utils/abort.mjs
+// ../../node_modules/@anthropic-ai/sdk/internal/utils/abort.mjs
 function linkAbort(external, controller) {
   if (!external)
     return () => {};
@@ -57853,7 +57853,7 @@ function linkAbort(external, controller) {
   return () => external.removeEventListener("abort", onAbort);
 }
 
-// node_modules/@anthropic-ai/sdk/internal/utils/backoff.mjs
+// ../../node_modules/@anthropic-ai/sdk/internal/utils/backoff.mjs
 function isStatus(e, code) {
   return e instanceof APIError2 && e.status === code;
 }
@@ -57876,7 +57876,7 @@ var init_backoff = __esm(() => {
   init_error3();
 });
 
-// node_modules/@anthropic-ai/sdk/lib/helper-client.mjs
+// ../../node_modules/@anthropic-ai/sdk/lib/helper-client.mjs
 function copyClientForHelper(client, { authToken, helper }) {
   if (!authToken) {
     throw new AnthropicError(`copyClientForHelper: expected a non-empty authToken but received ${JSON.stringify(authToken)}`);
@@ -57907,7 +57907,7 @@ var init_helper_client = __esm(() => {
   init_stainless_helper_header();
 });
 
-// node_modules/@anthropic-ai/sdk/lib/environments/poller.mjs
+// ../../node_modules/@anthropic-ai/sdk/lib/environments/poller.mjs
 function backoff3(attempt) {
   return backoff2(attempt, POLL_BACKOFF_BASE_MS, POLL_BACKOFF_CAP_MS);
 }
@@ -58067,7 +58067,7 @@ var init_poller = __esm(() => {
   })();
 });
 
-// node_modules/@anthropic-ai/sdk/internal/utils/async-queue.mjs
+// ../../node_modules/@anthropic-ai/sdk/internal/utils/async-queue.mjs
 var _AsyncQueue_items, _AsyncQueue_waiters, _AsyncQueue_closed, AsyncQueue;
 var init_async_queue = __esm(() => {
   init_tslib2();
@@ -58129,7 +58129,7 @@ var init_async_queue = __esm(() => {
   })();
 });
 
-// node_modules/@anthropic-ai/sdk/lib/tools/ToolError.mjs
+// ../../node_modules/@anthropic-ai/sdk/lib/tools/ToolError.mjs
 var ToolError;
 var init_ToolError = __esm(() => {
   ToolError = /* @__PURE__ */ (() => {
@@ -58150,7 +58150,7 @@ var init_ToolError = __esm(() => {
   })();
 });
 
-// node_modules/@anthropic-ai/sdk/lib/tools/BetaRunnableTool.mjs
+// ../../node_modules/@anthropic-ai/sdk/lib/tools/BetaRunnableTool.mjs
 function toolName(tool) {
   return "name" in tool ? tool.name : ("mcp_server_name" in tool) ? tool.mcp_server_name : tool.type;
 }
@@ -58170,7 +58170,7 @@ var init_BetaRunnableTool = __esm(() => {
   init_ToolError();
 });
 
-// node_modules/@anthropic-ai/sdk/lib/tools/SessionToolRunner.mjs
+// ../../node_modules/@anthropic-ai/sdk/lib/tools/SessionToolRunner.mjs
 function isEndTurnIdle(ev) {
   return ev.type === "session.status_idle" && ev.stop_reason?.type === "end_turn";
 }
@@ -58643,7 +58643,7 @@ var init_SessionToolRunner = __esm(() => {
   })();
 });
 
-// node_modules/@anthropic-ai/sdk/tools/agent-toolset/sync-interval.mjs
+// ../../node_modules/@anthropic-ai/sdk/tools/agent-toolset/sync-interval.mjs
 function checkMemorySyncInterval(ms, option) {
   if (!(ms >= MIN_MEMORY_SYNC_INTERVAL_MS)) {
     throw new AnthropicError(`${option} must be at least ${MIN_MEMORY_SYNC_INTERVAL_MS}ms (got ${ms}); ` + "to run without memory sync, pass `memorySyncIntervalMs: null` to the worker instead");
@@ -58654,7 +58654,7 @@ var init_sync_interval = __esm(() => {
   init_error3();
 });
 
-// node_modules/@anthropic-ai/sdk/helpers/beta/json-schema.mjs
+// ../../node_modules/@anthropic-ai/sdk/helpers/beta/json-schema.mjs
 function betaTool(options) {
   if (options.inputSchema.type !== "object") {
     throw new Error(`JSON schema for tool "${options.name}" must be an object, but got ${options.inputSchema.type}`);
@@ -58671,7 +58671,7 @@ function betaTool(options) {
 }
 var init_json_schema = () => {};
 
-// node_modules/@anthropic-ai/sdk/internal/utils/promise.mjs
+// ../../node_modules/@anthropic-ai/sdk/internal/utils/promise.mjs
 function promiseWithResolvers() {
   let resolve;
   let reject;
@@ -58682,7 +58682,7 @@ function promiseWithResolvers() {
   return { promise, resolve, reject };
 }
 
-// node_modules/@anthropic-ai/sdk/tools/agent-toolset/fs-util.mjs
+// ../../node_modules/@anthropic-ai/sdk/tools/agent-toolset/fs-util.mjs
 function isWithin(root, p) {
   const rel = path2.relative(root, p);
   return rel === "" || !rel.startsWith(".." + path2.sep) && rel !== ".." && !path2.isAbsolute(rel);
@@ -58802,7 +58802,7 @@ var init_fs_util = __esm(() => {
   fs2 = fs.promises;
 });
 
-// node_modules/@anthropic-ai/sdk/tools/agent-toolset/skills.mjs
+// ../../node_modules/@anthropic-ai/sdk/tools/agent-toolset/skills.mjs
 async function setupSkills(ctx) {
   const { client, sessionId } = ctx;
   if (!client)
@@ -59001,7 +59001,7 @@ var init_skills2 = __esm(() => {
   PLAIN_TYPE_CHARS = { unzip: new Set(["-", "d", "?"]), tar: new Set(["-", "d", "C"]) };
 });
 
-// node_modules/@anthropic-ai/sdk/internal/file-store.mjs
+// ../../node_modules/@anthropic-ai/sdk/internal/file-store.mjs
 function isPathLegal(p) {
   return p.startsWith("/") && !p.split("/").includes("..");
 }
@@ -59407,7 +59407,7 @@ var init_file_store = __esm(() => {
   }
 });
 
-// node_modules/@anthropic-ai/sdk/tools/agent-toolset/memories.mjs
+// ../../node_modules/@anthropic-ai/sdk/tools/agent-toolset/memories.mjs
 function markerSha(memoryStoreId) {
   return crypto2.createHash("sha256").update(`version ${MARKER_VERSION}
 ${memoryStoreId}`, "utf-8").digest("hex");
@@ -60014,7 +60014,7 @@ ${store.memoryStoreId}`);
   })();
 });
 
-// node_modules/@anthropic-ai/sdk/tools/agent-toolset/node.mjs
+// ../../node_modules/@anthropic-ai/sdk/tools/agent-toolset/node.mjs
 import * as fs4 from "node:fs/promises";
 import * as fssync from "node:fs";
 import * as path4 from "node:path";
@@ -60696,7 +60696,7 @@ ${out}`;
   })();
 });
 
-// node_modules/@anthropic-ai/sdk/lib/environments/worker.mjs
+// ../../node_modules/@anthropic-ai/sdk/lib/environments/worker.mjs
 function hasMemoryStore(session) {
   return session.resources.some((r) => r.type === "memory_store");
 }
@@ -61048,7 +61048,7 @@ var init_worker = __esm(() => {
   })();
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/environments/work.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/environments/work.mjs
 var Work;
 var init_work = __esm(() => {
   init_pagination2();
@@ -61172,7 +61172,7 @@ var init_work = __esm(() => {
   })();
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/environments/environments.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/environments/environments.mjs
 var Environments2;
 var init_environments2 = __esm(() => {
   init_work();
@@ -61274,7 +61274,7 @@ var init_environments2 = __esm(() => {
   })();
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/memory-stores/memories.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/memory-stores/memories.mjs
 var Memories;
 var init_memories2 = __esm(() => {
   init_pagination2();
@@ -61356,7 +61356,7 @@ var init_memories2 = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/memory-stores/memory-versions.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/memory-stores/memory-versions.mjs
 var MemoryVersions;
 var init_memory_versions = __esm(() => {
   init_pagination2();
@@ -61407,7 +61407,7 @@ var init_memory_versions = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/memory-stores/memory-stores.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/memory-stores/memory-stores.mjs
 var MemoryStores;
 var init_memory_stores = __esm(() => {
   init_memories2();
@@ -61513,12 +61513,12 @@ var init_memory_stores = __esm(() => {
   })();
 });
 
-// node_modules/@anthropic-ai/sdk/error.mjs
+// ../../node_modules/@anthropic-ai/sdk/error.mjs
 var init_error4 = __esm(() => {
   init_error3();
 });
 
-// node_modules/@anthropic-ai/sdk/internal/decoders/jsonl.mjs
+// ../../node_modules/@anthropic-ai/sdk/internal/decoders/jsonl.mjs
 var JSONLDecoder;
 var init_jsonl = __esm(() => {
   init_error3();
@@ -61559,7 +61559,7 @@ var init_jsonl = __esm(() => {
   })();
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/messages/batches.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/messages/batches.mjs
 var Batches2;
 var init_batches2 = __esm(() => {
   init_pagination2();
@@ -61659,7 +61659,7 @@ var init_batches2 = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/internal/constants.mjs
+// ../../node_modules/@anthropic-ai/sdk/internal/constants.mjs
 var MODEL_NONSTREAMING_TOKENS;
 var init_constants = __esm(() => {
   MODEL_NONSTREAMING_TOKENS = {
@@ -61669,7 +61669,7 @@ var init_constants = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/lib/beta-parser.mjs
+// ../../node_modules/@anthropic-ai/sdk/lib/beta-parser.mjs
 function getOutputFormat(params) {
   return params?.output_format ?? params?.output_config?.format;
 }
@@ -61745,12 +61745,12 @@ var init_beta_parser = __esm(() => {
   init_error3();
 });
 
-// node_modules/@anthropic-ai/sdk/streaming.mjs
+// ../../node_modules/@anthropic-ai/sdk/streaming.mjs
 var init_streaming4 = __esm(() => {
   init_streaming3();
 });
 
-// node_modules/@anthropic-ai/sdk/_vendor/partial-json-parser/parser.mjs
+// ../../node_modules/@anthropic-ai/sdk/_vendor/partial-json-parser/parser.mjs
 var tokenize = (input) => {
   let current = 0;
   let tokens = [];
@@ -61976,7 +61976,7 @@ var tokenize = (input) => {
 }, partialParse3 = (input) => JSON.parse(generate(unstrip(strip(tokenize(input)))));
 var init_parser3 = () => {};
 
-// node_modules/@anthropic-ai/sdk/internal/message-stream-utils.mjs
+// ../../node_modules/@anthropic-ai/sdk/internal/message-stream-utils.mjs
 function withLazyInput(prev, jsonBuf) {
   const next = {};
   for (const key of Object.keys(prev)) {
@@ -62004,7 +62004,7 @@ var init_message_stream_utils = __esm(() => {
   init_parser3();
 });
 
-// node_modules/@anthropic-ai/sdk/lib/BetaMessageStream.mjs
+// ../../node_modules/@anthropic-ai/sdk/lib/BetaMessageStream.mjs
 function tracksToolInput(content) {
   return content.type === "tool_use" || content.type === "server_tool_use" || content.type === "mcp_tool_use";
 }
@@ -62579,7 +62579,7 @@ var init_BetaMessageStream = __esm(() => {
   })();
 });
 
-// node_modules/@anthropic-ai/sdk/lib/internal/BetaToolRunnerStream.mjs
+// ../../node_modules/@anthropic-ai/sdk/lib/internal/BetaToolRunnerStream.mjs
 var _BetaToolRunnerStream_instances, _BetaToolRunnerStream_onToolCall, _BetaToolRunnerStream_emitted, _BetaToolRunnerStream_readers, _BetaToolRunnerStream_toolCalls, _BetaToolRunnerStream_closed, _BetaToolRunnerStream_ready, _BetaToolRunnerStream_fallback, _BetaToolRunnerStream_track, _BetaToolRunnerStream_release, _BetaToolRunnerStream_removeReader, BetaToolRunnerStream;
 var init_BetaToolRunnerStream = __esm(() => {
   init_tslib2();
@@ -62696,7 +62696,7 @@ var init_BetaToolRunnerStream = __esm(() => {
   })();
 });
 
-// node_modules/@anthropic-ai/sdk/lib/tools/BetaToolRunner.mjs
+// ../../node_modules/@anthropic-ai/sdk/lib/tools/BetaToolRunner.mjs
 function rejectCompactionParam(params) {
   if ("compaction" in params && params.compaction != null) {
     throw new AnthropicError("`compaction` cannot be set on a tool runner: every request in the loop would compact again. " + "Call `runner.compactBeforeNextTurn()` when the conversation should be compacted instead.");
@@ -63181,7 +63181,7 @@ var init_BetaToolRunner = __esm(() => {
   })();
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/messages/messages.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/messages/messages.mjs
 function transformOutputFormat(params) {
   if (!params.output_format) {
     return params;
@@ -63291,7 +63291,7 @@ Please migrate to a newer model. Visit https://docs.anthropic.com/en/docs/resour
   })();
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/organization/api-keys.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/organization/api-keys.mjs
 var APIKeys3;
 var init_api_keys3 = __esm(() => {
   init_pagination2();
@@ -63312,7 +63312,7 @@ var init_api_keys3 = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/organization/compliance-settings.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/organization/compliance-settings.mjs
 var ComplianceSettings;
 var init_compliance_settings = __esm(() => {
   ComplianceSettings = class ComplianceSettings extends APIResource2 {
@@ -63325,7 +63325,7 @@ var init_compliance_settings = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/organization/external-keys.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/organization/external-keys.mjs
 var ExternalKeys2;
 var init_external_keys2 = __esm(() => {
   init_pagination2();
@@ -63358,7 +63358,7 @@ var init_external_keys2 = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/organization/invites.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/organization/invites.mjs
 var Invites2;
 var init_invites2 = __esm(() => {
   init_pagination2();
@@ -63382,7 +63382,7 @@ var init_invites2 = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/organization/rate-limits.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/organization/rate-limits.mjs
 var RateLimits2;
 var init_rate_limits2 = __esm(() => {
   init_pagination2();
@@ -63393,7 +63393,7 @@ var init_rate_limits2 = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/organization/users.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/organization/users.mjs
 var Users4;
 var init_users4 = __esm(() => {
   init_pagination2();
@@ -63417,7 +63417,7 @@ var init_users4 = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/organization/federation/issuers.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/organization/federation/issuers.mjs
 var Issuers;
 var init_issuers = __esm(() => {
   init_pagination2();
@@ -63480,7 +63480,7 @@ var init_issuers = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/organization/federation/rules/workspaces.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/organization/federation/rules/workspaces.mjs
 var Workspaces;
 var init_workspaces = __esm(() => {
   init_pagination2();
@@ -63522,7 +63522,7 @@ var init_workspaces = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/organization/federation/rules/rules.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/organization/federation/rules/rules.mjs
 var Rules;
 var init_rules = __esm(() => {
   init_workspaces();
@@ -63596,7 +63596,7 @@ var init_rules = __esm(() => {
   })();
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/organization/federation/federation.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/organization/federation/federation.mjs
 var Federation;
 var init_federation = __esm(() => {
   init_issuers();
@@ -63618,7 +63618,7 @@ var init_federation = __esm(() => {
   })();
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/organization/service-accounts/workspaces.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/organization/service-accounts/workspaces.mjs
 var Workspaces2;
 var init_workspaces2 = __esm(() => {
   init_pagination2();
@@ -63660,7 +63660,7 @@ var init_workspaces2 = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/organization/service-accounts/service-accounts.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/organization/service-accounts/service-accounts.mjs
 var ServiceAccounts2;
 var init_service_accounts2 = __esm(() => {
   init_workspaces2();
@@ -63734,7 +63734,7 @@ var init_service_accounts2 = __esm(() => {
   })();
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/organization/workspaces/members.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/organization/workspaces/members.mjs
 var Members;
 var init_members = __esm(() => {
   init_pagination2();
@@ -63767,7 +63767,7 @@ var init_members = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/organization/workspaces/rate-limits.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/organization/workspaces/rate-limits.mjs
 var RateLimits3;
 var init_rate_limits3 = __esm(() => {
   init_pagination2();
@@ -63779,7 +63779,7 @@ var init_rate_limits3 = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/organization/workspaces/service-accounts.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/organization/workspaces/service-accounts.mjs
 var ServiceAccounts3;
 var init_service_accounts3 = __esm(() => {
   init_pagination2();
@@ -63842,7 +63842,7 @@ var init_service_accounts3 = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/organization/workspaces/workspaces.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/organization/workspaces/workspaces.mjs
 var Workspaces3;
 var init_workspaces3 = __esm(() => {
   init_members();
@@ -63900,7 +63900,7 @@ var init_workspaces3 = __esm(() => {
   })();
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/organization/organization.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/organization/organization.mjs
 var Organization2;
 var init_organization2 = __esm(() => {
   init_api_keys3();
@@ -63953,7 +63953,7 @@ var init_organization2 = __esm(() => {
   })();
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/sessions/events.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/sessions/events.mjs
 var Events2;
 var init_events2 = __esm(() => {
   init_pagination2();
@@ -64015,7 +64015,7 @@ var init_events2 = __esm(() => {
   })();
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/sessions/resources.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/sessions/resources.mjs
 var Resources;
 var init_resources2 = __esm(() => {
   init_pagination2();
@@ -64093,7 +64093,7 @@ var init_resources2 = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/sessions/threads/events.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/sessions/threads/events.mjs
 var Events3;
 var init_events3 = __esm(() => {
   init_pagination2();
@@ -64132,7 +64132,7 @@ var init_events3 = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/sessions/threads/threads.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/sessions/threads/threads.mjs
 var Threads3;
 var init_threads3 = __esm(() => {
   init_events3();
@@ -64193,7 +64193,7 @@ var init_threads3 = __esm(() => {
   })();
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/sessions/sessions.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/sessions/sessions.mjs
 var Sessions5;
 var init_sessions5 = __esm(() => {
   init_events2();
@@ -64303,7 +64303,7 @@ var init_sessions5 = __esm(() => {
   })();
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/skills/versions.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/skills/versions.mjs
 var Versions3;
 var init_versions3 = __esm(() => {
   init_pagination2();
@@ -64383,7 +64383,7 @@ var init_versions3 = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/skills/skills.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/skills/skills.mjs
 var Skills2;
 var init_skills3 = __esm(() => {
   init_versions3();
@@ -64459,7 +64459,7 @@ var init_skills3 = __esm(() => {
   })();
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/tunnels/certificates.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/tunnels/certificates.mjs
 var Certificates3;
 var init_certificates3 = __esm(() => {
   init_pagination2();
@@ -64523,7 +64523,7 @@ var init_certificates3 = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/tunnels/tunnels.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/tunnels/tunnels.mjs
 var Tunnels;
 var init_tunnels = __esm(() => {
   init_certificates3();
@@ -64625,7 +64625,7 @@ var init_tunnels = __esm(() => {
   })();
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/vaults/credentials.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/vaults/credentials.mjs
 var Credentials2;
 var init_credentials3 = __esm(() => {
   init_pagination2();
@@ -64729,7 +64729,7 @@ var init_credentials3 = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/vaults/vaults.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/vaults/vaults.mjs
 var Vaults2;
 var init_vaults2 = __esm(() => {
   init_credentials3();
@@ -64831,7 +64831,7 @@ var init_vaults2 = __esm(() => {
   })();
 });
 
-// node_modules/@anthropic-ai/sdk/resources/beta/beta.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/beta/beta.mjs
 var Beta2;
 var init_beta2 = __esm(() => {
   init_deployment_runs();
@@ -64909,7 +64909,7 @@ var init_beta2 = __esm(() => {
   })();
 });
 
-// node_modules/@anthropic-ai/sdk/resources/completions.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/completions.mjs
 var Completions3;
 var init_completions4 = __esm(() => {
   init_headers2();
@@ -64933,7 +64933,7 @@ var init_completions4 = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/resources/files.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/files.mjs
 var Files6;
 var init_files7 = __esm(() => {
   init_pagination2();
@@ -65002,7 +65002,7 @@ var init_files7 = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/lib/parser.mjs
+// ../../node_modules/@anthropic-ai/sdk/lib/parser.mjs
 function getOutputFormat2(params) {
   return params?.output_config?.format;
 }
@@ -65066,7 +65066,7 @@ var init_parser4 = __esm(() => {
   init_error3();
 });
 
-// node_modules/@anthropic-ai/sdk/lib/MessageStream.mjs
+// ../../node_modules/@anthropic-ai/sdk/lib/MessageStream.mjs
 function tracksToolInput2(content) {
   return content.type === "tool_use" || content.type === "server_tool_use";
 }
@@ -65593,7 +65593,7 @@ var init_MessageStream = __esm(() => {
   })();
 });
 
-// node_modules/@anthropic-ai/sdk/resources/messages/batches.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/messages/batches.mjs
 var Batches3;
 var init_batches3 = __esm(() => {
   init_pagination2();
@@ -65679,7 +65679,7 @@ var init_batches3 = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/resources/messages/messages.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/messages/messages.mjs
 var Messages5, DEPRECATED_MODELS2, MODELS_TO_WARN_WITH_THINKING_ENABLED2;
 var init_messages4 = __esm(() => {
   init_headers2();
@@ -65754,7 +65754,7 @@ Please migrate to a newer model. Visit https://docs.anthropic.com/en/docs/resour
   MODELS_TO_WARN_WITH_THINKING_ENABLED2 = ["claude-mythos-preview", "claude-opus-4-6"];
 });
 
-// node_modules/@anthropic-ai/sdk/resources/models.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/models.mjs
 var Models3;
 var init_models4 = __esm(() => {
   init_pagination2();
@@ -65791,7 +65791,7 @@ var init_models4 = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/resources/skills/versions.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/skills/versions.mjs
 var Versions4;
 var init_versions4 = __esm(() => {
   init_pagination2();
@@ -65844,7 +65844,7 @@ var init_versions4 = __esm(() => {
   };
 });
 
-// node_modules/@anthropic-ai/sdk/resources/skills/skills.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/skills/skills.mjs
 var Skills3;
 var init_skills4 = __esm(() => {
   init_versions4();
@@ -65908,7 +65908,7 @@ var init_skills4 = __esm(() => {
   })();
 });
 
-// node_modules/@anthropic-ai/sdk/resources/index.mjs
+// ../../node_modules/@anthropic-ai/sdk/resources/index.mjs
 var init_resources3 = __esm(() => {
   init_beta2();
   init_completions4();
@@ -65919,7 +65919,7 @@ var init_resources3 = __esm(() => {
   init_shared2();
 });
 
-// node_modules/@anthropic-ai/sdk/client.mjs
+// ../../node_modules/@anthropic-ai/sdk/client.mjs
 var _BaseAnthropic_instances, _a10, _BaseAnthropic_encoder, _BaseAnthropic_baseURLOverridden, HUMAN_PROMPT = "\\n\\nHuman:", AI_PROMPT = "\\n\\nAssistant:", BaseAnthropic, Anthropic;
 var init_client2 = __esm(() => {
   init_tslib2();
@@ -66601,12 +66601,12 @@ new Anthropic({ apiKey, dangerouslyAllowBrowser: true });
   })();
 });
 
-// node_modules/@anthropic-ai/sdk/index.mjs
+// ../../node_modules/@anthropic-ai/sdk/index.mjs
 var init_sdk = __esm(() => {
   init_client2();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/env-api-keys.js
+// ../../node_modules/@earendil-works/pi-ai/dist/env-api-keys.js
 var __rewriteRelativeImportExtension4 = function(path, preserveJsx) {
   if (typeof path === "string" && /^\.\.?\//.test(path)) {
     return path.replace(/\.(tsx)$|((?:\.d)?)((?:\.[^./]+?)?)\.([cm]?)ts$/i, function(m, tsx, d, ext, cm) {
@@ -66629,7 +66629,7 @@ var init_env_api_keys = __esm(() => {
   }
 });
 
-// node_modules/@earendil-works/pi-ai/dist/utils/sse.js
+// ../../node_modules/@earendil-works/pi-ai/dist/utils/sse.js
 class SseDecoder {
   decoder = new TextDecoder;
   pendingLine = "";
@@ -66710,7 +66710,7 @@ class SseDecoder {
   }
 }
 
-// node_modules/@earendil-works/pi-ai/dist/api/anthropic-messages.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/anthropic-messages.js
 var exports_anthropic_messages = {};
 __export(exports_anthropic_messages, {
   anthropicMessagesStreams: () => anthropicMessagesStreams,
@@ -67919,7 +67919,7 @@ var init_anthropic_messages = __esm(() => {
   ]);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/anthropic-messages.lazy.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/anthropic-messages.lazy.js
 var anthropicMessagesApi = (settings) => {
   if (settings === undefined)
     return lazyApi(() => Promise.resolve().then(() => (init_anthropic_messages(), exports_anthropic_messages)));
@@ -67933,7 +67933,7 @@ var init_anthropic_messages_lazy = __esm(() => {
   init_lazy();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/json-request.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/json-request.js
 function isRecord4(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -68033,7 +68033,7 @@ var init_json_request = __esm(() => {
   init_provider_retry();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/openrouter-images-shared.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/openrouter-images-shared.js
 function failImageResult(output, message) {
   output.stopReason = "error";
   output.errorMessage = message;
@@ -68095,7 +68095,7 @@ var init_openrouter_images_shared = __esm(() => {
   init_json_request();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/openrouter-chat-images.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/openrouter-chat-images.js
 var exports_openrouter_chat_images = {};
 __export(exports_openrouter_chat_images, {
   generateImages: () => generateImages
@@ -68183,12 +68183,12 @@ var init_openrouter_chat_images = __esm(() => {
   init_openrouter_images_shared();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/openrouter-chat-images.lazy.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/openrouter-chat-images.lazy.js
 var openrouterChatImagesApi = () => ({
   generateImages: async (model, context, options) => (await Promise.resolve().then(() => (init_openrouter_chat_images(), exports_openrouter_chat_images))).generateImages(model, context, options)
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/openrouter-images.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/openrouter-images.js
 var exports_openrouter_images = {};
 __export(exports_openrouter_images, {
   generateImages: () => generateImages2
@@ -68282,12 +68282,12 @@ var init_openrouter_images = __esm(() => {
   init_openrouter_images_shared();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/openrouter-images.lazy.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/openrouter-images.lazy.js
 var openrouterImagesApi = () => ({
   generateImages: async (model, context, options) => (await Promise.resolve().then(() => (init_openrouter_images(), exports_openrouter_images))).generateImages(model, context, options)
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/classifier-shared.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/classifier-shared.js
 function requiredNumber(label, value, field) {
   if (typeof value !== "number" || !Number.isFinite(value)) {
     throw new Error(`${label} returned an invalid ${field}`);
@@ -68324,7 +68324,7 @@ var init_classifier_shared = __esm(() => {
   init_json_request();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/system-one-shared.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/system-one-shared.js
 function probabilities(label, value, id) {
   if (!isRecord4(value))
     throw new Error(`${label} returned invalid probabilities for ${id}`);
@@ -68472,7 +68472,7 @@ var init_system_one_shared = __esm(() => {
   DATA_URL_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/typesafe-system-one.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/typesafe-system-one.js
 var exports_typesafe_system_one = {};
 __export(exports_typesafe_system_one, {
   classify: () => classify2
@@ -68495,12 +68495,12 @@ var init_typesafe_system_one = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/typesafe-system-one.lazy.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/typesafe-system-one.lazy.js
 var typesafeSystemOneApi = () => ({
   classify: async (model, context, options) => (await Promise.resolve().then(() => (init_typesafe_system_one(), exports_typesafe_system_one))).classify(model, context, options)
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/openrouter.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/openrouter.json
 var openrouter_default;
 var init_openrouter = __esm(() => {
   openrouter_default = {
@@ -68512,7 +68512,7 @@ var init_openrouter = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/openrouter.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/openrouter.models.js
 var OPENROUTER_MODELS, OPENROUTER_IMAGE_MODELS, OPENROUTER_CLASSIFIER_MODELS;
 var init_openrouter_models = __esm(() => {
   init_openrouter();
@@ -68521,7 +68521,7 @@ var init_openrouter_models = __esm(() => {
   OPENROUTER_CLASSIFIER_MODELS = flattenClassifierModelCatalog("openrouter", openrouter_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/openrouter.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/openrouter.js
 function openrouterProvider() {
   return createProvider({
     id: "openrouter",
@@ -68559,7 +68559,7 @@ var init_openrouter2 = __esm(() => {
   init_openrouter_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/amazon-bedrock.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/amazon-bedrock.json
 var amazon_bedrock_default;
 var init_amazon_bedrock = __esm(() => {
   amazon_bedrock_default = {
@@ -68567,7 +68567,7 @@ var init_amazon_bedrock = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/amazon-bedrock.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/amazon-bedrock.models.js
 var AMAZON_BEDROCK_MODELS, AMAZON_BEDROCK_IMAGE_MODELS, AMAZON_BEDROCK_CLASSIFIER_MODELS;
 var init_amazon_bedrock_models = __esm(() => {
   init_amazon_bedrock();
@@ -68576,7 +68576,7 @@ var init_amazon_bedrock_models = __esm(() => {
   AMAZON_BEDROCK_CLASSIFIER_MODELS = flattenClassifierModelCatalog("amazon-bedrock", amazon_bedrock_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/ant-ling.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/ant-ling.json
 var ant_ling_default;
 var init_ant_ling = __esm(() => {
   ant_ling_default = {
@@ -68584,7 +68584,7 @@ var init_ant_ling = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/ant-ling.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/ant-ling.models.js
 var ANT_LING_MODELS, ANT_LING_IMAGE_MODELS, ANT_LING_CLASSIFIER_MODELS;
 var init_ant_ling_models = __esm(() => {
   init_ant_ling();
@@ -68593,7 +68593,7 @@ var init_ant_ling_models = __esm(() => {
   ANT_LING_CLASSIFIER_MODELS = flattenClassifierModelCatalog("ant-ling", ant_ling_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/anthropic.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/anthropic.json
 var anthropic_default;
 var init_anthropic = __esm(() => {
   anthropic_default = {
@@ -68601,7 +68601,7 @@ var init_anthropic = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/anthropic.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/anthropic.models.js
 var ANTHROPIC_MODELS, ANTHROPIC_IMAGE_MODELS, ANTHROPIC_CLASSIFIER_MODELS;
 var init_anthropic_models = __esm(() => {
   init_anthropic();
@@ -68610,7 +68610,7 @@ var init_anthropic_models = __esm(() => {
   ANTHROPIC_CLASSIFIER_MODELS = flattenClassifierModelCatalog("anthropic", anthropic_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/azure.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/azure.json
 var azure_default;
 var init_azure2 = __esm(() => {
   azure_default = {
@@ -68619,7 +68619,7 @@ var init_azure2 = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/azure.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/azure.models.js
 var AZURE_MODELS, AZURE_IMAGE_MODELS, AZURE_CLASSIFIER_MODELS;
 var init_azure_models = __esm(() => {
   init_azure2();
@@ -68628,7 +68628,7 @@ var init_azure_models = __esm(() => {
   AZURE_CLASSIFIER_MODELS = flattenClassifierModelCatalog("azure", azure_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/baseten.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/baseten.json
 var baseten_default;
 var init_baseten = __esm(() => {
   baseten_default = {
@@ -68637,7 +68637,7 @@ var init_baseten = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/baseten.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/baseten.models.js
 var BASETEN_MODELS, BASETEN_IMAGE_MODELS, BASETEN_CLASSIFIER_MODELS;
 var init_baseten_models = __esm(() => {
   init_baseten();
@@ -68646,7 +68646,7 @@ var init_baseten_models = __esm(() => {
   BASETEN_CLASSIFIER_MODELS = flattenClassifierModelCatalog("baseten", baseten_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/cerebras.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/cerebras.json
 var cerebras_default;
 var init_cerebras = __esm(() => {
   cerebras_default = {
@@ -68654,7 +68654,7 @@ var init_cerebras = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/cerebras.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/cerebras.models.js
 var CEREBRAS_MODELS, CEREBRAS_IMAGE_MODELS, CEREBRAS_CLASSIFIER_MODELS;
 var init_cerebras_models = __esm(() => {
   init_cerebras();
@@ -68663,7 +68663,7 @@ var init_cerebras_models = __esm(() => {
   CEREBRAS_CLASSIFIER_MODELS = flattenClassifierModelCatalog("cerebras", cerebras_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/cloudflare-ai-gateway.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/cloudflare-ai-gateway.json
 var cloudflare_ai_gateway_default;
 var init_cloudflare_ai_gateway = __esm(() => {
   cloudflare_ai_gateway_default = {
@@ -68673,7 +68673,7 @@ var init_cloudflare_ai_gateway = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/cloudflare-ai-gateway.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/cloudflare-ai-gateway.models.js
 var CLOUDFLARE_AI_GATEWAY_MODELS, CLOUDFLARE_AI_GATEWAY_IMAGE_MODELS, CLOUDFLARE_AI_GATEWAY_CLASSIFIER_MODELS;
 var init_cloudflare_ai_gateway_models = __esm(() => {
   init_cloudflare_ai_gateway();
@@ -68682,7 +68682,7 @@ var init_cloudflare_ai_gateway_models = __esm(() => {
   CLOUDFLARE_AI_GATEWAY_CLASSIFIER_MODELS = flattenClassifierModelCatalog("cloudflare-ai-gateway", cloudflare_ai_gateway_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/cloudflare-workers-ai.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/cloudflare-workers-ai.json
 var cloudflare_workers_ai_default;
 var init_cloudflare_workers_ai = __esm(() => {
   cloudflare_workers_ai_default = {
@@ -68691,7 +68691,7 @@ var init_cloudflare_workers_ai = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/cloudflare-workers-ai.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/cloudflare-workers-ai.models.js
 var CLOUDFLARE_WORKERS_AI_MODELS, CLOUDFLARE_WORKERS_AI_IMAGE_MODELS, CLOUDFLARE_WORKERS_AI_CLASSIFIER_MODELS;
 var init_cloudflare_workers_ai_models = __esm(() => {
   init_cloudflare_workers_ai();
@@ -68700,7 +68700,7 @@ var init_cloudflare_workers_ai_models = __esm(() => {
   CLOUDFLARE_WORKERS_AI_CLASSIFIER_MODELS = flattenClassifierModelCatalog("cloudflare-workers-ai", cloudflare_workers_ai_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/deepseek.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/deepseek.json
 var deepseek_default;
 var init_deepseek = __esm(() => {
   deepseek_default = {
@@ -68708,7 +68708,7 @@ var init_deepseek = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/deepseek.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/deepseek.models.js
 var DEEPSEEK_MODELS, DEEPSEEK_IMAGE_MODELS, DEEPSEEK_CLASSIFIER_MODELS;
 var init_deepseek_models = __esm(() => {
   init_deepseek();
@@ -68717,7 +68717,7 @@ var init_deepseek_models = __esm(() => {
   DEEPSEEK_CLASSIFIER_MODELS = flattenClassifierModelCatalog("deepseek", deepseek_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/fireworks.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/fireworks.json
 var fireworks_default;
 var init_fireworks = __esm(() => {
   fireworks_default = {
@@ -68726,7 +68726,7 @@ var init_fireworks = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/fireworks.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/fireworks.models.js
 var FIREWORKS_MODELS, FIREWORKS_IMAGE_MODELS, FIREWORKS_CLASSIFIER_MODELS;
 var init_fireworks_models = __esm(() => {
   init_fireworks();
@@ -68735,7 +68735,7 @@ var init_fireworks_models = __esm(() => {
   FIREWORKS_CLASSIFIER_MODELS = flattenClassifierModelCatalog("fireworks", fireworks_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/google.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/google.json
 var google_default;
 var init_google = __esm(() => {
   google_default = {
@@ -68743,7 +68743,7 @@ var init_google = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/google.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/google.models.js
 var GOOGLE_MODELS, GOOGLE_IMAGE_MODELS, GOOGLE_CLASSIFIER_MODELS;
 var init_google_models = __esm(() => {
   init_google();
@@ -68752,7 +68752,7 @@ var init_google_models = __esm(() => {
   GOOGLE_CLASSIFIER_MODELS = flattenClassifierModelCatalog("google", google_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/google-vertex.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/google-vertex.json
 var google_vertex_default;
 var init_google_vertex = __esm(() => {
   google_vertex_default = {
@@ -68760,7 +68760,7 @@ var init_google_vertex = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/google-vertex.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/google-vertex.models.js
 var GOOGLE_VERTEX_MODELS, GOOGLE_VERTEX_IMAGE_MODELS, GOOGLE_VERTEX_CLASSIFIER_MODELS;
 var init_google_vertex_models = __esm(() => {
   init_google_vertex();
@@ -68769,7 +68769,7 @@ var init_google_vertex_models = __esm(() => {
   GOOGLE_VERTEX_CLASSIFIER_MODELS = flattenClassifierModelCatalog("google-vertex", google_vertex_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/groq.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/groq.json
 var groq_default;
 var init_groq = __esm(() => {
   groq_default = {
@@ -68777,7 +68777,7 @@ var init_groq = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/groq.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/groq.models.js
 var GROQ_MODELS, GROQ_IMAGE_MODELS, GROQ_CLASSIFIER_MODELS;
 var init_groq_models = __esm(() => {
   init_groq();
@@ -68786,7 +68786,7 @@ var init_groq_models = __esm(() => {
   GROQ_CLASSIFIER_MODELS = flattenClassifierModelCatalog("groq", groq_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/huggingface.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/huggingface.json
 var huggingface_default;
 var init_huggingface = __esm(() => {
   huggingface_default = {
@@ -68794,7 +68794,7 @@ var init_huggingface = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/huggingface.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/huggingface.models.js
 var HUGGINGFACE_MODELS, HUGGINGFACE_IMAGE_MODELS, HUGGINGFACE_CLASSIFIER_MODELS;
 var init_huggingface_models = __esm(() => {
   init_huggingface();
@@ -68803,7 +68803,7 @@ var init_huggingface_models = __esm(() => {
   HUGGINGFACE_CLASSIFIER_MODELS = flattenClassifierModelCatalog("huggingface", huggingface_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/kimi-coding.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/kimi-coding.json
 var kimi_coding_default;
 var init_kimi_coding = __esm(() => {
   kimi_coding_default = {
@@ -68811,7 +68811,7 @@ var init_kimi_coding = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/kimi-coding.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/kimi-coding.models.js
 var KIMI_CODING_MODELS, KIMI_CODING_IMAGE_MODELS, KIMI_CODING_CLASSIFIER_MODELS;
 var init_kimi_coding_models = __esm(() => {
   init_kimi_coding();
@@ -68820,7 +68820,7 @@ var init_kimi_coding_models = __esm(() => {
   KIMI_CODING_CLASSIFIER_MODELS = flattenClassifierModelCatalog("kimi-coding", kimi_coding_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/meta.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/meta.json
 var meta_default;
 var init_meta = __esm(() => {
   meta_default = {
@@ -68828,7 +68828,7 @@ var init_meta = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/meta.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/meta.models.js
 var META_MODELS, META_IMAGE_MODELS, META_CLASSIFIER_MODELS;
 var init_meta_models = __esm(() => {
   init_meta();
@@ -68837,7 +68837,7 @@ var init_meta_models = __esm(() => {
   META_CLASSIFIER_MODELS = flattenClassifierModelCatalog("meta", meta_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/minimax.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/minimax.json
 var minimax_default;
 var init_minimax = __esm(() => {
   minimax_default = {
@@ -68845,7 +68845,7 @@ var init_minimax = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/minimax.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/minimax.models.js
 var MINIMAX_MODELS, MINIMAX_IMAGE_MODELS, MINIMAX_CLASSIFIER_MODELS;
 var init_minimax_models = __esm(() => {
   init_minimax();
@@ -68854,7 +68854,7 @@ var init_minimax_models = __esm(() => {
   MINIMAX_CLASSIFIER_MODELS = flattenClassifierModelCatalog("minimax", minimax_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/minimax-cn.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/minimax-cn.json
 var minimax_cn_default;
 var init_minimax_cn = __esm(() => {
   minimax_cn_default = {
@@ -68862,7 +68862,7 @@ var init_minimax_cn = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/minimax-cn.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/minimax-cn.models.js
 var MINIMAX_CN_MODELS, MINIMAX_CN_IMAGE_MODELS, MINIMAX_CN_CLASSIFIER_MODELS;
 var init_minimax_cn_models = __esm(() => {
   init_minimax_cn();
@@ -68871,7 +68871,7 @@ var init_minimax_cn_models = __esm(() => {
   MINIMAX_CN_CLASSIFIER_MODELS = flattenClassifierModelCatalog("minimax-cn", minimax_cn_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/mistral.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/mistral.json
 var mistral_default;
 var init_mistral = __esm(() => {
   mistral_default = {
@@ -68879,7 +68879,7 @@ var init_mistral = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/mistral.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/mistral.models.js
 var MISTRAL_MODELS, MISTRAL_IMAGE_MODELS, MISTRAL_CLASSIFIER_MODELS;
 var init_mistral_models = __esm(() => {
   init_mistral();
@@ -68888,7 +68888,7 @@ var init_mistral_models = __esm(() => {
   MISTRAL_CLASSIFIER_MODELS = flattenClassifierModelCatalog("mistral", mistral_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/moonshotai.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/moonshotai.json
 var moonshotai_default;
 var init_moonshotai = __esm(() => {
   moonshotai_default = {
@@ -68896,7 +68896,7 @@ var init_moonshotai = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/moonshotai.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/moonshotai.models.js
 var MOONSHOTAI_MODELS, MOONSHOTAI_IMAGE_MODELS, MOONSHOTAI_CLASSIFIER_MODELS;
 var init_moonshotai_models = __esm(() => {
   init_moonshotai();
@@ -68905,7 +68905,7 @@ var init_moonshotai_models = __esm(() => {
   MOONSHOTAI_CLASSIFIER_MODELS = flattenClassifierModelCatalog("moonshotai", moonshotai_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/moonshotai-cn.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/moonshotai-cn.json
 var moonshotai_cn_default;
 var init_moonshotai_cn = __esm(() => {
   moonshotai_cn_default = {
@@ -68913,7 +68913,7 @@ var init_moonshotai_cn = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/moonshotai-cn.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/moonshotai-cn.models.js
 var MOONSHOTAI_CN_MODELS, MOONSHOTAI_CN_IMAGE_MODELS, MOONSHOTAI_CN_CLASSIFIER_MODELS;
 var init_moonshotai_cn_models = __esm(() => {
   init_moonshotai_cn();
@@ -68922,7 +68922,7 @@ var init_moonshotai_cn_models = __esm(() => {
   MOONSHOTAI_CN_CLASSIFIER_MODELS = flattenClassifierModelCatalog("moonshotai-cn", moonshotai_cn_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/nvidia.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/nvidia.json
 var nvidia_default;
 var init_nvidia = __esm(() => {
   nvidia_default = {
@@ -68930,7 +68930,7 @@ var init_nvidia = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/nvidia.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/nvidia.models.js
 var NVIDIA_MODELS, NVIDIA_IMAGE_MODELS, NVIDIA_CLASSIFIER_MODELS;
 var init_nvidia_models = __esm(() => {
   init_nvidia();
@@ -68939,7 +68939,7 @@ var init_nvidia_models = __esm(() => {
   NVIDIA_CLASSIFIER_MODELS = flattenClassifierModelCatalog("nvidia", nvidia_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/openai.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/openai.json
 var openai_default;
 var init_openai2 = __esm(() => {
   openai_default = {
@@ -68948,7 +68948,7 @@ var init_openai2 = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/openai.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/openai.models.js
 var OPENAI_MODELS, OPENAI_IMAGE_MODELS, OPENAI_CLASSIFIER_MODELS;
 var init_openai_models = __esm(() => {
   init_openai2();
@@ -68957,7 +68957,7 @@ var init_openai_models = __esm(() => {
   OPENAI_CLASSIFIER_MODELS = flattenClassifierModelCatalog("openai", openai_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/openai-codex.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/openai-codex.json
 var openai_codex_default;
 var init_openai_codex = __esm(() => {
   openai_codex_default = {
@@ -68965,7 +68965,7 @@ var init_openai_codex = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/openai-codex.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/openai-codex.models.js
 var OPENAI_CODEX_MODELS, OPENAI_CODEX_IMAGE_MODELS, OPENAI_CODEX_CLASSIFIER_MODELS;
 var init_openai_codex_models = __esm(() => {
   init_openai_codex();
@@ -68974,7 +68974,7 @@ var init_openai_codex_models = __esm(() => {
   OPENAI_CODEX_CLASSIFIER_MODELS = flattenClassifierModelCatalog("openai-codex", openai_codex_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/opencode.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/opencode.json
 var opencode_default;
 var init_opencode = __esm(() => {
   opencode_default = {
@@ -68986,7 +68986,7 @@ var init_opencode = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/opencode.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/opencode.models.js
 var OPENCODE_MODELS, OPENCODE_IMAGE_MODELS, OPENCODE_CLASSIFIER_MODELS;
 var init_opencode_models = __esm(() => {
   init_opencode();
@@ -68995,7 +68995,7 @@ var init_opencode_models = __esm(() => {
   OPENCODE_CLASSIFIER_MODELS = flattenClassifierModelCatalog("opencode", opencode_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/opencode-go.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/opencode-go.json
 var opencode_go_default;
 var init_opencode_go = __esm(() => {
   opencode_go_default = {
@@ -69007,7 +69007,7 @@ var init_opencode_go = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/opencode-go.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/opencode-go.models.js
 var OPENCODE_GO_MODELS, OPENCODE_GO_IMAGE_MODELS, OPENCODE_GO_CLASSIFIER_MODELS;
 var init_opencode_go_models = __esm(() => {
   init_opencode_go();
@@ -69016,7 +69016,7 @@ var init_opencode_go_models = __esm(() => {
   OPENCODE_GO_CLASSIFIER_MODELS = flattenClassifierModelCatalog("opencode-go", opencode_go_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/qwen-token-plan.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/qwen-token-plan.json
 var qwen_token_plan_default;
 var init_qwen_token_plan = __esm(() => {
   qwen_token_plan_default = {
@@ -69024,7 +69024,7 @@ var init_qwen_token_plan = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/qwen-token-plan.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/qwen-token-plan.models.js
 var QWEN_TOKEN_PLAN_MODELS, QWEN_TOKEN_PLAN_IMAGE_MODELS, QWEN_TOKEN_PLAN_CLASSIFIER_MODELS;
 var init_qwen_token_plan_models = __esm(() => {
   init_qwen_token_plan();
@@ -69033,7 +69033,7 @@ var init_qwen_token_plan_models = __esm(() => {
   QWEN_TOKEN_PLAN_CLASSIFIER_MODELS = flattenClassifierModelCatalog("qwen-token-plan", qwen_token_plan_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/qwen-token-plan-cn.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/qwen-token-plan-cn.json
 var qwen_token_plan_cn_default;
 var init_qwen_token_plan_cn = __esm(() => {
   qwen_token_plan_cn_default = {
@@ -69041,7 +69041,7 @@ var init_qwen_token_plan_cn = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/qwen-token-plan-cn.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/qwen-token-plan-cn.models.js
 var QWEN_TOKEN_PLAN_CN_MODELS, QWEN_TOKEN_PLAN_CN_IMAGE_MODELS, QWEN_TOKEN_PLAN_CN_CLASSIFIER_MODELS;
 var init_qwen_token_plan_cn_models = __esm(() => {
   init_qwen_token_plan_cn();
@@ -69050,7 +69050,7 @@ var init_qwen_token_plan_cn_models = __esm(() => {
   QWEN_TOKEN_PLAN_CN_CLASSIFIER_MODELS = flattenClassifierModelCatalog("qwen-token-plan-cn", qwen_token_plan_cn_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/qwen-token-plan-individual.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/qwen-token-plan-individual.json
 var qwen_token_plan_individual_default;
 var init_qwen_token_plan_individual = __esm(() => {
   qwen_token_plan_individual_default = {
@@ -69058,7 +69058,7 @@ var init_qwen_token_plan_individual = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/qwen-token-plan-individual.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/qwen-token-plan-individual.models.js
 var QWEN_TOKEN_PLAN_INDIVIDUAL_MODELS, QWEN_TOKEN_PLAN_INDIVIDUAL_IMAGE_MODELS, QWEN_TOKEN_PLAN_INDIVIDUAL_CLASSIFIER_MODELS;
 var init_qwen_token_plan_individual_models = __esm(() => {
   init_qwen_token_plan_individual();
@@ -69067,7 +69067,7 @@ var init_qwen_token_plan_individual_models = __esm(() => {
   QWEN_TOKEN_PLAN_INDIVIDUAL_CLASSIFIER_MODELS = flattenClassifierModelCatalog("qwen-token-plan-individual", qwen_token_plan_individual_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/qwen-token-plan-individual-cn.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/qwen-token-plan-individual-cn.json
 var qwen_token_plan_individual_cn_default;
 var init_qwen_token_plan_individual_cn = __esm(() => {
   qwen_token_plan_individual_cn_default = {
@@ -69075,7 +69075,7 @@ var init_qwen_token_plan_individual_cn = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/qwen-token-plan-individual-cn.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/qwen-token-plan-individual-cn.models.js
 var QWEN_TOKEN_PLAN_INDIVIDUAL_CN_MODELS, QWEN_TOKEN_PLAN_INDIVIDUAL_CN_IMAGE_MODELS, QWEN_TOKEN_PLAN_INDIVIDUAL_CN_CLASSIFIER_MODELS;
 var init_qwen_token_plan_individual_cn_models = __esm(() => {
   init_qwen_token_plan_individual_cn();
@@ -69084,7 +69084,7 @@ var init_qwen_token_plan_individual_cn_models = __esm(() => {
   QWEN_TOKEN_PLAN_INDIVIDUAL_CN_CLASSIFIER_MODELS = flattenClassifierModelCatalog("qwen-token-plan-individual-cn", qwen_token_plan_individual_cn_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/radius.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/radius.json
 var radius_default;
 var init_radius = __esm(() => {
   radius_default = {
@@ -69094,7 +69094,7 @@ var init_radius = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/radius.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/radius.models.js
 var RADIUS_MODELS, RADIUS_IMAGE_MODELS, RADIUS_CLASSIFIER_MODELS;
 var init_radius_models = __esm(() => {
   init_radius();
@@ -69103,7 +69103,7 @@ var init_radius_models = __esm(() => {
   RADIUS_CLASSIFIER_MODELS = flattenClassifierModelCatalog("radius", radius_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/together.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/together.json
 var together_default;
 var init_together = __esm(() => {
   together_default = {
@@ -69111,7 +69111,7 @@ var init_together = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/together.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/together.models.js
 var TOGETHER_MODELS, TOGETHER_IMAGE_MODELS, TOGETHER_CLASSIFIER_MODELS;
 var init_together_models = __esm(() => {
   init_together();
@@ -69120,7 +69120,7 @@ var init_together_models = __esm(() => {
   TOGETHER_CLASSIFIER_MODELS = flattenClassifierModelCatalog("together", together_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/typesafe.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/typesafe.json
 var typesafe_default;
 var init_typesafe = __esm(() => {
   typesafe_default = {
@@ -69128,7 +69128,7 @@ var init_typesafe = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/typesafe.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/typesafe.models.js
 var TYPESAFE_MODELS, TYPESAFE_IMAGE_MODELS, TYPESAFE_CLASSIFIER_MODELS;
 var init_typesafe_models = __esm(() => {
   init_typesafe();
@@ -69137,7 +69137,7 @@ var init_typesafe_models = __esm(() => {
   TYPESAFE_CLASSIFIER_MODELS = flattenClassifierModelCatalog("typesafe", typesafe_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/vercel-ai-gateway.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/vercel-ai-gateway.json
 var vercel_ai_gateway_default;
 var init_vercel_ai_gateway = __esm(() => {
   vercel_ai_gateway_default = {
@@ -69146,7 +69146,7 @@ var init_vercel_ai_gateway = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/vercel-ai-gateway.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/vercel-ai-gateway.models.js
 var VERCEL_AI_GATEWAY_MODELS, VERCEL_AI_GATEWAY_IMAGE_MODELS, VERCEL_AI_GATEWAY_CLASSIFIER_MODELS;
 var init_vercel_ai_gateway_models = __esm(() => {
   init_vercel_ai_gateway();
@@ -69155,7 +69155,7 @@ var init_vercel_ai_gateway_models = __esm(() => {
   VERCEL_AI_GATEWAY_CLASSIFIER_MODELS = flattenClassifierModelCatalog("vercel-ai-gateway", vercel_ai_gateway_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/xai.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/xai.json
 var xai_default;
 var init_xai = __esm(() => {
   xai_default = {
@@ -69163,7 +69163,7 @@ var init_xai = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/xai.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/xai.models.js
 var XAI_MODELS, XAI_IMAGE_MODELS, XAI_CLASSIFIER_MODELS;
 var init_xai_models = __esm(() => {
   init_xai();
@@ -69172,7 +69172,7 @@ var init_xai_models = __esm(() => {
   XAI_CLASSIFIER_MODELS = flattenClassifierModelCatalog("xai", xai_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/xiaomi.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/xiaomi.json
 var xiaomi_default;
 var init_xiaomi = __esm(() => {
   xiaomi_default = {
@@ -69180,7 +69180,7 @@ var init_xiaomi = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/xiaomi.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/xiaomi.models.js
 var XIAOMI_MODELS, XIAOMI_IMAGE_MODELS, XIAOMI_CLASSIFIER_MODELS;
 var init_xiaomi_models = __esm(() => {
   init_xiaomi();
@@ -69189,7 +69189,7 @@ var init_xiaomi_models = __esm(() => {
   XIAOMI_CLASSIFIER_MODELS = flattenClassifierModelCatalog("xiaomi", xiaomi_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/xiaomi-token-plan-ams.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/xiaomi-token-plan-ams.json
 var xiaomi_token_plan_ams_default;
 var init_xiaomi_token_plan_ams = __esm(() => {
   xiaomi_token_plan_ams_default = {
@@ -69197,7 +69197,7 @@ var init_xiaomi_token_plan_ams = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/xiaomi-token-plan-ams.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/xiaomi-token-plan-ams.models.js
 var XIAOMI_TOKEN_PLAN_AMS_MODELS, XIAOMI_TOKEN_PLAN_AMS_IMAGE_MODELS, XIAOMI_TOKEN_PLAN_AMS_CLASSIFIER_MODELS;
 var init_xiaomi_token_plan_ams_models = __esm(() => {
   init_xiaomi_token_plan_ams();
@@ -69206,7 +69206,7 @@ var init_xiaomi_token_plan_ams_models = __esm(() => {
   XIAOMI_TOKEN_PLAN_AMS_CLASSIFIER_MODELS = flattenClassifierModelCatalog("xiaomi-token-plan-ams", xiaomi_token_plan_ams_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/xiaomi-token-plan-cn.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/xiaomi-token-plan-cn.json
 var xiaomi_token_plan_cn_default;
 var init_xiaomi_token_plan_cn = __esm(() => {
   xiaomi_token_plan_cn_default = {
@@ -69214,7 +69214,7 @@ var init_xiaomi_token_plan_cn = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/xiaomi-token-plan-cn.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/xiaomi-token-plan-cn.models.js
 var XIAOMI_TOKEN_PLAN_CN_MODELS, XIAOMI_TOKEN_PLAN_CN_IMAGE_MODELS, XIAOMI_TOKEN_PLAN_CN_CLASSIFIER_MODELS;
 var init_xiaomi_token_plan_cn_models = __esm(() => {
   init_xiaomi_token_plan_cn();
@@ -69223,7 +69223,7 @@ var init_xiaomi_token_plan_cn_models = __esm(() => {
   XIAOMI_TOKEN_PLAN_CN_CLASSIFIER_MODELS = flattenClassifierModelCatalog("xiaomi-token-plan-cn", xiaomi_token_plan_cn_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/xiaomi-token-plan-sgp.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/xiaomi-token-plan-sgp.json
 var xiaomi_token_plan_sgp_default;
 var init_xiaomi_token_plan_sgp = __esm(() => {
   xiaomi_token_plan_sgp_default = {
@@ -69231,7 +69231,7 @@ var init_xiaomi_token_plan_sgp = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/xiaomi-token-plan-sgp.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/xiaomi-token-plan-sgp.models.js
 var XIAOMI_TOKEN_PLAN_SGP_MODELS, XIAOMI_TOKEN_PLAN_SGP_IMAGE_MODELS, XIAOMI_TOKEN_PLAN_SGP_CLASSIFIER_MODELS;
 var init_xiaomi_token_plan_sgp_models = __esm(() => {
   init_xiaomi_token_plan_sgp();
@@ -69240,7 +69240,7 @@ var init_xiaomi_token_plan_sgp_models = __esm(() => {
   XIAOMI_TOKEN_PLAN_SGP_CLASSIFIER_MODELS = flattenClassifierModelCatalog("xiaomi-token-plan-sgp", xiaomi_token_plan_sgp_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/zai.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/zai.json
 var zai_default;
 var init_zai = __esm(() => {
   zai_default = {
@@ -69248,7 +69248,7 @@ var init_zai = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/zai.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/zai.models.js
 var ZAI_MODELS, ZAI_IMAGE_MODELS, ZAI_CLASSIFIER_MODELS;
 var init_zai_models = __esm(() => {
   init_zai();
@@ -69257,7 +69257,7 @@ var init_zai_models = __esm(() => {
   ZAI_CLASSIFIER_MODELS = flattenClassifierModelCatalog("zai", zai_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/data/zai-coding-cn.json
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/data/zai-coding-cn.json
 var zai_coding_cn_default;
 var init_zai_coding_cn = __esm(() => {
   zai_coding_cn_default = {
@@ -69265,7 +69265,7 @@ var init_zai_coding_cn = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/zai-coding-cn.models.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/zai-coding-cn.models.js
 var ZAI_CODING_CN_MODELS, ZAI_CODING_CN_IMAGE_MODELS, ZAI_CODING_CN_CLASSIFIER_MODELS;
 var init_zai_coding_cn_models = __esm(() => {
   init_zai_coding_cn();
@@ -69274,7 +69274,7 @@ var init_zai_coding_cn_models = __esm(() => {
   ZAI_CODING_CN_CLASSIFIER_MODELS = flattenClassifierModelCatalog("zai-coding-cn", zai_coding_cn_default);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/amazon-bedrock.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/amazon-bedrock.js
 function amazonBedrockProvider() {
   return createProvider({
     id: "amazon-bedrock",
@@ -69366,7 +69366,7 @@ var init_amazon_bedrock2 = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/ant-ling.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/ant-ling.js
 function antLingProvider() {
   return createProvider({
     id: "ant-ling",
@@ -69383,7 +69383,7 @@ var init_ant_ling2 = __esm(() => {
   init_ant_ling_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/anthropic.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/anthropic.js
 function anthropicApiKeyAuth() {
   return {
     name: "Anthropic API key",
@@ -69458,7 +69458,7 @@ var init_anthropic2 = __esm(() => {
   init_anthropic_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/azure-openai-config.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/azure-openai-config.js
 function parseDeploymentNameMap(value) {
   const map = new Map;
   if (!value)
@@ -69524,7 +69524,7 @@ function resolveAzureConfig(model, options) {
 var DEFAULT_AZURE_API_VERSION = "v1";
 var init_azure_openai_config = () => {};
 
-// node_modules/@earendil-works/pi-ai/dist/api/openai-responses-shared.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/openai-responses-shared.js
 function encodeTextSignatureV1(id, phase) {
   const payload = { v: 1, id };
   if (phase)
@@ -70244,7 +70244,7 @@ var init_openai_responses_shared = __esm(() => {
   init_constrained_sampling();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/azure-openai-responses.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/azure-openai-responses.js
 var exports_azure_openai_responses = {};
 __export(exports_azure_openai_responses, {
   stream: () => stream5,
@@ -70421,13 +70421,13 @@ var init_azure_openai_responses = __esm(() => {
   AZURE_TOOL_CALL_PROVIDERS = new Set(["openai", "openai-codex", "opencode", "azure"]);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/azure-openai-responses.lazy.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/azure-openai-responses.lazy.js
 var azureOpenAIResponsesApi = () => lazyApi(() => Promise.resolve().then(() => (init_azure_openai_responses(), exports_azure_openai_responses)));
 var init_azure_openai_responses_lazy = __esm(() => {
   init_lazy();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/azure.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/azure.js
 function resolveAzureModel(model, options) {
   return { ...model, baseUrl: resolveAzureBaseUrl(model, options) };
 }
@@ -70470,7 +70470,7 @@ var init_azure3 = __esm(() => {
   init_azure_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/baseten.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/baseten.js
 function basetenProvider() {
   return createProvider({
     id: "baseten",
@@ -70488,7 +70488,7 @@ var init_baseten2 = __esm(() => {
   init_baseten_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/cerebras.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/cerebras.js
 function cerebrasProvider() {
   return createProvider({
     id: "cerebras",
@@ -70505,7 +70505,7 @@ var init_cerebras2 = __esm(() => {
   init_cerebras_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/openai-responses.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/openai-responses.js
 var exports_openai_responses = {};
 __export(exports_openai_responses, {
   stream: () => stream6,
@@ -70801,13 +70801,13 @@ var init_openai_responses = __esm(() => {
   OPENAI_TOOL_CALL_PROVIDERS = new Set(["openai", "openai-codex", "opencode"]);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/openai-responses.lazy.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/openai-responses.lazy.js
 var openAIResponsesApi = () => lazyApi(() => Promise.resolve().then(() => (init_openai_responses(), exports_openai_responses)));
 var init_openai_responses_lazy = __esm(() => {
   init_lazy();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/cloudflare-auth.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/cloudflare-auth.js
 async function resolveValue2(name, ctx, credential, signal) {
   const fromCredential = credential ? name === CLOUDFLARE_API_KEY ? credential.key : credential.env?.[name] : undefined;
   if (fromCredential !== undefined)
@@ -70885,7 +70885,7 @@ function cloudflareAIGatewayAuth() {
 }
 var CLOUDFLARE_API_KEY = "CLOUDFLARE_API_KEY", CLOUDFLARE_ACCOUNT_ID = "CLOUDFLARE_ACCOUNT_ID", CLOUDFLARE_GATEWAY_ID = "CLOUDFLARE_GATEWAY_ID";
 
-// node_modules/@earendil-works/pi-ai/dist/providers/cloudflare-stream.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/cloudflare-stream.js
 function resolveCloudflareModel(model, env) {
   if (!env)
     return model;
@@ -70905,7 +70905,7 @@ function cloudflareClassifier(classifier) {
 }
 var CLOUDFLARE_ACCOUNT_ID2 = "CLOUDFLARE_ACCOUNT_ID", CLOUDFLARE_GATEWAY_ID2 = "CLOUDFLARE_GATEWAY_ID";
 
-// node_modules/@earendil-works/pi-ai/dist/providers/cloudflare-ai-gateway.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/cloudflare-ai-gateway.js
 function cloudflareAIGatewayProvider() {
   return createProvider({
     id: "cloudflare-ai-gateway",
@@ -70927,7 +70927,7 @@ var init_cloudflare_ai_gateway2 = __esm(() => {
   init_cloudflare_ai_gateway_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/cloudflare-workers-ai-system-one.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/cloudflare-workers-ai-system-one.js
 var exports_cloudflare_workers_ai_system_one = {};
 __export(exports_cloudflare_workers_ai_system_one, {
   classify: () => classify3
@@ -70973,12 +70973,12 @@ var init_cloudflare_workers_ai_system_one = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/cloudflare-workers-ai-system-one.lazy.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/cloudflare-workers-ai-system-one.lazy.js
 var cloudflareWorkersAISystemOneApi = () => ({
   classify: async (model, context, options) => (await Promise.resolve().then(() => (init_cloudflare_workers_ai_system_one(), exports_cloudflare_workers_ai_system_one))).classify(model, context, options)
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/cloudflare-workers-ai.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/cloudflare-workers-ai.js
 function cloudflareWorkersAIProvider() {
   return createProvider({
     id: "cloudflare-workers-ai",
@@ -71000,7 +71000,7 @@ var init_cloudflare_workers_ai2 = __esm(() => {
   init_cloudflare_workers_ai_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/deepseek.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/deepseek.js
 function deepseekProvider() {
   return createProvider({
     id: "deepseek",
@@ -71017,7 +71017,7 @@ var init_deepseek2 = __esm(() => {
   init_deepseek_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/fireworks.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/fireworks.js
 function fireworksProvider() {
   return createProvider({
     id: "fireworks",
@@ -71038,7 +71038,7 @@ var init_fireworks2 = __esm(() => {
   init_fireworks_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/openai-decisions.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/openai-decisions.js
 var exports_openai_decisions = {};
 __export(exports_openai_decisions, {
   classify: () => classify4
@@ -71188,12 +71188,12 @@ var init_openai_decisions = __esm(() => {
   NO_RETRY_STATUSES = [504];
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/openai-decisions.lazy.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/openai-decisions.lazy.js
 var openAIDecisionsApi = () => ({
   classify: async (model, context, options) => (await Promise.resolve().then(() => (init_openai_decisions(), exports_openai_decisions))).classify(model, context, options)
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/github-copilot.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/github-copilot.js
 function copilotV1(classifier) {
   return {
     classify: (model, context, options) => classifier.classify({ ...model, baseUrl: `${model.baseUrl.replace(/\/+$/u, "")}/v1` }, context, options)
@@ -71248,7 +71248,7 @@ var init_github_copilot2 = __esm(() => {
   init_github_copilot_models();
 });
 
-// node_modules/retry/lib/retry_operation.js
+// ../../node_modules/retry/lib/retry_operation.js
 var require_retry_operation = __commonJS(function(exports, module) {
   function RetryOperation(timeouts, options) {
     if (typeof options === "boolean") {
@@ -71381,7 +71381,7 @@ var require_retry_operation = __commonJS(function(exports, module) {
   };
 });
 
-// node_modules/retry/lib/retry.js
+// ../../node_modules/retry/lib/retry.js
 var require_retry2 = __commonJS(function(exports) {
   var RetryOperation = require_retry_operation();
   exports.operation = function(options) {
@@ -71465,7 +71465,7 @@ var require_retry2 = __commonJS(function(exports) {
   };
 });
 
-// node_modules/p-retry/index.js
+// ../../node_modules/p-retry/index.js
 var require_p_retry = __commonJS(function(exports, module) {
   var retry = require_retry2();
   var networkErrorMsgs = [
@@ -71537,7 +71537,7 @@ var require_p_retry = __commonJS(function(exports, module) {
   module.exports.AbortError = AbortError;
 });
 
-// node_modules/extend/index.js
+// ../../node_modules/extend/index.js
 var require_extend = __commonJS(function(exports, module) {
   var hasOwn = Object.prototype.hasOwnProperty;
   var toStr = Object.prototype.toString;
@@ -71624,7 +71624,7 @@ var require_extend = __commonJS(function(exports, module) {
   };
 });
 
-// node_modules/gaxios/package.json
+// ../../node_modules/gaxios/package.json
 var require_package = __commonJS(function(exports, module) {
   module.exports = {
     name: "gaxios",
@@ -71733,13 +71733,13 @@ var require_package = __commonJS(function(exports, module) {
   };
 });
 
-// node_modules/gaxios/build/cjs/src/util.cjs
+// ../../node_modules/gaxios/build/cjs/src/util.cjs
 var require_util2 = __commonJS(function(exports, module) {
   var pkg = require_package();
   module.exports = { pkg };
 });
 
-// node_modules/gaxios/build/cjs/src/common.js
+// ../../node_modules/gaxios/build/cjs/src/common.js
 var require_common2 = __commonJS(function(exports) {
   var __importDefault = exports && exports.__importDefault || function(mod) {
     return mod && mod.__esModule ? mod : { default: mod };
@@ -71910,7 +71910,7 @@ var require_common2 = __commonJS(function(exports) {
   }
 });
 
-// node_modules/gaxios/build/cjs/src/retry.js
+// ../../node_modules/gaxios/build/cjs/src/retry.js
 var require_retry3 = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.getRetryConfig = getRetryConfig;
@@ -72004,7 +72004,7 @@ var require_retry3 = __commonJS(function(exports) {
   }
 });
 
-// node_modules/gaxios/build/cjs/src/interceptor.js
+// ../../node_modules/gaxios/build/cjs/src/interceptor.js
 var require_interceptor = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.GaxiosInterceptorManager = undefined;
@@ -72014,7 +72014,7 @@ var require_interceptor = __commonJS(function(exports) {
   exports.GaxiosInterceptorManager = GaxiosInterceptorManager;
 });
 
-// node_modules/gaxios/node_modules/https-proxy-agent/node_modules/agent-base/dist/helpers.js
+// ../../node_modules/gaxios/node_modules/https-proxy-agent/node_modules/agent-base/dist/helpers.js
 var require_helpers = __commonJS(function(exports) {
   var __createBinding = exports && exports.__createBinding || (Object.create ? function(o, m, k, k2) {
     if (k2 === undefined)
@@ -72086,7 +72086,7 @@ var require_helpers = __commonJS(function(exports) {
   exports.req = req;
 });
 
-// node_modules/gaxios/node_modules/https-proxy-agent/node_modules/agent-base/dist/index.js
+// ../../node_modules/gaxios/node_modules/https-proxy-agent/node_modules/agent-base/dist/index.js
 var require_dist3 = __commonJS(function(exports) {
   var __createBinding = exports && exports.__createBinding || (Object.create ? function(o, m, k, k2) {
     if (k2 === undefined)
@@ -72237,7 +72237,7 @@ var require_dist3 = __commonJS(function(exports) {
   exports.Agent = Agent;
 });
 
-// node_modules/gaxios/node_modules/https-proxy-agent/dist/parse-proxy-response.js
+// ../../node_modules/gaxios/node_modules/https-proxy-agent/dist/parse-proxy-response.js
 var require_parse_proxy_response = __commonJS(function(exports) {
   var __importDefault = exports && exports.__importDefault || function(mod) {
     return mod && mod.__esModule ? mod : { default: mod };
@@ -72333,7 +72333,7 @@ var require_parse_proxy_response = __commonJS(function(exports) {
   exports.parseProxyResponse = parseProxyResponse;
 });
 
-// node_modules/gaxios/node_modules/https-proxy-agent/dist/index.js
+// ../../node_modules/gaxios/node_modules/https-proxy-agent/dist/index.js
 var require_dist4 = __commonJS(function(exports) {
   var __createBinding = exports && exports.__createBinding || (Object.create ? function(o, m, k, k2) {
     if (k2 === undefined)
@@ -72481,7 +72481,7 @@ var require_dist4 = __commonJS(function(exports) {
   }
 });
 
-// node_modules/data-uri-to-buffer/dist/index.js
+// ../../node_modules/data-uri-to-buffer/dist/index.js
 function dataUriToBuffer(uri) {
   if (!/^data:/i.test(uri)) {
     throw new TypeError('`uri` does not appear to be a Data URI (must begin with "data:")');
@@ -72523,7 +72523,7 @@ var init_dist2 = __esm(() => {
   dist_default = dataUriToBuffer;
 });
 
-// node_modules/web-streams-polyfill/dist/ponyfill.es2018.js
+// ../../node_modules/web-streams-polyfill/dist/ponyfill.es2018.js
 var require_ponyfill_es2018 = __commonJS(function(exports, module) {
   (function(global2, factory) {
     typeof exports === "object" && typeof module !== "undefined" ? factory(exports) : typeof define === "function" && define.amd ? define(["exports"], factory) : (global2 = typeof globalThis !== "undefined" ? globalThis : global2 || self, factory(global2.WebStreamsPolyfill = {}));
@@ -76586,7 +76586,7 @@ var require_ponyfill_es2018 = __commonJS(function(exports, module) {
   });
 });
 
-// node_modules/fetch-blob/streams.cjs
+// ../../node_modules/fetch-blob/streams.cjs
 var require_streams = __commonJS(function() {
   var POOL_SIZE = 65536;
   if (!globalThis.ReadableStream) {
@@ -76628,7 +76628,7 @@ var require_streams = __commonJS(function() {
   } catch (error) {}
 });
 
-// node_modules/fetch-blob/index.js
+// ../../node_modules/fetch-blob/index.js
 async function* toIterator(parts, clone = true) {
   for (const part of parts) {
     if ("stream" in part) {
@@ -76785,7 +76785,7 @@ var init_fetch_blob = __esm(() => {
   fetch_blob_default = Blob2;
 });
 
-// node_modules/fetch-blob/file.js
+// ../../node_modules/fetch-blob/file.js
 var _File, File2, file_default;
 var init_file = __esm(() => {
   init_fetch_blob();
@@ -76822,7 +76822,7 @@ var init_file = __esm(() => {
   file_default = File2;
 });
 
-// node_modules/formdata-polyfill/esm.min.js
+// ../../node_modules/formdata-polyfill/esm.min.js
 function formDataToBlob(F, B = fetch_blob_default) {
   var b = `${r2()}${r2()}`.replace(/\./g, "").slice(-28).padStart(32, "-"), c = [], p = `--${b}\r
 Content-Disposition: form-data; name="`;
@@ -76924,7 +76924,7 @@ var init_esm_min = __esm(() => {
   };
 });
 
-// node_modules/node-fetch/src/errors/base.js
+// ../../node_modules/node-fetch/src/errors/base.js
 var FetchBaseError;
 var init_base = __esm(() => {
   FetchBaseError = class FetchBaseError extends Error {
@@ -76942,7 +76942,7 @@ var init_base = __esm(() => {
   };
 });
 
-// node_modules/node-fetch/src/errors/fetch-error.js
+// ../../node_modules/node-fetch/src/errors/fetch-error.js
 var FetchError;
 var init_fetch_error = __esm(() => {
   init_base();
@@ -76957,7 +76957,7 @@ var init_fetch_error = __esm(() => {
   };
 });
 
-// node_modules/node-fetch/src/utils/is.js
+// ../../node_modules/node-fetch/src/utils/is.js
 var NAME2, isURLSearchParameters = (object) => {
   return typeof object === "object" && typeof object.append === "function" && typeof object.delete === "function" && typeof object.get === "function" && typeof object.getAll === "function" && typeof object.has === "function" && typeof object.set === "function" && typeof object.sort === "function" && object[NAME2] === "URLSearchParams";
 }, isBlob2 = (object) => {
@@ -76977,7 +76977,7 @@ var init_is = __esm(() => {
   NAME2 = Symbol.toStringTag;
 });
 
-// node_modules/node-domexception/index.js
+// ../../node_modules/node-domexception/index.js
 var require_node_domexception = __commonJS(function(exports, module) {
   /*! node-domexception. MIT License. Jimmy Wärting <https://jimmy.warting.se/opensource> */
   if (!globalThis.DOMException) {
@@ -76991,7 +76991,7 @@ var require_node_domexception = __commonJS(function(exports, module) {
   module.exports = globalThis.DOMException;
 });
 
-// node_modules/fetch-blob/from.js
+// ../../node_modules/fetch-blob/from.js
 import { statSync, createReadStream as createReadStream2, promises as fs5 } from "node:fs";
 var import_node_domexception, stat3;
 var init_from = __esm(() => {
@@ -77001,7 +77001,7 @@ var init_from = __esm(() => {
   ({ stat: stat3 } = fs5);
 });
 
-// node_modules/node-fetch/src/utils/multipart-parser.js
+// ../../node_modules/node-fetch/src/utils/multipart-parser.js
 class MultipartParser {
   constructor(boundary) {
     this.index = 0;
@@ -77337,7 +77337,7 @@ var init_multipart_parser = __esm(() => {
   };
 });
 
-// node_modules/node-fetch/src/body.js
+// ../../node_modules/node-fetch/src/body.js
 import Stream3, { PassThrough } from "node:stream";
 import { types as types4, deprecate, promisify } from "node:util";
 import { Buffer as Buffer2 } from "node:buffer";
@@ -77553,7 +77553,7 @@ var init_body = __esm(() => {
   getNonSpecFormDataBoundary = deprecate((body) => body.getBoundary(), "form-data doesn't follow the spec and requires special treatment. Use alternative package", "https://github.com/node-fetch/node-fetch/issues/1167");
 });
 
-// node_modules/node-fetch/src/headers.js
+// ../../node_modules/node-fetch/src/headers.js
 import { types as types5 } from "node:util";
 import http2 from "node:http";
 function fromRawHeaders(headers = []) {
@@ -77712,7 +77712,7 @@ var init_headers3 = __esm(() => {
   }, {}));
 });
 
-// node_modules/node-fetch/src/utils/is-redirect.js
+// ../../node_modules/node-fetch/src/utils/is-redirect.js
 var redirectStatus, isRedirect = (code) => {
   return redirectStatus.has(code);
 };
@@ -77720,7 +77720,7 @@ var init_is_redirect = __esm(() => {
   redirectStatus = new Set([301, 302, 303, 307, 308]);
 });
 
-// node_modules/node-fetch/src/response.js
+// ../../node_modules/node-fetch/src/response.js
 var INTERNALS2, Response2;
 var init_response = __esm(() => {
   init_headers3();
@@ -77831,7 +77831,7 @@ var init_response = __esm(() => {
   });
 });
 
-// node_modules/node-fetch/src/utils/get-search.js
+// ../../node_modules/node-fetch/src/utils/get-search.js
 var getSearch = (parsedURL) => {
   if (parsedURL.search) {
     return parsedURL.search;
@@ -77841,7 +77841,7 @@ var getSearch = (parsedURL) => {
   return parsedURL.href[lastOffset - hash.length] === "?" ? "?" : "";
 };
 
-// node_modules/node-fetch/src/utils/referrer.js
+// ../../node_modules/node-fetch/src/utils/referrer.js
 import { isIP as isIP2 } from "node:net";
 function stripURLForUseAsAReferrer(url, originOnly = false) {
   if (url == null) {
@@ -77983,7 +77983,7 @@ var init_referrer = __esm(() => {
   ]);
 });
 
-// node_modules/node-fetch/src/request.js
+// ../../node_modules/node-fetch/src/request.js
 import { format as formatUrl } from "node:url";
 import { deprecate as deprecate2 } from "node:util";
 var INTERNALS3, isRequest = (object) => {
@@ -78165,7 +78165,7 @@ var init_request = __esm(() => {
   });
 });
 
-// node_modules/node-fetch/src/errors/abort-error.js
+// ../../node_modules/node-fetch/src/errors/abort-error.js
 var AbortError;
 var init_abort_error = __esm(() => {
   init_base();
@@ -78176,7 +78176,7 @@ var init_abort_error = __esm(() => {
   };
 });
 
-// node_modules/node-fetch/src/index.js
+// ../../node_modules/node-fetch/src/index.js
 var exports_src = {};
 __export(exports_src, {
   default: () => fetch2
@@ -78466,7 +78466,7 @@ var init_src = __esm(() => {
   supportedSchemas = new Set(["data:", "http:", "https:"]);
 });
 
-// node_modules/gaxios/build/cjs/src/gaxios.js
+// ../../node_modules/gaxios/build/cjs/src/gaxios.js
 var require_gaxios = __commonJS(function(exports) {
   var __importDefault = exports && exports.__importDefault || function(mod) {
     return mod && mod.__esModule ? mod : { default: mod };
@@ -78824,7 +78824,7 @@ Content-Type: ${partContentType}\r
   _a = Gaxios;
 });
 
-// node_modules/gaxios/build/cjs/src/index.js
+// ../../node_modules/gaxios/build/cjs/src/index.js
 var require_src2 = __commonJS(function(exports) {
   var __createBinding = exports && exports.__createBinding || (Object.create ? function(o, m, k, k2) {
     if (k2 === undefined)
@@ -78864,7 +78864,7 @@ var require_src2 = __commonJS(function(exports) {
   }
 });
 
-// node_modules/bignumber.js/bignumber.js
+// ../../node_modules/bignumber.js/bignumber.js
 var require_bignumber = __commonJS(function(exports, module) {
   (function(globalObject) {
     var BigNumber, isNumeric = /^-?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i, { ceil: mathceil, floor: mathfloor } = Math, bignumberError = "[BigNumber Error] ", tooManyDigits = bignumberError + "Number primitive has more than 15 significant digits: ", BASE = 100000000000000, LOG_BASE = 14, MAX_SAFE_INTEGER = 9007199254740991, POWS_TEN = [1, 10, 100, 1000, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 10000000000, 100000000000, 1000000000000, 10000000000000], SQRT_BASE = 1e7, MAX = 1e9;
@@ -80318,7 +80318,7 @@ var require_bignumber = __commonJS(function(exports, module) {
   })(exports);
 });
 
-// node_modules/json-bigint/lib/stringify.js
+// ../../node_modules/json-bigint/lib/stringify.js
 var require_stringify = __commonJS(function(exports, module) {
   var BigNumber = require_bignumber();
   var JSON2 = exports;
@@ -80430,7 +80430,7 @@ var require_stringify = __commonJS(function(exports, module) {
   })();
 });
 
-// node_modules/json-bigint/lib/parse.js
+// ../../node_modules/json-bigint/lib/parse.js
 var require_parse = __commonJS(function(exports, module) {
   var BigNumber = null;
   var suspectProtoRx = /(?:_|\\u005[Ff])(?:_|\\u005[Ff])(?:p|\\u0070)(?:r|\\u0072)(?:o|\\u006[Ff])(?:t|\\u0074)(?:o|\\u006[Ff])(?:_|\\u005[Ff])(?:_|\\u005[Ff])/;
@@ -80704,7 +80704,7 @@ var require_parse = __commonJS(function(exports, module) {
   module.exports = json_parse;
 });
 
-// node_modules/json-bigint/index.js
+// ../../node_modules/json-bigint/index.js
 var require_json_bigint = __commonJS(function(exports, module) {
   var json_stringify = require_stringify().stringify;
   var json_parse = require_parse();
@@ -80718,7 +80718,7 @@ var require_json_bigint = __commonJS(function(exports, module) {
   module.exports.stringify = json_stringify;
 });
 
-// node_modules/gcp-metadata/build/src/gcp-residency.js
+// ../../node_modules/gcp-metadata/build/src/gcp-residency.js
 var require_gcp_residency = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.GCE_LINUX_BIOS_PATHS = undefined;
@@ -80770,7 +80770,7 @@ var require_gcp_residency = __commonJS(function(exports) {
   }
 });
 
-// node_modules/google-logging-utils/build/src/colours.js
+// ../../node_modules/google-logging-utils/build/src/colours.js
 var require_colours = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.Colours = undefined;
@@ -80824,7 +80824,7 @@ var require_colours = __commonJS(function(exports) {
   Colours.refresh();
 });
 
-// node_modules/google-logging-utils/build/src/logging-utils.js
+// ../../node_modules/google-logging-utils/build/src/logging-utils.js
 var require_logging_utils = __commonJS(function(exports) {
   var __createBinding = exports && exports.__createBinding || (Object.create ? function(o, m, k, k2) {
     if (k2 === undefined)
@@ -81106,7 +81106,7 @@ var require_logging_utils = __commonJS(function(exports) {
   }
 });
 
-// node_modules/google-logging-utils/build/src/index.js
+// ../../node_modules/google-logging-utils/build/src/index.js
 var require_src3 = __commonJS(function(exports) {
   var __createBinding = exports && exports.__createBinding || (Object.create ? function(o, m, k, k2) {
     if (k2 === undefined)
@@ -81132,7 +81132,7 @@ var require_src3 = __commonJS(function(exports) {
   __exportStar(require_logging_utils(), exports);
 });
 
-// node_modules/gcp-metadata/build/src/index.js
+// ../../node_modules/gcp-metadata/build/src/index.js
 var require_src4 = __commonJS(function(exports) {
   var __createBinding = exports && exports.__createBinding || (Object.create ? function(o, m, k, k2) {
     if (k2 === undefined)
@@ -81383,7 +81383,7 @@ var require_src4 = __commonJS(function(exports) {
   __exportStar(require_gcp_residency(), exports);
 });
 
-// node_modules/base64-js/index.js
+// ../../node_modules/base64-js/index.js
 var require_base64_js = __commonJS(function(exports) {
   exports.byteLength = byteLength;
   exports.toByteArray = toByteArray;
@@ -81478,7 +81478,7 @@ var require_base64_js = __commonJS(function(exports) {
   }
 });
 
-// node_modules/google-auth-library/build/src/crypto/shared.js
+// ../../node_modules/google-auth-library/build/src/crypto/shared.js
 var require_shared = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.fromArrayBufferToHex = fromArrayBufferToHex;
@@ -81490,7 +81490,7 @@ var require_shared = __commonJS(function(exports) {
   }
 });
 
-// node_modules/google-auth-library/build/src/crypto/browser/crypto.js
+// ../../node_modules/google-auth-library/build/src/crypto/browser/crypto.js
 var require_crypto = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.BrowserCrypto = undefined;
@@ -81570,7 +81570,7 @@ var require_crypto = __commonJS(function(exports) {
   exports.BrowserCrypto = BrowserCrypto;
 });
 
-// node_modules/google-auth-library/build/src/crypto/node/crypto.js
+// ../../node_modules/google-auth-library/build/src/crypto/node/crypto.js
 var require_crypto2 = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.NodeCrypto = undefined;
@@ -81623,7 +81623,7 @@ var require_crypto2 = __commonJS(function(exports) {
   }
 });
 
-// node_modules/google-auth-library/build/src/crypto/crypto.js
+// ../../node_modules/google-auth-library/build/src/crypto/crypto.js
 var require_crypto3 = __commonJS(function(exports) {
   var __createBinding = exports && exports.__createBinding || (Object.create ? function(o, m, k, k2) {
     if (k2 === undefined)
@@ -81662,7 +81662,7 @@ var require_crypto3 = __commonJS(function(exports) {
   }
 });
 
-// node_modules/safe-buffer/index.js
+// ../../node_modules/safe-buffer/index.js
 var require_safe_buffer = __commonJS(function(exports, module) {
   /*! safe-buffer. MIT License. Feross Aboukhadijeh <https://feross.org/opensource> */
   var buffer = __require("buffer");
@@ -81719,7 +81719,7 @@ var require_safe_buffer = __commonJS(function(exports, module) {
   };
 });
 
-// node_modules/ecdsa-sig-formatter/src/param-bytes-for-alg.js
+// ../../node_modules/ecdsa-sig-formatter/src/param-bytes-for-alg.js
 var require_param_bytes_for_alg = __commonJS(function(exports, module) {
   function getParamSize(keySize) {
     var result = (keySize / 8 | 0) + (keySize % 8 === 0 ? 0 : 1);
@@ -81740,7 +81740,7 @@ var require_param_bytes_for_alg = __commonJS(function(exports, module) {
   module.exports = getParamBytesForAlg;
 });
 
-// node_modules/ecdsa-sig-formatter/src/ecdsa-sig-formatter.js
+// ../../node_modules/ecdsa-sig-formatter/src/ecdsa-sig-formatter.js
 var require_ecdsa_sig_formatter = __commonJS(function(exports, module) {
   var Buffer2 = require_safe_buffer().Buffer;
   var getParamBytesForAlg = require_param_bytes_for_alg();
@@ -81877,7 +81877,7 @@ var require_ecdsa_sig_formatter = __commonJS(function(exports, module) {
   };
 });
 
-// node_modules/google-auth-library/build/src/util.js
+// ../../node_modules/google-auth-library/build/src/util.js
 var require_util3 = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.LRUCache = undefined;
@@ -81964,7 +81964,7 @@ var require_util3 = __commonJS(function(exports) {
   }
 });
 
-// node_modules/google-auth-library/package.json
+// ../../node_modules/google-auth-library/package.json
 var require_package2 = __commonJS(function(exports, module) {
   module.exports = {
     name: "google-auth-library",
@@ -82058,7 +82058,7 @@ var require_package2 = __commonJS(function(exports, module) {
   };
 });
 
-// node_modules/google-auth-library/build/src/shared.cjs
+// ../../node_modules/google-auth-library/build/src/shared.cjs
 var require_shared2 = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.USER_AGENT = exports.PRODUCT_NAME = exports.pkg = undefined;
@@ -82070,7 +82070,7 @@ var require_shared2 = __commonJS(function(exports) {
   exports.USER_AGENT = USER_AGENT;
 });
 
-// node_modules/google-auth-library/build/src/auth/authclient.js
+// ../../node_modules/google-auth-library/build/src/auth/authclient.js
 var require_authclient = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.AuthClient = exports.DEFAULT_EAGER_REFRESH_THRESHOLD_MILLIS = exports.DEFAULT_UNIVERSE = undefined;
@@ -82232,7 +82232,7 @@ var require_authclient = __commonJS(function(exports) {
   exports.AuthClient = AuthClient;
 });
 
-// node_modules/google-auth-library/build/src/auth/loginticket.js
+// ../../node_modules/google-auth-library/build/src/auth/loginticket.js
 var require_loginticket = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.LoginTicket = undefined;
@@ -82264,7 +82264,7 @@ var require_loginticket = __commonJS(function(exports) {
   exports.LoginTicket = LoginTicket;
 });
 
-// node_modules/google-auth-library/build/src/auth/oauth2client.js
+// ../../node_modules/google-auth-library/build/src/auth/oauth2client.js
 var require_oauth2client = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.OAuth2Client = exports.ClientAuthentication = exports.CertificateFormat = exports.CodeChallengeMethod = undefined;
@@ -82860,7 +82860,7 @@ var require_oauth2client = __commonJS(function(exports) {
   exports.OAuth2Client = OAuth2Client;
 });
 
-// node_modules/google-auth-library/build/src/auth/computeclient.js
+// ../../node_modules/google-auth-library/build/src/auth/computeclient.js
 var require_computeclient = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.Compute = undefined;
@@ -82936,7 +82936,7 @@ var require_computeclient = __commonJS(function(exports) {
   exports.Compute = Compute;
 });
 
-// node_modules/google-auth-library/build/src/auth/idtokenclient.js
+// ../../node_modules/google-auth-library/build/src/auth/idtokenclient.js
 var require_idtokenclient = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.IdTokenClient = undefined;
@@ -82974,7 +82974,7 @@ var require_idtokenclient = __commonJS(function(exports) {
   exports.IdTokenClient = IdTokenClient;
 });
 
-// node_modules/google-auth-library/build/src/auth/envDetect.js
+// ../../node_modules/google-auth-library/build/src/auth/envDetect.js
 var require_envDetect = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.GCPEnv = undefined;
@@ -83048,7 +83048,7 @@ var require_envDetect = __commonJS(function(exports) {
   }
 });
 
-// node_modules/jws/lib/data-stream.js
+// ../../node_modules/jws/lib/data-stream.js
 var require_data_stream = __commonJS(function(exports, module) {
   var Buffer2 = require_safe_buffer().Buffer;
   var Stream = __require("stream");
@@ -83094,7 +83094,7 @@ var require_data_stream = __commonJS(function(exports, module) {
   module.exports = DataStream;
 });
 
-// node_modules/buffer-equal-constant-time/index.js
+// ../../node_modules/buffer-equal-constant-time/index.js
 var require_buffer_equal_constant_time = __commonJS(function(exports, module) {
   var Buffer2 = __require("buffer").Buffer;
   var SlowBuffer = __require("buffer").SlowBuffer;
@@ -83125,7 +83125,7 @@ var require_buffer_equal_constant_time = __commonJS(function(exports, module) {
   };
 });
 
-// node_modules/jwa/index.js
+// ../../node_modules/jwa/index.js
 var require_jwa = __commonJS(function(exports, module) {
   var Buffer2 = require_safe_buffer().Buffer;
   var crypto2 = __require("crypto");
@@ -83349,7 +83349,7 @@ var require_jwa = __commonJS(function(exports, module) {
   };
 });
 
-// node_modules/jws/lib/tostring.js
+// ../../node_modules/jws/lib/tostring.js
 var require_tostring = __commonJS(function(exports, module) {
   var Buffer2 = __require("buffer").Buffer;
   module.exports = function toString(obj) {
@@ -83361,7 +83361,7 @@ var require_tostring = __commonJS(function(exports, module) {
   };
 });
 
-// node_modules/jws/lib/sign-stream.js
+// ../../node_modules/jws/lib/sign-stream.js
 var require_sign_stream = __commonJS(function(exports, module) {
   var Buffer2 = require_safe_buffer().Buffer;
   var DataStream = require_data_stream();
@@ -83434,7 +83434,7 @@ var require_sign_stream = __commonJS(function(exports, module) {
   module.exports = SignStream;
 });
 
-// node_modules/jws/lib/verify-stream.js
+// ../../node_modules/jws/lib/verify-stream.js
 var require_verify_stream = __commonJS(function(exports, module) {
   var Buffer2 = require_safe_buffer().Buffer;
   var DataStream = require_data_stream();
@@ -83547,7 +83547,7 @@ var require_verify_stream = __commonJS(function(exports, module) {
   module.exports = VerifyStream;
 });
 
-// node_modules/jws/index.js
+// ../../node_modules/jws/index.js
 var require_jws = __commonJS(function(exports) {
   var SignStream = require_sign_stream();
   var VerifyStream = require_verify_stream();
@@ -83578,7 +83578,7 @@ var require_jws = __commonJS(function(exports) {
   };
 });
 
-// node_modules/google-auth-library/build/src/gtoken/jwsSign.js
+// ../../node_modules/google-auth-library/build/src/gtoken/jwsSign.js
 var require_jwsSign = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.buildPayloadForJwsSign = buildPayloadForJwsSign;
@@ -83609,7 +83609,7 @@ var require_jwsSign = __commonJS(function(exports) {
   }
 });
 
-// node_modules/google-auth-library/build/src/gtoken/getToken.js
+// ../../node_modules/google-auth-library/build/src/gtoken/getToken.js
 var require_getToken = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.getToken = getToken;
@@ -83649,7 +83649,7 @@ var require_getToken = __commonJS(function(exports) {
   }
 });
 
-// node_modules/google-auth-library/build/src/gtoken/errorWithCode.js
+// ../../node_modules/google-auth-library/build/src/gtoken/errorWithCode.js
 var require_errorWithCode = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.ErrorWithCode = undefined;
@@ -83664,7 +83664,7 @@ var require_errorWithCode = __commonJS(function(exports) {
   exports.ErrorWithCode = ErrorWithCode;
 });
 
-// node_modules/google-auth-library/build/src/gtoken/getCredentials.js
+// ../../node_modules/google-auth-library/build/src/gtoken/getCredentials.js
 var require_getCredentials = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.getCredentials = getCredentials;
@@ -83749,7 +83749,7 @@ var require_getCredentials = __commonJS(function(exports) {
   }
 });
 
-// node_modules/google-auth-library/build/src/gtoken/tokenHandler.js
+// ../../node_modules/google-auth-library/build/src/gtoken/tokenHandler.js
 var require_tokenHandler = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.TokenHandler = undefined;
@@ -83812,7 +83812,7 @@ var require_tokenHandler = __commonJS(function(exports) {
   exports.TokenHandler = TokenHandler;
 });
 
-// node_modules/google-auth-library/build/src/gtoken/revokeToken.js
+// ../../node_modules/google-auth-library/build/src/gtoken/revokeToken.js
 var require_revokeToken = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.revokeToken = revokeToken;
@@ -83827,7 +83827,7 @@ var require_revokeToken = __commonJS(function(exports) {
   }
 });
 
-// node_modules/google-auth-library/build/src/gtoken/googleToken.js
+// ../../node_modules/google-auth-library/build/src/gtoken/googleToken.js
 var require_googleToken = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.GoogleToken = undefined;
@@ -83902,7 +83902,7 @@ var require_googleToken = __commonJS(function(exports) {
   exports.GoogleToken = GoogleToken;
 });
 
-// node_modules/google-auth-library/build/src/auth/jwtaccess.js
+// ../../node_modules/google-auth-library/build/src/auth/jwtaccess.js
 var require_jwtaccess = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.JWTAccess = undefined;
@@ -84035,7 +84035,7 @@ var require_jwtaccess = __commonJS(function(exports) {
   exports.JWTAccess = JWTAccess;
 });
 
-// node_modules/google-auth-library/build/src/auth/jwtclient.js
+// ../../node_modules/google-auth-library/build/src/auth/jwtclient.js
 var require_jwtclient = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.JWT = undefined;
@@ -84247,7 +84247,7 @@ var require_jwtclient = __commonJS(function(exports) {
   exports.JWT = JWT;
 });
 
-// node_modules/google-auth-library/build/src/auth/refreshclient.js
+// ../../node_modules/google-auth-library/build/src/auth/refreshclient.js
 var require_refreshclient = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.UserRefreshClient = exports.USER_REFRESH_ACCOUNT_TYPE = undefined;
@@ -84346,7 +84346,7 @@ var require_refreshclient = __commonJS(function(exports) {
   exports.UserRefreshClient = UserRefreshClient;
 });
 
-// node_modules/google-auth-library/build/src/auth/impersonated.js
+// ../../node_modules/google-auth-library/build/src/auth/impersonated.js
 var require_impersonated = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.Impersonated = exports.IMPERSONATED_ACCOUNT_TYPE = undefined;
@@ -84463,7 +84463,7 @@ var require_impersonated = __commonJS(function(exports) {
   exports.Impersonated = Impersonated;
 });
 
-// node_modules/google-auth-library/build/src/auth/oauth2common.js
+// ../../node_modules/google-auth-library/build/src/auth/oauth2common.js
 var require_oauth2common = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.OAuthClientAuthHandler = undefined;
@@ -84572,7 +84572,7 @@ var require_oauth2common = __commonJS(function(exports) {
   }
 });
 
-// node_modules/google-auth-library/build/src/auth/stscredentials.js
+// ../../node_modules/google-auth-library/build/src/auth/stscredentials.js
 var require_stscredentials = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.StsCredentials = undefined;
@@ -84634,7 +84634,7 @@ var require_stscredentials = __commonJS(function(exports) {
   exports.StsCredentials = StsCredentials;
 });
 
-// node_modules/google-auth-library/build/src/auth/baseexternalclient.js
+// ../../node_modules/google-auth-library/build/src/auth/baseexternalclient.js
 var require_baseexternalclient = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.BaseExternalAccountClient = exports.CLOUD_RESOURCE_MANAGER = exports.EXTERNAL_ACCOUNT_TYPE = exports.EXPIRATION_TIME_OFFSET = undefined;
@@ -84906,7 +84906,7 @@ var require_baseexternalclient = __commonJS(function(exports) {
   exports.BaseExternalAccountClient = BaseExternalAccountClient;
 });
 
-// node_modules/google-auth-library/build/src/auth/filesubjecttokensupplier.js
+// ../../node_modules/google-auth-library/build/src/auth/filesubjecttokensupplier.js
 var require_filesubjecttokensupplier = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.FileSubjectTokenSupplier = undefined;
@@ -84955,7 +84955,7 @@ var require_filesubjecttokensupplier = __commonJS(function(exports) {
   exports.FileSubjectTokenSupplier = FileSubjectTokenSupplier;
 });
 
-// node_modules/google-auth-library/build/src/auth/urlsubjecttokensupplier.js
+// ../../node_modules/google-auth-library/build/src/auth/urlsubjecttokensupplier.js
 var require_urlsubjecttokensupplier = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.UrlSubjectTokenSupplier = undefined;
@@ -85000,7 +85000,7 @@ var require_urlsubjecttokensupplier = __commonJS(function(exports) {
   exports.UrlSubjectTokenSupplier = UrlSubjectTokenSupplier;
 });
 
-// node_modules/google-auth-library/build/src/auth/certificatesubjecttokensupplier.js
+// ../../node_modules/google-auth-library/build/src/auth/certificatesubjecttokensupplier.js
 var require_certificatesubjecttokensupplier = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.CertificateSubjectTokenSupplier = exports.InvalidConfigurationError = exports.CertificateSourceUnavailableError = exports.CERTIFICATE_CONFIGURATION_ENV_VARIABLE = undefined;
@@ -85151,7 +85151,7 @@ var require_certificatesubjecttokensupplier = __commonJS(function(exports) {
   exports.CertificateSubjectTokenSupplier = CertificateSubjectTokenSupplier;
 });
 
-// node_modules/google-auth-library/build/src/auth/identitypoolclient.js
+// ../../node_modules/google-auth-library/build/src/auth/identitypoolclient.js
 var require_identitypoolclient = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.IdentityPoolClient = undefined;
@@ -85245,7 +85245,7 @@ var require_identitypoolclient = __commonJS(function(exports) {
   exports.IdentityPoolClient = IdentityPoolClient;
 });
 
-// node_modules/google-auth-library/build/src/auth/awsrequestsigner.js
+// ../../node_modules/google-auth-library/build/src/auth/awsrequestsigner.js
 var require_awsrequestsigner = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.AwsRequestSigner = undefined;
@@ -85364,7 +85364,7 @@ var require_awsrequestsigner = __commonJS(function(exports) {
   }
 });
 
-// node_modules/google-auth-library/build/src/auth/defaultawssecuritycredentialssupplier.js
+// ../../node_modules/google-auth-library/build/src/auth/defaultawssecuritycredentialssupplier.js
 var require_defaultawssecuritycredentialssupplier = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.DefaultAwsSecurityCredentialsSupplier = undefined;
@@ -85474,7 +85474,7 @@ var require_defaultawssecuritycredentialssupplier = __commonJS(function(exports)
   exports.DefaultAwsSecurityCredentialsSupplier = DefaultAwsSecurityCredentialsSupplier;
 });
 
-// node_modules/google-auth-library/build/src/auth/awsclient.js
+// ../../node_modules/google-auth-library/build/src/auth/awsclient.js
 var require_awsclient = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.AwsClient = undefined;
@@ -85561,7 +85561,7 @@ var require_awsclient = __commonJS(function(exports) {
   exports.AwsClient = AwsClient;
 });
 
-// node_modules/google-auth-library/build/src/auth/executable-response.js
+// ../../node_modules/google-auth-library/build/src/auth/executable-response.js
 var require_executable_response = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.InvalidSubjectTokenError = exports.InvalidMessageFieldError = exports.InvalidCodeFieldError = exports.InvalidTokenTypeFieldError = exports.InvalidExpirationTimeFieldError = exports.InvalidSuccessFieldError = exports.InvalidVersionFieldError = exports.ExecutableResponseError = exports.ExecutableResponse = undefined;
@@ -85660,7 +85660,7 @@ var require_executable_response = __commonJS(function(exports) {
   exports.InvalidSubjectTokenError = InvalidSubjectTokenError;
 });
 
-// node_modules/google-auth-library/build/src/auth/pluggable-auth-handler.js
+// ../../node_modules/google-auth-library/build/src/auth/pluggable-auth-handler.js
 var require_pluggable_auth_handler = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.PluggableAuthHandler = exports.ExecutableError = undefined;
@@ -85778,7 +85778,7 @@ var require_pluggable_auth_handler = __commonJS(function(exports) {
   exports.PluggableAuthHandler = PluggableAuthHandler;
 });
 
-// node_modules/google-auth-library/build/src/auth/pluggable-auth-client.js
+// ../../node_modules/google-auth-library/build/src/auth/pluggable-auth-client.js
 var require_pluggable_auth_client = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.PluggableAuthClient = exports.ExecutableError = undefined;
@@ -85867,7 +85867,7 @@ var require_pluggable_auth_client = __commonJS(function(exports) {
   exports.PluggableAuthClient = PluggableAuthClient;
 });
 
-// node_modules/google-auth-library/build/src/auth/externalclient.js
+// ../../node_modules/google-auth-library/build/src/auth/externalclient.js
 var require_externalclient = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.ExternalAccountClient = undefined;
@@ -85897,7 +85897,7 @@ var require_externalclient = __commonJS(function(exports) {
   exports.ExternalAccountClient = ExternalAccountClient;
 });
 
-// node_modules/google-auth-library/build/src/auth/externalAccountAuthorizedUserClient.js
+// ../../node_modules/google-auth-library/build/src/auth/externalAccountAuthorizedUserClient.js
 var require_externalAccountAuthorizedUserClient = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.ExternalAccountAuthorizedUserClient = exports.EXTERNAL_ACCOUNT_AUTHORIZED_USER_TYPE = undefined;
@@ -86039,7 +86039,7 @@ var require_externalAccountAuthorizedUserClient = __commonJS(function(exports) {
   exports.ExternalAccountAuthorizedUserClient = ExternalAccountAuthorizedUserClient;
 });
 
-// node_modules/google-auth-library/build/src/auth/gdchclient.js
+// ../../node_modules/google-auth-library/build/src/auth/gdchclient.js
 var require_gdchclient = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.GdchClient = exports.GDCH_SERVICE_ACCOUNT_TYPE = undefined;
@@ -86319,7 +86319,7 @@ var require_gdchclient = __commonJS(function(exports) {
   exports.GdchClient = GdchClient;
 });
 
-// node_modules/google-auth-library/build/src/auth/googleauth.js
+// ../../node_modules/google-auth-library/build/src/auth/googleauth.js
 var require_googleauth = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.GoogleAuth = exports.GoogleAuthExceptionMessages = undefined;
@@ -86891,7 +86891,7 @@ var require_googleauth = __commonJS(function(exports) {
   exports.GoogleAuth = GoogleAuth;
 });
 
-// node_modules/google-auth-library/build/src/auth/iam.js
+// ../../node_modules/google-auth-library/build/src/auth/iam.js
 var require_iam = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.IAMAuth = undefined;
@@ -86915,7 +86915,7 @@ var require_iam = __commonJS(function(exports) {
   exports.IAMAuth = IAMAuth;
 });
 
-// node_modules/google-auth-library/build/src/auth/downscopedclient.js
+// ../../node_modules/google-auth-library/build/src/auth/downscopedclient.js
 var require_downscopedclient = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.DownscopedClient = exports.EXPIRATION_TIME_OFFSET = exports.MAX_ACCESS_BOUNDARY_RULES_COUNT = undefined;
@@ -87053,7 +87053,7 @@ var require_downscopedclient = __commonJS(function(exports) {
   exports.DownscopedClient = DownscopedClient;
 });
 
-// node_modules/google-auth-library/build/src/auth/passthrough.js
+// ../../node_modules/google-auth-library/build/src/auth/passthrough.js
 var require_passthrough = __commonJS(function(exports) {
   Object.defineProperty(exports, "__esModule", { value: true });
   exports.PassThroughClient = undefined;
@@ -87073,7 +87073,7 @@ var require_passthrough = __commonJS(function(exports) {
   exports.PassThroughClient = PassThroughClient;
 });
 
-// node_modules/google-auth-library/build/src/index.js
+// ../../node_modules/google-auth-library/build/src/index.js
 var require_src5 = __commonJS(function(exports) {
   var __createBinding = exports && exports.__createBinding || (Object.create ? function(o, m, k, k2) {
     if (k2 === undefined)
@@ -87210,7 +87210,7 @@ var require_src5 = __commonJS(function(exports) {
   exports.auth = auth;
 });
 
-// node_modules/ws/lib/constants.js
+// ../../node_modules/ws/lib/constants.js
 var require_constants = __commonJS(function(exports, module) {
   var BINARY_TYPES = ["nodebuffer", "arraybuffer", "fragments"];
   var hasBlob = typeof Blob !== "undefined";
@@ -87230,7 +87230,7 @@ var require_constants = __commonJS(function(exports, module) {
   };
 });
 
-// node_modules/ws/lib/buffer-util.js
+// ../../node_modules/ws/lib/buffer-util.js
 var require_buffer_util = __commonJS(function(exports, module) {
   var { websocketMask, websocketUnmask } = __require("http");
   var { EMPTY_BUFFER } = require_constants();
@@ -87322,7 +87322,7 @@ var require_buffer_util = __commonJS(function(exports, module) {
   }
 });
 
-// node_modules/ws/lib/limiter.js
+// ../../node_modules/ws/lib/limiter.js
 var require_limiter = __commonJS(function(exports, module) {
   var kDone = Symbol("kDone");
   var kRun = Symbol("kRun");
@@ -87354,7 +87354,7 @@ var require_limiter = __commonJS(function(exports, module) {
   module.exports = Limiter;
 });
 
-// node_modules/ws/lib/permessage-deflate.js
+// ../../node_modules/ws/lib/permessage-deflate.js
 var require_permessage_deflate = __commonJS(function(exports, module) {
   var zlib = __require("zlib");
   var bufferUtil = require_buffer_util();
@@ -87618,7 +87618,7 @@ var require_permessage_deflate = __commonJS(function(exports, module) {
   }
 });
 
-// node_modules/ws/lib/validation.js
+// ../../node_modules/ws/lib/validation.js
 var require_validation = __commonJS(function(exports, module) {
   var { isUtf8 } = __require("buffer");
   var { hasBlob } = require_constants();
@@ -87805,7 +87805,7 @@ var require_validation = __commonJS(function(exports, module) {
   }
 });
 
-// node_modules/ws/lib/receiver.js
+// ../../node_modules/ws/lib/receiver.js
 var require_receiver = __commonJS(function(exports, module) {
   var { Writable } = __require("stream");
   var PerMessageDeflate = require_permessage_deflate();
@@ -88200,7 +88200,7 @@ var require_receiver = __commonJS(function(exports, module) {
   module.exports = Receiver;
 });
 
-// node_modules/ws/lib/sender.js
+// ../../node_modules/ws/lib/sender.js
 var require_sender = __commonJS(function(exports, module) {
   var { Duplex } = __require("stream");
   var { randomFillSync } = __require("crypto");
@@ -88562,7 +88562,7 @@ var require_sender = __commonJS(function(exports, module) {
   }
 });
 
-// node_modules/ws/lib/event-target.js
+// ../../node_modules/ws/lib/event-target.js
 var require_event_target = __commonJS(function(exports, module) {
   var { kForOnEventAttribute, kListener } = require_constants();
   var kCode = Symbol("kCode");
@@ -88713,7 +88713,7 @@ var require_event_target = __commonJS(function(exports, module) {
   }
 });
 
-// node_modules/ws/lib/extension.js
+// ../../node_modules/ws/lib/extension.js
 var require_extension = __commonJS(function(exports, module) {
   var { tokenChars } = require_validation();
   function push(dest, name, elem) {
@@ -88878,7 +88878,7 @@ var require_extension = __commonJS(function(exports, module) {
   module.exports = { format, parse };
 });
 
-// node_modules/ws/lib/websocket.js
+// ../../node_modules/ws/lib/websocket.js
 var require_websocket = __commonJS(function(exports, module) {
   var EventEmitter = __require("events");
   var https = __require("https");
@@ -89689,7 +89689,7 @@ var require_websocket = __commonJS(function(exports, module) {
   }
 });
 
-// node_modules/ws/lib/stream.js
+// ../../node_modules/ws/lib/stream.js
 var require_stream = __commonJS(function(exports, module) {
   var WebSocket2 = require_websocket();
   var { Duplex } = __require("stream");
@@ -89792,7 +89792,7 @@ var require_stream = __commonJS(function(exports, module) {
   module.exports = createWebSocketStream;
 });
 
-// node_modules/ws/lib/subprotocol.js
+// ../../node_modules/ws/lib/subprotocol.js
 var require_subprotocol = __commonJS(function(exports, module) {
   var { tokenChars } = require_validation();
   function parse(header) {
@@ -89837,7 +89837,7 @@ var require_subprotocol = __commonJS(function(exports, module) {
   module.exports = { parse };
 });
 
-// node_modules/ws/lib/websocket-server.js
+// ../../node_modules/ws/lib/websocket-server.js
 var require_websocket_server = __commonJS(function(exports, module) {
   var EventEmitter = __require("events");
   var http = __require("http");
@@ -90148,7 +90148,7 @@ var require_websocket_server = __commonJS(function(exports, module) {
   }
 });
 
-// node_modules/ws/wrapper.mjs
+// ../../node_modules/ws/wrapper.mjs
 var import_stream, import_extension, import_permessage_deflate, import_receiver, import_sender, import_subprotocol, import_websocket, import_websocket_server;
 var init_wrapper = __esm(() => {
   import_stream = __toESM(require_stream(), 1);
@@ -90161,7 +90161,7 @@ var init_wrapper = __esm(() => {
   import_websocket_server = __toESM(require_websocket_server(), 1);
 });
 
-// node_modules/@google/genai/dist/node/index.mjs
+// ../../node_modules/@google/genai/dist/node/index.mjs
 import { createWriteStream } from "fs";
 import * as fs6 from "fs/promises";
 import { writeFile } from "fs/promises";
@@ -115513,7 +115513,7 @@ var init_node3 = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/google-shared.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/google-shared.js
 function resolveGoogleThinkingLevel(model, level) {
   const mapped = model.thinkingLevelMap?.[level];
   const resolvedLevel = typeof mapped === "string" ? mapped.toLowerCase() : level;
@@ -115949,7 +115949,7 @@ var init_google_shared = __esm(() => {
   ]);
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/google-generative-ai.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/google-generative-ai.js
 var exports_google_generative_ai = {};
 __export(exports_google_generative_ai, {
   stream: () => stream7,
@@ -116267,13 +116267,13 @@ var init_google_generative_ai = __esm(() => {
   init_simple_options();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/google-generative-ai.lazy.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/google-generative-ai.lazy.js
 var googleGenerativeAIApi = () => lazyApi(() => Promise.resolve().then(() => (init_google_generative_ai(), exports_google_generative_ai)));
 var init_google_generative_ai_lazy = __esm(() => {
   init_lazy();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/google.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/google.js
 function googleProvider() {
   return createProvider({
     id: "google",
@@ -116290,7 +116290,7 @@ var init_google2 = __esm(() => {
   init_google_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/google-vertex.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/google-vertex.js
 var exports_google_vertex = {};
 __export(exports_google_vertex, {
   stream: () => stream8,
@@ -116673,13 +116673,13 @@ var init_google_vertex2 = __esm(() => {
   init_simple_options();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/google-vertex.lazy.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/google-vertex.lazy.js
 var googleVertexApi = () => lazyApi(() => Promise.resolve().then(() => (init_google_vertex2(), exports_google_vertex)));
 var init_google_vertex_lazy = __esm(() => {
   init_lazy();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/google-vertex.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/google-vertex.js
 function googleVertexProvider() {
   return createProvider({
     id: "google-vertex",
@@ -116767,7 +116767,7 @@ var init_google_vertex3 = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/groq.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/groq.js
 function groqProvider() {
   return createProvider({
     id: "groq",
@@ -116784,7 +116784,7 @@ var init_groq2 = __esm(() => {
   init_groq_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/huggingface.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/huggingface.js
 function huggingfaceProvider() {
   return createProvider({
     id: "huggingface",
@@ -116801,7 +116801,7 @@ var init_huggingface2 = __esm(() => {
   init_huggingface_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/kimi-coding.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/kimi-coding.js
 function kimiCodingProvider() {
   return createProvider({
     id: "kimi-coding",
@@ -116826,7 +116826,7 @@ var init_kimi_coding2 = __esm(() => {
   init_kimi_coding_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/meta.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/meta.js
 function metaProvider() {
   return createProvider({
     id: "meta",
@@ -116851,7 +116851,7 @@ var init_meta2 = __esm(() => {
   init_meta_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/minimax.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/minimax.js
 function minimaxProvider() {
   return createProvider({
     id: "minimax",
@@ -116868,7 +116868,7 @@ var init_minimax2 = __esm(() => {
   init_minimax_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/minimax-cn.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/minimax-cn.js
 function minimaxCnProvider() {
   return createProvider({
     id: "minimax-cn",
@@ -116885,7 +116885,7 @@ var init_minimax_cn2 = __esm(() => {
   init_minimax_cn_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/utils/abort-signals.js
+// ../../node_modules/@earendil-works/pi-ai/dist/utils/abort-signals.js
 function combineAbortSignals(signals) {
   const activeSignals = signals.filter((signal) => signal !== undefined);
   if (activeSignals.length === 0) {
@@ -116920,7 +116920,7 @@ function combineAbortSignals(signals) {
   };
 }
 
-// node_modules/@earendil-works/pi-ai/dist/api/mistral-conversations.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/mistral-conversations.js
 var exports_mistral_conversations = {};
 __export(exports_mistral_conversations, {
   stream: () => stream9,
@@ -117589,13 +117589,13 @@ var init_mistral_conversations = __esm(() => {
   MISTRAL_STREAM_DONE = Symbol("mistral-stream-done");
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/mistral-conversations.lazy.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/mistral-conversations.lazy.js
 var mistralConversationsApi = () => lazyApi(() => Promise.resolve().then(() => (init_mistral_conversations(), exports_mistral_conversations)));
 var init_mistral_conversations_lazy = __esm(() => {
   init_lazy();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/mistral.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/mistral.js
 function mistralProvider() {
   return createProvider({
     id: "mistral",
@@ -117612,7 +117612,7 @@ var init_mistral2 = __esm(() => {
   init_mistral_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/moonshotai.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/moonshotai.js
 function moonshotaiProvider() {
   return createProvider({
     id: "moonshotai",
@@ -117629,7 +117629,7 @@ var init_moonshotai2 = __esm(() => {
   init_moonshotai_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/moonshotai-cn.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/moonshotai-cn.js
 function moonshotaiCnProvider() {
   return createProvider({
     id: "moonshotai-cn",
@@ -117646,7 +117646,7 @@ var init_moonshotai_cn2 = __esm(() => {
   init_moonshotai_cn_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/nvidia.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/nvidia.js
 function nvidiaProvider() {
   return createProvider({
     id: "nvidia",
@@ -117663,7 +117663,7 @@ var init_nvidia2 = __esm(() => {
   init_nvidia_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/openai.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/openai.js
 function openaiProvider() {
   return createProvider({
     id: "openai",
@@ -117695,7 +117695,7 @@ var init_openai3 = __esm(() => {
   init_openai_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/openai-codex-responses.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/openai-codex-responses.js
 var exports_openai_codex_responses = {};
 __export(exports_openai_codex_responses, {
   closeOpenAICodexWebSocketSessions: () => closeOpenAICodexWebSocketSessions,
@@ -118912,13 +118912,13 @@ var init_openai_codex_responses = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/openai-codex-responses.lazy.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/openai-codex-responses.lazy.js
 var openAICodexResponsesApi = () => lazyApi(() => Promise.resolve().then(() => (init_openai_codex_responses(), exports_openai_codex_responses)));
 var init_openai_codex_responses_lazy = __esm(() => {
   init_lazy();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/openai-codex.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/openai-codex.js
 function openaiCodexProvider() {
   return createProvider({
     id: "openai-codex",
@@ -118941,7 +118941,7 @@ var init_openai_codex2 = __esm(() => {
   init_openai_codex_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/opencode-headers.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/opencode-headers.js
 function hasHeader4(headers, name) {
   const expected = name.toLowerCase();
   return Object.keys(headers ?? {}).some((key) => key.toLowerCase() === expected);
@@ -118963,7 +118963,7 @@ function withOpenCodeSessionHeader(streams) {
 }
 var OPENCODE_SESSION_HEADER = "x-opencode-session";
 
-// node_modules/@earendil-works/pi-ai/dist/providers/opencode.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/opencode.js
 function opencodeProvider() {
   return createProvider({
     id: "opencode",
@@ -118988,7 +118988,7 @@ var init_opencode2 = __esm(() => {
   init_opencode_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/opencode-go.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/opencode-go.js
 function opencodeGoProvider() {
   return createProvider({
     id: "opencode-go",
@@ -119013,7 +119013,7 @@ var init_opencode_go2 = __esm(() => {
   init_opencode_go_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/qwen-token-plan.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/qwen-token-plan.js
 function qwenTokenPlanProvider() {
   return createProvider({
     id: "qwen-token-plan",
@@ -119035,7 +119035,7 @@ var init_qwen_token_plan2 = __esm(() => {
   init_qwen_token_plan_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/qwen-token-plan-cn.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/qwen-token-plan-cn.js
 function qwenTokenPlanCnProvider() {
   return createProvider({
     id: "qwen-token-plan-cn",
@@ -119057,7 +119057,7 @@ var init_qwen_token_plan_cn2 = __esm(() => {
   init_qwen_token_plan_cn_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/qwen-token-plan-individual.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/qwen-token-plan-individual.js
 function qwenTokenPlanIndividualProvider() {
   return createProvider({
     id: "qwen-token-plan-individual",
@@ -119079,7 +119079,7 @@ var init_qwen_token_plan_individual2 = __esm(() => {
   init_qwen_token_plan_individual_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/qwen-token-plan-individual-cn.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/qwen-token-plan-individual-cn.js
 function qwenTokenPlanIndividualCnProvider() {
   return createProvider({
     id: "qwen-token-plan-individual-cn",
@@ -119101,7 +119101,7 @@ var init_qwen_token_plan_individual_cn2 = __esm(() => {
   init_qwen_token_plan_individual_cn_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/pi-decision.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/pi-decision.js
 var exports_pi_decision = {};
 __export(exports_pi_decision, {
   classify: () => classify5
@@ -119216,12 +119216,12 @@ var init_pi_decision = __esm(() => {
   init_json_request();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/pi-decision.lazy.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/pi-decision.lazy.js
 var piDecisionApi = () => ({
   classify: async (model, context, options) => (await Promise.resolve().then(() => (init_pi_decision(), exports_pi_decision))).classify(model, context, options)
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/pi-image.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/pi-image.js
 var exports_pi_image = {};
 __export(exports_pi_image, {
   generateImages: () => generateImages3
@@ -119297,12 +119297,12 @@ var init_pi_image = __esm(() => {
   init_json_request();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/pi-image.lazy.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/pi-image.lazy.js
 var piImageApi = () => ({
   generateImages: async (model, context, options) => (await Promise.resolve().then(() => (init_pi_image(), exports_pi_image))).generateImages(model, context, options)
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/pi-messages.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/pi-messages.js
 var exports_pi_messages = {};
 __export(exports_pi_messages, {
   PiMessagesResponseError: () => PiMessagesResponseError,
@@ -119601,13 +119601,13 @@ var init_pi_messages = __esm(() => {
   };
 });
 
-// node_modules/@earendil-works/pi-ai/dist/api/pi-messages.lazy.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/pi-messages.lazy.js
 var piMessagesApi = () => lazyApi(() => Promise.resolve().then(() => (init_pi_messages(), exports_pi_messages)));
 var init_pi_messages_lazy = __esm(() => {
   init_lazy();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/radius.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/radius.js
 function radiusProvider(options = {}) {
   const id = options.id ?? "radius";
   const name = options.name ?? "Radius";
@@ -119682,7 +119682,7 @@ var init_radius2 = __esm(() => {
   init_radius_config();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/together.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/together.js
 function togetherProvider() {
   return createProvider({
     id: "together",
@@ -119699,7 +119699,7 @@ var init_together2 = __esm(() => {
   init_together_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/typesafe.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/typesafe.js
 function typesafeProvider() {
   return createProvider({
     id: "typesafe",
@@ -119718,7 +119718,7 @@ var init_typesafe2 = __esm(() => {
   init_typesafe_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/vercel-ai-gateway.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/vercel-ai-gateway.js
 function vercelAIGatewayProvider() {
   return createProvider({
     id: "vercel-ai-gateway",
@@ -119736,7 +119736,7 @@ var init_vercel_ai_gateway2 = __esm(() => {
   init_vercel_ai_gateway_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/xai.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/xai.js
 function xaiProvider() {
   return createProvider({
     id: "xai",
@@ -119761,7 +119761,7 @@ var init_xai2 = __esm(() => {
   init_xai_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/xiaomi.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/xiaomi.js
 function xiaomiProvider() {
   return createProvider({
     id: "xiaomi",
@@ -119778,7 +119778,7 @@ var init_xiaomi2 = __esm(() => {
   init_xiaomi_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/xiaomi-token-plan-ams.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/xiaomi-token-plan-ams.js
 function xiaomiTokenPlanAmsProvider() {
   return createProvider({
     id: "xiaomi-token-plan-ams",
@@ -119795,7 +119795,7 @@ var init_xiaomi_token_plan_ams2 = __esm(() => {
   init_xiaomi_token_plan_ams_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/xiaomi-token-plan-cn.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/xiaomi-token-plan-cn.js
 function xiaomiTokenPlanCnProvider() {
   return createProvider({
     id: "xiaomi-token-plan-cn",
@@ -119812,7 +119812,7 @@ var init_xiaomi_token_plan_cn2 = __esm(() => {
   init_xiaomi_token_plan_cn_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/xiaomi-token-plan-sgp.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/xiaomi-token-plan-sgp.js
 function xiaomiTokenPlanSgpProvider() {
   return createProvider({
     id: "xiaomi-token-plan-sgp",
@@ -119829,7 +119829,7 @@ var init_xiaomi_token_plan_sgp2 = __esm(() => {
   init_xiaomi_token_plan_sgp_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/zai.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/zai.js
 function zaiProvider() {
   return createProvider({
     id: "zai",
@@ -119846,7 +119846,7 @@ var init_zai2 = __esm(() => {
   init_zai_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/zai-coding-cn.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/zai-coding-cn.js
 function zaiCodingCnProvider() {
   return createProvider({
     id: "zai-coding-cn",
@@ -119863,7 +119863,7 @@ var init_zai_coding_cn2 = __esm(() => {
   init_zai_coding_cn_models();
 });
 
-// node_modules/@earendil-works/pi-ai/dist/providers/all.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/all.js
 function builtinProviders() {
   return [
     amazonBedrockProvider(),
@@ -119957,7 +119957,7 @@ var init_all = __esm(() => {
   init_zai_coding_cn2();
 });
 
-// node_modules/@earendil-works/chord/dist/contracts/cache-forms.js
+// ../../node_modules/@earendil-works/chord/dist/contracts/cache-forms.js
 class ByEq {
   kind = "eq";
   columns;
@@ -119989,7 +119989,7 @@ function orderedNormal(form) {
 function whereNormal(where) {
   return Object.entries(where ?? {}).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([column, value]) => [column, value]);
 }
-// node_modules/@earendil-works/chord/dist/json.js
+// ../../node_modules/@earendil-works/chord/dist/json.js
 var DATA_DESCRIPTOR = {
   value: undefined,
   writable: true,
@@ -120105,7 +120105,7 @@ function check(value, ancestors) {
   }
 }
 
-// node_modules/@earendil-works/pi-schema/dist/builders.js
+// ../../node_modules/@earendil-works/pi-schema/dist/builders.js
 function str(options = {}) {
   return { type: "string", ...options };
 }
@@ -120174,7 +120174,7 @@ function obj(properties, options = {}) {
     ...annotations
   };
 }
-// node_modules/@earendil-works/pi-schema/dist/checks.js
+// ../../node_modules/@earendil-works/pi-schema/dist/checks.js
 var ALWAYS = () => true;
 var NEVER = () => false;
 var IS_STRING = (v) => typeof v === "string";
@@ -120680,7 +120680,7 @@ function deepEqual(a, b) {
       return false;
   return true;
 }
-// node_modules/@earendil-works/pi-schema/dist/resolver.js
+// ../../node_modules/@earendil-works/pi-schema/dist/resolver.js
 var DEFAULT_BASE = "https://json-schema.invalid/root.json";
 
 class Resolver {
@@ -120858,7 +120858,7 @@ function documentOf(uri) {
   return hash < 0 ? uri : uri.slice(0, hash);
 }
 
-// node_modules/@earendil-works/pi-schema/dist/shared.js
+// ../../node_modules/@earendil-works/pi-schema/dist/shared.js
 function sharedRegex(source) {
   const hit = regexes.get(source)?.deref();
   if (hit !== undefined)
@@ -120879,7 +120879,7 @@ var regexCleanup = new FinalizationRegistry((source) => {
     regexes.delete(source);
 });
 
-// node_modules/@earendil-works/pi-schema/dist/coerce.js
+// ../../node_modules/@earendil-works/pi-schema/dist/coerce.js
 class Coercer {
   c;
   schema;
@@ -121402,7 +121402,7 @@ function isPlainObject(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-// node_modules/@earendil-works/pi-schema/dist/annotations.js
+// ../../node_modules/@earendil-works/pi-schema/dist/annotations.js
 function newAnnotations() {
   return { props: null, allProps: false, items: 0, allItems: false, indexes: null };
 }
@@ -121579,7 +121579,7 @@ function unevaluatedItems(check) {
   };
 }
 
-// node_modules/@earendil-works/pi-schema/dist/compiler.js
+// ../../node_modules/@earendil-works/pi-schema/dist/compiler.js
 var RESTART = Symbol("restart");
 
 class Compiler {
@@ -122078,7 +122078,7 @@ function entries(value) {
   return isSchemaObject(value) ? Object.entries(value) : [];
 }
 
-// node_modules/@earendil-works/pi-schema/dist/explain.js
+// ../../node_modules/@earendil-works/pi-schema/dist/explain.js
 class Explainer {
   c;
   schema;
@@ -122441,7 +122441,7 @@ function typeName(v) {
   return typeof v;
 }
 
-// node_modules/@earendil-works/pi-schema/dist/validator.js
+// ../../node_modules/@earendil-works/pi-schema/dist/validator.js
 function compile(schema, options = NO_OPTIONS) {
   const check = compileCheck(schema, options);
   return options.coerce === true ? new CoercingValidator(schema, options, check) : new Validator(schema, options, check);
@@ -122493,7 +122493,7 @@ function compiler(schema, options) {
     return new Compiler(schema, options, true);
   }
 }
-// node_modules/@earendil-works/chord/dist/contracts/schema.js
+// ../../node_modules/@earendil-works/chord/dist/contracts/schema.js
 function str2(options = {}) {
   const pattern = options.pattern === undefined ? {} : { pattern: options.pattern };
   return str({
@@ -122593,7 +122593,7 @@ function method(args, result) {
   return new Method(args ?? nul2(), result ?? nul2());
 }
 
-// node_modules/@earendil-works/chord/dist/contracts/snapshot.js
+// ../../node_modules/@earendil-works/chord/dist/contracts/snapshot.js
 function snapshotSchema(source, path) {
   return walk(source, path, "open", new Set);
 }
@@ -122751,7 +122751,7 @@ function compare(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-// node_modules/@earendil-works/chord/dist/contracts/cached.js
+// ../../node_modules/@earendil-works/chord/dist/contracts/cached.js
 var KEY_TYPES = new Set(["string", "integer"]);
 var INDEX_TYPES = new Set(["string", "integer", "boolean"]);
 var TEXT_TYPE = new Set(["string"]);
@@ -122763,7 +122763,7 @@ class CachedMember {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/contracts/images.js
+// ../../node_modules/@earendil-works/chord/dist/contracts/images.js
 function imagesAt(data, index) {
   const { versions } = data;
   if (versions[index] === undefined)
@@ -122807,7 +122807,7 @@ function composeImages(earlier, later) {
   return images;
 }
 
-// node_modules/@earendil-works/chord/dist/contracts/contract.js
+// ../../node_modules/@earendil-works/chord/dist/contracts/contract.js
 function contractData(contract) {
   const data = contracts.get(contract);
   if (data === undefined) {
@@ -122975,7 +122975,7 @@ function createContract(data) {
   return contract;
 }
 
-// node_modules/@earendil-works/chord/dist/contracts/fingerprint.js
+// ../../node_modules/@earendil-works/chord/dist/contracts/fingerprint.js
 var NORMAL_FORM_VERSION = 2;
 function materialize(kind, params, version, members, followed, { ticks, grantable, step }, changes) {
   const normalMembers = membersNormal(members, followed);
@@ -123044,7 +123044,7 @@ function hex(lane) {
   return (lane >>> 0).toString(16).padStart(8, "0");
 }
 
-// node_modules/@earendil-works/chord/dist/contracts/names.js
+// ../../node_modules/@earendil-works/chord/dist/contracts/names.js
 var NAME = /^[a-z0-9@/._-]+$/;
 function checkName(name, what) {
   if (typeof name !== "string" || !NAME.test(name)) {
@@ -123052,7 +123052,7 @@ function checkName(name, what) {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/contracts/params.js
+// ../../node_modules/@earendil-works/chord/dist/contracts/params.js
 function readParams(declared, path) {
   const fields = declared.map(([field, schema]) => {
     const fieldPath = `${path}.${field}`;
@@ -123105,7 +123105,7 @@ function isStringLiteral(branch) {
   return node.type === "string" && typeof node.const === "string" && Object.keys(node).length === 2;
 }
 
-// node_modules/@earendil-works/chord/dist/contracts/host-kind.js
+// ../../node_modules/@earendil-works/chord/dist/contracts/host-kind.js
 function hostKind(name, params) {
   checkName(name, "A host kind's name");
   if (name === "client")
@@ -123195,7 +123195,7 @@ function addressKey(kind, params, values) {
   return joinKey([kind, ...params.fields.map((field) => String(values[field]))]);
 }
 
-// node_modules/@earendil-works/chord/dist/contracts/message.js
+// ../../node_modules/@earendil-works/chord/dist/contracts/message.js
 var MessageSchema = obj2({
   namespace: str2(),
   key: str2(),
@@ -123226,7 +123226,7 @@ function ownData(value, field) {
   return own?.enumerable === true ? own.value : undefined;
 }
 
-// node_modules/@earendil-works/chord/dist/contracts/ordered.js
+// ../../node_modules/@earendil-works/chord/dist/contracts/ordered.js
 class OrderedMember {
   schema;
   data;
@@ -123279,7 +123279,7 @@ function compareValues(a, b) {
 }
 var SCALAR_TYPES = new Set(["string", "integer", "number", "boolean"]);
 
-// node_modules/@earendil-works/chord/dist/contracts/ticks.js
+// ../../node_modules/@earendil-works/chord/dist/contracts/ticks.js
 function versionTicks(declared, members, path) {
   const { state, methods, events } = members;
   for (const [tick, { gives }] of declared) {
@@ -123345,7 +123345,7 @@ function recordGiven(given, { state, methods, events }, grantable, path) {
   return recorded;
 }
 
-// node_modules/@earendil-works/chord/dist/contracts/declare.js
+// ../../node_modules/@earendil-works/chord/dist/contracts/declare.js
 function remote(name, declaration) {
   checkName(name, "A contract name");
   checkKeys(declaration, REMOTE_KEYS, name);
@@ -123541,7 +123541,7 @@ function entriesOf(source, path) {
   }
   return Object.entries(source);
 }
-// node_modules/@earendil-works/chord/dist/data/errors.js
+// ../../node_modules/@earendil-works/chord/dist/data/errors.js
 var PROTOCOL_VERSION = 5;
 var CHORD_ERROR_REASONS = {
   invalid: ["args", "params", "member", "host_address", "reentrant", "read_after_bulk", "cycle"],
@@ -123635,7 +123635,7 @@ var ENVELOPE_KEYS = new Set(["code", "reason", "message", "details"]);
 function envelopeError(problem) {
   return new Error(`Invalid ChordError JSON: ${problem}`);
 }
-// node_modules/@earendil-works/chord/dist/data/failure.js
+// ../../node_modules/@earendil-works/chord/dist/data/failure.js
 function openFailure(thrown, label) {
   if (thrown instanceof BrokenOpen)
     return { kind: "broken", error: asChordError(thrown.cause, label) };
@@ -123687,7 +123687,7 @@ class BrokenOpen extends Error {
     this.name = "BrokenOpen";
   }
 }
-// node_modules/@earendil-works/chord/dist/contracts/accepts.js
+// ../../node_modules/@earendil-works/chord/dist/contracts/accepts.js
 function checkAccepts2(contract, accepts) {
   const data = contractData(contract);
   const versions = entriesOf(accepts, `${data.name} accepts`).map(([key, mappings]) => {
@@ -123799,7 +123799,7 @@ function checkSide(mapping, needed, path) {
     throw new Error(`${path}: expected a function`);
 }
 
-// node_modules/@earendil-works/chord/dist/telemetry.js
+// ../../node_modules/@earendil-works/chord/dist/telemetry.js
 init_dist();
 var type = { type: "string", required: true, description: "The object type's name." };
 var host = {
@@ -124338,7 +124338,7 @@ function cachedMetrics(typed) {
   };
 }
 
-// node_modules/@earendil-works/chord/dist/data/validator.js
+// ../../node_modules/@earendil-works/chord/dist/data/validator.js
 function validatorFor(owner, context) {
   let validator = validators.get(owner);
   if (validator === undefined) {
@@ -124361,7 +124361,7 @@ function failedCheck(validator, value, reason, context) {
   return invalid(reason, `${reason}${path === "/" ? "" : path}: ${error.message}`, { path });
 }
 
-// node_modules/@earendil-works/chord/dist/data/args.js
+// ../../node_modules/@earendil-works/chord/dist/data/args.js
 function bindProvider(contract, accepts) {
   const { versions: accepted } = checkAccepts2(contract, accepts);
   const { versions } = contractData(contract);
@@ -124427,7 +124427,7 @@ function checkArgs(provider, method, raw, boundVersion, context) {
     result: entry.mapResult
   };
 }
-// node_modules/@earendil-works/chord/dist/data/params.js
+// ../../node_modules/@earendil-works/chord/dist/data/params.js
 function checkParams(contract, raw, context) {
   const { params } = contractData(contract);
   check2(validatorFor(params, context), raw, "params", context);
@@ -124442,7 +124442,7 @@ function checkAddress(kind, params, raw, context) {
   const values = raw;
   return { kind, params: values, key: addressKey(kind, params, values) };
 }
-// node_modules/@earendil-works/chord/dist/data/plain-json.js
+// ../../node_modules/@earendil-works/chord/dist/data/plain-json.js
 var RECURSION_DEPTH = 256;
 function sameJson(kept, value, skip) {
   return sameNode(kept, value, skip, RECURSION_DEPTH, undefined);
@@ -124495,7 +124495,7 @@ function samePending(kept, value) {
   }
   return true;
 }
-// node_modules/@earendil-works/chord/dist/data/principal.js
+// ../../node_modules/@earendil-works/chord/dist/data/principal.js
 function principalKey(principal, context, customKey) {
   const cache = customKey === undefined ? defaultKeys : customKeyCache(customKey);
   let key = cache.get(principal);
@@ -124621,7 +124621,7 @@ function canonical(value, parts, check) {
   }
   parts.push("}");
 }
-// node_modules/@earendil-works/chord/dist/lists.js
+// ../../node_modules/@earendil-works/chord/dist/lists.js
 var NO_ITEMS = [];
 var SHORT = 8;
 function appended(list, item) {
@@ -124633,7 +124633,7 @@ function appended(list, item) {
   return list;
 }
 
-// node_modules/@earendil-works/chord/dist/state/batch.js
+// ../../node_modules/@earendil-works/chord/dist/state/batch.js
 class Batch {
   reportListener;
   #report;
@@ -124751,7 +124751,7 @@ class Batch {
     this.#metrics.counter(counter).add(1);
   }
 }
-// node_modules/@earendil-works/chord/dist/delta/diff.js
+// ../../node_modules/@earendil-works/chord/dist/delta/diff.js
 var DEFAULT_OVERLAP_SCAN = 65536;
 var MAX_DELTA_OPERATIONS = 4096;
 var overflowedBatches = new WeakSet;
@@ -125195,7 +125195,7 @@ function diffRevisions(before, after) {
   const snapshotCost = jsonCost(after) + 6;
   return deltaCost >= snapshotCost ? [["r", after]] : operations;
 }
-// node_modules/@earendil-works/chord/dist/delta/apply-immutable-trusted.js
+// ../../node_modules/@earendil-works/chord/dist/delta/apply-immutable-trusted.js
 var DATA_DESCRIPTOR2 = {
   value: undefined,
   writable: true,
@@ -125317,7 +125317,7 @@ function isContainer2(value) {
   return value !== null && typeof value === "object";
 }
 
-// node_modules/@earendil-works/chord/dist/delta/tracker.js
+// ../../node_modules/@earendil-works/chord/dist/delta/tracker.js
 var NODE = Symbol("chord.delta.overlay.node");
 var PREPARED = new WeakMap;
 var RELEASED = {};
@@ -127368,7 +127368,7 @@ function clearContext(context) {
 function isContainer3(value) {
   return value !== null && typeof value === "object";
 }
-// node_modules/@earendil-works/chord/dist/delta/pending.js
+// ../../node_modules/@earendil-works/chord/dist/delta/pending.js
 var MAX_PENDING_OPS = 1e4;
 var EMPTY = { kind: "empty" };
 var REPLACE = { kind: "replace" };
@@ -127480,7 +127480,7 @@ function merge2(previous, next) {
   return;
 }
 
-// node_modules/@earendil-works/chord/dist/delta/index.js
+// ../../node_modules/@earendil-works/chord/dist/delta/index.js
 var isObj = (value) => value !== null && typeof value === "object";
 function opAt(path, op) {
   switch (op[0]) {
@@ -128045,7 +128045,7 @@ function decoder() {
   };
 }
 
-// node_modules/@earendil-works/chord/dist/context/index.js
+// ../../node_modules/@earendil-works/chord/dist/context/index.js
 init_dist();
 var ABORT_SIGNAL_CONTEXT_KEY = Object.freeze({
   token: Symbol("chord.abortSignal")
@@ -128140,7 +128140,7 @@ function abortError(signal) {
   return reason instanceof Error ? reason : new DOMException("The operation was aborted", "AbortError");
 }
 
-// node_modules/@earendil-works/chord/dist/watch.js
+// ../../node_modules/@earendil-works/chord/dist/watch.js
 var STOPPED = { kind: "stopped" };
 var ABORTED = { kind: "aborted" };
 var ENDED = { kind: "ended" };
@@ -128436,7 +128436,7 @@ class NativeWatch extends WatchLifecycle {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/state/dependents.js
+// ../../node_modules/@earendil-works/chord/dist/state/dependents.js
 class Dependents {
   #only;
   #entry = 0;
@@ -128503,7 +128503,7 @@ function mark(dependent) {
   dependent.invalidate();
 }
 
-// node_modules/@earendil-works/chord/dist/state/watchable.js
+// ../../node_modules/@earendil-works/chord/dist/state/watchable.js
 var NONE_START = { kind: "none" };
 function handedOut(error) {
   if (error instanceof Error)
@@ -128682,7 +128682,7 @@ async function openWhenValued(source, open, context) {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/state/native-source.js
+// ../../node_modules/@earendil-works/chord/dist/state/native-source.js
 class NativeSource {
   dependents = new Dependents;
   #batch;
@@ -128863,7 +128863,7 @@ class FollowedSource extends NativeSource {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/state/derive.js
+// ../../node_modules/@earendil-works/chord/dist/state/derive.js
 var DIRTY = { kind: "dirty" };
 var NO_OPS2 = [];
 var NO_SOURCES = [];
@@ -129022,7 +129022,7 @@ class Derive extends Source {
     return false;
   }
 }
-// node_modules/@earendil-works/chord/dist/state/first-outcomes.js
+// ../../node_modules/@earendil-works/chord/dist/state/first-outcomes.js
 class FirstOutcomes {
   #arrived;
   #waits;
@@ -129060,7 +129060,7 @@ class FirstOutcomes {
       source.dependents.delete(this);
   }
 }
-// node_modules/@earendil-works/chord/dist/state/framed.js
+// ../../node_modules/@earendil-works/chord/dist/state/framed.js
 var NO_VALUE2 = Symbol("no value");
 var TOLD2 = Symbol("told");
 
@@ -129216,7 +129216,7 @@ class FramedSource extends Source {
     this.dependents.invalidate();
   }
 }
-// node_modules/@earendil-works/chord/dist/state/writable.js
+// ../../node_modules/@earendil-works/chord/dist/state/writable.js
 class WritableSource extends FollowedSource {
   #value;
   #ownership;
@@ -129251,7 +129251,7 @@ class WritableSource extends FollowedSource {
     this.end();
   }
 }
-// node_modules/@earendil-works/chord/dist/host/ref-state.js
+// ../../node_modules/@earendil-works/chord/dist/host/ref-state.js
 var LOADING = { kind: "loading" };
 var LIVE = { kind: "live" };
 
@@ -129312,7 +129312,7 @@ class ReferenceState extends NativeSource {
 }
 var IGNORE = () => {};
 
-// node_modules/@earendil-works/chord/dist/host/dependencies.js
+// ../../node_modules/@earendil-works/chord/dist/host/dependencies.js
 var LIVE2 = { kind: "live" };
 function checkDependencies(dependencies) {
   let failed;
@@ -129423,9 +129423,9 @@ class ParkedLong {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/sqlite/database.js
+// ../../node_modules/@earendil-works/chord/dist/sqlite/database.js
 var BOUND_LIMIT = "LIMIT +?";
-// node_modules/@earendil-works/chord/dist/sqlite/schema.js
+// ../../node_modules/@earendil-works/chord/dist/sqlite/schema.js
 function validateSqliteSchemaPrefix(prefix) {
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(prefix)) {
     throw new Error(`Invalid SQLite schema prefix ${JSON.stringify(prefix)}`);
@@ -129435,7 +129435,7 @@ function validateSqliteSchemaPrefix(prefix) {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/sqlite/migrations.js
+// ../../node_modules/@earendil-works/chord/dist/sqlite/migrations.js
 async function applySqliteMigrations(database, migrations, options) {
   const { table } = options;
   validateSqliteSchemaPrefix(table);
@@ -129466,7 +129466,7 @@ async function applySqliteMigrations(database, migrations, options) {
     }
   });
 }
-// node_modules/@earendil-works/chord/dist/store/text.js
+// ../../node_modules/@earendil-works/chord/dist/store/text.js
 function compareText(a, b) {
   const length = Math.min(a.length, b.length);
   for (let i = 0;i < length; i++) {
@@ -129499,7 +129499,7 @@ function prefixUpperBound(prefix) {
   return;
 }
 
-// node_modules/@earendil-works/chord/dist/store/columns.js
+// ../../node_modules/@earendil-works/chord/dist/store/columns.js
 var COLUMN_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 function columnRecord(column) {
   const optional = column.optional ? { optional: true } : {};
@@ -129511,7 +129511,7 @@ function columnRecord(column) {
   return { type: column.type, ...optional, ...column.default === undefined ? {} : { default: column.default } };
 }
 
-// node_modules/@earendil-works/chord/dist/store/rows.js
+// ../../node_modules/@earendil-works/chord/dist/store/rows.js
 function versionColumn(column) {
   return `${column}$v`;
 }
@@ -129687,7 +129687,7 @@ function checkScalar(type, value, what) {
   throw invalid("args", `${what}: ${JSON.stringify(value) ?? String(value)} is not a ${type} value`);
 }
 
-// node_modules/@earendil-works/chord/dist/store/expression.js
+// ../../node_modules/@earendil-works/chord/dist/store/expression.js
 class Expression {
   op;
   args;
@@ -130101,12 +130101,12 @@ function operand(column, value, what) {
   return encodeCell(column, value, `${what}: column "${column.name}"`).stored;
 }
 
-// node_modules/@earendil-works/chord/dist/store/table.js
+// ../../node_modules/@earendil-works/chord/dist/store/table.js
 var INDEX_NAME = /^[a-z0-9_]+$/;
 var KEY_COLUMN_TYPES = new Set(["str", "int"]);
 var INDEX_COLUMN_TYPES = new Set(["str", "int", "bool"]);
 
-// node_modules/@earendil-works/chord/dist/store/column-set.js
+// ../../node_modules/@earendil-works/chord/dist/store/column-set.js
 function checkExposedOnce(definition, declared, label) {
   const set = definition.exposes?.name;
   if (set === undefined)
@@ -130125,7 +130125,7 @@ function indexPath(columns, key) {
   return [...columns, ...key.filter((column) => !columns.includes(column))];
 }
 
-// node_modules/@earendil-works/chord/dist/store/sql.js
+// ../../node_modules/@earendil-works/chord/dist/store/sql.js
 function quote(name) {
   return `"${name}"`;
 }
@@ -130349,7 +130349,7 @@ function whereSql(node, params, render = OWN_COLUMNS) {
   return `${name(column)} ${COMPARISONS[op]} ?`;
 }
 
-// node_modules/@earendil-works/chord/dist/store/read-plan.js
+// ../../node_modules/@earendil-works/chord/dist/store/read-plan.js
 var PAIRED_ROWS = 9;
 function identity(columns, row) {
   return columns.length === 1 ? row[columns[0]] : JSON.stringify(columns.map((name) => row[name]));
@@ -130982,7 +130982,7 @@ function keyedBy(table, fixed, columns) {
   });
 }
 
-// node_modules/@earendil-works/chord/dist/store/decoded-rows.js
+// ../../node_modules/@earendil-works/chord/dist/store/decoded-rows.js
 var NO_ROWS = new Map;
 
 class DecodedRows {
@@ -131100,7 +131100,7 @@ function sameRow(a, b) {
   return true;
 }
 
-// node_modules/@earendil-works/chord/dist/store/evaluate.js
+// ../../node_modules/@earendil-works/chord/dist/store/evaluate.js
 function matches(node, row) {
   return truth(node, row) === true;
 }
@@ -131216,7 +131216,7 @@ function evaluate(node, row, table) {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/store/window-rows.js
+// ../../node_modules/@earendil-works/chord/dist/store/window-rows.js
 var NO_ROWS2 = [];
 
 class WindowRows {
@@ -131428,7 +131428,7 @@ function rowsOf(pairing) {
   return pairing instanceof Set ? pairing : [pairing];
 }
 
-// node_modules/@earendil-works/chord/dist/host/list-requests.js
+// ../../node_modules/@earendil-works/chord/dist/host/list-requests.js
 function readKeyOf(target, query) {
   const { table, query: built } = target.spec;
   return { kind: "query", query, table, order: built.order, args: target.sharing.args };
@@ -131509,7 +131509,7 @@ class ListRequests {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/list-lifecycle.js
+// ../../node_modules/@earendil-works/chord/dist/host/list-lifecycle.js
 var NO_MEMORY = { kind: "none" };
 
 class ListLifecycle extends FramedSource {
@@ -131576,7 +131576,7 @@ class ListLifecycle extends FramedSource {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/list-ops.js
+// ../../node_modules/@earendil-works/chord/dist/host/list-ops.js
 function spliceOps(splice, keys, before, put, index, ops) {
   const removed = splice.removed.length;
   if (removed === 0 || put.length === 0) {
@@ -131658,7 +131658,7 @@ function staying(splice, keys) {
   return stays;
 }
 
-// node_modules/@earendil-works/chord/dist/store/skip.js
+// ../../node_modules/@earendil-works/chord/dist/store/skip.js
 var PROBES_PER_READ = 8;
 async function skips(read, changes, step, context) {
   const latest = read.latest(step.executor);
@@ -131712,7 +131712,7 @@ function probed(kept) {
   return past === undefined ? { ...range, limit: 1 } : { ...range, through: past, limit: 1 };
 }
 
-// node_modules/@earendil-works/chord/dist/store/ranged.js
+// ../../node_modules/@earendil-works/chord/dist/store/ranged.js
 class Ranged {
   kind = "ranged";
   plan;
@@ -131803,7 +131803,7 @@ function keptOf(run) {
 }
 var NOTHING_PAIRED = new Map;
 
-// node_modules/@earendil-works/chord/dist/store/window.js
+// ../../node_modules/@earendil-works/chord/dist/store/window.js
 class Window {
   kind = "window";
   #plan;
@@ -132103,7 +132103,7 @@ function assigns2(assigned, columns) {
   return false;
 }
 
-// node_modules/@earendil-works/chord/dist/store/read.js
+// ../../node_modules/@earendil-works/chord/dist/store/read.js
 var BETWEEN = { kind: "between" };
 var UNCHANGED = { kind: "unchanged" };
 var RUN = { kind: "run" };
@@ -132167,7 +132167,7 @@ class Read {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/store/reads.js
+// ../../node_modules/@earendil-works/chord/dist/store/reads.js
 function setsOf(query) {
   const sets = new Set;
   if (query.joined !== undefined)
@@ -132234,7 +132234,7 @@ class ReadRefresh {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/store/open-query.js
+// ../../node_modules/@earendil-works/chord/dist/store/open-query.js
 var NO_WATCHES = [];
 
 class OpenQuery {
@@ -132467,7 +132467,7 @@ class OpenRead {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/list-window.js
+// ../../node_modules/@earendil-works/chord/dist/host/list-window.js
 class ListWindow {
   target;
   read;
@@ -132563,7 +132563,7 @@ class StoredKeys {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/list.js
+// ../../node_modules/@earendil-works/chord/dist/host/list.js
 class List extends ListLifecycle {
   #site;
   #handle;
@@ -132700,7 +132700,7 @@ class List extends ListLifecycle {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/ordered-window.js
+// ../../node_modules/@earendil-works/chord/dist/host/ordered-window.js
 class OrderedWindow {
   source;
   context;
@@ -133028,7 +133028,7 @@ function pageRows(pages, count, total) {
   return pages.kind === "whole" ? total : Math.min(pages.first * count, total);
 }
 
-// node_modules/@earendil-works/chord/dist/host/ordered-list.js
+// ../../node_modules/@earendil-works/chord/dist/host/ordered-list.js
 class OrderedList extends ListLifecycle {
   #member;
   #current;
@@ -133177,7 +133177,7 @@ class OrderedList extends ListLifecycle {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/reference-source.js
+// ../../node_modules/@earendil-works/chord/dist/host/reference-source.js
 var _a;
 var UNBOUND = { kind: "unbound" };
 var ENDED4 = { kind: "ended" };
@@ -133522,7 +133522,7 @@ function keptOf2(source) {
   return start.kind === "failed" ? { kind: "failed", error: handedOut(start.error) } : undefined;
 }
 
-// node_modules/@earendil-works/chord/dist/host/member-reads.js
+// ../../node_modules/@earendil-works/chord/dist/host/member-reads.js
 function checkListRule(members, followed, nodeOf) {
   const visited = new Set;
   const pending = [];
@@ -133597,7 +133597,7 @@ function attemptNodes(readers) {
   };
 }
 
-// node_modules/@earendil-works/chord/dist/registries/contribution.js
+// ../../node_modules/@earendil-works/chord/dist/registries/contribution.js
 class RegistryContribution {
   record;
   contributor;
@@ -133699,7 +133699,7 @@ class RegistryContribution {
     });
   }
 }
-// node_modules/@earendil-works/chord/dist/registries/value.js
+// ../../node_modules/@earendil-works/chord/dist/registries/value.js
 var USABLE = { kind: "usable" };
 function sameError(a, b) {
   if (a === b)
@@ -133872,7 +133872,7 @@ class RegistryValueSource extends FollowedSource {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/registries/record.js
+// ../../node_modules/@earendil-works/chord/dist/registries/record.js
 var NEVER2 = { good: undefined, failure: undefined };
 function checkProvider(name, provider) {
   if (typeof provider?.compose !== "function")
@@ -134090,7 +134090,7 @@ function compareContributors(a, b) {
     return 0;
   return leftType < rightType ? -1 : 1;
 }
-// node_modules/@earendil-works/chord/dist/store/cache-check.js
+// ../../node_modules/@earendil-works/chord/dist/store/cache-check.js
 var VIEW_AT = Symbol("chord.cache.viewAt");
 function stageCheck(check, refused) {
   return {
@@ -134122,7 +134122,7 @@ function isThenable(value) {
   return (typeof value === "object" || typeof value === "function") && value !== null && typeof value.then === "function";
 }
 
-// node_modules/@earendil-works/chord/dist/host/cached-member.js
+// ../../node_modules/@earendil-works/chord/dist/host/cached-member.js
 function checkCached(cached, value, own) {
   const checked = new Map;
   for (const [member, facts] of cached) {
@@ -134216,7 +134216,7 @@ class ReferenceCache {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/events.js
+// ../../node_modules/@earendil-works/chord/dist/host/events.js
 class HostEvents {
   metrics;
   #report;
@@ -134364,7 +134364,7 @@ class OwnEventSource extends EventNode {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/store/query.js
+// ../../node_modules/@earendil-works/chord/dist/store/query.js
 var _a2;
 var NOTHING_EXPECTED = new Map;
 
@@ -134517,7 +134517,7 @@ function sameColumns(o, columns) {
   return true;
 }
 
-// node_modules/@earendil-works/chord/dist/store/page.js
+// ../../node_modules/@earendil-works/chord/dist/store/page.js
 async function readPage(store, plan, limit, after, context) {
   const { query, table, order } = plan;
   if (!Number.isSafeInteger(limit) || limit < 1)
@@ -134535,7 +134535,7 @@ async function readPage(store, plan, limit, after, context) {
   };
 }
 
-// node_modules/@earendil-works/chord/dist/small-set.js
+// ../../node_modules/@earendil-works/chord/dist/small-set.js
 class SmallSet {
   #only;
   #entry = 0;
@@ -134638,7 +134638,7 @@ class SmallSet {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/store/shared-read.js
+// ../../node_modules/@earendil-works/chord/dist/store/shared-read.js
 function sharedRead(site, shape, target, context) {
   const sharing = target.sharing;
   if (sharing === undefined)
@@ -134758,7 +134758,7 @@ class SharedRead {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/named-query.js
+// ../../node_modules/@earendil-works/chord/dist/host/named-query.js
 class NamedQueryHandle {
   provided() {
     const resolved = this.resolve();
@@ -134981,7 +134981,7 @@ function resolveQueries(value) {
   return { kind: "own", queries: new Map(entries) };
 }
 
-// node_modules/@earendil-works/chord/dist/host/follow.js
+// ../../node_modules/@earendil-works/chord/dist/host/follow.js
 var NO_OPS3 = [];
 var ENDED5 = { kind: "ended" };
 
@@ -135187,7 +135187,7 @@ class FollowSource extends Source {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/query-reader.js
+// ../../node_modules/@earendil-works/chord/dist/host/query-reader.js
 var IN_GAP = { kind: "gap" };
 
 class Reader {
@@ -135480,7 +135480,7 @@ function throwsOnRead(source) {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/ordered-member.js
+// ../../node_modules/@earendil-works/chord/dist/host/ordered-member.js
 class ReferenceOrdered {
   #binding;
   member;
@@ -135545,7 +135545,7 @@ class GivenOrdered {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/backoff.js
+// ../../node_modules/@earendil-works/chord/dist/host/backoff.js
 var FIRST_DELAY = 1000;
 var MAX_DELAY = 60000;
 function nextDelay(previous) {
@@ -135596,7 +135596,7 @@ class Backoff {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/ordered-source.js
+// ../../node_modules/@earendil-works/chord/dist/host/ordered-source.js
 var _a3;
 function orderedOver(over, label) {
   if (over instanceof WritableSource)
@@ -136013,7 +136013,7 @@ function ascendingSplices(ops, rows) {
     splice.inserted = rows.slice(start, end);
   return splices;
 }
-// node_modules/@earendil-works/chord/dist/context/abort-origin.js
+// ../../node_modules/@earendil-works/chord/dist/context/abort-origin.js
 var origins = new WeakMap;
 function abortFrom(linked, source) {
   origins.set(linked.signal, source);
@@ -136026,7 +136026,7 @@ function abortOrigin(signal) {
   return origin;
 }
 
-// node_modules/@earendil-works/chord/dist/documents/fence.js
+// ../../node_modules/@earendil-works/chord/dist/documents/fence.js
 class SealToken {
   #sealed = false;
   #ends;
@@ -136045,7 +136045,7 @@ class SealToken {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/documents/handles.js
+// ../../node_modules/@earendil-works/chord/dist/documents/handles.js
 class Singleton {
   slot;
   token;
@@ -136106,7 +136106,7 @@ class Keyed {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/store/schema.js
+// ../../node_modules/@earendil-works/chord/dist/store/schema.js
 var TABLES = {
   meta: "chord_meta",
   tables: "chord_tables",
@@ -136179,7 +136179,7 @@ var STORE_SCHEMA = MIGRATIONS.at(-1).version;
 var CURRENT_META = `SELECT s.version, e.encoding, m.last_seq, m.next_id, m.outbox, m.outbox_floor
 	FROM chord_store_schema s, pragma_encoding e, ${TABLES.meta} m WHERE s.singleton = 1 AND m.singleton = 1`;
 
-// node_modules/@earendil-works/chord/dist/store/engine.js
+// ../../node_modules/@earendil-works/chord/dist/store/engine.js
 function createDocument(address, base, text, created) {
   return {
     order: "create",
@@ -136373,7 +136373,7 @@ function recordOf(row) {
   };
 }
 
-// node_modules/@earendil-works/chord/dist/documents/address-source.js
+// ../../node_modules/@earendil-works/chord/dist/documents/address-source.js
 var NO_OPS4 = [];
 
 class AddressSource extends Source {
@@ -136404,7 +136404,7 @@ class AddressSource extends Source {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/documents/persistence.js
+// ../../node_modules/@earendil-works/chord/dist/documents/persistence.js
 class Persistence {
   store;
   #address;
@@ -136506,7 +136506,7 @@ function storedAfter(change) {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/documents/residency.js
+// ../../node_modules/@earendil-works/chord/dist/documents/residency.js
 class Resident {
   slot;
   key;
@@ -136579,7 +136579,7 @@ class Residency {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/documents/slot.js
+// ../../node_modules/@earendil-works/chord/dist/documents/slot.js
 class SlotDefinition {
   #current;
   #hydrated = false;
@@ -136722,7 +136722,7 @@ class SingletonSlot extends AddressSource {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/documents/keyed-slot.js
+// ../../node_modules/@earendil-works/chord/dist/documents/keyed-slot.js
 var KEYS_PAGE = 100;
 
 class KeyedSlot {
@@ -137089,7 +137089,7 @@ class KeySource extends AddressSource {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/documents/line.js
+// ../../node_modules/@earendil-works/chord/dist/documents/line.js
 var FREE = Promise.resolve();
 
 class Line {
@@ -137102,7 +137102,7 @@ class Line {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/store/cache-commit.js
+// ../../node_modules/@earendil-works/chord/dist/store/cache-commit.js
 function tellOwners(changed) {
   let owners;
   for (let at = 0;at < changed.length; at++) {
@@ -137169,7 +137169,7 @@ class Commit {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/store/cache-index.js
+// ../../node_modules/@earendil-works/chord/dist/store/cache-index.js
 var NO_ROWS4 = new Map;
 var SEPARATOR2 = "/";
 
@@ -137465,7 +137465,7 @@ function mirroredIndex(definition, leading, then) {
   return;
 }
 
-// node_modules/@earendil-works/chord/dist/store/cache-step.js
+// ../../node_modules/@earendil-works/chord/dist/store/cache-step.js
 function stageChangedKeys(table, key, where, assigned) {
   return {
     order: "write",
@@ -137578,7 +137578,7 @@ async function readBack(cache, keys, step, changes, context) {
   chordMetrics(context.telemetry.metrics).counter("chord.cache.read_back").add(keys.size);
 }
 
-// node_modules/@earendil-works/chord/dist/store/refusal.js
+// ../../node_modules/@earendil-works/chord/dist/store/refusal.js
 var SQLITE_CONSTRAINT_CHECK = 275;
 function refusalOf(error, label) {
   if (isChordError(error, "released") || isChordError(error, "unavailable") && error.reason === "storage_failed") {
@@ -137602,7 +137602,7 @@ function isCheck(error, message) {
   return message.includes("CHECK constraint failed");
 }
 
-// node_modules/@earendil-works/chord/dist/store/table-writes.js
+// ../../node_modules/@earendil-works/chord/dist/store/table-writes.js
 function jsonVersions(definition, set) {
   const versions = new Map;
   for (const name of Object.keys(set)) {
@@ -137746,7 +137746,7 @@ function recorded(step, table) {
   return record;
 }
 
-// node_modules/@earendil-works/chord/dist/store/table-changes.js
+// ../../node_modules/@earendil-works/chord/dist/store/table-changes.js
 class TableChanges {
   handle;
   #staged;
@@ -137852,7 +137852,7 @@ class TableChanges {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/store/table-handle.js
+// ../../node_modules/@earendil-works/chord/dist/store/table-handle.js
 async function* pagedRows(q, read) {
   const limit = rowsPage(q);
   let after;
@@ -137928,7 +137928,7 @@ class TableHandle {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/documents/transaction.js
+// ../../node_modules/@earendil-works/chord/dist/documents/transaction.js
 var IMMEDIATE = { kind: "immediate" };
 
 class Transaction {
@@ -138299,7 +138299,7 @@ function checkFound(found, persisted, slot) {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/documents/documents.js
+// ../../node_modules/@earendil-works/chord/dist/documents/documents.js
 var NO_PINS = [];
 var NO_SLOTS = new Map;
 
@@ -138495,7 +138495,7 @@ class Documents {
     return new Persistence(store, owner, "chord", definition.name, definition.host);
   }
 }
-// node_modules/@earendil-works/chord/dist/link/message.js
+// ../../node_modules/@earendil-works/chord/dist/link/message.js
 var id = int2({ min: 0 });
 var origin = int2({ min: 1 });
 var index = int2({ min: 0 });
@@ -138622,7 +138622,7 @@ function originOf(message) {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/link/channel.js
+// ../../node_modules/@earendil-works/chord/dist/link/channel.js
 var SENT = { direction: "sent" };
 var RECEIVED = { direction: "received" };
 
@@ -138821,7 +138821,7 @@ class Channel {
     this.#handler.closed(this.#closing ?? "peer");
   }
 }
-// node_modules/@earendil-works/chord/dist/link/errors.js
+// ../../node_modules/@earendil-works/chord/dist/link/errors.js
 function wireError2(error) {
   if (isChordError(error))
     return { kind: "chord", error: error.toJSON() };
@@ -138836,7 +138836,7 @@ function errorFromWire(error) {
     return chordErrorFromJson(error.error);
   return new PluginError(error.code, error.message, error.details);
 }
-// node_modules/@earendil-works/chord/dist/link/part.js
+// ../../node_modules/@earendil-works/chord/dist/link/part.js
 class DeflatedPart {
   bytes;
   inflated;
@@ -138958,7 +138958,7 @@ function tooLarge(size, limit, measure) {
   const message = `${what} is over the ${measure} limit of ${limit} bytes`;
   return new ChordError({ code: "too_large", reason: "part", message });
 }
-// node_modules/@earendil-works/chord/dist/link/values.js
+// ../../node_modules/@earendil-works/chord/dist/link/values.js
 var STRICT_UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 function jsonPart(value) {
   return JSON.stringify(value) ?? "null";
@@ -139013,7 +139013,7 @@ function resolveSegments(value, segments) {
   }
   return node;
 }
-// node_modules/@earendil-works/chord/dist/host/old-work.js
+// ../../node_modules/@earendil-works/chord/dist/host/old-work.js
 var CALL_CHAIN = createContextKey("chord.callChain");
 var OPENING = createContextKey("chord.opening");
 
@@ -139050,7 +139050,7 @@ function chainAttempts(context) {
   return attempts;
 }
 
-// node_modules/@earendil-works/chord/dist/host/ctx.js
+// ../../node_modules/@earendil-works/chord/dist/host/ctx.js
 class CallContext {
   principal;
   incarnation;
@@ -139210,7 +139210,7 @@ function withLinkedAbortSignal(signal, context) {
 }
 var NOTHING3 = () => {};
 
-// node_modules/@earendil-works/chord/dist/host/parked.js
+// ../../node_modules/@earendil-works/chord/dist/host/parked.js
 class ParkedCalls {
   #calls = new Set;
   #timeout;
@@ -139271,7 +139271,7 @@ class ParkedCalls {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/reference-events.js
+// ../../node_modules/@earendil-works/chord/dist/host/reference-events.js
 class ReferenceEvents {
   binding;
   member;
@@ -139378,7 +139378,7 @@ function deliver(taps, entry, flush) {
     node.deliver(entry, flush);
 }
 
-// node_modules/@earendil-works/chord/dist/host/reference-keys.js
+// ../../node_modules/@earendil-works/chord/dist/host/reference-keys.js
 class ReferenceKeys {
   #holder;
   #entries = new Map;
@@ -139521,7 +139521,7 @@ class ReferenceKeys {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/reference.js
+// ../../node_modules/@earendil-works/chord/dist/host/reference.js
 function retryWalk(hops = RETRY_HOPS) {
   return { visited: new Set, hops };
 }
@@ -140472,7 +140472,7 @@ function keptFrom2(followed, attached) {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/members.js
+// ../../node_modules/@earendil-works/chord/dist/host/members.js
 var NO_MEMBERS = Object.freeze(Object.create(null));
 function grantedImplementation(contract, implementation, granted) {
   const { grantable, members } = currentVersion(contract);
@@ -140736,7 +140736,7 @@ function contentOf(value) {
   return source === undefined ? { kind: "plain", value } : { kind: "json", source };
 }
 
-// node_modules/@earendil-works/chord/dist/store/live-query.js
+// ../../node_modules/@earendil-works/chord/dist/store/live-query.js
 function checkLiveQuery(table, q, limit, label) {
   if (q.table !== table) {
     throw invalid("args", `${label}: self.query: a query of table "${q.table.name}" over "${table.name}"`);
@@ -140814,7 +140814,7 @@ class LiveQuery extends FramedSource {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/read-declarations.js
+// ../../node_modules/@earendil-works/chord/dist/host/read-declarations.js
 var READY = { kind: "ready" };
 var SUPERSEDED = { kind: "parked", shown: LOADING, firstPass: false, cause: undefined };
 async function openReaders(readers, wake, long, label, context, current) {
@@ -140999,7 +140999,7 @@ class ReaderOwner {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/admission.js
+// ../../node_modules/@earendil-works/chord/dist/host/admission.js
 var NO_MEMBERS2 = new Map;
 var NO_WAKE = { invalidate: () => {}, sourceRetired: () => {} };
 
@@ -141444,7 +141444,7 @@ function loading(label) {
   return { kind: "parked", shown: LOADING, firstPass: false, cause: waitingFor(label, error) };
 }
 
-// node_modules/@earendil-works/chord/dist/host/facet.js
+// ../../node_modules/@earendil-works/chord/dist/host/facet.js
 function defineFacet(setup) {
   return { setup };
 }
@@ -141488,10 +141488,10 @@ function setUp(name, facet, host) {
   }
   return { served, contributions };
 }
-// node_modules/@earendil-works/chord/dist/host/host.js
+// ../../node_modules/@earendil-works/chord/dist/host/host.js
 init_dist();
 
-// node_modules/@earendil-works/chord/dist/link/binary.js
+// ../../node_modules/@earendil-works/chord/dist/link/binary.js
 var UTF82 = new TextEncoder;
 var KINDS = [
   "hello",
@@ -142307,7 +142307,7 @@ function uuid(bytes, at) {
   }
   return readUtf8(UUID_TEXT);
 }
-// node_modules/@earendil-works/chord/dist/host/uuid.js
+// ../../node_modules/@earendil-works/chord/dist/host/uuid.js
 var MAX_SEQUENCE = 2 ** 41 - 1;
 var lastTimestamp = -1;
 var sequence;
@@ -142351,7 +142351,7 @@ function uuidText(bytes) {
   return String.fromCharCode.apply(null, codes);
 }
 var TEXT = new Array(36).fill(0);
-// node_modules/@earendil-works/chord/dist/remote/calls.js
+// ../../node_modules/@earendil-works/chord/dist/remote/calls.js
 class CallWindow {
   #limit = 0;
   #inFlight = 0;
@@ -142404,7 +142404,7 @@ class CallWindow {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/remote/relay.js
+// ../../node_modules/@earendil-works/chord/dist/remote/relay.js
 var NEW = { kind: "new" };
 var ENDED6 = { kind: "ended" };
 
@@ -142652,7 +142652,7 @@ function unmarked(message) {
   return rest;
 }
 
-// node_modules/@earendil-works/chord/dist/remote/hold.js
+// ../../node_modules/@earendil-works/chord/dist/remote/hold.js
 var NO_TAPS = [];
 var PENDING = { kind: "pending" };
 var BINDING2 = { kind: "binding" };
@@ -143352,7 +143352,7 @@ function actingFor(link, { principal, incarnation }) {
   return link.role === "route" && principal !== undefined ? { principal, incarnation } : NOBODY;
 }
 
-// node_modules/@earendil-works/chord/dist/remote/bindings.js
+// ../../node_modules/@earendil-works/chord/dist/remote/bindings.js
 class Bindings {
   #first;
   #later;
@@ -143390,7 +143390,7 @@ class Bindings {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/remote/replica.js
+// ../../node_modules/@earendil-works/chord/dist/remote/replica.js
 var NO_SNAPSHOT = { kind: "none" };
 var NONE3 = { kind: "none" };
 var NO_OPS5 = [];
@@ -143526,7 +143526,7 @@ function notSent() {
   });
 }
 
-// node_modules/@earendil-works/chord/dist/remote/remote-object.js
+// ../../node_modules/@earendil-works/chord/dist/remote/remote-object.js
 var _a4;
 function eventNodes(members) {
   if (members.length === 0)
@@ -144274,7 +144274,7 @@ class RemoteObject {
 }
 _a4 = RemoteObject;
 
-// node_modules/@earendil-works/chord/dist/remote/consumer.js
+// ../../node_modules/@earendil-works/chord/dist/remote/consumer.js
 var NO_FIELDS = {};
 var ONCE = { once: true };
 
@@ -144688,7 +144688,7 @@ class ConsumerSide {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/remote/provider.js
+// ../../node_modules/@earendil-works/chord/dist/remote/provider.js
 var REBOUND = (hold) => stackless({ code: "unavailable", message: `hold ${hold.id}: rebound` });
 var LOCAL = { kind: "local" };
 var WINDOW = 2;
@@ -145303,7 +145303,7 @@ class ProviderSide {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/remote/host-link.js
+// ../../node_modules/@earendil-works/chord/dist/remote/host-link.js
 class HostLink {
   host;
   role;
@@ -145448,7 +145448,7 @@ class HostLink {
     provider.message(message);
   }
 }
-// node_modules/@earendil-works/chord/dist/remote/path.js
+// ../../node_modules/@earendil-works/chord/dist/remote/path.js
 var RELEASED2 = { kind: "released" };
 var DROPPED = { kind: "dropped" };
 var NEVER3 = () => false;
@@ -145583,7 +145583,7 @@ class Path {
     return [...this.#holders];
   }
 }
-// node_modules/@earendil-works/chord/dist/store/applier.js
+// ../../node_modules/@earendil-works/chord/dist/store/applier.js
 class Diverged extends Error {
 }
 async function applyWrite(step, write, what) {
@@ -145919,7 +145919,7 @@ function putParams(record, write, physical, what) {
   return physical.map((name) => name === ROW_VERSION ? version : cells.get(name) ?? null);
 }
 
-// node_modules/@earendil-works/chord/dist/store/archive.js
+// ../../node_modules/@earendil-works/chord/dist/store/archive.js
 var ARCHIVE_FORMAT = 1;
 function safe(min) {
   return int2({ min, max: Number.MAX_SAFE_INTEGER });
@@ -146037,7 +146037,7 @@ function checkPart(part, position, context) {
   return part;
 }
 
-// node_modules/@earendil-works/chord/dist/store/export.js
+// ../../node_modules/@earendil-works/chord/dist/store/export.js
 var EXPORT_PAGE = 100;
 var ALL2 = { kind: "all" };
 
@@ -146206,7 +146206,7 @@ async function* revisions(store, id, context) {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/store/import.js
+// ../../node_modules/@earendil-works/chord/dist/store/import.js
 async function each(parts, context, take) {
   const iterator = Symbol.asyncIterator in parts ? parts[Symbol.asyncIterator]() : parts[Symbol.iterator]();
   let done = false;
@@ -146232,7 +146232,7 @@ async function each(parts, context, take) {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/store/table-history.js
+// ../../node_modules/@earendil-works/chord/dist/store/table-history.js
 function planTable(definition, recorded, what) {
   if (recorded === undefined)
     return { kind: "create" };
@@ -146266,7 +146266,7 @@ function historyOf(definition) {
   return versions;
 }
 
-// node_modules/@earendil-works/chord/dist/store/table-migration.js
+// ../../node_modules/@earendil-works/chord/dist/store/table-migration.js
 async function prepareTables(tables, store, fence, what, context) {
   const created = [];
   const migrations = [];
@@ -146417,7 +146417,7 @@ async function commit2(writes, target, context) {
   await target.store.commit(writes, target.fence, withoutAbortSignal(context));
 }
 
-// node_modules/@earendil-works/chord/dist/store/import-migration.js
+// ../../node_modules/@earendil-works/chord/dist/store/import-migration.js
 function migrateRows(write, puts, history, recorded, context) {
   const what = `importHostData: table ${write.table}`;
   const versions = historyOf(history);
@@ -146515,7 +146515,7 @@ function sqliteRow(state, table) {
   return stored;
 }
 
-// node_modules/@earendil-works/chord/dist/store/host-data.js
+// ../../node_modules/@earendil-works/chord/dist/store/host-data.js
 function exportHostData(store, address, context) {
   const chord = store;
   chord.assertUsable();
@@ -146834,7 +146834,7 @@ function hostTables(step, kind) {
   });
 }
 
-// node_modules/@earendil-works/chord/dist/host/activity.js
+// ../../node_modules/@earendil-works/chord/dist/host/activity.js
 class Activity extends Source {
   #counts = { references: 0, calls: 0, jobs: 0, lingering: 0 };
   #value;
@@ -146860,7 +146860,7 @@ class Activity extends Source {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/jobs/job.js
+// ../../node_modules/@earendil-works/chord/dist/jobs/job.js
 var FINISH_ATTEMPTS = 5;
 
 class Job {
@@ -147154,7 +147154,7 @@ class JobSpanContext extends SpanCtx {
     return new JobSpanContext(this, span, this.jobId, this.state);
   }
 }
-// node_modules/@earendil-works/chord/dist/jobs/stored.js
+// ../../node_modules/@earendil-works/chord/dist/jobs/stored.js
 var RUN_RECORD = { version: 1, fingerprint: "chord.job-run.1" };
 function storedRun(run, fields = {}) {
   const { version, fingerprint, args, key, trace } = run;
@@ -147196,7 +147196,7 @@ function recordOf4(value) {
   return value;
 }
 
-// node_modules/@earendil-works/chord/dist/jobs/persisted.js
+// ../../node_modules/@earendil-works/chord/dist/jobs/persisted.js
 var KEYS_PAGE2 = 100;
 
 class PersistedRuns {
@@ -147268,7 +147268,7 @@ class PersistedRuns {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/jobs/run.js
+// ../../node_modules/@earendil-works/chord/dist/jobs/run.js
 class JobRun {
   id;
   version;
@@ -147422,7 +147422,7 @@ class Joins {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/jobs/run-states.js
+// ../../node_modules/@earendil-works/chord/dist/jobs/run-states.js
 var DEFAULT_WITHIN_MS = 1000;
 
 class RunStates {
@@ -147596,7 +147596,7 @@ function heldOps(held) {
 }
 var NO_HELD_OPS_BASE = { ops: [], base: true };
 
-// node_modules/@earendil-works/chord/dist/jobs/running.js
+// ../../node_modules/@earendil-works/chord/dist/jobs/running.js
 var EMPTY2 = [];
 
 class Running extends Source {
@@ -147671,7 +147671,7 @@ class Running extends Source {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/jobs/records.js
+// ../../node_modules/@earendil-works/chord/dist/jobs/records.js
 var RESTART2 = { kind: "failed", error: { kind: "aborted", reason: "restart" } };
 var RELOAD = { kind: "failed", error: { kind: "aborted", reason: "reload" } };
 var ABORTED3 = { kind: "failed", error: { kind: "aborted", reason: "abort" } };
@@ -148334,7 +148334,7 @@ function recordFields(change) {
       return { phase: change.phase, blocked: undefined, finishFailures: 0 };
   }
 }
-// node_modules/@earendil-works/chord/dist/host/adapted.js
+// ../../node_modules/@earendil-works/chord/dist/host/adapted.js
 function refusal(served, version) {
   const { contract, provider } = served;
   if (version === contract.version)
@@ -148548,7 +148548,7 @@ function ended2(label) {
   return new ChordError({ code: "released", reason: "ended", message: `${label}: ended` });
 }
 
-// node_modules/@earendil-works/chord/dist/store/cache-ordered.js
+// ../../node_modules/@earendil-works/chord/dist/store/cache-ordered.js
 var NO_ORDERED_ROWS = [];
 
 class OrderedIndex {
@@ -148704,7 +148704,7 @@ class OrderedIndex {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/store/cache-overlay.js
+// ../../node_modules/@earendil-works/chord/dist/store/cache-overlay.js
 class Overlay {
   transaction;
   #rows = new Map;
@@ -148872,7 +148872,7 @@ class PatchedRows {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/store/cache.js
+// ../../node_modules/@earendil-works/chord/dist/store/cache.js
 var SCALARS = { str: () => str2(), int: () => int2(), num: () => num2(), bool: () => bool2() };
 var LOAD_PAGE = 1000;
 var SLOT_BYTES = 8;
@@ -149419,7 +149419,7 @@ function valueIn(row, column, optional) {
   return optional && !Object.hasOwn(row, column) ? undefined : row[column];
 }
 
-// node_modules/@earendil-works/chord/dist/store/interner.js
+// ../../node_modules/@earendil-works/chord/dist/store/interner.js
 class Interner {
   #values = new Map;
   #next = 0;
@@ -149445,7 +149445,7 @@ class Interner {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/cached-table.js
+// ../../node_modules/@earendil-works/chord/dist/host/cached-table.js
 class AttemptCaches {
   #store;
   #interner = new Interner;
@@ -149477,7 +149477,7 @@ class AttemptCaches {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/deadline.js
+// ../../node_modules/@earendil-works/chord/dist/host/deadline.js
 class Deadline {
   #expired;
   #remaining;
@@ -149511,7 +149511,7 @@ class Deadline {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/follow-over.js
+// ../../node_modules/@earendil-works/chord/dist/host/follow-over.js
 function followedOver(source, label) {
   if (source instanceof FollowedSource)
     return source;
@@ -149787,7 +149787,7 @@ function folded(held, call) {
   return { kind: "failed", error: call.error, last };
 }
 
-// node_modules/@earendil-works/chord/dist/host/native.js
+// ../../node_modules/@earendil-works/chord/dist/host/native.js
 class NativeHandle {
   #open;
   #close;
@@ -149891,7 +149891,7 @@ async function drained(drain, size, ms) {
   return size === 0 ? "settled" : within2(Promise.allSettled(drain), ms);
 }
 
-// node_modules/@earendil-works/chord/dist/host/own-query.js
+// ../../node_modules/@earendil-works/chord/dist/host/own-query.js
 class OwnLiveQuery {
   live;
   #target;
@@ -149931,7 +149931,7 @@ class OwnLiveQuery {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/query-facade.js
+// ../../node_modules/@earendil-works/chord/dist/host/query-facade.js
 class QueryFacade {
   members;
   #forwarders;
@@ -149982,7 +149982,7 @@ class QueryForwarder {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/retry-on.js
+// ../../node_modules/@earendil-works/chord/dist/host/retry-on.js
 function retrySource(source, label) {
   if (source instanceof RegistryValueSource || source instanceof Constant)
     return source;
@@ -150016,7 +150016,7 @@ class RetryWakes {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/sleep.js
+// ../../node_modules/@earendil-works/chord/dist/host/sleep.js
 var MAX_TIMER = 2 ** 31 - 1;
 function sleep(ms, context) {
   const signal = context.abortSignal;
@@ -150041,7 +150041,7 @@ function sleep(ms, context) {
   return promise;
 }
 
-// node_modules/@earendil-works/chord/dist/host/routines.js
+// ../../node_modules/@earendil-works/chord/dist/host/routines.js
 var DONE2 = { kind: "done" };
 var FAILING = { kind: "failed" };
 var LONG_RUN = 60000;
@@ -150337,7 +150337,7 @@ class OnRoutine {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/attempt.js
+// ../../node_modules/@earendil-works/chord/dist/host/attempt.js
 var READY2 = { kind: "ready" };
 var DROPPED2 = Symbol("dropped");
 var RECHECK = { kind: "parked", shown: LOADING, firstPass: false, cause: undefined };
@@ -151732,7 +151732,7 @@ async function pinned(slot, key, context) {
   return { source: slot.source(key), release };
 }
 
-// node_modules/@earendil-works/chord/dist/host/destination.js
+// ../../node_modules/@earendil-works/chord/dist/host/destination.js
 class Destination {
   #address;
   #routes;
@@ -151793,7 +151793,7 @@ function sameAddress(own, address) {
   return Object.keys(values).length === fields.length && fields.every((field) => values[field] === own.params[field]);
 }
 
-// node_modules/@earendil-works/chord/dist/host/host-data.js
+// ../../node_modules/@earendil-works/chord/dist/host/host-data.js
 class HostDataGate {
   #tail = Promise.resolve();
   #readers = 0;
@@ -151968,7 +151968,7 @@ async function acquire(documents, context) {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/member-demand.js
+// ../../node_modules/@earendil-works/chord/dist/host/member-demand.js
 class MemberDemand {
   #owner;
   #counts = new Map;
@@ -152059,7 +152059,7 @@ function plainIn(version, followed) {
   return plain ?? NO_ITEMS;
 }
 
-// node_modules/@earendil-works/chord/dist/host/readiness.js
+// ../../node_modules/@earendil-works/chord/dist/host/readiness.js
 class Readiness {
   #host;
   #caller;
@@ -152157,7 +152157,7 @@ function versionSkew(binding) {
   return error.code === "contract_mismatch" || error.code === "unavailable" && error.reason === "version";
 }
 
-// node_modules/@earendil-works/chord/dist/host/object.js
+// ../../node_modules/@earendil-works/chord/dist/host/object.js
 var END = { kind: "end" };
 var CLOSE = { kind: "close" };
 var RELOAD2 = { kind: "reload" };
@@ -153343,7 +153343,7 @@ function sameState(a, b) {
   return a.kind === "failed" && b.kind === "failed" && a.retryAt === b.retryAt && sameCause(a.cause, b.cause);
 }
 
-// node_modules/@earendil-works/chord/dist/host/presence.js
+// ../../node_modules/@earendil-works/chord/dist/host/presence.js
 class References extends Source {
   #entries = new Map;
   #list;
@@ -153435,7 +153435,7 @@ class References extends Source {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/reload-cycle.js
+// ../../node_modules/@earendil-works/chord/dist/host/reload-cycle.js
 class ReloadCycles {
   #waits = new Set;
   wait(waiting, target, contract, chain) {
@@ -153499,7 +153499,7 @@ function cycleFrom(start, contract, chain) {
   return rest === undefined ? undefined : [start.label, ...rest];
 }
 
-// node_modules/@earendil-works/chord/dist/host/revocation.js
+// ../../node_modules/@earendil-works/chord/dist/host/revocation.js
 class RevocationKeys {
   #revokedBy;
   #keys = new WeakMap;
@@ -153519,7 +153519,7 @@ class RevocationKeys {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/root.js
+// ../../node_modules/@earendil-works/chord/dist/host/root.js
 class RootScopes {
   #host;
   #open = new Set;
@@ -153566,7 +153566,7 @@ class RootScopes {
 }
 var SETTLED2 = new ChordError({ code: "released", reason: "settled", message: "host.root: its fn settled" });
 
-// node_modules/@earendil-works/chord/dist/host/route-admission.js
+// ../../node_modules/@earendil-works/chord/dist/host/route-admission.js
 var ADMITTING = createContextKey("chord.route.admitting");
 var NO_REPORT = { blockedBy: () => {} };
 var WAITING2 = { kind: "waiting" };
@@ -153744,7 +153744,7 @@ function held(verdict) {
   return verdict.shown.kind === "failed" ? verdict.shown.cause : undefined;
 }
 
-// node_modules/@earendil-works/chord/dist/host/route.js
+// ../../node_modules/@earendil-works/chord/dist/host/route.js
 class Route {
   kind;
   #params;
@@ -153978,7 +153978,7 @@ function suspended(routed) {
   return new ChordError({ code: "unavailable", message: `${routed.address.key}: suspended` });
 }
 
-// node_modules/@earendil-works/chord/dist/host/staging.js
+// ../../node_modules/@earendil-works/chord/dist/host/staging.js
 var NAME_SEGMENT = /^[A-Za-z0-9._-]+$/;
 function isPluginName(name) {
   return name.split("/").every((segment, index) => {
@@ -154376,7 +154376,7 @@ class RecordingSelf {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/unbound.js
+// ../../node_modules/@earendil-works/chord/dist/host/unbound.js
 class UnboundIndex {
   #byName = new Map;
   #clock;
@@ -154444,7 +154444,7 @@ class UnboundIndex {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/unbound-clock.js
+// ../../node_modules/@earendil-works/chord/dist/host/unbound-clock.js
 var REPORTED_AFTER = 5000;
 
 class UnboundClock {
@@ -154492,7 +154492,7 @@ class UnboundClock {
   }
 }
 
-// node_modules/@earendil-works/chord/dist/host/host.js
+// ../../node_modules/@earendil-works/chord/dist/host/host.js
 function createHost(options) {
   return new ChordHost(options);
 }
@@ -155565,7 +155565,7 @@ function registryServes(served, version) {
   const provided = served.registry.version;
   return provided === version || provided > version && served.provider.accepts?.[version]?.value !== undefined;
 }
-// node_modules/@earendil-works/chord/dist/node/compression.js
+// ../../node_modules/@earendil-works/chord/dist/node/compression.js
 import { constants as buffer } from "node:buffer";
 import { deflateRawSync, inflateRawSync } from "node:zlib";
 var nodeCompression = {
@@ -155582,7 +155582,7 @@ var nodeCompression = {
   }
 };
 
-// node_modules/pi-multiplex/dist/schemas.js
+// ../../node_modules/pi-multiplex/dist/schemas.js
 var text = str({ minLength: 1, pattern: "^[^\\u0000]+$" });
 var names = arr(text, { uniqueItems: true });
 var natural = int({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER });
@@ -156312,7 +156312,18 @@ var JoinStandingActorsResultSchema = obj({
   cyclePath: opt(arr(str())),
   brokenEdge: opt(obj({ fromNodeId: name2, toNodeId: name2 }))
 });
+var CutoffActorsInputSchema = obj({
+  sessionId: opt(name2),
+  actorIds: arr(name2, { minItems: 1 }),
+  reason: opt(name2)
+});
+var CutoffActorsResultSchema = obj({
+  ok: bool(),
+  tasksAborted: natural2,
+  submissionsAborted: natural2
+});
 var AbortEpochInputSchema = obj({
+  sessionId: opt(name2),
   runEpochId: name2,
   silent: opt(bool())
 });
@@ -156392,6 +156403,26 @@ var HotSwapModelResultSchema = obj({
   handleRescueTokensEstimated: natural2,
   prefixCacheResetRequired: lit(true),
   configGeneration: natural2
+});
+var actorEvent = { conversationId: name2, eventSeq: positive2 };
+var actorCall = { ...actorEvent, callIndex: natural2 };
+var toolEvent = { ...actorCall, toolCallId: str(), toolName: str() };
+var RphActorStreamEventSchema = union([
+  obj({ kind: lit("reasoning_delta"), ...actorCall, textDelta: str() }),
+  obj({ kind: lit("reasoning_done"), ...actorCall, durationMs: num({ minimum: 0 }) }),
+  obj({ kind: lit("tool_call"), ...toolEvent, argsPreviewJson: str() }),
+  obj({ kind: lit("tool_result"), ...toolEvent, isError: bool(), durationMs: num({ minimum: 0 }), summaryText: str() }),
+  obj({ kind: lit("room_message"), ...actorEvent, roomId: name2, fromActorId: name2, toActorIds: opt(arr(name2)), bodyPreview: str() }),
+  obj({ kind: lit("output_delta"), ...actorCall, textDelta: str() }),
+  obj({ kind: lit("error"), ...actorEvent, code: name2, message: str(), recoverable: bool() })
+]);
+var actorCursor = { conversationId: opt(name2), afterEventSeq: natural2, limit: opt(int({ minimum: 1, maximum: 200 })) };
+var ReadActorEventsInputSchema = obj(actorCursor);
+var CatalogActorEventsInputSchema = obj({ id: name2, ...actorCursor });
+var ReadActorEventsResultSchema = obj({
+  events: arr(RphActorStreamEventSchema),
+  headEventSeq: natural2,
+  gapDetected: bool()
 });
 var SessionStreamEventSchema = obj({
   eventSeq: positive2,
@@ -156496,6 +156527,7 @@ var CatalogContract = remote("rph.catalog", {
     deleteSession: method(byId, bool2()),
     retryWorker: method(byId, bool2()),
     migrateLegacy: method(empty, unknown2()),
+    readActorEvents: method(CatalogActorEventsInputSchema, ReadActorEventsResultSchema),
     readConversation: method(obj2({
       ...readTarget,
       limit,
@@ -156576,6 +156608,8 @@ var SessionContract = remote("rph.session", {
     continueRun: method(obj2({ ...target2, requestId: opt(str2()) }), receipt),
     abort: method(obj2({ ...target2, submissionId: opt(int2()) }), bool2()),
     abortEpoch: method(AbortEpochInputSchema, AbortEpochResultSchema),
+    cutoffActors: method(CutoffActorsInputSchema, CutoffActorsResultSchema),
+    readActorEvents: method(ReadActorEventsInputSchema, ReadActorEventsResultSchema),
     holdScope: method(ScopedHoldInputSchema, ScopedHoldResultSchema),
     hotSwapModel: method(HotSwapModelInputSchema, HotSwapModelResultSchema),
     readEvents: method(ReadEventsInputSchema, ReadEventsResultSchema),
@@ -156739,9 +156773,9 @@ function formatShortDate(timestamp) {
 // src/daemon/workers/session-runtime.ts
 import { existsSync as existsSync6 } from "node:fs";
 import { dirname as dirname5, isAbsolute as isAbsolute4, join as join9 } from "node:path";
-import { fileURLToPath as fileURLToPath3, pathToFileURL } from "node:url";
+import { fileURLToPath as fileURLToPath4, pathToFileURL } from "node:url";
 
-// node_modules/@earendil-works/pi-codemode/dist/names.js
+// ../../node_modules/@earendil-works/pi-codemode/dist/names.js
 function toCodemodeIdentifier(name) {
   let identifier = "";
   for (const char of name) {
@@ -156770,7 +156804,7 @@ function pendingNamespaceOf(name, namespaces) {
   return found;
 }
 
-// node_modules/@earendil-works/pi-codemode/dist/declarations.js
+// ../../node_modules/@earendil-works/pi-codemode/dist/declarations.js
 var IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 var INDENT = "  ";
 var DEFAULT_INPUT_SCHEMA_MAX_CHARS = 16000;
@@ -156998,7 +157032,7 @@ ${INDENT}`)}`);
   return lines.join(`
 `);
 }
-// node_modules/@earendil-works/pi-codemode/dist/runtime/protocol.js
+// ../../node_modules/@earendil-works/pi-codemode/dist/runtime/protocol.js
 function isWorkerToHostMessage(value) {
   if (typeof value !== "object" || value === null)
     return false;
@@ -157006,7 +157040,7 @@ function isWorkerToHostMessage(value) {
   return type === "call" || type === "output" || type === "done" || type === "crash" || type === "started" || type === "idle";
 }
 
-// node_modules/@earendil-works/pi-codemode/dist/runtime/execution.js
+// ../../node_modules/@earendil-works/pi-codemode/dist/runtime/execution.js
 var DEFAULT_TIMEOUT_MS = 300000;
 var IDENTIFIER2 = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 var RESERVED_GLOBALS = new Set([
@@ -157430,7 +157464,7 @@ class CodemodeSandboxBase {
     await Promise.all([...this.running].map((execution) => execution.abort("Sandbox closed")));
   }
 }
-// node_modules/@earendil-works/pi-codemode/dist/wasm.js
+// ../../node_modules/@earendil-works/pi-codemode/dist/wasm.js
 import { readFile } from "node:fs/promises";
 import { createRequire as createRequire2 } from "node:module";
 var modules = new Map;
@@ -157447,10 +157481,10 @@ function loadQuickJSWasm(path) {
   }
   return module;
 }
-// node_modules/quickjs-wasi/dist/extensions.js
+// ../../node_modules/quickjs-wasi/dist/extensions.js
 var decoder2 = new TextDecoder;
 
-// node_modules/quickjs-wasi/dist/index.js
+// ../../node_modules/quickjs-wasi/dist/index.js
 var __disposeResources = function(SuppressedError2) {
   return function(env) {
     function fail(e) {
@@ -157519,7 +157553,7 @@ var Intrinsics = {
 var wtf8Decoder = new TextDecoder;
 var wtf8Encoder = new TextEncoder;
 
-// node_modules/@earendil-works/pi-codemode/dist/runtime/prelude-source.js
+// ../../node_modules/@earendil-works/pi-codemode/dist/runtime/prelude-source.js
 var MAX_STORE_VALUE_CHARS = 256 * 1024;
 var MAX_STORE_TOTAL_CHARS = 1024 * 1024;
 var MAX_OUTPUT_CHARS = 16 * 1024 * 1024;
@@ -158098,7 +158132,7 @@ var PRELUDE_SOURCE = `(function (bridge, toolsJson, globalsJson, storeJson, pend
 	};
 })`;
 
-// node_modules/@earendil-works/pi-codemode/dist/runtime/vm.js
+// ../../node_modules/@earendil-works/pi-codemode/dist/runtime/vm.js
 function fnv1a(text) {
   let hash = 2166136261;
   for (let index = 0;index < text.length; index++) {
@@ -158109,10 +158143,10 @@ function fnv1a(text) {
 }
 var PRELUDE_HASH = fnv1a(PRELUDE_SOURCE);
 
-// node_modules/@earendil-works/pi-codemode/dist/runtime/inline.js
+// ../../node_modules/@earendil-works/pi-codemode/dist/runtime/inline.js
 var DEFAULT_INTERRUPT_BUDGET = 1e5;
 var INLINE_MAX_STACK_SIZE = 256 * 1024;
-// node_modules/@earendil-works/pi-codemode/dist/runtime/remote.js
+// ../../node_modules/@earendil-works/pi-codemode/dist/runtime/remote.js
 var FLUSH_CHARS = 1 << 20;
 function remoteLauncher(remote, interruptBudget) {
   return (data, events) => {
@@ -158178,7 +158212,7 @@ class RemoteCodemodeSandbox extends CodemodeSandboxBase {
     super(options, remoteLauncher(options.remote, options.interruptBudget));
   }
 }
-// node_modules/@earendil-works/pi-codemode/dist/source.js
+// ../../node_modules/@earendil-works/pi-codemode/dist/source.js
 var CODEMODE_OPTIONS_PREFIX = "// @options:";
 var SUPPORTED_FIELDS = ["max_output_tokens", "timeout_ms"];
 var SUPPORTED_FIELDS_TEXT = "`max_output_tokens` and `timeout_ms`";
@@ -158261,7 +158295,7 @@ function parseCodemodeSource(input) {
   }
   return { code, options: parseOptions(trimmed.slice(CODEMODE_OPTIONS_PREFIX.length).trim()) };
 }
-// node_modules/@earendil-works/pi-durable/dist/ids.js
+// ../../node_modules/@earendil-works/pi-durable/dist/ids.js
 function idFromNumber(value) {
   return value;
 }
@@ -158282,7 +158316,7 @@ function checkIdentity(what, value) {
     throw new TypeError(problem);
 }
 
-// node_modules/@earendil-works/pi-durable/dist/documents.js
+// ../../node_modules/@earendil-works/pi-durable/dist/documents.js
 function defineDoc(definition) {
   validateDefinition(definition);
   return { definition };
@@ -158368,7 +158402,7 @@ function materializeDocumentValue(definition, record, version, value) {
     return value;
   return copyJson(definition.migrate(value, version));
 }
-// node_modules/@earendil-works/pi-durable/dist/entries.js
+// ../../node_modules/@earendil-works/pi-durable/dist/entries.js
 function defineEntry(kind) {
   if (typeof kind !== "string" || kind.length === 0)
     throw new TypeError("Entry kind must be a non-empty string");
@@ -158383,7 +158417,7 @@ var SystemEntry = defineEntry("pi.system");
 var ToolResultEntry = defineEntry("pi.tool-result");
 var ResetEntry = defineEntry("pi.reset");
 var CompactionEntry = defineEntry("pi.compaction");
-// node_modules/@earendil-works/pi-durable/dist/errors.js
+// ../../node_modules/@earendil-works/pi-durable/dist/errors.js
 function errorMessage2(error) {
   if (error instanceof Error)
     return error.message;
@@ -158439,7 +158473,7 @@ class ConversationIdle extends Error {
     this.conversationId = conversationId;
   }
 }
-// node_modules/@earendil-works/pi-durable/dist/timers.js
+// ../../node_modules/@earendil-works/pi-durable/dist/timers.js
 var MAX_TIMER_DELAY = 2147483647;
 var inWorkers = typeof navigator !== "undefined" && navigator.userAgent === "Cloudflare-Workers";
 var nativeTimer = (callback, delayMs, options) => {
@@ -158495,7 +158529,7 @@ function hostTimers(setTimer, report) {
   };
 }
 
-// node_modules/@earendil-works/pi-durable/dist/session/cached-storage.js
+// ../../node_modules/@earendil-works/pi-durable/dist/session/cached-storage.js
 class CachedStorage {
   #storage;
   #conversations = new Lru(4096);
@@ -158720,7 +158754,7 @@ function freeze(value) {
   return Object.freeze(value);
 }
 
-// node_modules/@earendil-works/pi-durable/dist/session/conversation-tails.js
+// ../../node_modules/@earendil-works/pi-durable/dist/session/conversation-tails.js
 var LATEST_CAPACITY = 4096;
 var MARKER_CAPACITY = 256;
 
@@ -158796,7 +158830,7 @@ function freeze2(value) {
   return Object.freeze(value);
 }
 
-// node_modules/@earendil-works/pi-durable/dist/session/keys.js
+// ../../node_modules/@earendil-works/pi-durable/dist/session/keys.js
 function taskKey(id) {
   return `task:${id}`;
 }
@@ -158929,7 +158963,7 @@ class GatedStorage {
   }
 }
 
-// node_modules/@earendil-works/pi-durable/dist/signals.js
+// ../../node_modules/@earendil-works/pi-durable/dist/signals.js
 var internals = new WeakMap;
 function defineSignal(definition) {
   const { name, version, schema } = definition;
@@ -159126,10 +159160,10 @@ function memoOf(memos, name) {
   return memos !== undefined && Object.hasOwn(memos, name) ? memos[name] : undefined;
 }
 
-// node_modules/@earendil-works/pi-durable/dist/types.js
+// ../../node_modules/@earendil-works/pi-durable/dist/types.js
 var ROOT_CONVERSATION_ID = 1;
 
-// node_modules/@earendil-works/pi-durable/dist/session/forks.js
+// ../../node_modules/@earendil-works/pi-durable/dist/session/forks.js
 var SCAN_PAGE_SIZE = 256;
 async function prepareForkDocumentCopies(storage, parentConversationId, at, childConversationId, context) {
   const entry = await storage.entry(parentConversationId, at, context);
@@ -159168,7 +159202,7 @@ async function collectCopies(storage, scope, at, policy, childConversationId, co
   } while (cursor !== undefined);
 }
 
-// node_modules/@earendil-works/pi-durable/dist/session/transaction.js
+// ../../node_modules/@earendil-works/pi-durable/dist/session/transaction.js
 function applySubmissionChange(current, change) {
   if (current.status === "done" || current.status === "unanswered")
     return current;
@@ -160077,7 +160111,7 @@ function publishes(plan) {
   return plan.retire || plan.change?.loaded === undefined || plan.content !== undefined;
 }
 
-// node_modules/@earendil-works/pi-durable/dist/session/writer.js
+// ../../node_modules/@earendil-works/pi-durable/dist/session/writer.js
 var SESSION_FAILED = { kind: "failed" };
 
 class Writer2 {
@@ -160299,7 +160333,7 @@ function hop() {
   });
 }
 
-// node_modules/@earendil-works/pi-durable/dist/session/session.js
+// ../../node_modules/@earendil-works/pi-durable/dist/session/session.js
 var NO_HOLDS = [];
 var NO_OPERATIONS = [];
 var NO_KEYS3 = [];
@@ -161599,7 +161633,7 @@ function checkReadIdentity(what, value) {
     throw new StorageRequestError(problem);
 }
 
-// node_modules/@earendil-works/pi-durable/dist/harness/parks.js
+// ../../node_modules/@earendil-works/pi-durable/dist/harness/parks.js
 function isPark(returned) {
   return returned.kind !== undefined;
 }
@@ -161633,7 +161667,7 @@ function wrapComposite(tool, wrap) {
   return composite;
 }
 
-// node_modules/@earendil-works/pi-durable/dist/harness/agent.js
+// ../../node_modules/@earendil-works/pi-durable/dist/harness/agent.js
 var DEFAULT_RETRY_POLICY = {
   enabled: true,
   maxRetries: 3,
@@ -161917,10 +161951,10 @@ function applyWrap(items, target, wrap, nameOf, report) {
     report(error);
   }
 }
-// node_modules/@earendil-works/pi-durable/dist/harness/compaction.js
+// ../../node_modules/@earendil-works/pi-durable/dist/harness/compaction.js
 init_estimate();
 
-// node_modules/@earendil-works/pi-ai/dist/utils/retry.js
+// ../../node_modules/@earendil-works/pi-ai/dist/utils/retry.js
 function buildProviderErrorPattern(patterns) {
   return new RegExp(patterns.join("|"), "i");
 }
@@ -162030,13 +162064,13 @@ function isProviderLimitError(errorMessage) {
   return NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(errorMessage);
 }
 
-// node_modules/@earendil-works/pi-durable/dist/tasks.js
+// ../../node_modules/@earendil-works/pi-durable/dist/tasks.js
 function defineTask(definition) {
   checkIdentity("Task kind", definition.name);
   return { definition };
 }
 
-// node_modules/@earendil-works/pi-durable/dist/harness/context.js
+// ../../node_modules/@earendil-works/pi-durable/dist/harness/context.js
 var SCAN_PAGE_SIZE2 = 256;
 var EXCLUDED_STOP_REASONS = new Set(["aborted", "error", "deferred"]);
 var MISSING_RESULT_TEXT = "Tool result unavailable: history ends before this call completed.";
@@ -162264,7 +162298,7 @@ function missingResult(call, timestamp) {
   });
 }
 
-// node_modules/@earendil-works/pi-ai/dist/utils/overflow.js
+// ../../node_modules/@earendil-works/pi-ai/dist/utils/overflow.js
 var OVERFLOW_PATTERNS = [
   /prompt (?:is )?too long/i,
   /prompt exceeds max length/i,
@@ -162331,10 +162365,10 @@ function getOverflowPatterns() {
   return [...OVERFLOW_PATTERNS];
 }
 
-// node_modules/@earendil-works/pi-durable/dist/harness/generation.js
+// ../../node_modules/@earendil-works/pi-durable/dist/harness/generation.js
 init_transcript();
 
-// node_modules/@earendil-works/pi-durable/dist/harness/inbox.js
+// ../../node_modules/@earendil-works/pi-durable/dist/harness/inbox.js
 var InboxDoc = defineDoc({
   kind: "pi.inbox",
   version: 1,
@@ -162436,10 +162470,10 @@ async function withdrawInputs(tx, conversationId, reason, withdraws) {
   }
 }
 
-// node_modules/@earendil-works/pi-durable/dist/harness/partial-changes.js
+// ../../node_modules/@earendil-works/pi-durable/dist/harness/partial-changes.js
 init_streaming_json();
 
-// node_modules/@earendil-works/pi-durable/dist/harness/json.js
+// ../../node_modules/@earendil-works/pi-durable/dist/harness/json.js
 function assignJson(target, key, value, plan) {
   if (plan?.kind === "keep")
     return;
@@ -162475,7 +162509,7 @@ function isRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-// node_modules/@earendil-works/pi-durable/dist/harness/partial-changes.js
+// ../../node_modules/@earendil-works/pi-durable/dist/harness/partial-changes.js
 class PartialChanges {
   #text = new Map;
   #toolCalls = new Map;
@@ -162602,7 +162636,7 @@ function isRecord2(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-// node_modules/@earendil-works/pi-durable/dist/harness/prompt.js
+// ../../node_modules/@earendil-works/pi-durable/dist/harness/prompt.js
 init_transcript();
 function replaySections(messages) {
   const shown = new Map;
@@ -162677,7 +162711,7 @@ function systemEntry(sections, tools, timestamp) {
   return { model: [message] };
 }
 
-// node_modules/@earendil-works/pi-durable/dist/harness/provider.js
+// ../../node_modules/@earendil-works/pi-durable/dist/harness/provider.js
 init_uuid();
 var ProviderDoc = defineDoc({
   kind: "pi.provider",
@@ -162704,10 +162738,10 @@ async function ensureProviderSessionId(runtime, context) {
   return sessionId;
 }
 
-// node_modules/@earendil-works/pi-durable/dist/harness/scheduler.js
+// ../../node_modules/@earendil-works/pi-durable/dist/harness/scheduler.js
 init_dist();
 
-// node_modules/@earendil-works/pi-durable/dist/harness/telemetry.js
+// ../../node_modules/@earendil-works/pi-durable/dist/harness/telemetry.js
 init_dist();
 var entry = {
   description: "A transcript entry was committed; content remains in the transcript.",
@@ -162843,7 +162877,7 @@ var DURABLE_TELEMETRY_SCHEMA = defineTelemetrySchema({
   }
 });
 
-// node_modules/@earendil-works/pi-durable/dist/harness/util.js
+// ../../node_modules/@earendil-works/pi-durable/dist/harness/util.js
 class Waiters2 {
   #sets = new Map;
   add(key, context) {
@@ -162912,7 +162946,7 @@ function conversationEntries(conversationId, query) {
   };
 }
 
-// node_modules/@earendil-works/pi-durable/dist/harness/scheduler.js
+// ../../node_modules/@earendil-works/pi-durable/dist/harness/scheduler.js
 var SCAN_PAGE_SIZE3 = 256;
 var NO_KEYS4 = [];
 var LIVE_STATUSES = ["pending", "running", "waiting", "sleeping", "completing"];
@@ -165278,7 +165312,7 @@ function jsonEqual(left, right) {
   return keys.every((key) => Object.hasOwn(right, key) && jsonEqual(left[key], right[key]));
 }
 
-// node_modules/@earendil-works/chord/dist/output.js
+// ../../node_modules/@earendil-works/chord/dist/output.js
 var NEWLINE = 10;
 var INVALID_OUTPUT = /[\x00-\x08\x0b-\x1f\ufff9-\ufffb]/g;
 var ESCAPE_SEQUENCE = /\x1b[\]PX^_][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|\x1b[\x20-\x2f]*[\x30-\x7e]/g;
@@ -165586,7 +165620,7 @@ class Progress {
   }
 }
 
-// node_modules/@earendil-works/pi-schema/dist/formats/typebox/date.js
+// ../../node_modules/@earendil-works/pi-schema/dist/formats/typebox/date.js
 var DAYS = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 var DATE = /^(\d\d\d\d)-(\d\d)-(\d\d)$/;
 function IsLeapYear(year) {
@@ -165602,7 +165636,7 @@ function IsDate(value) {
   return month >= 1 && month <= 12 && day >= 1 && day <= (month === 2 && IsLeapYear(year) ? 29 : DAYS[month]);
 }
 
-// node_modules/@earendil-works/pi-schema/dist/formats/typebox/time.js
+// ../../node_modules/@earendil-works/pi-schema/dist/formats/typebox/time.js
 var TIME = /^(\d\d):(\d\d):(\d\d)(?:\.\d+)?(?:([Zz])|([+-])(\d\d):(\d\d))?$/;
 function IsTime(value, strictTimeZone = true) {
   const matches = TIME.exec(value);
@@ -165630,25 +165664,25 @@ function IsTime(value, strictTimeZone = true) {
   return (totalUtcMin % 1440 + 1440) % 1440 === 1439;
 }
 
-// node_modules/@earendil-works/pi-schema/dist/formats/typebox/date_time.js
+// ../../node_modules/@earendil-works/pi-schema/dist/formats/typebox/date_time.js
 function IsDateTime(value) {
   const dateTime = value.split(/T/i);
   return dateTime.length === 2 && IsDate(dateTime[0]) && IsTime(dateTime[1]);
 }
 
-// node_modules/@earendil-works/pi-schema/dist/formats/typebox/duration.js
+// ../../node_modules/@earendil-works/pi-schema/dist/formats/typebox/duration.js
 var Duration = /^P((\d+Y(\d+M(\d+D)?)?|\d+M(\d+D)?|\d+D)(T(\d+H(\d+M(\d+S)?)?|\d+M(\d+S)?|\d+S))?|T(\d+H(\d+M(\d+S)?)?|\d+M(\d+S)?|\d+S)|\d+W)$/;
 function IsDuration(value) {
   return Duration.test(value);
 }
 
-// node_modules/@earendil-works/pi-schema/dist/formats/typebox/email.js
+// ../../node_modules/@earendil-works/pi-schema/dist/formats/typebox/email.js
 var Email = /^(?:[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*|"(?:[^"\\]|\\[\x20-\x7e])*")@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*|\[(?:IPv6:[a-f0-9:]+|(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?:\.(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3})\])$/i;
 function IsEmail(value) {
   return Email.test(value);
 }
 
-// node_modules/@earendil-works/pi-schema/dist/formats/typebox/idna/pattern/pattern.js
+// ../../node_modules/@earendil-works/pi-schema/dist/formats/typebox/idna/pattern/pattern.js
 var RE_RULE_HYPHEN_PLACEMENT = /^(?!-).*(?<!-)$/;
 var RE_RULE_NOT_RESERVED_ACE = /^(?!..--)/;
 var RE_ASCII_LDH = /^[a-zA-Z0-9-]*$/;
@@ -165683,12 +165717,12 @@ var RE_PERMITTED_CATEGORY = new RegExp([
   RE_PVALID_EXCEPTIONS
 ].map((regexp) => regexp.source).join("|"), "u");
 
-// node_modules/@earendil-works/pi-schema/dist/formats/typebox/idna/label/ascii.js
+// ../../node_modules/@earendil-works/pi-schema/dist/formats/typebox/idna/label/ascii.js
 function IsAsciiLabel(value) {
   return RE_RULE_HYPHEN_PLACEMENT.test(value) && RE_RULE_NOT_RESERVED_ACE.test(value) && RE_ASCII_LDH.test(value);
 }
 
-// node_modules/@earendil-works/pi-schema/dist/formats/typebox/idna/format/puny.js
+// ../../node_modules/@earendil-works/pi-schema/dist/formats/typebox/idna/format/puny.js
 var PUNYCODE_BASE = 36;
 var PUNYCODE_TMIN = 1;
 var PUNYCODE_TMAX = 26;
@@ -165804,7 +165838,7 @@ function Encode(input) {
   return result.join("");
 }
 
-// node_modules/@earendil-works/pi-schema/dist/formats/typebox/idna/format/bidi.js
+// ../../node_modules/@earendil-works/pi-schema/dist/formats/typebox/idna/format/bidi.js
 var RE_RTL_ALLOWED = /^(?:R|AL|AN|EN|ES|CS|ET|ON|BN|NSM)$/;
 var RE_LTR_ALLOWED = /^(?:L|EN|ES|CS|ET|ON|BN|NSM)$/;
 var RE_RTL_CLASSES = /^(?:R|AL|AN)$/;
@@ -165855,7 +165889,7 @@ function SatisfiesBidiRule(value) {
   return true;
 }
 
-// node_modules/@earendil-works/pi-schema/dist/formats/typebox/idna/label/unicode.js
+// ../../node_modules/@earendil-works/pi-schema/dist/formats/typebox/idna/label/unicode.js
 function ExceedsMaxALabelLength(value) {
   return RE_NON_ASCII.test(value) && Encode(value).length + 4 > 63;
 }
@@ -165918,7 +165952,7 @@ function IsUnicodeLabel(value) {
   return true;
 }
 
-// node_modules/@earendil-works/pi-schema/dist/formats/typebox/idna/label/puny.js
+// ../../node_modules/@earendil-works/pi-schema/dist/formats/typebox/idna/label/puny.js
 function IsPunyLabel(value) {
   if (!IsAcePrefixed(value))
     return false;
@@ -165935,7 +165969,7 @@ function IsPunyLabel(value) {
   }
 }
 
-// node_modules/@earendil-works/pi-schema/dist/formats/typebox/idna/hostname.js
+// ../../node_modules/@earendil-works/pi-schema/dist/formats/typebox/idna/hostname.js
 function IsValidLabelLength(value) {
   return value.length > 0 && value.length <= 63;
 }
@@ -165950,7 +165984,7 @@ function IsHostname(value) {
   return value.split(".").every((label) => IsLabel(label));
 }
 
-// node_modules/@earendil-works/pi-schema/dist/formats/typebox/idna/idn-hostname.js
+// ../../node_modules/@earendil-works/pi-schema/dist/formats/typebox/idna/idn-hostname.js
 function IsValidLabelLength2(value) {
   return value.length > 0 && value.length <= 63;
 }
@@ -165971,35 +166005,35 @@ function IsIdnHostname(value) {
   return labels.every((label) => IsLabel2(label) && (!hasBidiChars || SatisfiesBidiRule(label)));
 }
 
-// node_modules/@earendil-works/pi-schema/dist/formats/typebox/hostname.js
+// ../../node_modules/@earendil-works/pi-schema/dist/formats/typebox/hostname.js
 function IsHostname2(value) {
   return IsHostname(value);
 }
 
-// node_modules/@earendil-works/pi-schema/dist/formats/typebox/idn_email.js
+// ../../node_modules/@earendil-works/pi-schema/dist/formats/typebox/idn_email.js
 var IdnEmail = /^(?:[A-Za-z0-9!#$%&'*+/=?^_`{|}~\u{0080}-\u{10FFFF}-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~\u{0080}-\u{10FFFF}-]+)*|"(?:[^"\\]|\\.)*")@[\p{L}\p{N}](?:[\p{L}\p{N}-]{0,62})(?<!-)(?:\.[\p{L}\p{N}](?:[\p{L}\p{N}-]{0,62})(?<!-))*$/iu;
 function IsIdnEmail(value) {
   return IdnEmail.test(value.normalize("NFC"));
 }
 
-// node_modules/@earendil-works/pi-schema/dist/formats/typebox/idn_hostname.js
+// ../../node_modules/@earendil-works/pi-schema/dist/formats/typebox/idn_hostname.js
 function IsIdnHostname2(value) {
   return IsIdnHostname(value);
 }
 
-// node_modules/@earendil-works/pi-schema/dist/formats/typebox/ipv4.js
+// ../../node_modules/@earendil-works/pi-schema/dist/formats/typebox/ipv4.js
 var IPv4 = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
 function IsIPv4(value) {
   return IPv4.test(value);
 }
 
-// node_modules/@earendil-works/pi-schema/dist/formats/typebox/ipv6.js
+// ../../node_modules/@earendil-works/pi-schema/dist/formats/typebox/ipv6.js
 var IPv6 = /^(?:(?:(?:[0-9a-f]{1,4}:){6}|::(?:[0-9a-f]{1,4}:){5}|(?:[0-9a-f]{1,4})?::(?:[0-9a-f]{1,4}:){4}|(?:(?:[0-9a-f]{1,4}:)?[0-9a-f]{1,4})?::(?:[0-9a-f]{1,4}:){3}|(?:(?:[0-9a-f]{1,4}:){0,2}[0-9a-f]{1,4})?::(?:[0-9a-f]{1,4}:){2}|(?:(?:[0-9a-f]{1,4}:){0,3}[0-9a-f]{1,4})?::[0-9a-f]{1,4}:|(?:(?:[0-9a-f]{1,4}:){0,4}[0-9a-f]{1,4})?::)(?:[0-9a-f]{1,4}:[0-9a-f]{1,4}|(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))|(?:(?:[0-9a-f]{1,4}:){0,5}[0-9a-f]{1,4})?::[0-9a-f]{1,4}|(?:(?:[0-9a-f]{1,4}:){0,6}[0-9a-f]{1,4})?::)$/i;
 function IsIPv6(value) {
   return IPv6.test(value);
 }
 
-// node_modules/@earendil-works/pi-schema/dist/formats/typebox/iri.js
+// ../../node_modules/@earendil-works/pi-schema/dist/formats/typebox/iri.js
 var IpvFutureMatchMaxLength = 2048;
 var IpvFutureMatch = /\[[vV][0-9a-fA-F]+\.[^\]]+\]/;
 var InvalidIriChars = /[\x00-\x20<>^`{|}\\]/;
@@ -166015,26 +166049,26 @@ function IsIri(value) {
   return URL.canParse(NarrowIpvFuture(value));
 }
 
-// node_modules/@earendil-works/pi-schema/dist/formats/typebox/iri_reference.js
+// ../../node_modules/@earendil-works/pi-schema/dist/formats/typebox/iri_reference.js
 var InvalidIriChars2 = /[\x00-\x20\x7F\\]|%(?![0-9a-fA-F]{2})/;
 var MalformedScheme = /^[a-zA-Z][a-zA-Z0-9+\-.]*\/\//;
 function IsIriReference(value) {
   return !InvalidIriChars2.test(value) && !MalformedScheme.test(value) && URL.canParse(value, "http://example.com");
 }
 
-// node_modules/@earendil-works/pi-schema/dist/formats/typebox/json_pointer.js
+// ../../node_modules/@earendil-works/pi-schema/dist/formats/typebox/json_pointer.js
 var JsonPointer = /^(?:\/(?:[^~/]|~0|~1)*)*$/;
 function IsJsonPointer(value) {
   return JsonPointer.test(value);
 }
 
-// node_modules/@earendil-works/pi-schema/dist/formats/typebox/json_pointer_uri_fragment.js
+// ../../node_modules/@earendil-works/pi-schema/dist/formats/typebox/json_pointer_uri_fragment.js
 var JsonPointerUriFragment = /^#(?:\/(?:[a-z0-9_\-.!$&'()*+,;:=@]|%[0-9a-f]{2}|~0|~1)*)*$/i;
 function IsJsonPointerUriFragment(value) {
   return JsonPointerUriFragment.test(value);
 }
 
-// node_modules/@earendil-works/pi-schema/dist/formats/typebox/regex.js
+// ../../node_modules/@earendil-works/pi-schema/dist/formats/typebox/regex.js
 function IsRegex(value) {
   try {
     new RegExp(value, "u");
@@ -166044,42 +166078,42 @@ function IsRegex(value) {
   }
 }
 
-// node_modules/@earendil-works/pi-schema/dist/formats/typebox/relative_json_pointer.js
+// ../../node_modules/@earendil-works/pi-schema/dist/formats/typebox/relative_json_pointer.js
 var RelativeJsonPointer = /^(?:0|[1-9][0-9]*)(?:#|(?:\/(?:[^~/]|~0|~1)*)*)$/;
 function IsRelativeJsonPointer(value) {
   return RelativeJsonPointer.test(value);
 }
 
-// node_modules/@earendil-works/pi-schema/dist/formats/typebox/uri.js
+// ../../node_modules/@earendil-works/pi-schema/dist/formats/typebox/uri.js
 var Uri = /^[a-z][a-z0-9+\-.]*:(?:\/\/(?:(?:[-a-z0-9._~!$&'()*+,;=:]|%[0-9a-f]{2})*@)?(?:\[(?:(?:(?:[\da-f]{1,4}:){6}(?:[\da-f]{1,4}:[\da-f]{1,4}|(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))|::(?:[\da-f]{1,4}:){5}(?:[\da-f]{1,4}:[\da-f]{1,4}|(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))|(?:[\da-f]{1,4})?::(?:[\da-f]{1,4}:){4}(?:[\da-f]{1,4}:[\da-f]{1,4}|(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))|(?:(?:[\da-f]{1,4}:){0,1}[\da-f]{1,4})?::(?:[\da-f]{1,4}:){3}(?:[\da-f]{1,4}:[\da-f]{1,4}|(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))|(?:(?:[\da-f]{1,4}:){0,2}[\da-f]{1,4})?::(?:[\da-f]{1,4}:){2}(?:[\da-f]{1,4}:[\da-f]{1,4}|(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))|(?:(?:[\da-f]{1,4}:){0,3}[\da-f]{1,4})?::[\da-f]{1,4}:(?:[\da-f]{1,4}:[\da-f]{1,4}|(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))|(?:(?:[\da-f]{1,4}:){0,4}[\da-f]{1,4})?::(?:[\da-f]{1,4}:[\da-f]{1,4}|(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))|(?:(?:[\da-f]{1,4}:){0,5}[\da-f]{1,4})?::[\da-f]{1,4}|(?:(?:[\da-f]{1,4}:){0,6}[\da-f]{1,4})?::)|v[0-9a-f]+\.[-a-z0-9._~!$&'()*+,;=:]+)\]|(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)|(?:[-a-z0-9._~!$&'()*+,;=]|%[0-9a-f]{2})*)(?::\d*)?(?:\/(?:[-a-z0-9._~!$&'()*+,;=:@]|%[0-9a-f]{2})*)*|\/(?:(?:[-a-z0-9._~!$&'()*+,;=:@]|%[0-9a-f]{2})+(?:\/(?:[-a-z0-9._~!$&'()*+,;=:@]|%[0-9a-f]{2})*)*)?|(?:[-a-z0-9._~!$&'()*+,;=:@]|%[0-9a-f]{2})+(?:\/(?:[-a-z0-9._~!$&'()*+,;=:@]|%[0-9a-f]{2})*)*)?(?:\?(?:[-a-z0-9._~!$&'()*+,;=:@/?]|%[0-9a-f]{2})*)?(?:#(?:[-a-z0-9._~!$&'()*+,;=:@/?]|%[0-9a-f]{2})*)?$/i;
 function IsUri(value) {
   return Uri.test(value);
 }
 
-// node_modules/@earendil-works/pi-schema/dist/formats/typebox/uri_reference.js
+// ../../node_modules/@earendil-works/pi-schema/dist/formats/typebox/uri_reference.js
 var UriReference = /^(?:[a-z][a-z0-9+\-.]*:(?:\/\/(?:(?:[-a-z0-9._~!$&'()*+,;=:]|%[0-9a-f]{2})*@)?(?:\[(?:(?:(?:[\da-f]{1,4}:){6}(?:[\da-f]{1,4}:[\da-f]{1,4}|(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))|::(?:[\da-f]{1,4}:){5}(?:[\da-f]{1,4}:[\da-f]{1,4}|(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))|(?:[\da-f]{1,4})?::(?:[\da-f]{1,4}:){4}(?:[\da-f]{1,4}:[\da-f]{1,4}|(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))|(?:(?:[\da-f]{1,4}:){0,1}[\da-f]{1,4})?::(?:[\da-f]{1,4}:){3}(?:[\da-f]{1,4}:[\da-f]{1,4}|(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))|(?:(?:[\da-f]{1,4}:){0,2}[\da-f]{1,4})?::(?:[\da-f]{1,4}:){2}(?:[\da-f]{1,4}:[\da-f]{1,4}|(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))|(?:(?:[\da-f]{1,4}:){0,3}[\da-f]{1,4})?::[\da-f]{1,4}:(?:[\da-f]{1,4}:[\da-f]{1,4}|(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))|(?:(?:[\da-f]{1,4}:){0,4}[\da-f]{1,4})?::(?:[\da-f]{1,4}:[\da-f]{1,4}|(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))|(?:(?:[\da-f]{1,4}:){0,5}[\da-f]{1,4})?::[\da-f]{1,4}|(?:(?:[\da-f]{1,4}:){0,6}[\da-f]{1,4})?::)|v[0-9a-f]+\.[-a-z0-9._~!$&'()*+,;=:]+)\]|(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)|(?:[-a-z0-9._~!$&'()*+,;=]|%[0-9a-f]{2})*)(?::\d*)?(?:\/(?:[-a-z0-9._~!$&'()*+,;=:@]|%[0-9a-f]{2})*)*|\/(?:(?:[-a-z0-9._~!$&'()*+,;=:@]|%[0-9a-f]{2})+(?:\/(?:[-a-z0-9._~!$&'()*+,;=:@]|%[0-9a-f]{2})*)*)?|(?:[-a-z0-9._~!$&'()*+,;=:@]|%[0-9a-f]{2})+(?:\/(?:[-a-z0-9._~!$&'()*+,;=:@]|%[0-9a-f]{2})*)*)?|(?:\/\/(?:(?:[-a-z0-9._~!$&'()*+,;=:]|%[0-9a-f]{2})*@)?(?:\[(?:(?:(?:[\da-f]{1,4}:){6}(?:[\da-f]{1,4}:[\da-f]{1,4}|(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))|::(?:[\da-f]{1,4}:){5}(?:[\da-f]{1,4}:[\da-f]{1,4}|(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))|(?:[\da-f]{1,4})?::(?:[\da-f]{1,4}:){4}(?:[\da-f]{1,4}:[\da-f]{1,4}|(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))|(?:(?:[\da-f]{1,4}:){0,1}[\da-f]{1,4})?::(?:[\da-f]{1,4}:){3}(?:[\da-f]{1,4}:[\da-f]{1,4}|(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))|(?:(?:[\da-f]{1,4}:){0,2}[\da-f]{1,4})?::(?:[\da-f]{1,4}:){2}(?:[\da-f]{1,4}:[\da-f]{1,4}|(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))|(?:(?:[\da-f]{1,4}:){0,3}[\da-f]{1,4})?::[\da-f]{1,4}:(?:[\da-f]{1,4}:[\da-f]{1,4}|(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))|(?:(?:[\da-f]{1,4}:){0,4}[\da-f]{1,4})?::(?:[\da-f]{1,4}:[\da-f]{1,4}|(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))|(?:(?:[\da-f]{1,4}:){0,5}[\da-f]{1,4})?::[\da-f]{1,4}|(?:(?:[\da-f]{1,4}:){0,6}[\da-f]{1,4})?::)|v[0-9a-f]+\.[-a-z0-9._~!$&'()*+,;=:]+)\]|(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)|(?:[-a-z0-9._~!$&'()*+,;=]|%[0-9a-f]{2})*)(?::\d*)?(?:\/(?:[-a-z0-9._~!$&'()*+,;=:@]|%[0-9a-f]{2})*)*|\/(?:(?:[-a-z0-9._~!$&'()*+,;=:@]|%[0-9a-f]{2})+(?:\/(?:[-a-z0-9._~!$&'()*+,;=:@]|%[0-9a-f]{2})*)*)?|(?:[-a-z0-9._~!$&'()*+,;=@]|%[0-9a-f]{2})+(?:\/(?:[-a-z0-9._~!$&'()*+,;=:@]|%[0-9a-f]{2})*)*)?)(?:\?(?:[-a-z0-9._~!$&'()*+,;=:@/?]|%[0-9a-f]{2})*)?(?:#(?:[-a-z0-9._~!$&'()*+,;=:@/?]|%[0-9a-f]{2})*)?$/i;
 function IsUriReference(value) {
   return UriReference.test(value);
 }
 
-// node_modules/@earendil-works/pi-schema/dist/formats/typebox/uri_template.js
+// ../../node_modules/@earendil-works/pi-schema/dist/formats/typebox/uri_template.js
 var UriTemplate = /^(?:(?:[^\x00-\x20"<>%\\^`{|}\x7f]|%[0-9a-f]{2})|\{[+#./;?&=,!@|]?(?:[a-z0-9_]|%[0-9a-f]{2})+(?:\.(?:[a-z0-9_]|%[0-9a-f]{2})+)*(?::[1-9]\d{0,3}|\*)?(?:,(?:[a-z0-9_]|%[0-9a-f]{2})+(?:\.(?:[a-z0-9_]|%[0-9a-f]{2})+)*(?::[1-9]\d{0,3}|\*)?)*\})*$/i;
 function IsUriTemplate(value) {
   return UriTemplate.test(value);
 }
 
-// node_modules/@earendil-works/pi-schema/dist/formats/typebox/url.js
+// ../../node_modules/@earendil-works/pi-schema/dist/formats/typebox/url.js
 function IsUrl(value) {
   return URL.canParse(value);
 }
 
-// node_modules/@earendil-works/pi-schema/dist/formats/typebox/uuid.js
+// ../../node_modules/@earendil-works/pi-schema/dist/formats/typebox/uuid.js
 var Uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 function IsUuid(value) {
   return Uuid.test(value);
 }
 
-// node_modules/@earendil-works/pi-schema/dist/formats/index.js
+// ../../node_modules/@earendil-works/pi-schema/dist/formats/index.js
 var formats = Object.freeze({
   date: IsDate,
   "date-time": IsDateTime,
@@ -166104,7 +166138,7 @@ var formats = Object.freeze({
   uuid: IsUuid
 });
 
-// node_modules/@earendil-works/pi-ai/dist/utils/validation.js
+// ../../node_modules/@earendil-works/pi-ai/dist/utils/validation.js
 var validatorCache = new WeakMap;
 function getValidator(schema) {
   const cached = validatorCache.get(schema);
@@ -166138,7 +166172,7 @@ ${JSON.stringify(toolCall.arguments, null, 2)}`;
   throw new Error(errorMessage);
 }
 
-// node_modules/@earendil-works/pi-durable/dist/truncate.js
+// ../../node_modules/@earendil-works/pi-durable/dist/truncate.js
 var DEFAULT_MAX_LINES = 2000;
 var DEFAULT_MAX_BYTES = 50 * 1024;
 function splitLinesForCounting(content) {
@@ -166230,7 +166264,7 @@ function truncateHeadOf(prefix, totals, options = {}) {
   };
 }
 
-// node_modules/@earendil-works/pi-durable/dist/harness/namespaces.js
+// ../../node_modules/@earendil-works/pi-durable/dist/harness/namespaces.js
 function declaredNamespaces(extensions) {
   const byName = new Map;
   const declare = (namespace) => {
@@ -166250,7 +166284,7 @@ function pendingNamespaces(extensions) {
   return declaredNamespaces(extensions).flatMap((namespace) => namespace.pending === true ? [namespace.name] : []);
 }
 
-// node_modules/@earendil-works/pi-durable/dist/harness/usage.js
+// ../../node_modules/@earendil-works/pi-durable/dist/harness/usage.js
 var UsageDoc = defineDoc({
   kind: "pi.usage",
   version: 1,
@@ -166304,7 +166338,7 @@ function addUsageState(sum, state) {
   }
 }
 
-// node_modules/@earendil-works/pi-durable/dist/harness/tool.js
+// ../../node_modules/@earendil-works/pi-durable/dist/harness/tool.js
 var MADE_NESTED_CALLS = "pi.tool.madeNestedCalls";
 var NestedCallDoc = defineDocFamily({
   kind: "pi.tool.nested-call",
@@ -167250,7 +167284,7 @@ function jsonEqual2(a, b) {
   return keys.length === Object.keys(b).length && keys.every((key) => Object.hasOwn(b, key) && jsonEqual2(a[key], b[key]));
 }
 
-// node_modules/@earendil-works/pi-durable/dist/harness/generation.js
+// ../../node_modules/@earendil-works/pi-durable/dist/harness/generation.js
 var DEFAULT_POLL_AFTER_MS = 5000;
 var GenerationTask = defineTask({
   name: "pi.generation",
@@ -168122,7 +168156,7 @@ function handOver(live, from, to) {
     live.run.taskId = to;
 }
 
-// node_modules/@earendil-works/pi-durable/dist/harness/live.js
+// ../../node_modules/@earendil-works/pi-durable/dist/harness/live.js
 var LiveDoc = defineDoc({
   kind: "pi.live",
   version: 4,
@@ -168314,7 +168348,7 @@ async function settleSchedulerOutcome(tx, record, outcome) {
   });
 }
 
-// node_modules/@earendil-works/pi-durable/dist/harness/submissions.js
+// ../../node_modules/@earendil-works/pi-durable/dist/harness/submissions.js
 init_dist();
 class Submissions {
   #telemetry;
@@ -168531,7 +168565,7 @@ async function admitSubmission(tx, conversationId, draft, now, queueModes, span)
   return { id, status: "placed" };
 }
 
-// node_modules/@earendil-works/pi-durable/dist/harness/compaction.js
+// ../../node_modules/@earendil-works/pi-durable/dist/harness/compaction.js
 var TOOL_RESULT_MAX_CHARS = 2000;
 var SUMMARY_PREFIX = `The conversation history before this point was compacted into the following summary:
 
@@ -168906,7 +168940,7 @@ async function failNoModel2(runtime, ref, context) {
     return { status: "terminal", outcome: { status: "failed", error: { message, detail: { reason: "no_model" } } } };
   }, context);
 }
-// node_modules/@earendil-works/pi-durable/dist/harness/define.js
+// ../../node_modules/@earendil-works/pi-durable/dist/harness/define.js
 function defineExtension(extension) {
   return extension;
 }
@@ -168919,12 +168953,12 @@ function section(key, render, options) {
 function hook(task, handlers) {
   return { task: task.definition.name, handlers };
 }
-// node_modules/@earendil-works/pi-durable/dist/harness/harness.js
+// ../../node_modules/@earendil-works/pi-durable/dist/harness/harness.js
 init_session_resources();
 init_identity();
 init_dist();
 
-// node_modules/@earendil-works/pi-durable/dist/harness/registry.js
+// ../../node_modules/@earendil-works/pi-durable/dist/harness/registry.js
 var BUILTIN_TASKS = [GenerationTask, ToolTask, CompactionTask];
 
 class RegistryState {
@@ -169021,7 +169055,7 @@ function createRegistry() {
   return new RegistryImpl;
 }
 
-// node_modules/@earendil-works/pi-durable/dist/harness/task-graph.js
+// ../../node_modules/@earendil-works/pi-durable/dist/harness/task-graph.js
 var LIVE_STATUSES2 = ["pending", "running", "waiting", "sleeping", "completing"];
 var SCAN_PAGE_SIZE4 = 256;
 
@@ -169215,7 +169249,7 @@ function phaseOf(checkpoint) {
   return checkpoint.phase;
 }
 
-// node_modules/@earendil-works/pi-durable/dist/harness/view.js
+// ../../node_modules/@earendil-works/pi-durable/dist/harness/view.js
 var DEFAULT_WINDOW_MIN = 50;
 var MOUNTED = [
   AgentDoc,
@@ -169429,7 +169463,7 @@ function prefixed(op, prefix) {
   }
 }
 
-// node_modules/@earendil-works/pi-durable/dist/harness/harness.js
+// ../../node_modules/@earendil-works/pi-durable/dist/harness/harness.js
 var SCAN_PAGE_SIZE6 = 256;
 var SCHEDULER_INDEX_SIZES = Symbol.for("pi-durable.schedulerIndexSizes");
 var SCHEDULER_IDLE_STATE = Symbol.for("pi-durable.schedulerIdleState");
@@ -169794,7 +169828,7 @@ var Harness = {
     return harness;
   }
 };
-// node_modules/@earendil-works/pi-durable/dist/storage/scan.js
+// ../../node_modules/@earendil-works/pi-durable/dist/storage/scan.js
 function scanStart(requested, cursor, fallback) {
   if (requested !== undefined && requested !== "ascending" && requested !== "descending") {
     throw new StorageRequestError(`Invalid scan order: ${String(requested)}`);
@@ -169816,7 +169850,7 @@ function scanStart(requested, cursor, fallback) {
 function nextCursor(id, order) {
   return { after: id, order };
 }
-// node_modules/pi-multiplex/dist/docs.js
+// ../../node_modules/pi-multiplex/dist/docs.js
 function muxFamily(kind, schema) {
   const validator = compile(schema);
   function parse(value) {
@@ -169853,7 +169887,7 @@ var MuxBarrierDocFamily = muxFamily("mux.barrier", MuxBarrierDocSchema);
 var SeatTurnSignal = defineSignal({ name: "mux.seat.turn", version: 1, schema: SeatTurnSignalPayloadSchema });
 var SeatFaultSignal = defineSignal({ name: "mux.seat.fault", version: 1, schema: SeatFaultSignalPayloadSchema });
 var MuxWaitSignal = defineSignal({ name: "mux.wait", version: 1, schema: MuxWaitWakePayloadSchema });
-// node_modules/pi-multiplex/dist/membrane.js
+// ../../node_modules/pi-multiplex/dist/membrane.js
 function canSeatObserve(seat, membrane) {
   return !membrane.denySeats?.includes(seat.id) && (membrane.allowSeats === undefined || membrane.allowSeats.includes(seat.id)) && (membrane.requireCapabilities ?? []).every((cap) => seat.capabilities.includes(cap));
 }
@@ -169871,7 +169905,7 @@ function canSeatObserveChannel(seat, channel) {
 function canSeatObserveMessage(seat, message) {
   return seat.id === message.fromSeatId || canSeatObserve(seat, { allowSeats: message.toSeatIds });
 }
-// node_modules/pi-multiplex/dist/persistence.js
+// ../../node_modules/pi-multiplex/dist/persistence.js
 var scope2 = { kind: "session" };
 var ids = arr(str());
 var catalogSchema = obj({
@@ -170094,7 +170128,7 @@ function saveCatalog(tx, index) {
   return put2(tx, CatalogToken, "catalog", index);
 }
 
-// node_modules/pi-multiplex/dist/lineage.js
+// ../../node_modules/pi-multiplex/dist/lineage.js
 async function initialize(tx, header) {
   const doc = await get(tx, MuxLineageDocToken, "header", MuxLineageDocToken.parse(header));
   if (!deepEqual(doc, header))
@@ -170218,7 +170252,7 @@ async function discardBranch(tx, sessionId, now = Date.now()) {
   await saveCatalog(tx, { ...index, cursors: [], deferred: [], active: [], barrierCount: 0, discardedAt: now });
   return put2(tx, MuxLineageDocToken, "header", { ...doc, disposition: "discarded" });
 }
-// node_modules/pi-multiplex/dist/seats.js
+// ../../node_modules/pi-multiplex/dist/seats.js
 async function roster(tx) {
   return get(tx, MuxSeatsDocToken, "roster", await inherited(tx, MuxSeatsDocToken, "roster") ?? { seats: {}, waitSeq: 0 });
 }
@@ -170299,7 +170333,7 @@ async function removeChannelMember(tx, channelId, seatId) {
   return put2(tx, MuxChannelDocFamily, channelId, channel);
 }
 
-// node_modules/pi-multiplex/dist/barriers.js
+// ../../node_modules/pi-multiplex/dist/barriers.js
 function required(mode, targets) {
   return mode.kind === "any" ? 1 : mode.kind === "all" ? targets.length : mode.count;
 }
@@ -170479,7 +170513,7 @@ async function waitForMessages(tx, input) {
   };
 }
 
-// node_modules/pi-multiplex/dist/mailbox.js
+// ../../node_modules/pi-multiplex/dist/mailbox.js
 async function postChannelMessage(tx, input) {
   const { deliverSignal, wakeConversation, ...wire } = input;
   const { now = Date.now(), ...data } = validate2(PostChannelMessageOptionsSchema, wire);
@@ -170588,7 +170622,7 @@ async function drainStage(sessionOrTx, options) {
   await put2(tx, MuxSeatsDocToken, "roster", doc);
   return [...deliveries.values()].map(({ message, recipients }) => ({ ...message, toSeatIds: recipients }));
 }
-// node_modules/pi-multiplex/dist/artifacts.js
+// ../../node_modules/pi-multiplex/dist/artifacts.js
 var conflict = (currentRevision) => ({ ok: false, error: "conflict_revision", currentRevision });
 async function mutateMuxArtifact(tx, action) {
   validate2(MuxArtifactActionSchema, action);
@@ -170705,7 +170739,7 @@ async function mutateMuxArtifact(tx, action) {
   }
   return { ok: true, artifact: await put2(tx, MuxArtifactDocFamily, id, artifact), ...part && { part } };
 }
-// node_modules/pi-multiplex/dist/read-plane.js
+// ../../node_modules/pi-multiplex/dist/read-plane.js
 function summarize({ seats, artifacts, activeBarriers }) {
   const names = new Map(seats.map((s) => [s.id, s.name]));
   const label = (id) => {
@@ -170811,6 +170845,43 @@ async function readMultiplexView(source, options) {
   const view = { seats, visibleChannels, messages, artifacts, activeBarriers };
   return { ...view, coordinationSummary: summarize(view) };
 }
+// src/multiplex/adapter/ids.ts
+function canonicalizeActorId(raw) {
+  let id = raw;
+  for (;; ) {
+    if (id.startsWith("actor%")) {
+      id = id.slice(6);
+      if (id.startsWith("actor%")) {
+        id = id.replace(/^actor%(?:25)+/, "actor%");
+        continue;
+      }
+    }
+    if (!id.includes("%"))
+      return id;
+    const decoded = id.replace(/(?:%[0-9a-f]{2})+/gi, (escape2) => {
+      try {
+        return decodeURIComponent(escape2);
+      } catch {
+        return escape2.replace(/%3a/gi, ":");
+      }
+    });
+    if (decoded === id)
+      return id;
+    id = decoded;
+  }
+}
+function seatId(raw) {
+  const id = canonicalizeActorId(raw);
+  return id.includes(":") ? "actor%" + encodeURIComponent(id) : id;
+}
+function canonicalRoom(room) {
+  return {
+    ...room,
+    members: room.members.map(canonicalizeActorId),
+    ...room.observers && { observers: room.observers.map(canonicalizeActorId) }
+  };
+}
+
 // src/core/actors/state.ts
 init_models();
 var Actors = defineDoc({
@@ -170908,6 +170979,108 @@ async function restoreSeatDefault(tx, id, failedInputs) {
   }
   delete state.restoreDefault;
 }
+
+// src/core/actors/cancellation.ts
+var TaskCancellation = defineDoc({
+  kind: "rph.task-cancellation",
+  version: 1,
+  scope: "session",
+  initial: () => ({ taskIds: [], reason: "", finishedAt: 0 }),
+  checkpointWhen: () => true
+});
+async function cancellationScope(tx, scope) {
+  const live = new Map;
+  const conversations = new Set;
+  for (const status of ["pending", "running", "waiting", "sleeping", "completing"]) {
+    let cursor;
+    do {
+      const page = await tx.scanTasks({ status }, 128, cursor);
+      for (const task of page.items) {
+        live.set(task.id, task);
+        if (task.owner === undefined)
+          conversations.add(task.conversationId);
+      }
+      cursor = page.next;
+    } while (cursor);
+  }
+  const owners = new Map;
+  await Promise.all([...conversations].map(async (id) => {
+    const owner = (await tx.conversation(id))?.owner?.taskId;
+    if (owner !== undefined)
+      owners.set(id, owner);
+  }));
+  const children = new Map;
+  const ids = new Set("roots" in scope ? scope.roots : []);
+  for (const task of live.values()) {
+    const owner = task.owner ?? owners.get(task.conversationId);
+    if (owner !== undefined) {
+      const list = children.get(owner) ?? [];
+      list.push(task.id);
+      children.set(owner, list);
+    }
+    if ("conversations" in scope ? scope.conversations.has(task.conversationId) : task.input && typeof task.input === "object" && ("runEpochId" in task.input) && task.input.runEpochId === scope.runEpochId)
+      ids.add(task.id);
+  }
+  for (const id of ids)
+    for (const child of children.get(id) ?? [])
+      ids.add(child);
+  return [...live.values()].filter((task) => ids.has(task.id));
+}
+function requireTaskWriter(tx) {
+  if (!("setTask" in tx) || typeof tx.setTask !== "function")
+    throw new Error("transaction_task_write_unavailable");
+}
+async function markCancelled(tx, tasks, reason, orphaned = false) {
+  if (!tasks.length)
+    return;
+  requireTaskWriter(tx);
+  const receipt = await tx.doc(TaskCancellation);
+  receipt.reason = reason;
+  receipt.finishedAt = Date.now();
+  receipt.taskIds = tasks.map((task) => task.id);
+  for (const task of tasks) {
+    const { abortReason: _, restarts: _restarts, ...record } = task;
+    if (orphaned) {
+      const { memos: _memos, ...terminal } = record;
+      tx.setTask({ ...terminal, abortRequested: true, state: { status: "terminal", outcome: { status: "aborted", reason } } });
+    } else
+      tx.setTask({ ...record, abortRequested: true });
+  }
+}
+async function drainCancelled(harness, tasks) {
+  await Promise.all(tasks.map(async (id) => {
+    await harness.abortTask(id, BACKGROUND_CONTEXT);
+    await harness.waitForTask(id, BACKGROUND_CONTEXT);
+  }));
+}
+async function cutoffActors(harness, input, ctx) {
+  const result = await harness.commit(async (tx) => {
+    const roster = (await tx.doc(Actors)).byId;
+    const conversations = new Set(input.actorIds.map((raw) => {
+      const actor = roster["actor:" + canonicalizeActorId(raw)];
+      if (!actor)
+        throw new Error("actor_missing");
+      return actor.conversationId;
+    }));
+    const tasks = await cancellationScope(tx, { conversations });
+    const withdrawals = [];
+    for (const id of conversations) {
+      const inbox = await tx.doc(InboxDoc, id);
+      for (const item of inbox.items)
+        withdrawals.push(item.id);
+      inbox.items.length = 0;
+    }
+    await markCancelled(tx, tasks, input.reason ?? "actor_cutoff");
+    for (const id of withdrawals)
+      tx.settleSubmission(id, { status: "unanswered", reason: "aborted" });
+    return { tasks: tasks.map((task) => task.id), submissionsAborted: withdrawals.length };
+  }, ctx);
+  await drainCancelled(harness, result.tasks);
+  return { ok: true, tasksAborted: result.tasks.length, submissionsAborted: result.submissionsAborted };
+}
+
+// src/core/actors/holds.ts
+import { createHash } from "node:crypto";
 
 // src/core/rooms/wait-graph.ts
 var session = { scope: "session", version: 1, checkpointWhen: () => true };
@@ -171160,388 +171333,6 @@ async function hostWait(harness, ctx, prepare, run) {
   }
 }
 
-// src/core/actors/holds.ts
-import { createHash } from "node:crypto";
-var Holds = defineDoc({
-  kind: "rph.holds",
-  version: 1,
-  scope: "session",
-  initial: () => ({ runEpochId: "", roomHolds: {}, actorHolds: {}, revision: 0 }),
-  checkpointWhen: () => true
-});
-var HoldResumeSignal = defineSignal({
-  name: "rph.hold.resume",
-  version: 1,
-  schema: obj({ scope: str(), revision: int() })
-});
-function computeExecutionRev(targetKey, conversationId, activeSubmissionId, configGen) {
-  return `${targetKey}:${conversationId}:${activeSubmissionId}:${configGen}`;
-}
-async function actorExecution(tx, actorId, id) {
-  const state = await tx.doc(ActorState, id);
-  const live = await tx.doc(LiveDoc, id);
-  const configGeneration = state.configGeneration ?? 0;
-  const executionRev = computeExecutionRev("actor:" + actorId, id, live.run?.inputs[0] ?? 0, configGeneration);
-  return { executionRev, configGeneration, running: !!live.run, first: live.run?.inputs[0] };
-}
-async function bindRunEpoch(tx, conversationId, submissionId, runEpochId) {
-  return recordRunEpochSubmission(tx, runEpochId, conversationId, submissionId);
-}
-async function currentRunEpoch(tx, conversationId) {
-  return activeRunEpoch(tx, conversationId);
-}
-async function releaseSubmissionEpoch(tx, ...submissionIds) {
-  return releaseEndedHolds(tx, new Set(submissionIds));
-}
-async function releaseEndedHolds(tx, settling, answered) {
-  const doc = await tx.doc(Holds);
-  const scoped = new Set([doc.sessionHold, ...Object.values(doc.actorHolds), ...Object.values(doc.roomHolds)].flatMap((hold) => hold?.runEpochId ? [hold.runEpochId] : []));
-  if (!scoped.size)
-    return;
-  const { epochs } = await tx.doc(RunEpochRegistry);
-  const ended = new Set;
-  for (const id of scoped) {
-    const inputs = epochs[id]?.submissions;
-    if (!inputs?.some((s) => settling.has(s.submissionId) || s.conversationId === answered))
-      continue;
-    const records = await Promise.all(inputs.filter((s) => !settling.has(s.submissionId)).map((s) => tx.submission(s.submissionId)));
-    if (!records.some((s) => s?.status === "queued" || s?.status === "placed"))
-      ended.add(id);
-  }
-  if (ended.size)
-    await clearEpochs(tx, ended);
-}
-var observing = new WeakSet;
-function observeFailedRuns(harness) {
-  if (observing.has(harness))
-    return;
-  observing.add(harness);
-  let closed = false;
-  const observation = harness.observeCommits({
-    advance({ changes }) {
-      const failed = [];
-      const seats = new Set;
-      for (const change of changes) {
-        if (change.type !== "submission" || change.value.status !== "unanswered")
-          continue;
-        const { id, conversationId, type, entry } = change.value;
-        failed.push(id);
-        if (type === "continue" || type === "input" && entry !== undefined)
-          seats.add(conversationId);
-      }
-      if (!failed.length)
-        return;
-      queueMicrotask(() => {
-        if (closed)
-          return;
-        harness.commit(async (tx) => {
-          const ids = new Set(failed);
-          await Promise.all([...seats].map((id) => restoreSeatDefault(tx, id, ids)));
-          await releaseSubmissionEpoch(tx, ...failed);
-        }, BACKGROUND_CONTEXT).catch((error) => {
-          if (!closed)
-            console.error("failed_run_cleanup", error instanceof Error ? error.name : "unknown");
-        });
-      });
-    },
-    end() {
-      closed = true;
-    }
-  });
-  harness.subscribeClose(() => {
-    closed = true;
-    observation.detach();
-  });
-}
-async function isActorHeldInTx(tx, conversationId, incomingEpoch) {
-  const { id: actorId, standingPaused } = await tx.doc(ActorState, conversationId);
-  const holds = await tx.doc(Holds);
-  const epoch = incomingEpoch ?? await currentRunEpoch(tx, conversationId);
-  const active = (record) => record && (!epoch || !record.runEpochId || epoch === record.runEpochId);
-  if (active(holds.sessionHold))
-    return { held: true, scope: "session", actorId, runEpochId: holds.sessionHold?.runEpochId };
-  if (Object.hasOwn(holds.actorHolds, actorId) && active(holds.actorHolds[actorId]))
-    return { held: true, scope: "actor", actorId, runEpochId: holds.actorHolds[actorId].runEpochId };
-  if (standingPaused)
-    return { held: true, scope: "standing_actor", actorId };
-  const rooms = Object.keys(holds.roomHolds);
-  if (rooms.length) {
-    const { byId } = await tx.doc(Rooms);
-    const member = seatId(actorId);
-    const room = rooms.find((id) => active(holds.roomHolds[id]) && byId["room:" + id]?.members.includes(member));
-    if (room)
-      return { held: true, scope: "room", actorId, runEpochId: holds.roomHolds[room].runEpochId };
-  }
-  return { held: false, actorId };
-}
-var Admission = defineDoc({
-  kind: "rph.admission",
-  version: 1,
-  scope: "conversation",
-  history: "latest",
-  fork: "initial",
-  initial: () => ({}),
-  checkpointWhen: () => true
-});
-var Parked = defineDoc({
-  kind: "rph.hold.waiters",
-  version: 1,
-  scope: "session",
-  initial: () => ({ byTask: {} }),
-  checkpointWhen: () => true
-});
-var HoldWait = defineTask({
-  name: "rph.hold.wait",
-  version: 1,
-  initial: () => ({ phase: "gate", sequence: 0 }),
-  phases: {
-    async gate({ input, state }, runtime, ctx) {
-      const { taskId, conversationId } = runtime;
-      const conversation = input.admit && await runtime.conversation(conversationId, ctx);
-      if (input.admit && !conversation)
-        throw new Error("conversation_missing");
-      const settled = conversation && await runtime.readSignal(SubmissionSettled, "queued", ctx);
-      await runtime.commit(async (tx) => {
-        const { byTask } = await tx.doc(Parked);
-        delete byTask[taskId];
-        if (conversation && (settled || (await tx.doc(LiveDoc, conversationId)).run || !(await tx.doc(InboxDoc, conversationId)).items.some((item) => item.mode !== "write"))) {
-          return { status: "terminal", outcome: { status: "completed", result: null } };
-        }
-        if (!(await isActorHeldInTx(tx, conversationId, input.runEpochId)).held) {
-          if (conversation)
-            await conversation.admit(tx, { type: "continue" });
-          return { status: "terminal", outcome: { status: "completed", result: null } };
-        }
-        const sequence = state.checkpoint.sequence + 1;
-        const key = `hold-${taskId}-${sequence}`;
-        byTask[taskId] = { taskId, conversationId, key, ...input.runEpochId && { runEpochId: input.runEpochId } };
-        const signals = [HoldResumeSignal.key(key), ...conversation ? [SubmissionSettled.key("queued")] : []];
-        return { status: "sleeping", signals, checkpoint: { phase: "gate", sequence } };
-      }, ctx);
-    }
-  },
-  async abort(_, runtime, ctx) {
-    await runtime.commit(async (tx) => {
-      delete (await tx.doc(Parked)).byTask[runtime.taskId];
-      return { status: "terminal", outcome: { status: "aborted" } };
-    }, ctx);
-  }
-});
-async function waitForAdmission(tx, conversationId, runEpochId) {
-  const taskId = await tx.createTask(HoldWait, { admit: true, ...runEpochId && { runEpochId } }, { ownership: { kind: "conversation" }, conversationId });
-  return { taskId, key: "queued" };
-}
-async function wakeEligible(tx, scope, revision) {
-  const { byTask } = await tx.doc(Parked);
-  const waits = Object.values(byTask);
-  const states = await Promise.all(waits.map((wait) => isActorHeldInTx(tx, wait.conversationId, wait.runEpochId)));
-  const ready = waits.filter((_, i) => !states[i].held);
-  const results = await Promise.all(ready.map(({ taskId, key }) => tx.signal(taskId, HoldResumeSignal, key, { scope, revision })));
-  for (const [i, result] of results.entries()) {
-    if (result === "invalid")
-      throw new Error("invalid_hold_signal");
-    delete byTask[ready[i].taskId];
-  }
-}
-function remainingEpoch(doc) {
-  return doc.sessionHold?.runEpochId ?? Object.values(doc.actorHolds)[0]?.runEpochId ?? Object.values(doc.roomHolds)[0]?.runEpochId ?? "";
-}
-async function clearRunEpochHolds(tx, runEpochId) {
-  return clearEpochs(tx, runEpochId === undefined ? undefined : new Set([runEpochId]));
-}
-async function clearEpochs(tx, epochs) {
-  const doc = await tx.doc(Holds);
-  const matches = (value) => !epochs || epochs.has(value.runEpochId ?? "");
-  let changed = false;
-  if (doc.sessionHold && matches(doc.sessionHold)) {
-    delete doc.sessionHold;
-    changed = true;
-  }
-  for (const group of [doc.roomHolds, doc.actorHolds]) {
-    for (const [key, record] of Object.entries(group)) {
-      if (matches(record)) {
-        delete group[key];
-        changed = true;
-      }
-    }
-  }
-  if (changed) {
-    doc.runEpochId = remainingEpoch(doc);
-    await wakeEligible(tx, "session", ++doc.revision);
-  }
-  return changed;
-}
-async function applyScopedHold(harness, input, ctx, hooks) {
-  const { scope, action, targetId, runEpochId, reason, expectedExecutionRev } = input;
-  const engage = action === "hold";
-  const { result, affected } = await harness.commit(async (tx) => {
-    const doc = await tx.doc(Holds);
-    const actors = (await tx.doc(Actors)).byId;
-    const target = targetId ?? "";
-    const seat = scope === "actor" || scope === "standing_actor";
-    const actor = seat && actors["actor:" + target];
-    const room = scope === "room" ? (await tx.doc(Rooms)).byId["room:" + target] : undefined;
-    const roster = Object.values(actors);
-    const members = new Set(room?.members);
-    const targets = actor ? [actor] : scope === "session" ? roster : roster.filter((item) => members.has(seatId(item.id)));
-    const executions = await Promise.all(targets.map(async (item) => {
-      const id = item.conversationId;
-      const execution = await actorExecution(tx, item.id, id);
-      const epoch = execution.running ? await currentRunEpoch(tx, id) : undefined;
-      return { ...execution, id, actorId: item.id, epoch };
-    }));
-    const currentExecutionRev = actor ? executions[0].executionRev : computeExecutionRev(room ? "room:" + target : scope, 0, createHash("sha256").update(JSON.stringify(executions.map((item) => item.executionRev).sort())).digest("hex"), 0);
-    const affected = executions.filter((item) => scope === "standing_actor" || !item.epoch || item.epoch === runEpochId);
-    function outcome(code) {
-      const result = {
-        ok: !code,
-        ...code && { code },
-        currentExecutionRev,
-        activeHolds: {
-          sessionHeld: !!doc.sessionHold,
-          roomHeldIds: Object.keys(doc.roomHolds),
-          actorHeldIds: Object.keys(doc.actorHolds),
-          standingPausedActorIds: Object.values(actors).filter((a) => a.standingPaused).map((a) => a.id)
-        }
-      };
-      return { result, affected: !code && engage ? affected.map((a) => a.actorId) : [] };
-    }
-    if (seat && !actor || scope === "room" && !room)
-      return outcome("not_found");
-    if (expectedExecutionRev !== undefined && expectedExecutionRev !== currentExecutionRev)
-      return outcome("target_changed");
-    if (scope === "standing_actor" && actor) {
-      const id = actor.conversationId;
-      const state = await tx.doc(ActorState, id);
-      if (state.id !== actor.id)
-        return outcome("target_changed");
-      state.standingPaused = engage;
-      actors["actor:" + actor.id] = actorSummary(state, id);
-    } else {
-      const group = scope === "actor" ? doc.actorHolds : doc.roomHolds;
-      const prior = scope === "session" ? doc.sessionHold : Object.hasOwn(group, target) ? group[target] : undefined;
-      if (prior && runEpochId !== undefined && prior.runEpochId !== runEpochId || engage && actor && !affected.length)
-        return outcome("target_changed");
-      if (engage) {
-        if (!runEpochId)
-          return outcome("not_found");
-        const record = {
-          scope,
-          runEpochId,
-          heldAt: Date.now(),
-          ...scope !== "session" && { targetId: target },
-          ...reason !== undefined && { reason }
-        };
-        if (scope === "session")
-          doc.sessionHold = record;
-        else
-          group[target] = record;
-        doc.runEpochId = runEpochId;
-        await Promise.all(affected.map(({ first, id, epoch }) => first !== undefined && !epoch ? bindRunEpoch(tx, id, first, runEpochId) : undefined));
-      } else if (prior) {
-        if (scope === "session")
-          delete doc.sessionHold;
-        else
-          delete group[target];
-        doc.runEpochId = remainingEpoch(doc);
-      }
-      if (engage || prior)
-        doc.revision++;
-    }
-    if (engage)
-      await notifyQuiescence(tx);
-    else
-      await wakeEligible(tx, scope, doc.revision);
-    return outcome();
-  }, ctx);
-  const held = hooks?.onActorHeld;
-  if (held && hooks) {
-    const results = await Promise.allSettled(affected.map(async (actorId) => held({ sessionId: hooks.sessionId, actorId, scope }, ctx)));
-    for (const item of results)
-      if (item.status === "rejected") {
-        console.warn("actor_hold_notification_failed", { scope, error: item.reason instanceof Error ? item.reason.name : "unknown" });
-      }
-  }
-  return result;
-}
-async function stopGeneration(harness, taskId, ctx) {
-  const signal = ctx.abortSignal;
-  signal?.throwIfAborted();
-  const stopped = Promise.withResolvers();
-  const onAbort = () => stopped.resolve();
-  signal?.addEventListener("abort", onAbort, { once: true });
-  try {
-    await Promise.race([harness.abortTask(taskId, BACKGROUND_CONTEXT), stopped.promise]);
-    signal?.throwIfAborted();
-  } finally {
-    signal?.removeEventListener("abort", onAbort);
-  }
-}
-async function runGenerationGate(harness, taskId, ctx, gate) {
-  try {
-    await gate();
-  } catch (error) {
-    ctx.abortSignal?.throwIfAborted();
-    console.error("generation_gate_failed", error instanceof Error ? error.name : "unknown");
-    await stopGeneration(harness, taskId, ctx);
-    throw error;
-  }
-}
-function createHoldGateExtension(getHarness) {
-  return defineExtension({ name: "rph.holds", tasks: [HoldWait], hooks: [hook(GenerationTask, {
-    async beforeRequest(_, api, ctx) {
-      const harness = getHarness();
-      observeFailedRuns(harness);
-      let refreshed;
-      await runGenerationGate(harness, api.taskId, ctx, async () => {
-        for (;; ) {
-          const wait = await harness.commit(async (tx) => {
-            const { run } = await tx.doc(LiveDoc, api.conversationId);
-            const admission = await tx.doc(Admission, api.conversationId);
-            if (run?.taskId !== api.taskId || admission.stopping === api.taskId)
-              return "stop";
-            if (!(await isActorHeldInTx(tx, api.conversationId)).held) {
-              if (run.inputs.length)
-                admission.claimed = run.inputs[0];
-              const refresh = admission.refresh === api.taskId;
-              delete admission.refresh;
-              delete admission.stopping;
-              return refresh ? "refresh" : "ready";
-            }
-            return tx.createTask(HoldWait, {}, { ownership: { kind: "task", taskId: api.taskId }, abandonOnRestart: true });
-          }, ctx);
-          if (wait === "ready")
-            return;
-          if (wait === "stop")
-            return stopGeneration(harness, api.taskId, ctx);
-          if (wait === "refresh") {
-            const conversation = await harness.conversation(api.conversationId, ctx);
-            if (!conversation)
-              throw new Error("conversation_missing");
-            refreshed = await conversation.context(ctx);
-            return;
-          }
-          const terminal = await harness.waitForTask(wait, ctx);
-          ctx.abortSignal?.throwIfAborted();
-          if (terminal.state.outcome.status !== "completed") {
-            await stopGeneration(harness, api.taskId, ctx);
-            return;
-          }
-        }
-      });
-      if (refreshed)
-        return { messages: refreshed.messages };
-    },
-    async afterRun(_, api, ctx) {
-      await getHarness().commit(async (tx) => {
-        await restoreSeatDefault(tx, api.conversationId);
-        await releaseEndedHolds(tx, new Set, api.conversationId);
-      }, ctx);
-      return;
-    }
-  })] });
-}
-
 // src/multiplex/adapter/overlays.ts
 var Clock2 = muxFamily("rph.mux.clock", obj({ count: int({ minimum: 0 }) }));
 var Head2 = muxFamily("rph.mux.head", obj({}));
@@ -171638,17 +171429,18 @@ function inLease(seq, partitionKey, lease) {
 function canReadMessage(message, lease) {
   return inLease(message.seq, partitionOf(message), lease);
 }
-async function leaseOf(tx, channelId, seatId, mux, ctx, joining = false) {
-  const key = channelId + ":" + seatId;
+async function leaseOf(tx, channelId, seatId2, mux, ctx, joining = false) {
+  seatId2 = seatId(seatId2);
+  const key = channelId + ":" + seatId2;
   const inherited = mux?.source && mux.lineage.ancestry.length && ctx ? await resolveOverlay(mux.source, mux.lineage, MuxLeaseDocFamily, key, ctx, true) : undefined;
   const lease = await tx.doc(MuxLeaseDocFamily, key, inherited ?? {
     channelId,
-    seatId,
+    seatId: seatId2,
     intervals: joining ? [] : [{ joinedAtSeq: 1 }],
     active: !joining,
     updatedAt: Date.now()
   });
-  if (lease.channelId !== channelId || lease.seatId !== seatId)
+  if (lease.channelId !== channelId || lease.seatId !== seatId2)
     throw new Error("lease_mismatch");
   return lease;
 }
@@ -171691,7 +171483,7 @@ async function drainLeasedStage(tx, mux, input, seats, ctx) {
   };
   const restore = [];
   for (const seatId of input.seatIds ?? Object.keys(seats)) {
-    const wait = byNode["actor:" + actorIdOf(seatId)]?.room;
+    const wait = byNode["actor:" + canonicalizeActorId(seatId)]?.room;
     if (!wait)
       continue;
     const key = input.stage + ":" + seatId;
@@ -171807,7 +171599,7 @@ function summaryOf2(view, lineage) {
 function asMessage(message) {
   const { seq: id, channelId: roomId, fromSeatId: actorId, payload, createdAt: at, delivery, stage } = message;
   const text = typeof payload === "string" ? payload : payload && typeof payload === "object" && ("text" in payload) && typeof payload.text === "string" ? payload.text : JSON.stringify(payload);
-  return { id, roomId, actorId, text, at, delivery, ...stage && { stage } };
+  return { id, roomId, actorId: canonicalizeActorId(actorId), text, at, delivery, ...stage && { stage } };
 }
 function asRoom(channel, previous) {
   return {
@@ -173108,7 +172900,7 @@ async function quiescence(tx) {
           throw new Error("seat_fault_missing");
         faultedSeats.push({ ...seat.lastFault });
       } else {
-        const conv = seat.kind === "pi_agent" ? actors["actor:" + actorIdOf(id)]?.conversationId : seat.conversationId;
+        const conv = seat.kind === "pi_agent" ? actors["actor:" + canonicalizeActorId(id)]?.conversationId : seat.conversationId;
         if (addressed.has(id) || conv && inFlight.has(conv))
           return;
         if (conv && !live.has(conv)) {
@@ -173199,7 +172991,7 @@ var RoomDelivery = defineTask({
           return { status: "terminal", outcome: { status: "aborted" } };
         }
         if (recipientSeatId) {
-          const current = (await tx.doc(Actors)).byId["actor:" + actorIdOf(recipientSeatId)];
+          const current = (await tx.doc(Actors)).byId["actor:" + canonicalizeActorId(recipientSeatId)];
           if (!current)
             throw new Error("actor_missing");
           if (current.conversationId !== recipient) {
@@ -173256,10 +173048,11 @@ function knot(id) {
   const match = /^play\/([^/]+)\/([^/]+)$/.exec(id);
   if (!match)
     return;
-  return match[2].includes("+") ? match[2].split("+") : [match[1], match[2]];
+  return (match[2].includes("+") ? match[2].split("+") : [match[1], match[2]]).map(canonicalizeActorId);
 }
 function visibleRoom(room, actor) {
-  return (room.observers ?? room.members).includes(actor);
+  const key = seatId(actor);
+  return (room.observers ?? room.members).some((member) => seatId(member) === key);
 }
 function emptyRoom(id) {
   return { id, members: [], parts: {}, revision: 0, messageCount: 0 };
@@ -173325,7 +173118,7 @@ function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
   }
   async function create(input, ctx) {
     return change(ctx, async (tx, byId, seats) => {
-      const channel = await createChannel(tx, input);
+      const channel = await createChannel(tx, { ...input, members: [...new Set(input.members.map(seatId))] });
       for (const key of channel.members)
         await leaseOf(tx, channel.id, key);
       index(byId, seats, channel);
@@ -173379,6 +173172,7 @@ function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
     return page.reverse();
   }
   async function addMember(id, actorId, ctx, options) {
+    actorId = canonicalizeActorId(actorId);
     const allowed = knot(id);
     if (allowed && !allowed.includes(actorId))
       throw new Error("room_member_required");
@@ -173432,7 +173226,7 @@ function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
         }
         continue;
       }
-      const recipient = roster["actor:" + actorIdOf(key)]?.conversationId;
+      const recipient = roster["actor:" + canonicalizeActorId(key)]?.conversationId;
       if (!recipient)
         throw new Error("actor_missing");
       const task = await tx.createTask(RoomDelivery, {
@@ -173464,13 +173258,14 @@ function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
       return;
     const roster = (await harness.snapshot(MuxSeatsDocToken, "roster", ctx)).seats;
     for (const key of recipients) {
-      const id = actorIdOf(key);
+      const id = canonicalizeActorId(key);
       if (roster[key]?.kind === "pi_agent" && !await actors.find(id, ctx))
         await actors.ensure({ id, name: roster[key].name }, ctx);
     }
   }
   async function say(actorId, speech, ctx) {
-    const direct = [...new Set(Array.isArray(speech.to) ? speech.to : [speech.to])];
+    actorId = canonicalizeActorId(actorId);
+    const direct = [...new Set((Array.isArray(speech.to) ? speech.to : [speech.to]).map(canonicalizeActorId))];
     if (speech.to !== "*" && direct.includes("*"))
       throw new Error("invalid_recipient");
     const members = [...new Set([actorId, ...direct])].sort();
@@ -173533,7 +173328,7 @@ function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
         for (const to of recipients) {
           if (to === sender)
             continue;
-          const node = "actor:" + actorIdOf(to);
+          const node = "actor:" + canonicalizeActorId(to);
           const waiter = byNode[node], taskId = waiter?.taskId;
           if (graph.edges[node]?.kind !== "room_listen" || !taskId || waiter.room?.channelId !== id)
             continue;
@@ -173562,7 +173357,7 @@ function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
             await updateSeatStatus(tx, to, "idle");
         }
       }
-      const finish = await prepareMailboxAdvance(tx, recipients.map((to) => "actor:" + actorIdOf(to)));
+      const finish = await prepareMailboxAdvance(tx, recipients.map((to) => "actor:" + canonicalizeActorId(to)));
       const result = await postChannelMessage(tx, {
         channelId: id,
         fromSeatId: sender,
@@ -173598,19 +173393,21 @@ function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
     return message;
   }
   async function drain({ runEpochId, ...input }, ctx) {
+    if (input.seatIds)
+      input.seatIds = [...new Set(input.seatIds.map(seatId))];
     if (mux.lineage.ancestry.length)
       await ensureLocal(input.seatIds ?? Object.keys((await harness.snapshot(MuxSeatsDocToken, "roster", ctx)).seats), ctx);
     const { batch, tasks } = await change(ctx, async (tx, _, seats) => {
       if (runEpochId && (await tx.doc(RunEpochRegistry)).epochs[runEpochId]?.silentAborted !== undefined)
         throw new Error("epoch_aborted");
       const recipients = input.seatIds ?? Object.keys(seats);
-      const finish = await prepareMailboxAdvance(tx, recipients.map((to) => "actor:" + actorIdOf(to)));
+      const finish = await prepareMailboxAdvance(tx, recipients.map((to) => "actor:" + canonicalizeActorId(to)));
       const batch = await drainLeasedStage(tx, mux, input, seats, ctx);
       finish();
       const tasks = [];
       for (const message of batch) {
         const content = await guidance.prompt("inbox", { words: { items: [{
-          from: message.fromSeatId,
+          from: canonicalizeActorId(message.fromSeatId),
           text: asMessage(message).text,
           window: message.channelId,
           at: message.createdAt,
@@ -173632,7 +173429,7 @@ function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
     ]);
     if (!effectiveId)
       throw new Error("actor_missing");
-    const key = seatId(effectiveId), waiterNodeId = "actor:" + effectiveId, signalKey = "wait:" + api.taskId;
+    const key = seatId(effectiveId), waiterNodeId = "actor:" + canonicalizeActorId(effectiveId), signalKey = "wait:" + api.taskId;
     const from = typeof args.from === "string" ? [args.from] : args.from;
     const requested = from && [...new Set(from.map(seatId))];
     const wake = await api.readSignal(WaitGraphWakeSignal, signalKey, ctx);
@@ -173641,7 +173438,7 @@ function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
       await clearWaitEdge(tx, waiterNodeId, signalKey);
       const receipt = await tx.doc(Preemption, api.taskId);
       if (receipt.message) {
-        const message = { ...receipt.message };
+        const message = { ...receipt.message, actorId: canonicalizeActorId(receipt.message.actorId) };
         const lease = await leaseOf(tx, message.roomId, key, mux, ctx);
         if (!lease.active || !inLease(message.id, receipt.partitionKey, lease))
           throw new Error("room_member_required");
@@ -173666,7 +173463,11 @@ function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
             const lease = await leaseOf(tx, value.message.roomId, key, mux, ctx);
             if (!lease.active || value.reason !== "urgent_steer" && !inLease(value.message.id, undefined, lease))
               throw new Error("room_member_required");
-            return { status: value.kind, reason: value.reason, message: value.message };
+            return {
+              status: value.kind,
+              reason: value.reason,
+              message: { ...value.message, actorId: canonicalizeActorId(value.message.actorId) }
+            };
           }
           case "cycle_detected":
             return { status: value.kind, cyclePath: value.cyclePath, brokenEdge: value.brokenEdge };
@@ -173723,7 +173524,7 @@ function createRoomEngine(harness, actors, mux, guidance, limits = {}) {
         kind: "room_listen",
         waiterNodeId,
         signalKey,
-        targetNodeIds: targets.map((peer) => "actor:" + actorIdOf(peer)),
+        targetNodeIds: targets.map((peer) => "actor:" + canonicalizeActorId(peer)),
         createdAt: api.now(),
         priority: waitPriority(api.conversationId, state?.standing ?? false)
       }, {
@@ -173820,12 +173621,30 @@ var DDL_STATEMENTS = [
     id BIGINT NOT NULL,
     conversation_id BIGINT NOT NULL,
     kind TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'waiting', 'sleeping', 'completing', 'terminal')),
+    status TEXT NOT NULL,
     abort_requested BOOLEAN NOT NULL,
     background BOOLEAN NOT NULL,
     record TEXT NOT NULL,
     PRIMARY KEY (session_id, id)
   )`,
+  `DO $$ BEGIN
+    IF NOT EXISTS (SELECT FROM pg_constraint
+        WHERE conrelid = 'rph_tasks'::regclass AND conname = 'rph_tasks_status_v2') THEN
+      ALTER TABLE rph_durable_metadata ADD COLUMN IF NOT EXISTS worker_pid INTEGER;
+      ALTER TABLE rph_tasks
+        ADD COLUMN IF NOT EXISTS finished_at BIGINT,
+        ADD COLUMN IF NOT EXISTS error_code TEXT,
+        ADD COLUMN IF NOT EXISTS worker_lease INTEGER,
+        ADD COLUMN IF NOT EXISTS draining_status TEXT,
+        DROP CONSTRAINT IF EXISTS rph_tasks_status_check,
+        ADD CONSTRAINT rph_tasks_status_v2 CHECK (status IN
+          ('queued', 'pending', 'running', 'waiting', 'sleeping', 'completing', 'terminal', 'cancelled'));
+    END IF;
+  END $$`,
+  `CREATE INDEX IF NOT EXISTS rph_tasks_to_sweep ON rph_tasks (session_id, id)
+    WHERE status NOT IN ('terminal', 'cancelled') OR draining_status IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS rph_tasks_draining ON rph_tasks (session_id, draining_status, id)
+    WHERE draining_status IS NOT NULL`,
   `CREATE INDEX IF NOT EXISTS rph_tasks_by_status ON rph_tasks (session_id, status, id)`,
   `CREATE INDEX IF NOT EXISTS rph_tasks_by_conv ON rph_tasks (session_id, conversation_id, id)`,
   `CREATE INDEX IF NOT EXISTS rph_tasks_by_kind ON rph_tasks (session_id, kind, id)`,
@@ -173883,6 +173702,63 @@ async function ensurePostgresDurableSchema(sql) {
   });
   ensuredPools.add(sql);
 }
+// src/storage/postgres/lease.ts
+class WorkerLeaseBusy extends Error {
+  constructor() {
+    super("session_worker_busy");
+  }
+}
+async function acquireWorkerLease(pool, sessionId) {
+  const connection = await pool.reserve();
+  let acquired = false;
+  const release = async () => {
+    try {
+      if (acquired)
+        await connection`SELECT pg_advisory_unlock(hashtextextended(${sessionId}, 7241093))`;
+    } finally {
+      connection.release();
+    }
+  };
+  try {
+    const [row] = await connection`
+      SELECT pg_try_advisory_lock(hashtextextended(${sessionId}, 7241093)) AS acquired,
+        pg_backend_pid() AS pid
+    `;
+    if (!row?.acquired)
+      throw new WorkerLeaseBusy;
+    acquired = true;
+    const pid = row.pid;
+    await connection`
+      WITH claimed AS (
+        UPDATE rph_durable_metadata SET worker_pid = ${pid} WHERE session_id = ${sessionId}
+        RETURNING session_id
+      )
+      UPDATE rph_tasks SET worker_lease = ${pid} WHERE session_id IN (SELECT session_id FROM claimed)
+        AND status NOT IN ('terminal', 'cancelled')
+    `;
+    return {
+      pid,
+      async close() {
+        try {
+          await connection`
+            WITH released AS (
+              UPDATE rph_durable_metadata SET worker_pid = NULL
+              WHERE session_id = ${sessionId} AND worker_pid = ${pid} RETURNING session_id
+            )
+            UPDATE rph_tasks SET worker_lease = NULL WHERE session_id IN (SELECT session_id FROM released)
+              AND status NOT IN ('terminal', 'cancelled')
+          `;
+        } finally {
+          await release();
+        }
+      }
+    };
+  } catch (error) {
+    await release();
+    throw error;
+  }
+}
+
 // src/storage/postgres/rows.ts
 var parseJson2 = (value) => JSON.parse(value);
 var encodeJson = (value) => JSON.stringify(value);
@@ -174222,13 +174098,16 @@ class PgPendingWrites {
   #recordIds = new Map;
   #conversations = [];
   #entries = [];
+  #workerPid;
   #tasks = new Map;
+  #cancellations = [];
   #submissions = new Map;
   #documents = new Map;
   #cleared = new Set;
   #revisions = new Map;
-  constructor(sessionId) {
+  constructor(sessionId, workerPid) {
     this.#sessionId = sessionId;
+    this.#workerPid = workerPid;
   }
   add(writes, actions, seq, state) {
     for (const write of writes)
@@ -174269,6 +174148,7 @@ class PgPendingWrites {
           kind: write.value.kind,
           status: write.value.state.status,
           abort_requested: Boolean(write.value.abortRequested),
+          worker_lease: write.value.state.status === "terminal" ? null : this.#workerPid ?? null,
           background: Boolean(write.value.background),
           record: encodeJson(write.value)
         });
@@ -174305,6 +174185,14 @@ class PgPendingWrites {
     }
     const content = action.content;
     if (content !== undefined) {
+      if (record.kind === "rph.task-cancellation" && record.scope.kind === "session") {
+        if (content.kind !== "base")
+          throw new Error("cancellation_checkpoint_required");
+        const receipt = content.value;
+        if (receipt.taskIds.some((id) => !this.#tasks.get(id)?.abort_requested))
+          throw new Error("cancellation_mark_missing");
+        this.#cancellations.push(receipt);
+      }
       if (content.kind === "base" && isCurrentOnly(record))
         this.#clear(id);
       const encoded = content.kind === "base" ? encodeJson(content.value) : encodeJson(content.ops);
@@ -174343,15 +174231,25 @@ class PgPendingWrites {
       const slice = this.#entries.slice(i, i + CHUNK);
       await tx`INSERT INTO rph_entries ${tx(slice, "session_id", "id", "conversation_id", "head", "commit_seq", "record")}`;
     }
+    for (const { taskIds, finishedAt, reason } of this.#cancellations) {
+      await tx`
+        UPDATE rph_tasks SET status = 'cancelled', finished_at = ${finishedAt}, error_code = ${reason},
+          worker_lease = NULL, abort_requested = true
+        WHERE session_id = ${this.#sessionId} AND id = ANY(${taskIds}::bigint[])
+          AND status NOT IN ('terminal', 'cancelled')
+      `;
+    }
     const taskRows = [...this.#tasks.values()];
     for (let i = 0;i < taskRows.length; i += CHUNK) {
       const slice = taskRows.slice(i, i + CHUNK);
       await tx`
-        INSERT INTO rph_tasks ${tx(slice, "session_id", "id", "conversation_id", "kind", "status", "abort_requested", "background", "record")}
+        INSERT INTO rph_tasks ${tx(slice, "session_id", "id", "conversation_id", "kind", "status", "abort_requested", "worker_lease", "background", "record")}
         ON CONFLICT (session_id, id) DO UPDATE SET
           conversation_id = EXCLUDED.conversation_id,
           kind = EXCLUDED.kind,
-          status = EXCLUDED.status,
+          status = CASE WHEN rph_tasks.status = 'cancelled' THEN 'cancelled' ELSE EXCLUDED.status END,
+          worker_lease = CASE WHEN rph_tasks.status = 'cancelled' THEN NULL ELSE EXCLUDED.worker_lease END,
+          draining_status = CASE WHEN rph_tasks.status = 'cancelled' THEN NULLIF(EXCLUDED.status, 'terminal') END,
           abort_requested = EXCLUDED.abort_requested,
           background = EXCLUDED.background,
           record = EXCLUDED.record
@@ -174395,6 +174293,7 @@ class PgPendingWrites {
     this.#conversations.length = 0;
     this.#entries.length = 0;
     this.#tasks.clear();
+    this.#cancellations.length = 0;
     this.#submissions.clear();
     this.#documents.clear();
     this.#cleared.clear();
@@ -174413,6 +174312,7 @@ class PostgresStorage {
   sql;
   sessionId;
   #ownsPool;
+  #lease;
   #nextId;
   #closed = false;
   #closing;
@@ -174428,6 +174328,7 @@ class PostgresStorage {
     if (!sessionId)
       throw new Error("PostgresStorage requires a non-empty sessionId");
     const ownsPool = options.ownsPool ?? false;
+    let lease;
     try {
       await ensurePostgresDurableSchema(sql);
       await sql`
@@ -174435,13 +174336,18 @@ class PostgresStorage {
         VALUES (${sessionId}, 2, 1)
         ON CONFLICT (session_id) DO NOTHING
       `;
+      if (options.workerLeasePool)
+        lease = await acquireWorkerLease(options.workerLeasePool, sessionId);
       const [meta] = await sql`
         SELECT next_id, next_seq FROM rph_durable_metadata WHERE session_id = ${sessionId}
       `;
       if (!meta)
         throw new Error(`Durable PostgreSQL metadata is missing for session ${sessionId}`);
-      return new PostgresStorage(sql, sessionId, Number(meta.next_id), ownsPool);
+      const storage = new PostgresStorage(sql, sessionId, Number(meta.next_id), ownsPool);
+      storage.#lease = lease;
+      return storage;
     } catch (error) {
+      await lease?.close();
       if (ownsPool)
         await sql.end({ timeout: 2 }).catch(() => {});
       throw error;
@@ -174454,15 +174360,17 @@ class PostgresStorage {
     let candidateNextId = this.#nextId;
     await this.sql.begin(async (tx) => {
       const [meta] = await tx`
-        SELECT next_id, next_seq FROM rph_durable_metadata
+        SELECT next_id, next_seq, worker_pid FROM rph_durable_metadata
         WHERE session_id = ${this.sessionId}
         FOR UPDATE
       `;
       if (!meta)
         throw new Error(`Durable PostgreSQL metadata is missing for session ${this.sessionId}`);
+      if (this.#lease && meta.worker_pid !== this.#lease.pid)
+        throw new Error("session_worker_lease_lost");
       let nextSeq = Number(meta.next_seq);
       const state = await PgCommitState.read(tx, this.sessionId, batches);
-      const pending = new PgPendingWrites(this.sessionId);
+      const pending = new PgPendingWrites(this.sessionId, this.#lease?.pid);
       for (const writes of batches) {
         const checked = await this.#checkBatch(tx, state, pending, writes);
         if (checked.kind === "refused") {
@@ -174562,7 +174470,8 @@ class PostgresStorage {
       params.push(query.kind);
     }
     if (query.status !== undefined) {
-      clauses.push(`status = $${params.length + 1}`);
+      const status = `$${params.length + 1}`;
+      clauses.push(query.status === "terminal" ? `(status = ${status} OR (status = 'cancelled' AND draining_status IS NULL))` : `(status = ${status} OR draining_status = ${status}${query.status === "pending" ? " OR status = 'queued'" : ""})`);
       params.push(query.status);
     }
     if (query.abortRequested !== undefined) {
@@ -174677,8 +174586,12 @@ class PostgresStorage {
         this.#readsDrained = resolve;
       });
     }
-    if (this.#ownsPool)
-      await this.sql.end({ timeout: 5 });
+    try {
+      await this.#lease?.close();
+    } finally {
+      if (this.#ownsPool)
+        await this.sql.end({ timeout: 5 });
+    }
   }
   async#admitRead(read) {
     this.#assertOpen();
@@ -175003,12 +174916,6 @@ function seatTurns(sessionId, conversationId) {
 }
 
 // src/multiplex/adapter/index.ts
-function seatId(id) {
-  return id.includes(":") || id.startsWith("actor%") ? "actor%" + encodeURIComponent(id) : id;
-}
-function actorIdOf(key) {
-  return key.startsWith("actor%") ? decodeURIComponent(key.slice(6)) : key;
-}
 async function openMultiplex(harness, actors, rootId, rootActor, ctx, options) {
   const existing = await harness.snapshot(MuxLineageDocToken, "header", ctx);
   const id = options?.id ?? existing?.sessionId ?? crypto.randomUUID();
@@ -175086,7 +174993,7 @@ async function openMultiplex(harness, actors, rootId, rootActor, ctx, options) {
       await bind(tx, callCtx);
       const roster = await tx.doc(MuxSeatsDocToken, "roster", inherited ?? { seats: {}, waitSeq: 0 });
       const listed = (await tx.doc(Actors)).byId;
-      const targets = only ? [listed["actor:" + only]] : Object.values(listed);
+      const targets = only ? [listed["actor:" + canonicalizeActorId(only)]] : Object.values(listed);
       if (!only)
         await Promise.all(targets.map(async (actor) => {
           const id = actor.conversationId;
@@ -175220,14 +175127,14 @@ async function openMultiplex(harness, actors, rootId, rootActor, ctx, options) {
   async function register(input, context) {
     return harness.commit(async (tx) => {
       await bind(tx, context);
-      const { id: key, kind, name } = input;
-      if (key !== seatId(key))
-        throw new Error("invalid_seat_id");
+      const { kind, name } = input;
+      const actorId = canonicalizeActorId(input.id);
+      const key = seatId(actorId);
       const roster = await tx.doc(MuxSeatsDocToken, "roster", inherited ?? { seats: {}, waitSeq: 0 });
       const existing = roster.seats[key];
       if (kind !== "pi_agent") {
         if (!existing || !Object.hasOwn(roster.seats, key)) {
-          const seat = await registerSeat(tx, input);
+          const seat = await registerSeat(tx, { ...input, id: key });
           return { ...seat, capabilities: [...seat.capabilities] };
         }
         if (existing.kind === "human" !== (kind === "human"))
@@ -175245,7 +175152,7 @@ async function openMultiplex(harness, actors, rootId, rootActor, ctx, options) {
         const seat = await updateSeatStatus(tx, key, nextStatus, nextFault);
         return { ...seat, capabilities: [...seat.capabilities] };
       }
-      const listed = (await tx.doc(Actors)).byId["actor:" + key];
+      const listed = (await tx.doc(Actors)).byId["actor:" + actorId];
       if (input.conversationId !== undefined && input.conversationId !== listed?.conversationId)
         throw new Error("actor_mismatch");
       const model = (await tx.doc(AgentDoc, rootId)).model;
@@ -175253,7 +175160,7 @@ async function openMultiplex(harness, actors, rootId, rootActor, ctx, options) {
       if (!listed) {
         if (model)
           await configure(tx, conversationId, { model });
-        await registerActor(tx, conversationId, { id: key, name });
+        await registerActor(tx, conversationId, { id: actorId, name });
       }
       const seat = await promoteToPiAgent(tx, roster, key, name, conversationId, {
         capabilities: input.capabilities,
@@ -175270,6 +175177,7 @@ async function openMultiplex(harness, actors, rootId, rootActor, ctx, options) {
     }, context);
   }
   async function fault(input, context) {
+    input = { ...input, seatId: seatId(input.seatId) };
     const count = await harness.commit(async (tx) => {
       await bind(tx, context);
       const finished = await reportSeatFault(tx, input);
@@ -175283,6 +175191,7 @@ async function openMultiplex(harness, actors, rootId, rootActor, ctx, options) {
     return count;
   }
   async function retrySeat(key, context) {
+    key = seatId(key);
     return harness.commit(async (tx) => {
       await bind(tx, context);
       const { seats } = await tx.doc(MuxSeatsDocToken, "roster", null);
@@ -175324,6 +175233,387 @@ async function openMultiplex(harness, actors, rootId, rootActor, ctx, options) {
   };
 }
 
+// src/core/actors/holds.ts
+var Holds = defineDoc({
+  kind: "rph.holds",
+  version: 1,
+  scope: "session",
+  initial: () => ({ runEpochId: "", roomHolds: {}, actorHolds: {}, revision: 0 }),
+  checkpointWhen: () => true
+});
+var HoldResumeSignal = defineSignal({
+  name: "rph.hold.resume",
+  version: 1,
+  schema: obj({ scope: str(), revision: int() })
+});
+function computeExecutionRev(targetKey, conversationId, activeSubmissionId, configGen) {
+  return `${targetKey}:${conversationId}:${activeSubmissionId}:${configGen}`;
+}
+async function actorExecution(tx, actorId, id) {
+  const state = await tx.doc(ActorState, id);
+  const live = await tx.doc(LiveDoc, id);
+  const configGeneration = state.configGeneration ?? 0;
+  const executionRev = computeExecutionRev("actor:" + actorId, id, live.run?.inputs[0] ?? 0, configGeneration);
+  return { executionRev, configGeneration, running: !!live.run, first: live.run?.inputs[0] };
+}
+async function bindRunEpoch(tx, conversationId, submissionId, runEpochId) {
+  return recordRunEpochSubmission(tx, runEpochId, conversationId, submissionId);
+}
+async function currentRunEpoch(tx, conversationId) {
+  return activeRunEpoch(tx, conversationId);
+}
+async function releaseSubmissionEpoch(tx, ...submissionIds) {
+  return releaseEndedHolds(tx, new Set(submissionIds));
+}
+async function releaseEndedHolds(tx, settling, answered) {
+  const doc = await tx.doc(Holds);
+  const scoped = new Set([doc.sessionHold, ...Object.values(doc.actorHolds), ...Object.values(doc.roomHolds)].flatMap((hold) => hold?.runEpochId ? [hold.runEpochId] : []));
+  if (!scoped.size)
+    return;
+  const { epochs } = await tx.doc(RunEpochRegistry);
+  const ended = new Set;
+  for (const id of scoped) {
+    const inputs = epochs[id]?.submissions;
+    if (!inputs?.some((s) => settling.has(s.submissionId) || s.conversationId === answered))
+      continue;
+    const records = await Promise.all(inputs.filter((s) => !settling.has(s.submissionId)).map((s) => tx.submission(s.submissionId)));
+    if (!records.some((s) => s?.status === "queued" || s?.status === "placed"))
+      ended.add(id);
+  }
+  if (ended.size)
+    await clearEpochs(tx, ended);
+}
+var observing = new WeakSet;
+function observeFailedRuns(harness) {
+  if (observing.has(harness))
+    return;
+  observing.add(harness);
+  let closed = false;
+  const observation = harness.observeCommits({
+    advance({ changes }) {
+      const failed = [];
+      const seats = new Set;
+      for (const change of changes) {
+        if (change.type !== "submission" || change.value.status !== "unanswered")
+          continue;
+        const { id, conversationId, type, entry } = change.value;
+        failed.push(id);
+        if (type === "continue" || type === "input" && entry !== undefined)
+          seats.add(conversationId);
+      }
+      if (!failed.length)
+        return;
+      queueMicrotask(() => {
+        if (closed)
+          return;
+        harness.commit(async (tx) => {
+          const ids = new Set(failed);
+          await Promise.all([...seats].map((id) => restoreSeatDefault(tx, id, ids)));
+          await releaseSubmissionEpoch(tx, ...failed);
+        }, BACKGROUND_CONTEXT).catch((error) => {
+          if (!closed)
+            console.error("failed_run_cleanup", error instanceof Error ? error.name : "unknown");
+        });
+      });
+    },
+    end() {
+      closed = true;
+    }
+  });
+  harness.subscribeClose(() => {
+    closed = true;
+    observation.detach();
+  });
+}
+async function isActorHeldInTx(tx, conversationId, incomingEpoch) {
+  const { id: actorId, standingPaused } = await tx.doc(ActorState, conversationId);
+  const holds = await tx.doc(Holds);
+  const epoch = incomingEpoch ?? await currentRunEpoch(tx, conversationId);
+  const active = (record) => record && (!epoch || !record.runEpochId || epoch === record.runEpochId);
+  if (active(holds.sessionHold))
+    return { held: true, scope: "session", actorId, runEpochId: holds.sessionHold?.runEpochId };
+  if (Object.hasOwn(holds.actorHolds, actorId) && active(holds.actorHolds[actorId]))
+    return { held: true, scope: "actor", actorId, runEpochId: holds.actorHolds[actorId].runEpochId };
+  if (standingPaused)
+    return { held: true, scope: "standing_actor", actorId };
+  const rooms = Object.keys(holds.roomHolds);
+  if (rooms.length) {
+    const { byId } = await tx.doc(Rooms);
+    const member = seatId(actorId);
+    const room = rooms.find((id) => active(holds.roomHolds[id]) && byId["room:" + id]?.members.includes(member));
+    if (room)
+      return { held: true, scope: "room", actorId, runEpochId: holds.roomHolds[room].runEpochId };
+  }
+  return { held: false, actorId };
+}
+var Admission = defineDoc({
+  kind: "rph.admission",
+  version: 1,
+  scope: "conversation",
+  history: "latest",
+  fork: "initial",
+  initial: () => ({}),
+  checkpointWhen: () => true
+});
+var Parked = defineDoc({
+  kind: "rph.hold.waiters",
+  version: 1,
+  scope: "session",
+  initial: () => ({ byTask: {} }),
+  checkpointWhen: () => true
+});
+var HoldWait = defineTask({
+  name: "rph.hold.wait",
+  version: 1,
+  initial: () => ({ phase: "gate", sequence: 0 }),
+  phases: {
+    async gate({ input, state }, runtime, ctx) {
+      const { taskId, conversationId } = runtime;
+      const conversation = input.admit && await runtime.conversation(conversationId, ctx);
+      if (input.admit && !conversation)
+        throw new Error("conversation_missing");
+      const settled = conversation && await runtime.readSignal(SubmissionSettled, "queued", ctx);
+      await runtime.commit(async (tx) => {
+        const { byTask } = await tx.doc(Parked);
+        delete byTask[taskId];
+        if (conversation && (settled || (await tx.doc(LiveDoc, conversationId)).run || !(await tx.doc(InboxDoc, conversationId)).items.some((item) => item.mode !== "write"))) {
+          return { status: "terminal", outcome: { status: "completed", result: null } };
+        }
+        if (!(await isActorHeldInTx(tx, conversationId, input.runEpochId)).held) {
+          if (conversation)
+            await conversation.admit(tx, { type: "continue" });
+          return { status: "terminal", outcome: { status: "completed", result: null } };
+        }
+        const sequence = state.checkpoint.sequence + 1;
+        const key = `hold-${taskId}-${sequence}`;
+        byTask[taskId] = { taskId, conversationId, key, ...input.runEpochId && { runEpochId: input.runEpochId } };
+        const signals = [HoldResumeSignal.key(key), ...conversation ? [SubmissionSettled.key("queued")] : []];
+        return { status: "sleeping", signals, checkpoint: { phase: "gate", sequence } };
+      }, ctx);
+    }
+  },
+  async abort(_, runtime, ctx) {
+    await runtime.commit(async (tx) => {
+      delete (await tx.doc(Parked)).byTask[runtime.taskId];
+      return { status: "terminal", outcome: { status: "aborted" } };
+    }, ctx);
+  }
+});
+async function waitForAdmission(tx, conversationId, runEpochId) {
+  const taskId = await tx.createTask(HoldWait, { admit: true, ...runEpochId && { runEpochId } }, { ownership: { kind: "conversation" }, conversationId });
+  return { taskId, key: "queued" };
+}
+async function wakeEligible(tx, scope, revision) {
+  const { byTask } = await tx.doc(Parked);
+  const waits = Object.values(byTask);
+  const states = await Promise.all(waits.map((wait) => isActorHeldInTx(tx, wait.conversationId, wait.runEpochId)));
+  const ready = waits.filter((_, i) => !states[i].held);
+  const results = await Promise.all(ready.map(({ taskId, key }) => tx.signal(taskId, HoldResumeSignal, key, { scope, revision })));
+  for (const [i, result] of results.entries()) {
+    if (result === "invalid")
+      throw new Error("invalid_hold_signal");
+    delete byTask[ready[i].taskId];
+  }
+}
+function remainingEpoch(doc) {
+  return doc.sessionHold?.runEpochId ?? Object.values(doc.actorHolds)[0]?.runEpochId ?? Object.values(doc.roomHolds)[0]?.runEpochId ?? "";
+}
+async function clearRunEpochHolds(tx, runEpochId) {
+  return clearEpochs(tx, runEpochId === undefined ? undefined : new Set([runEpochId]));
+}
+async function clearEpochs(tx, epochs) {
+  const doc = await tx.doc(Holds);
+  const matches = (value) => !epochs || epochs.has(value.runEpochId ?? "");
+  let changed = false;
+  if (doc.sessionHold && matches(doc.sessionHold)) {
+    delete doc.sessionHold;
+    changed = true;
+  }
+  for (const group of [doc.roomHolds, doc.actorHolds]) {
+    for (const [key, record] of Object.entries(group)) {
+      if (matches(record)) {
+        delete group[key];
+        changed = true;
+      }
+    }
+  }
+  if (changed) {
+    doc.runEpochId = remainingEpoch(doc);
+    await wakeEligible(tx, "session", ++doc.revision);
+  }
+  return changed;
+}
+async function applyScopedHold(harness, input, ctx, hooks) {
+  const { scope, action, targetId, runEpochId, reason, expectedExecutionRev } = input;
+  const engage = action === "hold";
+  const { result, affected } = await harness.commit(async (tx) => {
+    const doc = await tx.doc(Holds);
+    const actors = (await tx.doc(Actors)).byId;
+    const target = targetId ?? "";
+    const seat = scope === "actor" || scope === "standing_actor";
+    const actor = seat && actors["actor:" + target];
+    const room = scope === "room" ? (await tx.doc(Rooms)).byId["room:" + target] : undefined;
+    const roster = Object.values(actors);
+    const members = new Set(room?.members);
+    const targets = actor ? [actor] : scope === "session" ? roster : roster.filter((item) => members.has(seatId(item.id)));
+    const executions = await Promise.all(targets.map(async (item) => {
+      const id = item.conversationId;
+      const execution = await actorExecution(tx, item.id, id);
+      const epoch = execution.running ? await currentRunEpoch(tx, id) : undefined;
+      return { ...execution, id, actorId: item.id, epoch };
+    }));
+    const currentExecutionRev = actor ? executions[0].executionRev : computeExecutionRev(room ? "room:" + target : scope, 0, createHash("sha256").update(JSON.stringify(executions.map((item) => item.executionRev).sort())).digest("hex"), 0);
+    const affected = executions.filter((item) => scope === "standing_actor" || !item.epoch || item.epoch === runEpochId);
+    function outcome(code) {
+      const result = {
+        ok: !code,
+        ...code && { code },
+        currentExecutionRev,
+        activeHolds: {
+          sessionHeld: !!doc.sessionHold,
+          roomHeldIds: Object.keys(doc.roomHolds),
+          actorHeldIds: Object.keys(doc.actorHolds),
+          standingPausedActorIds: Object.values(actors).filter((a) => a.standingPaused).map((a) => a.id)
+        }
+      };
+      return { result, affected: !code && engage ? affected.map((a) => a.actorId) : [] };
+    }
+    if (seat && !actor || scope === "room" && !room)
+      return outcome("not_found");
+    if (expectedExecutionRev !== undefined && expectedExecutionRev !== currentExecutionRev)
+      return outcome("target_changed");
+    if (scope === "standing_actor" && actor) {
+      const id = actor.conversationId;
+      const state = await tx.doc(ActorState, id);
+      if (state.id !== actor.id)
+        return outcome("target_changed");
+      state.standingPaused = engage;
+      actors["actor:" + actor.id] = actorSummary(state, id);
+    } else {
+      const group = scope === "actor" ? doc.actorHolds : doc.roomHolds;
+      const prior = scope === "session" ? doc.sessionHold : Object.hasOwn(group, target) ? group[target] : undefined;
+      if (prior && runEpochId !== undefined && prior.runEpochId !== runEpochId || engage && actor && !affected.length)
+        return outcome("target_changed");
+      if (engage) {
+        if (!runEpochId)
+          return outcome("not_found");
+        const record = {
+          scope,
+          runEpochId,
+          heldAt: Date.now(),
+          ...scope !== "session" && { targetId: target },
+          ...reason !== undefined && { reason }
+        };
+        if (scope === "session")
+          doc.sessionHold = record;
+        else
+          group[target] = record;
+        doc.runEpochId = runEpochId;
+        await Promise.all(affected.map(({ first, id, epoch }) => first !== undefined && !epoch ? bindRunEpoch(tx, id, first, runEpochId) : undefined));
+      } else if (prior) {
+        if (scope === "session")
+          delete doc.sessionHold;
+        else
+          delete group[target];
+        doc.runEpochId = remainingEpoch(doc);
+      }
+      if (engage || prior)
+        doc.revision++;
+    }
+    if (engage)
+      await notifyQuiescence(tx);
+    else
+      await wakeEligible(tx, scope, doc.revision);
+    return outcome();
+  }, ctx);
+  const held = hooks?.onActorHeld;
+  if (held && hooks) {
+    const results = await Promise.allSettled(affected.map(async (actorId) => held({ sessionId: hooks.sessionId, actorId, scope }, ctx)));
+    for (const item of results)
+      if (item.status === "rejected") {
+        console.warn("actor_hold_notification_failed", { scope, error: item.reason instanceof Error ? item.reason.name : "unknown" });
+      }
+  }
+  return result;
+}
+async function stopGeneration(harness, taskId, ctx) {
+  const signal = ctx.abortSignal;
+  signal?.throwIfAborted();
+  const stopped = Promise.withResolvers();
+  const onAbort = () => stopped.resolve();
+  signal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    await Promise.race([harness.abortTask(taskId, BACKGROUND_CONTEXT), stopped.promise]);
+    signal?.throwIfAborted();
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+  }
+}
+async function runGenerationGate(harness, taskId, ctx, gate) {
+  try {
+    await gate();
+  } catch (error) {
+    ctx.abortSignal?.throwIfAborted();
+    console.error("generation_gate_failed", error instanceof Error ? error.name : "unknown");
+    await stopGeneration(harness, taskId, ctx);
+    throw error;
+  }
+}
+function createHoldGateExtension(getHarness) {
+  return defineExtension({ name: "rph.holds", tasks: [HoldWait], hooks: [hook(GenerationTask, {
+    async beforeRequest(_, api, ctx) {
+      const harness = getHarness();
+      observeFailedRuns(harness);
+      let refreshed;
+      await runGenerationGate(harness, api.taskId, ctx, async () => {
+        for (;; ) {
+          const wait = await harness.commit(async (tx) => {
+            const { run } = await tx.doc(LiveDoc, api.conversationId);
+            const admission = await tx.doc(Admission, api.conversationId);
+            if (run?.taskId !== api.taskId || admission.stopping === api.taskId)
+              return "stop";
+            if (!(await isActorHeldInTx(tx, api.conversationId)).held) {
+              if (run.inputs.length)
+                admission.claimed = run.inputs[0];
+              const refresh = admission.refresh === api.taskId;
+              delete admission.refresh;
+              delete admission.stopping;
+              return refresh ? "refresh" : "ready";
+            }
+            return tx.createTask(HoldWait, {}, { ownership: { kind: "task", taskId: api.taskId }, abandonOnRestart: true });
+          }, ctx);
+          if (wait === "ready")
+            return;
+          if (wait === "stop")
+            return stopGeneration(harness, api.taskId, ctx);
+          if (wait === "refresh") {
+            const conversation = await harness.conversation(api.conversationId, ctx);
+            if (!conversation)
+              throw new Error("conversation_missing");
+            refreshed = await conversation.context(ctx);
+            return;
+          }
+          const terminal = await harness.waitForTask(wait, ctx);
+          ctx.abortSignal?.throwIfAborted();
+          if (terminal.state.outcome.status !== "completed") {
+            await stopGeneration(harness, api.taskId, ctx);
+            return;
+          }
+        }
+      });
+      if (refreshed)
+        return { messages: refreshed.messages };
+    },
+    async afterRun(_, api, ctx) {
+      await getHarness().commit(async (tx) => {
+        await restoreSeatDefault(tx, api.conversationId);
+        await releaseEndedHolds(tx, new Set, api.conversationId);
+      }, ctx);
+      return;
+    }
+  })] });
+}
+
 // src/core/actors/registry.ts
 var rewind = {
   version: 1,
@@ -175345,9 +175635,9 @@ var Workflow = defineDoc({
 var CORE_EXT_NAMES = ["rph.context", "rph.retry", "rph.core", "rph.seat.tools", "rph.actor.runtime", "rph.holds", "rph.spend"];
 function namedActorId(state) {
   if (state.id && !state.id.startsWith("branch:"))
-    return state.id;
+    return canonicalizeActorId(state.id);
   if (state.parentActorId && !state.parentActorId.startsWith("branch:"))
-    return state.parentActorId;
+    return canonicalizeActorId(state.parentActorId);
 }
 async function resolveEffectiveActorIdInTx(tx, conversationId) {
   const state = await tx.doc(ActorState, conversationId);
@@ -175396,11 +175686,18 @@ async function ensureRootActor(tx, conversationId, actor, models) {
   const actors = await tx.doc(Actors);
   const state = await tx.doc(ActorState, conversationId);
   if (state.id) {
-    const existingKey = "actor:" + state.id;
-    const listed = actors.byId[existingKey];
-    await registerActor(tx, conversationId, { ...actor, id: state.id }, !listed || listed.conversationId === conversationId, false, models);
+    const id = canonicalizeActorId(state.id);
+    const listed = actors.byId["actor:" + id];
+    const previous = "actor:" + state.id;
+    if (state.id !== id && actors.byId[previous]?.conversationId === conversationId) {
+      if (listed && listed.conversationId !== conversationId)
+        throw new Error("actor_exists");
+      delete actors.byId[previous];
+    }
+    await registerActor(tx, conversationId, { ...actor, id }, !listed || listed.conversationId === conversationId, false, models);
     return state.id;
   }
+  actor = { ...actor, id: canonicalizeActorId(actor.id) };
   const primaryKey = "actor:" + actor.id;
   const primary = actors.byId[primaryKey];
   if (!primary || primary.conversationId === conversationId) {
@@ -175416,6 +175713,7 @@ async function ensureRootActor(tx, conversationId, actor, models) {
   return scopedId;
 }
 async function registerActor(tx, conversationId, actor, listed = true, rebind = false, models) {
+  actor = { ...actor, id: canonicalizeActorId(actor.id) };
   if (!actor.id || actor.id.includes("/") || actor.id.includes("+"))
     throw new Error("actor_id");
   const actors = listed ? await tx.doc(Actors) : undefined;
@@ -175424,7 +175722,7 @@ async function registerActor(tx, conversationId, actor, listed = true, rebind = 
   if (existing && existing.conversationId !== conversationId && !rebind)
     throw new Error("actor_exists");
   const state = await tx.doc(ActorState, conversationId);
-  if (state.id && state.id !== actor.id && !rebind)
+  if (state.id && canonicalizeActorId(state.id) !== actor.id && !rebind)
     throw new Error("actor_mismatch");
   state.name = actor.name ?? (state.id ? state.name : actor.id);
   state.id = actor.id;
@@ -175466,6 +175764,7 @@ async function registerActor(tx, conversationId, actor, listed = true, rebind = 
 }
 function createActorRegistry(harness, root, models) {
   async function ensure(actor, ctx) {
+    actor = { ...actor, id: canonicalizeActorId(actor.id) };
     const id = await harness.commit(async (tx) => {
       const existing = (await tx.doc(Actors)).byId["actor:" + actor.id];
       if (existing) {
@@ -175484,7 +175783,7 @@ function createActorRegistry(harness, root, models) {
     return await harness.conversation(id, ctx);
   }
   async function find(id, ctx) {
-    const actor = (await harness.snapshot(Actors, ctx))?.byId["actor:" + id];
+    const actor = (await harness.snapshot(Actors, ctx))?.byId["actor:" + canonicalizeActorId(id)];
     return actor && harness.conversation(actor.conversationId, ctx);
   }
   async function ensureRoot(actor, ctx) {
@@ -175495,6 +175794,7 @@ function createActorRegistry(harness, root, models) {
     ensureRoot,
     find,
     async standing(tx, actorId) {
+      actorId = canonicalizeActorId(actorId);
       const actor = (await tx.doc(Actors)).byId["actor:" + actorId];
       if (!actor)
         throw new Error("actor_missing");
@@ -175505,6 +175805,7 @@ function createActorRegistry(harness, root, models) {
       return id;
     },
     async stretch(actorId, ctx) {
+      actorId = canonicalizeActorId(actorId);
       const actor = await find(actorId, ctx);
       if (!actor)
         throw new Error("actor_missing");
@@ -175596,6 +175897,7 @@ async function activeRunEpoch(tx, conversationId) {
 async function wakeStandingActors(harness, actors, input, ctx) {
   const { runEpochId } = input;
   const woken = await Promise.all(input.targets.map(async ({ actorId, text, purpose, sliceTag, requestId }) => {
+    actorId = canonicalizeActorId(actorId);
     for (;; ) {
       ctx.abortSignal?.throwIfAborted();
       const conversation = await actors.find(actorId, ctx);
@@ -175653,6 +175955,7 @@ function joined(actorId, conversationId, record, faulted = false) {
   };
 }
 async function joinStandingActors(harness, actors, input, ctx, options = {}) {
+  const submissionIds = new Map(Object.entries(input.submissionIds ?? {}).map(([id, value]) => [canonicalizeActorId(id), value]));
   const settled = [];
   const pending = new Map;
   const deadline = input.timeoutMs === undefined ? undefined : Date.now() + input.timeoutMs;
@@ -175690,10 +175993,10 @@ async function joinStandingActors(harness, actors, input, ctx, options = {}) {
       const waiterNodeId = options.waiterNodeId ?? (!waiter ? "host:" + signalKey : state?.id ? "actor:" + state.id : "task:" + signalKey);
       const { seats } = await tx.doc(MuxSeatsDocToken, "roster", { seats: {}, waitSeq: 0 });
       const targets = [];
-      for (const actorId of new Set(input.actorIds)) {
+      for (const actorId of new Set(input.actorIds.map(canonicalizeActorId))) {
         const conversationId = await actors.standing(tx, actorId);
         targets.push(conversationId);
-        const submissionId = input.submissionIds?.[actorId] ?? (await tx.doc(LiveDoc, conversationId)).run?.inputs.at(-1) ?? (await tx.doc(InboxDoc, conversationId)).items.at(-1)?.id;
+        const submissionId = submissionIds.get(actorId) ?? (await tx.doc(LiveDoc, conversationId)).run?.inputs.at(-1) ?? (await tx.doc(InboxDoc, conversationId)).items.at(-1)?.id;
         const record = submissionId !== undefined ? await tx.submission(submissionId) : undefined;
         if (submissionId !== undefined && (!record || !await ownsSubmission(tx, actorId, conversationId, record.conversationId)))
           throw new Error("submission_mismatch");
@@ -175776,13 +176079,9 @@ async function abortRunEpoch(harness, input, ctx) {
           ids.add(run.taskId);
       }
     }
-    const tasks = [];
-    for (const id of ids) {
-      const task = await tx.task(id);
-      if (task && !task.abortRequested && task.state.status !== "terminal" && task.state.status !== "completing")
-        tasks.push(task.id);
-    }
+    const tasks = await cancellationScope(tx, { roots: ids, runEpochId });
     await clearRunEpochHolds(tx, runEpochId);
+    await markCancelled(tx, tasks, "epoch_aborted");
     for (const { conv, id } of queued) {
       const { items } = await tx.doc(InboxDoc, conv);
       const index = items.findIndex((item) => item.id === id);
@@ -175791,10 +176090,10 @@ async function abortRunEpoch(harness, input, ctx) {
       items.splice(index, 1);
       tx.settleSubmission(id, { status: "unanswered", reason: "aborted" });
     }
-    return { tasks, submissionsAborted: queued.length };
+    return { tasks: tasks.map((task) => task.id), submissionsAborted: queued.length };
   }, ctx);
-  const aborted = await Promise.all(tasks.map((id) => harness.abortTask(id, ctx)));
-  return { ok: true, runEpochId, tasksAborted: aborted.filter((status) => status === "marked").length, submissionsAborted };
+  await drainCancelled(harness, tasks);
+  return { ok: true, runEpochId, tasksAborted: tasks.length, submissionsAborted };
 }
 // src/core/delegation/manager.ts
 import { createHash as createHash2 } from "node:crypto";
@@ -176075,7 +176374,7 @@ function createDelegationManager(harness) {
 init_bedrock_converse_stream_lazy();
 init_openai_completions_lazy();
 
-// node_modules/@aws-sdk/client-bedrock-runtime/dist-cjs/index.js
+// ../../node_modules/@aws-sdk/client-bedrock-runtime/dist-cjs/index.js
 var { awsEndpointFunctions, emitWarningIfUnsupportedVersion: emitWarningIfUnsupportedVersion$1, createDefaultUserAgentProvider, NODE_APP_ID_CONFIG_OPTIONS, getAwsRegionExtensionConfiguration, resolveAwsRegionExtensionConfiguration, resolveUserAgentConfig, resolveHostHeaderConfig, getUserAgentPlugin, getHostHeaderPlugin, getLoggerPlugin, getRecursionDetectionPlugin } = require_client2();
 var { resolveEventStreamConfig, getEventStreamPlugin } = require_dist_cjs3();
 var { resolveWebSocketConfig, getWebSocketPlugin } = require_dist_cjs5();
@@ -179356,7 +179655,7 @@ var $ImageFormat = ImageFormat;
 var $StopReason = StopReason;
 var $ToolResultStatus = ToolResultStatus;
 
-// node_modules/@aws-sdk/credential-provider-node/dist-cjs/index.js
+// ../../node_modules/@aws-sdk/credential-provider-node/dist-cjs/index.js
 var { ENV_KEY, ENV_SECRET, fromEnv } = require_dist_cjs7();
 var { chain, CredentialsProviderError, ENV_PROFILE } = require_config();
 var ENV_IMDS_DISABLED = "AWS_EC2_METADATA_DISABLED";
@@ -179504,16 +179803,16 @@ var defaultProvider2 = (init = {}) => memoizeChain([
 var credentialsTreatedAsExpired = (credentials) => credentials?.expiration !== undefined && credentials.expiration.getTime() - Date.now() < 300000;
 var $defaultProvider = defaultProvider2;
 
-// node_modules/@earendil-works/pi-ai/dist/api/bedrock-converse-stream.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/bedrock-converse-stream.js
 var import_node_http_handler = __toESM(require_dist_cjs23(), 1);
 
-// node_modules/http-proxy-agent/dist/index.js
+// ../../node_modules/http-proxy-agent/dist/index.js
 var import_debug = __toESM(require_src(), 1);
 import * as net2 from "net";
 import * as tls from "tls";
 import { once } from "events";
 
-// node_modules/agent-base/dist/index.js
+// ../../node_modules/agent-base/dist/index.js
 import * as net from "net";
 import * as http from "http";
 import { Agent as HttpsAgent } from "https";
@@ -179621,10 +179920,10 @@ class Agent2 extends http.Agent {
   }
 }
 
-// node_modules/http-proxy-agent/dist/index.js
+// ../../node_modules/http-proxy-agent/dist/index.js
 import { URL as URL2 } from "url";
 
-// node_modules/proxy-agent-negotiate/dist/index.js
+// ../../node_modules/proxy-agent-negotiate/dist/index.js
 function createNegotiateAuth() {
   return async ({ response, scheme }) => {
     if (scheme.toLowerCase() !== "negotiate") {
@@ -179654,7 +179953,7 @@ function createNegotiateAuth() {
   };
 }
 
-// node_modules/http-proxy-agent/dist/index.js
+// ../../node_modules/http-proxy-agent/dist/index.js
 var debug = import_debug.default("http-proxy-agent");
 
 class HttpProxyAgent extends Agent2 {
@@ -179752,14 +180051,14 @@ function omit(obj, ...keys) {
   return ret;
 }
 
-// node_modules/https-proxy-agent/dist/index.js
+// ../../node_modules/https-proxy-agent/dist/index.js
 var import_debug3 = __toESM(require_src(), 1);
 import * as net3 from "net";
 import * as tls2 from "tls";
 import assert from "assert";
 import { URL as URL3 } from "url";
 
-// node_modules/https-proxy-agent/dist/parse-proxy-response.js
+// ../../node_modules/https-proxy-agent/dist/parse-proxy-response.js
 var import_debug2 = __toESM(require_src(), 1);
 var debug2 = import_debug2.default("https-proxy-agent:parse-proxy-response");
 function parseProxyResponse(socket) {
@@ -179847,7 +180146,7 @@ function parseProxyResponse(socket) {
   });
 }
 
-// node_modules/https-proxy-agent/dist/index.js
+// ../../node_modules/https-proxy-agent/dist/index.js
 var debug3 = import_debug3.default("https-proxy-agent");
 var setServernameFromNonIpHost = (options) => {
   if (options.servername === undefined && options.host && !net3.isIP(options.host)) {
@@ -180012,7 +180311,7 @@ function omit2(obj, ...keys) {
   return ret;
 }
 
-// node_modules/@earendil-works/pi-ai/dist/api/bedrock-converse-stream.js
+// ../../node_modules/@earendil-works/pi-ai/dist/api/bedrock-converse-stream.js
 init_models();
 init_error_body();
 init_event_stream();
@@ -180950,15 +181249,15 @@ function bytesToBase64(chunks) {
   return btoa(binary);
 }
 
-// node_modules/@earendil-works/pi-ai/dist/bedrock-provider.js
+// ../../node_modules/@earendil-works/pi-ai/dist/bedrock-provider.js
 var bedrockProviderModule = {
   stream: stream2,
   streamSimple: streamSimple2
 };
-// node_modules/@earendil-works/pi-ai/dist/auth/oauth/callback-server.js
+// ../../node_modules/@earendil-works/pi-ai/dist/auth/oauth/callback-server.js
 import { createServer } from "node:http";
 
-// node_modules/@earendil-works/pi-ai/dist/utils/oauth-page.js
+// ../../node_modules/@earendil-works/pi-ai/dist/utils/oauth-page.js
 var LOGO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 800" aria-hidden="true"><path fill="#F09082" d="M165.29 165.29H517.36V400H400V282.65H165.29Z"/><path fill="#4D9ABF" d="M165.29 282.65H282.65V400H400V517.36H282.65V634.72H165.29Z"/><path fill="#F1BE58" d="M517.36 400H634.72V634.72H517.36Z"/></svg>`;
 function escapeHtml(value) {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
@@ -181059,7 +181358,7 @@ function oauthErrorHtml(message, details) {
   });
 }
 
-// node_modules/@earendil-works/pi-ai/dist/auth/oauth/callback-server.js
+// ../../node_modules/@earendil-works/pi-ai/dist/auth/oauth/callback-server.js
 function sendPage(response, status, html) {
   response.writeHead(status, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
   response.end(html);
@@ -181190,7 +181489,7 @@ async function waitForCallbackOrManualInput(interaction, callback, prompt) {
   }
 }
 
-// node_modules/@earendil-works/pi-ai/dist/auth/oauth/pkce.js
+// ../../node_modules/@earendil-works/pi-ai/dist/auth/oauth/pkce.js
 function base64urlEncode(bytes) {
   let binary = "";
   for (const byte of bytes) {
@@ -181209,7 +181508,7 @@ async function generatePKCE() {
   return { verifier, challenge };
 }
 
-// node_modules/@earendil-works/pi-ai/dist/auth/oauth/anthropic.js
+// ../../node_modules/@earendil-works/pi-ai/dist/auth/oauth/anthropic.js
 var decode = (s) => atob(s);
 var CLIENT_ID = decode("OWQxYzI1MGEtZTYxYi00NGQ5LTg4ZWQtNTk0NGQxOTYyZjVl");
 var AUTHORIZE_URL = "https://claude.ai/oauth/authorize";
@@ -181443,10 +181742,10 @@ var anthropicOAuth = {
   }
 };
 
-// node_modules/@earendil-works/pi-ai/dist/auth/oauth/github-copilot.js
+// ../../node_modules/@earendil-works/pi-ai/dist/auth/oauth/github-copilot.js
 init_github_copilot_models();
 
-// node_modules/@earendil-works/pi-ai/dist/utils/sleep.js
+// ../../node_modules/@earendil-works/pi-ai/dist/utils/sleep.js
 function sleep4(ms, signal) {
   return new Promise((resolve, reject) => {
     signal.throwIfAborted();
@@ -181462,7 +181761,7 @@ function sleep4(ms, signal) {
   });
 }
 
-// node_modules/@earendil-works/pi-ai/dist/auth/oauth/device-code.js
+// ../../node_modules/@earendil-works/pi-ai/dist/auth/oauth/device-code.js
 var CANCEL_MESSAGE = "Login cancelled";
 var TIMEOUT_MESSAGE = "Device flow timed out";
 var SLOW_DOWN_TIMEOUT_MESSAGE = "Device flow timed out after one or more slow_down responses. This is often caused by clock drift in WSL or VM environments. Please sync or restart the VM clock and try again.";
@@ -181520,7 +181819,7 @@ async function pollOAuthDeviceCodeFlow(options) {
   throw new Error(slowDownResponses > 0 ? SLOW_DOWN_TIMEOUT_MESSAGE : TIMEOUT_MESSAGE);
 }
 
-// node_modules/@earendil-works/pi-ai/dist/auth/oauth/trusted-url.js
+// ../../node_modules/@earendil-works/pi-ai/dist/auth/oauth/trusted-url.js
 function trustedHttpUrl(value) {
   if (typeof value !== "string" || !URL.canParse(value))
     return null;
@@ -181528,7 +181827,7 @@ function trustedHttpUrl(value) {
   return url.protocol === "https:" || url.protocol === "http:" ? url.href : null;
 }
 
-// node_modules/@earendil-works/pi-ai/dist/auth/oauth/github-copilot.js
+// ../../node_modules/@earendil-works/pi-ai/dist/auth/oauth/github-copilot.js
 var decode2 = (s) => atob(s);
 var CLIENT_ID2 = decode2("SXYxLmI1MDdhMDhjODdlY2ZlOTg=");
 var COPILOT_HEADERS = {
@@ -181869,7 +182168,7 @@ var githubCopilotOAuth = {
   }
 };
 
-// node_modules/@earendil-works/pi-ai/dist/auth/oauth/google-ai-ultra.js
+// ../../node_modules/@earendil-works/pi-ai/dist/auth/oauth/google-ai-ultra.js
 var AUTHORIZE_URL2 = "https://accounts.google.com/o/oauth2/v2/auth";
 var TOKEN_URL2 = "https://oauth2.googleapis.com/token";
 var QUOTA_SCOPE = "https://www.googleapis.com/auth/generative-language.peruserquota";
@@ -182071,7 +182370,7 @@ function createGoogleAiUltraOAuth(client) {
     }
   };
 }
-// node_modules/@earendil-works/pi-ai/dist/auth/oauth/kimi-coding.js
+// ../../node_modules/@earendil-works/pi-ai/dist/auth/oauth/kimi-coding.js
 var CLIENT_ID3 = "17e5f671-d194-4dfb-9706-5516cb48c098";
 var DEFAULT_OAUTH_HOST = "https://auth.kimi.com";
 var DEVICE_CODE_TIMEOUT_SECONDS = 15 * 60;
@@ -182276,7 +182575,7 @@ var kimiCodingOAuth = {
     return { headers: { Authorization: `Bearer ${credential.access}` } };
   }
 };
-// node_modules/@earendil-works/pi-ai/dist/auth/oauth/meta.js
+// ../../node_modules/@earendil-works/pi-ai/dist/auth/oauth/meta.js
 var CLIENT_ID4 = "1031625952748946";
 var AUTH_HOST = "https://auth.meta.com";
 var DEVICE_AUTHORIZATION_URL = `${AUTH_HOST}/oidc/device/authorization/`;
@@ -182432,7 +182731,7 @@ var metaOAuth = {
   }
 };
 
-// node_modules/@earendil-works/pi-ai/dist/auth/oauth/openai-chatgpt.js
+// ../../node_modules/@earendil-works/pi-ai/dist/auth/oauth/openai-chatgpt.js
 import { randomBytes } from "node:crypto";
 import { createServer as createServer2 } from "node:http";
 var DYNAMIC_CLIENT_ID = "dynamic_agent_client";
@@ -182667,7 +182966,7 @@ var openaiChatGPTOAuth = {
     return { apiKey: credential.access };
   }
 };
-// node_modules/@earendil-works/pi-ai/dist/auth/oauth/openai-codex.js
+// ../../node_modules/@earendil-works/pi-ai/dist/auth/oauth/openai-codex.js
 var _randomBytes = null;
 if (typeof process !== "undefined" && (process.versions?.node || process.versions?.bun)) {
   import("node:crypto").then((m) => {
@@ -182987,7 +183286,7 @@ var openaiCodexOAuth = {
     return { apiKey: credential.access };
   }
 };
-// node_modules/@earendil-works/pi-ai/dist/auth/oauth/openrouter.js
+// ../../node_modules/@earendil-works/pi-ai/dist/auth/oauth/openrouter.js
 var AUTHORIZE_URL5 = "https://openrouter.ai/auth";
 var TOKEN_URL5 = "https://openrouter.ai/api/v1/auth/keys";
 var LOGIN_TIMEOUT_MS = 5 * 60 * 1000;
@@ -183123,7 +183422,7 @@ var openRouterOAuth = {
   }
 };
 
-// node_modules/@earendil-works/pi-ai/dist/auth/oauth/radius.js
+// ../../node_modules/@earendil-works/pi-ai/dist/auth/oauth/radius.js
 init_radius_config();
 var CALLBACK_HOST3 = "127.0.0.1";
 var CALLBACK_PORT3 = 1456;
@@ -183361,7 +183660,7 @@ function createRadiusOAuth(options) {
   };
 }
 
-// node_modules/@earendil-works/pi-ai/dist/auth/oauth/xai.js
+// ../../node_modules/@earendil-works/pi-ai/dist/auth/oauth/xai.js
 var XAI_CLIENT_ID = "b1a00492-073a-47ea-816f-4c329264a828";
 var XAI_SCOPE = "openid profile email offline_access grok-cli:access api:access";
 var XAI_DEVICE_CODE_URL = "https://auth.x.ai/oauth2/device/code";
@@ -183535,7 +183834,7 @@ var xaiOAuth = {
   }
 };
 
-// node_modules/@earendil-works/pi-ai/dist/bun-oauth.js
+// ../../node_modules/@earendil-works/pi-ai/dist/bun-oauth.js
 function registerBunOAuthFlows() {
   registerBundledOAuthFlowLoaders({
     anthropic: () => anthropicOAuth,
@@ -183639,12 +183938,12 @@ function recordCodemodeRunSpan(context, a) {
   return record(context, RPH_SPAN_NAMES.CODEMODE_RUN, tool(a));
 }
 
-// node_modules/@earendil-works/pi-ai/dist/index.js
+// ../../node_modules/@earendil-works/pi-ai/dist/index.js
 init_lazy();
 init_credential_store();
 init_models();
 
-// node_modules/@earendil-works/pi-ai/dist/providers/faux.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/faux.js
 init_models();
 init_event_stream();
 init_streaming_json();
@@ -184129,7 +184428,7 @@ function fauxProvider(options = {}) {
   };
 }
 
-// node_modules/@earendil-works/pi-ai/dist/index.js
+// ../../node_modules/@earendil-works/pi-ai/dist/index.js
 init_session_resources();
 init_event_stream();
 init_identity();
@@ -184881,6 +185180,52 @@ function createRphModels(options = {}) {
   });
 }
 
+// src/prompts/zones/tools.ts
+function object2(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+function properties(fields) {
+  return Object.fromEntries(Object.keys(fields).sort().map((key) => [key, compact(fields[key])]));
+}
+function compact(value) {
+  if (Array.isArray(value))
+    return value.map(compact);
+  if (!object2(value))
+    return value;
+  const result = Object.create(null);
+  for (const key of Object.keys(value).sort()) {
+    const part = value[key];
+    if (key === "$schema" || key === "$id" || key === "additionalProperties" && part === false)
+      continue;
+    if (["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"].includes(key) && object2(part))
+      result[key] = properties(part);
+    else if (["const", "enum", "default", "examples"].includes(key))
+      result[key] = part;
+    else
+      result[key] = compact(part);
+  }
+  return result;
+}
+function parameters(schema) {
+  const fields = compact(schema);
+  if (fields.type === "object")
+    delete fields.type;
+  fields.properties ??= {};
+  return fields;
+}
+var activeToolSection = section("z0.tools", async ({ agent, read, conversationId }, ctx) => {
+  const policy = (await read.snapshot(ActorState, conversationId, ctx))?.tools;
+  const overrides = isActorToolMap(policy) ? policy : undefined;
+  const tools = agent.tools.filter((tool) => !tool.deferred && overrides?.[tool.name] !== "deferred" && overrides?.[tool.name] !== "off").sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+  if (!tools.length)
+    return;
+  return JSON.stringify(tools.map((tool) => ({
+    name: tool.name,
+    summary: tool.description.trim().split(/\r?\n/, 1)[0].replace(/\s+/g, " "),
+    parameters: parameters(tool.parameters)
+  })));
+}, { tag: false });
+
 // src/core/session/engine.ts
 function createCoreSessionExtensions(deps = {}) {
   const models = deps.models ?? createRphModels();
@@ -184900,6 +185245,7 @@ function createCoreSessionExtensions(deps = {}) {
   });
   const retry = createRetryExtension(getHarness, deps.retry);
   const core = defineExtension({ name: "rph.core", tasks: [RoomDelivery, DelegationTask, SeatTurnTask], sections: [
+    activeToolSection,
     section("rph.actor", async ({ read, conversationId }, ctx) => {
       const actor = await read.snapshot(ActorState, conversationId, ctx);
       if (!actor?.id)
@@ -184960,7 +185306,7 @@ function createCoreSessionExtensions(deps = {}) {
       guidance.close();
   } };
 }
-// node_modules/@earendil-works/chord/dist/sqlite/node.js
+// ../../node_modules/@earendil-works/chord/dist/sqlite/node.js
 import { mkdir as mkdir2 } from "node:fs/promises";
 import { dirname as dirname3 } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -185136,7 +185482,7 @@ async function openNodeSqliteDatabase(path, options = {}) {
   }
 }
 
-// node_modules/@earendil-works/pi-durable/dist/storage/sqlite/rows.js
+// ../../node_modules/@earendil-works/pi-durable/dist/storage/sqlite/rows.js
 var parseJson4 = (value) => JSON.parse(value);
 var encodeJson2 = (value) => JSON.stringify(value);
 var scopeColumns2 = (scope) => {
@@ -185179,7 +185525,7 @@ function documentRow(record) {
   ];
 }
 
-// node_modules/@earendil-works/pi-durable/dist/storage/sqlite/statements.js
+// ../../node_modules/@earendil-works/pi-durable/dist/storage/sqlite/statements.js
 async function readRows(executor, sql, values) {
   const rows = [];
   for (const array of jsonArrays(values.map((value) => JSON.stringify(value)))) {
@@ -185246,7 +185592,7 @@ function jsonArrays(parts) {
   return arrays;
 }
 
-// node_modules/@earendil-works/pi-durable/dist/storage/sqlite/commit.js
+// ../../node_modules/@earendil-works/pi-durable/dist/storage/sqlite/commit.js
 var claimOf2 = (write) => {
   switch (write.type) {
     case "conversation":
@@ -185576,7 +185922,7 @@ class PendingWrites {
   }
 }
 
-// node_modules/@earendil-works/pi-durable/dist/storage/sqlite/schema.js
+// ../../node_modules/@earendil-works/pi-durable/dist/storage/sqlite/schema.js
 var TABLE_NAMES = {
   durableSchema: "durable_schema",
   durableMetadata: "durable_metadata",
@@ -185620,7 +185966,7 @@ function createSqliteSchema(prefix) {
 }
 var DEFAULT_SQLITE_SCHEMA = createSqliteSchema();
 
-// node_modules/@earendil-works/pi-durable/dist/storage/sqlite/migrations.js
+// ../../node_modules/@earendil-works/pi-durable/dist/storage/sqlite/migrations.js
 function createSqliteMigrations(schema) {
   const { tables, indexes } = schema;
   const initialSchema = [
@@ -185750,7 +186096,7 @@ async function applySqliteMigrationsForSchema(database, schema, migrations = cre
   await applySqliteMigrations(database, migrations, { table: schema.tables.durableSchema });
 }
 
-// node_modules/@earendil-works/pi-durable/dist/storage/sqlite/storage.js
+// ../../node_modules/@earendil-works/pi-durable/dist/storage/sqlite/storage.js
 var cursorId = (cursor) => {
   const after = cursor?.after;
   if (after === undefined)
@@ -186221,7 +186567,7 @@ class SqliteStorage {
   }
 }
 
-// node_modules/@earendil-works/pi-durable/dist/storage/sqlite/node.js
+// ../../node_modules/@earendil-works/pi-durable/dist/storage/sqlite/node.js
 async function openNodeSqliteStorage(path, options = {}) {
   const { prefix, ...databaseOptions } = options;
   if (prefix !== undefined)
@@ -187140,7 +187486,7 @@ function createSpendLimitGate(getHarness, readSpend) {
   })] });
 }
 
-// node_modules/@earendil-works/pi-codemode/dist/ranking.js
+// ../../node_modules/@earendil-works/pi-codemode/dist/ranking.js
 function rankDocuments(query, documents, limit) {
   const queryTerms = new Set(tokenize2(query));
   if (queryTerms.size === 0 || documents.length === 0 || limit <= 0)
@@ -187272,7 +187618,7 @@ function schemaText(schema, root, parts, seen) {
   }
 }
 
-// node_modules/@earendil-works/pi-codemode/dist/discovery.js
+// ../../node_modules/@earendil-works/pi-codemode/dist/discovery.js
 var DISCOVERY_GLOBALS = ["api", "searchTools", "describeTool", "describeNamespace"];
 var DEFAULT_SEARCH_LIMIT = 8;
 function discover(catalog, global2, args) {
@@ -187696,7 +188042,7 @@ function union4(types) {
   return unique.length === 0 ? "never" : unique.join(" | ");
 }
 
-// node_modules/@earendil-works/pi-durable/dist/tool-search/tool-search.js
+// ../../node_modules/@earendil-works/pi-durable/dist/tool-search/tool-search.js
 var TOOL_SEARCH_TOOL_NAME = "tool_search";
 var DEFAULT_TOOL_SEARCH_LIMIT = 8;
 var TOOL_SEARCH_DESCRIPTION = `# Tool discovery
@@ -187880,7 +188226,7 @@ import { isAbsolute as isAbsolute3 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 import { Worker } from "node:worker_threads";
 
-// node_modules/@earendil-works/pi-durable/dist/tools/image.js
+// ../../node_modules/@earendil-works/pi-durable/dist/tools/image.js
 var PNG_SIGNATURE = [137, 80, 78, 71, 13, 10, 26, 10];
 var HEADER_BYTES = 32;
 var BLOCK_BYTES = 64 * 1024;
@@ -188040,7 +188386,7 @@ function startsWithAscii(buffer, offset, text) {
   return true;
 }
 
-// node_modules/@earendil-works/pi-durable/dist/tools/image-processor.js
+// ../../node_modules/@earendil-works/pi-durable/dist/tools/image-processor.js
 var DEFAULT_IMAGE_LIMITS = { maxWidth: 2000, maxHeight: 2000, maxBytes: 4.5 * 1024 * 1024 };
 function imageLimits(model) {
   const resize = model?.inputLimits?.images?.resize;
@@ -188080,7 +188426,7 @@ function base64Length(byteLength) {
   return Math.ceil(byteLength / 3) * 4;
 }
 
-// node_modules/@earendil-works/pi-durable/dist/images/fit.js
+// ../../node_modules/@earendil-works/pi-durable/dist/images/fit.js
 async function fitImage(bytes, mimeType, limits, processor) {
   let prepared;
   try {
@@ -188155,14 +188501,14 @@ async function fitResult(call, result, processor, api, context) {
   return { ...result, output: fitted.content, diagnostics: [...result.diagnostics ?? [], note] };
 }
 
-// node_modules/@earendil-works/pi-durable/dist/tools/env.js
+// ../../node_modules/@earendil-works/pi-durable/dist/tools/env.js
 function requireEnv(api) {
   if (api.env === undefined)
     throw new Error("No execution environment is configured");
   return api.env;
 }
 
-// node_modules/@earendil-works/pi-durable/dist/tools/bash.js
+// ../../node_modules/@earendil-works/pi-durable/dist/tools/bash.js
 var MAX_TIMEOUT_SECONDS = 2147483647 / 1000;
 var bashSchema = obj({
   command: str({ description: "Bash command to execute" }),
@@ -188258,7 +188604,7 @@ function createBashTool(options) {
   });
 }
 
-// node_modules/diff/libesm/diff/base.js
+// ../../node_modules/diff/libesm/diff/base.js
 class Diff {
   diff(oldStr, newStr, options = {}) {
     let callback;
@@ -188458,12 +188804,12 @@ class Diff {
   }
 }
 
-// node_modules/diff/libesm/diff/character.js
+// ../../node_modules/diff/libesm/diff/character.js
 class CharacterDiff extends Diff {
 }
 var characterDiff = new CharacterDiff;
 
-// node_modules/diff/libesm/util/string.js
+// ../../node_modules/diff/libesm/util/string.js
 function longestCommonPrefix(str1, str2) {
   let i;
   for (i = 0;i < str1.length && i < str2.length; i++) {
@@ -188591,7 +188937,7 @@ function leadingAndTrailingWs(string, segmenter) {
   return [head, tail];
 }
 
-// node_modules/diff/libesm/diff/word.js
+// ../../node_modules/diff/libesm/diff/word.js
 var extendedWordChars = "a-zA-Z0-9_\\u{AD}\\u{C0}-\\u{D6}\\u{D8}-\\u{F6}\\u{F8}-\\u{2C6}\\u{2C8}-\\u{2D7}\\u{2DE}-\\u{2FF}\\u{1E00}-\\u{1EFF}";
 var tokenizeIncludingWhitespace = new RegExp(`[${extendedWordChars}]+|\\s+|[^${extendedWordChars}]`, "ug");
 
@@ -188727,7 +189073,7 @@ class WordsWithSpaceDiff extends Diff {
 }
 var wordsWithSpaceDiff = new WordsWithSpaceDiff;
 
-// node_modules/diff/libesm/diff/line.js
+// ../../node_modules/diff/libesm/diff/line.js
 class LineDiff extends Diff {
   constructor() {
     super(...arguments);
@@ -188780,7 +189126,7 @@ function tokenize3(value, options) {
   return retLines;
 }
 
-// node_modules/diff/libesm/diff/sentence.js
+// ../../node_modules/diff/libesm/diff/sentence.js
 function isSentenceEndPunct(char) {
   return char == "." || char == "!" || char == "?";
 }
@@ -188810,7 +189156,7 @@ class SentenceDiff extends Diff {
 }
 var sentenceDiff = new SentenceDiff;
 
-// node_modules/diff/libesm/diff/css.js
+// ../../node_modules/diff/libesm/diff/css.js
 class CssDiff extends Diff {
   tokenize(value) {
     return value.split(/([{}:;,]|\s+)/);
@@ -188818,7 +189164,7 @@ class CssDiff extends Diff {
 }
 var cssDiff = new CssDiff;
 
-// node_modules/diff/libesm/diff/json.js
+// ../../node_modules/diff/libesm/diff/json.js
 class JsonDiff extends Diff {
   constructor() {
     super(...arguments);
@@ -188887,7 +189233,7 @@ function canonicalize2(obj, stack, replacementStack, replacer, key) {
   return canonicalizedObj;
 }
 
-// node_modules/diff/libesm/diff/array.js
+// ../../node_modules/diff/libesm/diff/array.js
 class ArrayDiff extends Diff {
   tokenize(value) {
     return value.slice();
@@ -188901,7 +189247,7 @@ class ArrayDiff extends Diff {
 }
 var arrayDiff = new ArrayDiff;
 
-// node_modules/diff/libesm/patch/create.js
+// ../../node_modules/diff/libesm/patch/create.js
 var INCLUDE_HEADERS = {
   includeIndex: true,
   includeUnderline: true,
@@ -189093,7 +189439,7 @@ function splitLines(text) {
   return result;
 }
 
-// node_modules/@earendil-works/pi-durable/dist/tools/edit-diff.js
+// ../../node_modules/@earendil-works/pi-durable/dist/tools/edit-diff.js
 function detectLineEnding(content) {
   const crlfIdx = content.indexOf(`\r
 `);
@@ -189418,21 +189764,21 @@ function generateDiffString(oldContent, newContent, contextLines = 4) {
 `), firstChangedLine };
 }
 
-// node_modules/@earendil-works/pi-durable/dist/env/decode.js
+// ../../node_modules/@earendil-works/pi-durable/dist/env/decode.js
 function rangeDecoder() {
   return new TextDecoder("utf-8", { ignoreBOM: true });
 }
 function startsWithBom(firstBytes) {
   return firstBytes[0] === 239 && firstBytes[1] === 187 && firstBytes[2] === 191;
 }
-// node_modules/@earendil-works/pi-durable/dist/env/index.js
+// ../../node_modules/@earendil-works/pi-durable/dist/env/index.js
 function getOrThrow(result) {
   if (!result.ok)
     throw result.error;
   return result.value;
 }
 
-// node_modules/@earendil-works/pi-durable/dist/tools/file-mutation-queue.js
+// ../../node_modules/@earendil-works/pi-durable/dist/tools/file-mutation-queue.js
 var queues = new Map;
 async function mutationKey(env, path, context) {
   const absolutePath = getOrThrow(await env.absolutePath(path, context));
@@ -189471,7 +189817,7 @@ async function withFileMutationQueue(env, path, fn, context) {
   }
 }
 
-// node_modules/@earendil-works/pi-durable/dist/tools/path-utils.js
+// ../../node_modules/@earendil-works/pi-durable/dist/tools/path-utils.js
 var UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 var NARROW_NO_BREAK_SPACE = " ";
 function normalizeToolPath(path) {
@@ -189497,7 +189843,7 @@ async function resolveReadToolPath(env, path, context) {
   return resolved;
 }
 
-// node_modules/@earendil-works/pi-durable/dist/tools/edit.js
+// ../../node_modules/@earendil-works/pi-durable/dist/tools/edit.js
 var replaceEditSchema = obj({
   oldText: str({
     description: "Exact text for one targeted replacement. It must be unique in the original file and must not overlap with any other edits[].oldText in the same call."
@@ -189600,7 +189946,7 @@ function createEditTool() {
   });
 }
 
-// node_modules/@earendil-works/pi-durable/dist/tools/read.js
+// ../../node_modules/@earendil-works/pi-durable/dist/tools/read.js
 var readSchema = obj({
   path: str({ description: "Path to the file to read (relative or absolute)" }),
   offset: opt(num({ description: "Line number to start reading from (1-indexed)" })),
@@ -189791,7 +190137,7 @@ async function readText(reader, path, offset, limit, context) {
   };
 }
 
-// node_modules/@earendil-works/pi-durable/dist/tools/write.js
+// ../../node_modules/@earendil-works/pi-durable/dist/tools/write.js
 var writeSchema = obj({
   path: str({ description: "Path to the file to write (relative or absolute)" }),
   content: str({ description: "Content to write to the file" })
@@ -189816,7 +190162,7 @@ function createWriteTool() {
     }
   });
 }
-// node_modules/@earendil-works/pi-durable/dist/tools/index.js
+// ../../node_modules/@earendil-works/pi-durable/dist/tools/index.js
 function createCodingTools(options = {}) {
   return defineExtension({
     name: "coding-tools",
@@ -190446,7 +190792,7 @@ function createRoom({ harness, rooms, rootActorId }, id, self2) {
   const index = self2.follow((observer, ctx) => harness.observeDoc(Rooms, observer, ctx));
   const room = self2.derive([index], ([all]) => {
     const found = all.byId["room:" + id];
-    return found && visibleRoom(found, seatId(rootActorId)) ? found : emptyRoom(id);
+    return found && visibleRoom(found, seatId(rootActorId)) ? canonicalRoom(found) : emptyRoom(id);
   });
   return {
     room,
@@ -190788,7 +191134,7 @@ function zonedPromptHook({ statelessWindow = false } = {}) {
   });
 }
 
-// node_modules/@earendil-works/pi-durable/dist/codemode/models.js
+// ../../node_modules/@earendil-works/pi-durable/dist/codemode/models.js
 var CODEMODE_INTERNAL_PREFIX = "pi.codemode.";
 var CLASSIFY_TOOL = `${CODEMODE_INTERNAL_PREFIX}models.classify`;
 var GENERATE_IMAGES_TOOL = `${CODEMODE_INTERNAL_PREFIX}models.generateImages`;
@@ -190804,7 +191150,7 @@ var MODELS_DESCRIPTION = [
 `);
 var ModelCallParameters = obj({ model: unknown(), context: unknown() }, { open: true });
 
-// node_modules/@earendil-works/pi-durable/dist/codemode/describe.js
+// ../../node_modules/@earendil-works/pi-durable/dist/codemode/describe.js
 var TEXT_OUTPUT_SCHEMA = { type: "string" };
 function declarationOf(tool) {
   return {
@@ -190836,7 +191182,7 @@ function namespacesOf(extensions) {
   return namespaces;
 }
 
-// node_modules/@earendil-works/pi-durable/dist/codemode/codemode.js
+// ../../node_modules/@earendil-works/pi-durable/dist/codemode/codemode.js
 var CODEMODE_MODULE_VERSION = 3;
 var CodemodeRunDoc = defineDoc({
   kind: "pi.codemode.run",
@@ -192121,7 +192467,10 @@ function createRoomTools(router, text = guidanceText()) {
     structuredOutputSchema: {},
     async execute(args, api, ctx) {
       const actor = await router.actorId(api, ctx);
-      return actor ? result(await router.say(actor, args, ctx)) : failure("actor_missing");
+      const to = Array.isArray(args.to) ? args.to.map(canonicalizeActorId) : canonicalizeActorId(args.to);
+      if (to === "*" && args.to !== "*")
+        return failure("invalid_recipient");
+      return actor ? result(await router.say(canonicalizeActorId(actor), { ...args, to }, ctx)) : failure("actor_missing");
     }
   });
   const listenTool = defineTool({
@@ -192132,7 +192481,8 @@ function createRoomTools(router, text = guidanceText()) {
     replay: "safe",
     structuredOutputSchema: {},
     async execute(args, api, ctx) {
-      const received = await router.listen(args, api, ctx);
+      const from = typeof args.from === "string" ? canonicalizeActorId(args.from) : args.from?.map(canonicalizeActorId);
+      const received = await router.listen({ ...args, from }, api, ctx);
       if (!received)
         return result({ status: "expired" });
       return "kind" in received ? received : result(received);
@@ -192140,8 +192490,9 @@ function createRoomTools(router, text = guidanceText()) {
     async cancel(args, api, ctx) {
       const actor = await router.actorId(api, ctx);
       if (actor)
-        await api.commit((tx) => clearWaitEdge(tx, "actor:" + actor, "wait:" + api.taskId), ctx);
-      await router.cancel?.(args, api, ctx);
+        await api.commit((tx) => clearWaitEdge(tx, "actor:" + canonicalizeActorId(actor), "wait:" + api.taskId), ctx);
+      const from = typeof args.from === "string" ? canonicalizeActorId(args.from) : args.from?.map(canonicalizeActorId);
+      await router.cancel?.({ ...args, from }, api, ctx);
     }
   });
   const writeTool = router.writePart ? [defineTool({
@@ -192239,7 +192590,7 @@ function createWindowTool({ harness, windowOp: windowOp2 = windowOp, listWindow,
           rooms: visibleRooms.map((r) => ({
             id: r.id,
             revision: r.revision,
-            members: r.members,
+            members: r.members.map(canonicalizeActorId),
             partNames: Object.keys(r.parts),
             messageCount: r.messageCount
           }))
@@ -192250,7 +192601,7 @@ function createWindowTool({ harness, windowOp: windowOp2 = windowOp, listWindow,
         const actor = room ? await room.actorId(api, ctx) : undefined;
         const views = await Promise.all(openNames.map(async (roomName) => {
           const found = actor && room?.readRoom ? await room.readRoom(actor, roomName, ctx) : null;
-          return found ? { id: found.id, revision: found.revision, members: found.members, parts: found.parts, messageCount: found.messageCount } : { name: roomName, exists: false };
+          return found ? { id: found.id, revision: found.revision, members: found.members.map(canonicalizeActorId), parts: found.parts, messageCount: found.messageCount } : { name: roomName, exists: false };
         }));
         return result(Array.isArray(open) ? { rooms: views } : views[0]);
       }
@@ -192357,12 +192708,81 @@ function createRphToolsExtensions(options) {
 import { execFile as execFile2 } from "node:child_process";
 import { createHash as createHash9, randomBytes as randomBytes3 } from "node:crypto";
 import { createWriteStream as createWriteStream3, existsSync as existsSync4 } from "node:fs";
-import { chmod, mkdir as mkdir5, readdir as readdir3, rename as rename3, rm as rm2 } from "node:fs/promises";
+import { chmod, mkdir as mkdir5, readdir as readdir3, readFile as readFile5, rename as rename3, rm as rm2 } from "node:fs/promises";
 import { homedir } from "node:os";
-import { delimiter as delimiter2, join as join6, resolve as resolve5 } from "node:path";
+import { delimiter as delimiter2, join as join6, resolve as resolve6 } from "node:path";
 import { Readable as Readable2 } from "node:stream";
 import { pipeline as pipeline3 } from "node:stream/promises";
 import { promisify as promisify3 } from "node:util";
+
+// src/daemon/postgres/pgvector.ts
+var PORTABLE_PGVECTOR_VERSION = "0.8.0";
+function meetsPgVectorMinimum(version) {
+  const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[\w.-]+)?(?:\+[\w.-]+)?$/.exec(version);
+  if (!match)
+    return false;
+  const minimum = PORTABLE_PGVECTOR_VERSION.split(".");
+  for (let i = 0;i < minimum.length; i++) {
+    const difference = Number(match[i + 1]) - Number(minimum[i]);
+    if (difference)
+      return difference > 0;
+  }
+  return !match[4];
+}
+function enabledPgVector(version, halfvec) {
+  return { available: true, enabled: true, version, halfvecSupported: halfvec && meetsPgVectorMinimum(version) };
+}
+var extension3 = (sql) => sql`
+  SELECT default_version, installed_version FROM pg_catalog.pg_available_extensions WHERE name = 'vector'
+`;
+async function probePgVector(sql, managed = false) {
+  let available = false;
+  let version;
+  try {
+    const probe = async (tx) => {
+      const [row] = await extension3(tx);
+      if (!row) {
+        return { available: false, enabled: false, halfvecSupported: false, reason: "extension_not_installed" };
+      }
+      available = true;
+      version = row.installed_version ?? row.default_version ?? undefined;
+      let installed = row.installed_version;
+      const upgrade = managed && installed && !meetsPgVectorMinimum(installed) && row.default_version && meetsPgVectorMinimum(row.default_version);
+      if (!installed && row.default_version || upgrade) {
+        const [prior] = await tx`SHOW statement_timeout`;
+        await tx`SET LOCAL statement_timeout = '30s'`;
+        if (upgrade)
+          await tx`ALTER EXTENSION vector UPDATE`;
+        else
+          await tx`CREATE EXTENSION IF NOT EXISTS vector`;
+        await tx`SELECT set_config('statement_timeout', ${prior.statement_timeout}, true)`;
+        installed = (await extension3(tx))[0]?.installed_version;
+      }
+      if (!installed) {
+        return { available, enabled: false, version, halfvecSupported: false, reason: "extension_not_enabled" };
+      }
+      const [type] = await tx`
+        SELECT EXISTS (
+          SELECT 1 FROM pg_catalog.pg_type t
+          JOIN pg_catalog.pg_depend d ON d.classid = 'pg_catalog.pg_type'::regclass AND d.objid = t.oid
+          JOIN pg_catalog.pg_extension e ON d.refclassid = 'pg_catalog.pg_extension'::regclass AND d.refobjid = e.oid
+          WHERE t.typname = 'halfvec' AND d.deptype = 'e' AND e.extname = 'vector'
+        ) AS halfvec
+      `;
+      return enabledPgVector(installed, type.halfvec);
+    };
+    return await ("savepoint" in sql ? sql.savepoint(probe) : sql.begin((tx) => tx.savepoint(probe)));
+  } catch (error) {
+    const code = error?.code;
+    return {
+      available,
+      enabled: false,
+      ...version && { version },
+      halfvecSupported: false,
+      reason: code || error instanceof Error && error.message || "extension_probe_failed"
+    };
+  }
+}
 
 // src/daemon/postgres/cache-lock.ts
 import { open as open3, stat as stat6, unlink as unlink2 } from "node:fs/promises";
@@ -192402,87 +192822,30 @@ import { execFile } from "node:child_process";
 import { createHash as createHash8 } from "node:crypto";
 import { createReadStream as createReadStream3, createWriteStream as createWriteStream2, existsSync as existsSync3 } from "node:fs";
 import { copyFile, link, lstat as lstat2, mkdir as mkdir4, mkdtemp, readFile as readFile4, readdir as readdir2, realpath as realpath4, rename as rename2, rm, writeFile as writeFile2 } from "node:fs/promises";
-import { basename as basename3, dirname as dirname4, join as join5 } from "node:path";
+import { basename as basename3, dirname as dirname4, join as join5, resolve as resolve5 } from "node:path";
+import { fileURLToPath as fileURLToPath3 } from "node:url";
 import { pipeline as pipeline2 } from "node:stream/promises";
 import { promisify as promisify2 } from "node:util";
-
-// src/daemon/postgres/pgvector.ts
-var PORTABLE_PGVECTOR_VERSION = "0.8.0";
-function meetsPgVectorMinimum(version) {
-  const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[\w.-]+)?(?:\+[\w.-]+)?$/.exec(version);
-  if (!match)
-    return false;
-  const minimum = PORTABLE_PGVECTOR_VERSION.split(".");
-  for (let i = 0;i < minimum.length; i++) {
-    const difference = Number(match[i + 1]) - Number(minimum[i]);
-    if (difference)
-      return difference > 0;
-  }
-  return !match[4];
-}
-function enabledPgVector(version, halfvec) {
-  return { available: true, enabled: true, version, halfvecSupported: halfvec && meetsPgVectorMinimum(version) };
-}
-var extension3 = (sql) => sql`
-  SELECT default_version, installed_version FROM pg_catalog.pg_available_extensions WHERE name = 'vector'
-`;
-async function probePgVector(sql) {
-  let available = false;
-  let version;
-  try {
-    const probe = async (tx) => {
-      const [row] = await extension3(tx);
-      if (!row) {
-        return { available: false, enabled: false, halfvecSupported: false, reason: "extension_not_installed" };
-      }
-      available = true;
-      version = row.installed_version ?? row.default_version ?? undefined;
-      let installed = row.installed_version;
-      if (!installed && row.default_version) {
-        await tx`CREATE EXTENSION IF NOT EXISTS vector`;
-        installed = (await extension3(tx))[0]?.installed_version;
-      }
-      if (!installed) {
-        return { available, enabled: false, version, halfvecSupported: false, reason: "extension_not_enabled" };
-      }
-      const [type] = await tx`
-        SELECT EXISTS (
-          SELECT 1 FROM pg_catalog.pg_type t
-          JOIN pg_catalog.pg_depend d ON d.classid = 'pg_catalog.pg_type'::regclass AND d.objid = t.oid
-          JOIN pg_catalog.pg_extension e ON d.refclassid = 'pg_catalog.pg_extension'::regclass AND d.refobjid = e.oid
-          WHERE t.typname = 'halfvec' AND d.deptype = 'e' AND e.extname = 'vector'
-        ) AS halfvec
-      `;
-      return enabledPgVector(installed, type.halfvec);
-    };
-    return await ("savepoint" in sql ? sql.savepoint(probe) : sql.begin(probe));
-  } catch (error) {
-    const code = error?.code;
-    return {
-      available,
-      enabled: false,
-      ...version && { version },
-      halfvecSupported: false,
-      reason: code || error instanceof Error && error.message || "extension_probe_failed"
-    };
-  }
-}
-
-// src/daemon/postgres/pgvector-bundle.ts
 var exec = promisify2(execFile);
 var registry3 = "https://ghcr.io/v2/homebrew/core/pgvector/blobs/sha256:";
 var pgdg = "https://apt-archive.postgresql.org/pub/repos/apt/pool/main/p/pgvector/postgresql-17-pgvector_0.8.7-2.pgdg22.04%2B1_";
 var PGVECTOR_PLATFORMS = {
-  "darwin-arm64": { library: "vector.dylib", sha256: "01dc0c82b633a46b651ca07ef6f46e2ebee35d73bc690163ac58b0514fc3e0d1" },
+  "darwin-arm64": {
+    library: "vector.dylib",
+    sha256: "01dc0c82b633a46b651ca07ef6f46e2ebee35d73bc690163ac58b0514fc3e0d1",
+    directorySha256: "369b59899e225d681f4746061b3f042fe88f103db4d05efe7e5fc084e06c6ee5"
+  },
   "darwin-x64": { library: "vector.dylib" },
   "linux-x64": {
     library: "vector.so",
     sha256: "c19b2990a748acfd11ece70fff7024b52baa1a27e72de3958467a3d97810b044",
+    directorySha256: "fefc8be0ffeeab74a7031a367cf11d826d1796a322bbe4bb5c3669df0e77578d",
     deb: { url: pgdg + "amd64.deb", expectedSha256: "b193e61064e9b9d3535c7ab6b12ce0db004418ef2f7e48f8addc61f6c0bad9f7" }
   },
   "linux-arm64": {
     library: "vector.so",
     sha256: "069cd51a35f872f1baa4e4cc14e11f37732f92e0c7bad8e95b75358f6316d333",
+    directorySha256: "c42a2afe3f10598e4a86b09f9bf8016aacefd5c7fc72c3fc21793ec152041de7",
     deb: { url: pgdg + "arm64.deb", expectedSha256: "32585a7231734cc022086c44d94e1f7fe27600596eb32186fa673ed3064453ab" }
   }
 };
@@ -192494,6 +192857,15 @@ function pgVectorCompanionSpec(options = {}) {
   const platform = PGVECTOR_PLATFORMS[key];
   if (!platform)
     return;
+  if ("directorySha256" in platform) {
+    const here = dirname4(fileURLToPath3(import.meta.url));
+    const root = basename3(here) === "postgres" ? resolve5(here, "../../..") : resolve5(here, basename3(here) === "workers" ? "../.." : "..");
+    for (const base of ["dist", "assets"]) {
+      const directory = join5(root, base, "pgvector", key);
+      if (existsSync3(directory))
+        return { directory, expectedSha256: platform.directorySha256 };
+    }
+  }
   const expectedSha256 = options.expectedSha256 ?? process.env.RPH_PGVECTOR_SHA256 ?? "";
   const { RPH_PGVECTOR_ARCHIVE: archive, RPH_PGVECTOR_DIR: directory, RPH_PGVECTOR_BASE_URL: base } = process.env;
   if (archive)
@@ -192512,7 +192884,7 @@ function pgVectorCompanionSpec(options = {}) {
     return { url: registry3 + platform.sha256, expectedSha256: platform.sha256 };
 }
 async function download(url) {
-  const signal = AbortSignal.timeout(5000);
+  const signal = AbortSignal.timeout(30000);
   const headers = new Headers;
   if (url.startsWith(registry3)) {
     const auth = await fetch("https://ghcr.io/token?service=ghcr.io&scope=repository:homebrew/core/pgvector:pull", { signal });
@@ -192627,10 +192999,12 @@ async function versionOf(controlFile) {
     throw new Error("pgvector requires version >= " + PORTABLE_PGVECTOR_VERSION);
   return version;
 }
-async function cachedVersion(receipt, expected, target, library) {
+async function cachedVersion(receipt, expected, target, library, directory) {
   const [pin, digest, ...scripts] = (await readFile4(receipt, "utf8")).trim().split(`
 `);
   if (pin !== expected || !digest || !scripts.every((name) => script.test(name)))
+    return;
+  if (directory && digest !== pin)
     return;
   const version = await versionOf(join5(target.extension, control));
   if (!scripts.includes("vector--" + version + ".sql"))
@@ -192678,8 +193052,8 @@ async function installPgVectorCompanion(pgRoot, options = {}) {
     return await withFileLock(join5(root, ".pgvector.lock"), async () => {
       const target = await targetLayout(root);
       const receipt = join5(root, ".pgvector.sha256");
-      if ("url" in spec) {
-        const version = await cachedVersion(receipt, expected, target, library).catch(() => {
+      if ("url" in spec || "directory" in spec && "directorySha256" in platform && expected === platform.directorySha256) {
+        const version = await cachedVersion(receipt, expected, target, library, "directory" in spec).catch(() => {
           return;
         });
         if (version)
@@ -192719,7 +193093,7 @@ async function installPgVectorCompanion(pgRoot, options = {}) {
       } finally {
         await rm(stage, { recursive: true, force: true });
       }
-    }, 6000);
+    }, 30000);
   } catch (error) {
     return { installed: false, reason: error instanceof Error ? error.message : String(error) };
   }
@@ -192762,7 +193136,7 @@ var PORTABLE_SPECS = {
 };
 var exe = (name) => process.platform === "win32" ? `${name}.exe` : name;
 async function probeBinDir(binDir, source) {
-  const dir = resolve5(binDir);
+  const dir = resolve6(binDir);
   const initdb = join6(dir, exe("initdb"));
   const postgres = join6(dir, exe("postgres"));
   const pgCtl = join6(dir, exe("pg_ctl"));
@@ -192804,8 +193178,18 @@ function systemCandidates() {
     dirs.add(dir);
   return [...dirs];
 }
+async function hasVector(binaries) {
+  try {
+    const { stdout } = await execFileAsync2(join6(binaries.binDir, exe("pg_config")), ["--sharedir"], { timeout: 3000 });
+    const control = await readFile5(join6(stdout.trim(), "extension", "vector.control"), "utf8");
+    const version = /^\s*default_version\s*=\s*'([^']+)'/m.exec(control)?.[1];
+    return Boolean(version && meetsPgVectorMinimum(version));
+  } catch {
+    return false;
+  }
+}
 function defaultPgCacheDir() {
-  return resolve5(process.env.RPE_PG_CACHE_DIR || process.env.RPH_PG_CACHE_DIR || join6(homedir(), ".local", "share", "rpe", "pg-bin"));
+  return resolve6(process.env.RPE_PG_CACHE_DIR || process.env.RPH_PG_CACHE_DIR || join6(homedir(), ".local", "share", "rpe", "pg-bin"));
 }
 async function findExtractedBinDir(root) {
   if (existsSync4(join6(root, "bin", exe("postgres"))))
@@ -192889,7 +193273,7 @@ async function resolvePortablePostgres(cacheDir, onProgress) {
       const extractedBin = await findExtractedBinDir(stageDir);
       if (!extractedBin)
         throw new Error("Downloaded PostgreSQL archive is missing bin/postgres");
-      const extractedRoot = resolve5(extractedBin, "..");
+      const extractedRoot = resolve6(extractedBin, "..");
       if (process.platform !== "win32") {
         for (const name of ["initdb", "postgres", "pg_ctl"]) {
           const p = join6(extractedBin, name);
@@ -192913,9 +193297,9 @@ var cachedResolution;
 var cachedKey = "";
 async function resolvePostgresBinaries(options = {}) {
   const explicit = options.pgBinDir || process.env.RPE_PG_BIN || process.env.RPH_PG_BIN;
-  const cacheDir = options.cacheDir ? resolve5(options.cacheDir) : defaultPgCacheDir();
+  const cacheDir = options.cacheDir ? resolve6(options.cacheDir) : defaultPgCacheDir();
   const companionSpec = pgVectorCompanionSpec(options);
-  const key = JSON.stringify([explicit, cacheDir, companionSpec]);
+  const key = JSON.stringify([explicit, cacheDir, companionSpec, options.clusterMajor]);
   if (cachedResolution && cachedKey === key)
     return cachedResolution;
   const task = (async () => {
@@ -192926,16 +193310,27 @@ async function resolvePostgresBinaries(options = {}) {
         throw new Error(`PostgreSQL 16+ binaries not found at configured path: ${explicit}`);
       return found;
     }
+    let system;
     for (const dir of systemCandidates()) {
       const found = await probeBinDir(dir, "system");
-      if (found)
+      if (!found || options.clusterMajor && found.major !== options.clusterMajor)
+        continue;
+      if (await hasVector(found))
         return found;
+      system ??= found;
     }
+    if (options.clusterMajor && options.clusterMajor !== 17) {
+      if (system)
+        return system;
+      throw new Error(`PostgreSQL ${options.clusterMajor} required for existing cluster`);
+    }
+    if (!companionSpec && system)
+      return system;
     const binaries = await resolvePortablePostgres(cacheDir, options.onProgress);
     if (companionSpec) {
-      const result = await installPgVectorCompanion(resolve5(binaries.binDir, ".."), { companionSpec });
+      const result = await installPgVectorCompanion(resolve6(binaries.binDir, ".."), { companionSpec });
       if (!result.installed) {
-        options.onProgress?.({ phase: "resolving", message: `Optional pgvector unavailable: ${result.reason}` });
+        throw new Error(`Portable pgvector installation failed: ${result.reason}`);
       }
     }
     return binaries;
@@ -192953,16 +193348,16 @@ async function resolvePostgresBinaries(options = {}) {
 // src/daemon/postgres/cluster.ts
 import { execFile as execFile3, spawn as spawn2 } from "node:child_process";
 import { existsSync as existsSync5 } from "node:fs";
-import { chmod as chmod2, mkdir as mkdir6, readFile as readFile5, rm as rm3, writeFile as writeFile3 } from "node:fs/promises";
+import { chmod as chmod2, mkdir as mkdir6, readFile as readFile6, rm as rm3, writeFile as writeFile3 } from "node:fs/promises";
 import { createServer as createServer3 } from "node:net";
-import { join as join7, resolve as resolve6 } from "node:path";
+import { join as join7, resolve as resolve7 } from "node:path";
 import { promisify as promisify4 } from "node:util";
 
-// node_modules/postgres/src/index.js
+// ../../node_modules/postgres/src/index.js
 import os2 from "os";
 import fs8 from "fs";
 
-// node_modules/postgres/src/errors.js
+// ../../node_modules/postgres/src/errors.js
 class PostgresError extends Error {
   constructor(x) {
     super(typeof x === "string" ? x : x && x.message);
@@ -193014,7 +193409,7 @@ function queryError(error, q, debug) {
   return error;
 }
 
-// node_modules/postgres/src/types.js
+// ../../node_modules/postgres/src/types.js
 var number2 = (x) => +x;
 var bool3 = (x) => x === "t";
 var json3 = (x) => JSON.parse(x);
@@ -193505,7 +193900,7 @@ fromKebab.column = { to: fromKebab };
 var kebab = { ...toKebab };
 kebab.column.to = fromKebab;
 
-// node_modules/postgres/src/build.js
+// ../../node_modules/postgres/src/build.js
 var isQuery = Symbol("query");
 
 class NotTagged {
@@ -193880,10 +194275,10 @@ function notTagged() {
   throw Errors.generic("NOT_TAGGED_CALL", "Query not called as a tagged template literal");
 }
 
-// node_modules/postgres/src/query.js
+// ../../node_modules/postgres/src/query.js
 import util2 from "util";
 
-// node_modules/postgres/src/diagnostics.js
+// ../../node_modules/postgres/src/diagnostics.js
 import dc from "diagnostics_channel";
 var channels = {
   query: tracing("postgres:query"),
@@ -193939,7 +194334,7 @@ function plain2(name) {
   }
 }
 
-// node_modules/postgres/src/result.js
+// ../../node_modules/postgres/src/result.js
 class Result extends Array {
   #count = null;
   #state = null;
@@ -193991,7 +194386,7 @@ function statement(item) {
   };
 }
 
-// node_modules/postgres/src/query.js
+// ../../node_modules/postgres/src/query.js
 var noop4 = () => {};
 var CLOSE2 = {};
 async function chained(error) {
@@ -194270,11 +194665,11 @@ function traced(q, error, result) {
   finish(channels.query, x, error, result);
 }
 
-// node_modules/postgres/src/startup.js
+// ../../node_modules/postgres/src/startup.js
 import crypto4 from "crypto";
 import fs7 from "fs";
 
-// node_modules/postgres/src/protocol.js
+// ../../node_modules/postgres/src/protocol.js
 class Out {
   constructor(size) {
     this.size = size;
@@ -194681,7 +195076,7 @@ function backendKeyData(x, start) {
   return { pid: x.readInt32BE(start + 5), secret: x.readInt32BE(start + 9) };
 }
 
-// node_modules/postgres/src/socket.js
+// ../../node_modules/postgres/src/socket.js
 import net4 from "net";
 import tls3 from "tls";
 var noop5 = () => {};
@@ -194834,7 +195229,7 @@ function wrap(socket, host) {
   }
 }
 
-// node_modules/postgres/src/startup.js
+// ../../node_modules/postgres/src/startup.js
 var noop6 = () => {};
 var R = 82;
 var S3 = 83;
@@ -195198,7 +195593,7 @@ function split2(line) {
   return fields;
 }
 
-// node_modules/postgres/src/connection.js
+// ../../node_modules/postgres/src/connection.js
 import Stream6 from "stream";
 var slow = 100;
 var notable = 5;
@@ -196491,7 +196886,7 @@ function compile2(columns, array, text, from) {
 }`)(columns, text, from);
 }
 
-// node_modules/postgres/src/pool.js
+// ../../node_modules/postgres/src/pool.js
 var begins = /\bbegin\b/i;
 var noop8 = () => {};
 var starts = /\bstart\b/gi;
@@ -197285,7 +197680,7 @@ function backlog(c, t) {
   return c.weight - e + (elapsed < e ? e - elapsed : elapsed);
 }
 
-// node_modules/postgres/src/subscribe.js
+// ../../node_modules/postgres/src/subscribe.js
 var noop9 = () => {};
 var statusInterval = 1e4;
 var epoch = BigInt(Date.UTC(2000, 0, 1)) * 1000n;
@@ -197588,7 +197983,7 @@ function parseEvent(x) {
   return (command ? command.toLowerCase() : "*") + (path ? ":" + (path.indexOf(".") === -1 ? "public." + path : path) : "") + (key ? "=" + key : "");
 }
 
-// node_modules/postgres/src/large.js
+// ../../node_modules/postgres/src/large.js
 import Stream7 from "stream";
 function largeObject(sql, oid, mode = 131072 | 262144) {
   return new Promise(async (resolve, reject) => {
@@ -197655,7 +198050,7 @@ function largeObject(sql, oid, mode = 131072 | 262144) {
   });
 }
 
-// node_modules/postgres/src/index.js
+// ../../node_modules/postgres/src/index.js
 Object.assign(Postgres, {
   PostgresError,
   toPascal,
@@ -198394,7 +198789,7 @@ async function cleanStalePostmasterPid(pgData) {
   const pidFile = join7(pgData, "postmaster.pid");
   if (!existsSync5(pidFile))
     return;
-  const text = await readFile5(pidFile, "utf8").catch(() => "");
+  const text = await readFile6(pidFile, "utf8").catch(() => "");
   const pid = Number(text.split(/\r?\n/)[0]?.trim());
   if (await isMatchingPostgresProcess(pid, pgData)) {
     try {
@@ -198469,14 +198864,16 @@ async function ensurePostgresConnection(options = {}) {
   if (!options.dataDir) {
     throw new Error("ensurePostgresConnection requires dataDir when DATABASE_URL is not set");
   }
+  const pgRoot = resolve7(options.dataDir, "pg");
+  const pgData = join7(pgRoot, "data");
+  const versionFile = join7(pgData, "PG_VERSION");
   const bins = await resolvePostgresBinaries({
+    clusterMajor: existsSync5(versionFile) ? Number(await readFile6(versionFile, "utf8")) : undefined,
     pgBinDir: options.pgBinDir,
     cacheDir: options.pgCacheDir,
     companionSpec: options.companionSpec,
     onProgress: report
   });
-  const pgRoot = resolve6(options.dataDir, "pg");
-  const pgData = join7(pgRoot, "data");
   const pgRun = join7(pgRoot, "run");
   await mkdir6(pgRoot, { recursive: true, mode: 448 });
   await mkdir6(pgRun, { recursive: true, mode: 448 });
@@ -198551,9 +198948,12 @@ async function ensurePostgresConnection(options = {}) {
     sql = createPostgresPool(connectionUrl, { max: options.maxConnections ?? 16 });
     const [row] = await sql`SHOW server_version`;
     const pgVersion = row?.server_version ?? bins.version;
-    const pgvector = await probePgVector(sql);
+    const managed = bins.source !== "env";
+    const pgvector = await probePgVector(sql, managed);
+    if (bins.source === "portable" && pgVectorCompanionSpec(options) && !pgvector.halfvecSupported)
+      throw new Error(`Portable pgvector probe failed: ${pgvector.reason ?? pgvector.version ?? "unsupported"}`);
     await writeFile3(join7(pgRoot, "connection.json"), JSON.stringify({ mode: "local", connectionUrl, transport: useUnixSocket ? "unix-socket" : "tcp", port, pgVersion }), { mode: 384 });
-    report({ phase: "ready", message: "Local PostgreSQL is healthy." });
+    report({ phase: "ready", message: pgvector.halfvecSupported ? "Local PostgreSQL is healthy." : `Local PostgreSQL connected without halfvec: ${pgvector.reason ?? pgvector.version ?? "unsupported"}` });
     const close = async () => {
       if (closed)
         return;
@@ -198660,14 +199060,14 @@ import { randomUUID as randomUUID2 } from "node:crypto";
 import { linkSync, mkdirSync, readFileSync as readFileSync2, unlinkSync, writeFileSync } from "node:fs";
 import { join as join8 } from "node:path";
 
-// node_modules/@earendil-works/pi-ai/dist/providers/schema-builders.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/schema-builders.js
 function openObject2(properties, options = {}) {
   const { additionalProperties, ...annotations } = options;
   const schema = obj(properties, { ...annotations, open: true });
   return additionalProperties ? { ...schema, additionalProperties } : schema;
 }
 
-// node_modules/@earendil-works/pi-ai/dist/providers/model-schema.js
+// ../../node_modules/@earendil-works/pi-ai/dist/providers/model-schema.js
 var THINKING_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"];
 var MODEL_THINKING_LEVELS = ["off", ...THINKING_LEVELS];
 var MODEL_INPUT_MODALITIES = ["text", "image"];
@@ -199157,6 +199557,12 @@ function createSessionEventStream(harness, rootId, options) {
   if (!Number.isSafeInteger(capacity) || capacity < 1)
     throw new RangeError("invalid_ring_capacity");
   const ring = [];
+  const actorRing = [];
+  const callIndices = new Map;
+  const tools = new Map;
+  const nested = new Map;
+  const failures = new Map;
+  let roster;
   const headEventSeq = new Cell(0);
   const sourceSeq = new Map;
   const calls = new Map;
@@ -199181,7 +199587,7 @@ function createSessionEventStream(harness, rootId, options) {
       headEventSeq.set(start);
     }
   }
-  function emit({ at = Date.now(), ...event }) {
+  function emit({ at = Date.now(), ...event }, actor) {
     if (closed)
       throw new Error("event_stream_closed");
     const eventSeq = headEventSeq.value + 1;
@@ -199216,6 +199622,7 @@ function createSessionEventStream(harness, rootId, options) {
     }
     const item = { ...event, eventSeq, sourceSeq: seq, at };
     ring[(eventSeq - 1) % capacity] = item;
+    actorRing[(eventSeq - 1) % capacity] = actor && { ...actor, eventSeq };
     droppedBeforeSeq = Math.max(floor, eventSeq - capacity);
     headEventSeq.set(eventSeq);
     return item;
@@ -199232,6 +199639,68 @@ function createSessionEventStream(harness, rootId, options) {
     }
     return { events, headEventSeq: head, gapDetected };
   }
+  function readActorEvents({ afterEventSeq, conversationId, limit = 200 }) {
+    if (closed)
+      throw new Error("event_stream_closed");
+    const head = headEventSeq.value;
+    const events = [];
+    for (let i = Math.max(afterEventSeq, droppedBeforeSeq);i < head && events.length < Math.min(limit, 200); i++) {
+      const event = actorRing[i % capacity];
+      if (event && (conversationId === undefined || event.conversationId === conversationId))
+        events.push(event);
+    }
+    return { events, headEventSeq: head, gapDetected: afterEventSeq < droppedBeforeSeq };
+  }
+  function activity(event, callId) {
+    emit({ sourceId: event.conversationId, callId, kind: "structural", data: { kind: event.kind } }, event);
+  }
+  function nextCall(id) {
+    const index = (callIndices.get(id) ?? floor) + 1;
+    callIndices.set(id, index);
+    return index;
+  }
+  function done(conversationId, callId, cursor) {
+    if (cursor?.reasoningSince === undefined || cursor.callIndex === undefined)
+      return;
+    const durationMs = Math.max(0, performance.now() - cursor.reasoningSince);
+    delete cursor.reasoningSince;
+    activity({ kind: "reasoning_done", conversationId, callIndex: cursor.callIndex, durationMs }, callId);
+  }
+  function toolCall(conversationId, callIndex, call) {
+    const key = conversationId + ":" + call.id;
+    if (tools.has(key))
+      return;
+    tools.set(key, { callIndex, toolName: call.name, start: performance.now() });
+    activity({
+      kind: "tool_call",
+      conversationId,
+      callIndex,
+      toolCallId: call.id,
+      toolName: call.name,
+      argsPreviewJson: JSON.stringify(call.arguments)
+    }, call.id);
+  }
+  function toolResult(conversationId, toolCallId, toolName, isError, summaryText, durationMs) {
+    const key = conversationId + ":" + toolCallId;
+    const call = tools.get(key);
+    tools.delete(key);
+    activity({
+      kind: "tool_result",
+      conversationId,
+      toolCallId,
+      toolName,
+      isError,
+      summaryText,
+      callIndex: call?.callIndex ?? callIndices.get(conversationId) ?? nextCall(conversationId),
+      durationMs: durationMs ?? (call ? Math.max(0, performance.now() - call.start) : 0)
+    }, toolCallId);
+  }
+  function failure(conversationId, taskId, code, message, recoverable) {
+    if (failures.get(conversationId) === taskId)
+      return;
+    failures.set(conversationId, taskId);
+    activity({ kind: "error", conversationId, code, message, recoverable }, taskCall(taskId));
+  }
   function transition(sourceId, callId, state) {
     const key = sourceId + ":" + callId;
     const call = calls.get(key);
@@ -199244,6 +199713,8 @@ function createSessionEventStream(harness, rootId, options) {
     const call = calls.get(key);
     const cursor = call?.cursor ?? { block: 0, offset: 0, carry: "" };
     if (attempt !== undefined && cursor.attempt !== attempt) {
+      done(sourceId, callId, cursor);
+      delete cursor.callIndex;
       cursor.attempt = attempt;
       cursor.block = cursor.offset = 0;
       cursor.carry = "";
@@ -199263,25 +199734,35 @@ function createSessionEventStream(harness, rootId, options) {
       cursor.output = blocks[0]?.text;
       cursor.dropped = dropped;
     }
-    const parts = [];
-    for (let i = cursor.block;i < blocks.length; i++) {
-      const block = blocks[i];
-      const value = block.type === "text" ? block.text ?? "" : "";
-      if (i !== cursor.block || value.length < cursor.offset)
-        cursor.offset = 0;
-      if (value.length > cursor.offset)
-        parts.push(ownedSlice(value, cursor.offset));
-      cursor.block = i;
-      cursor.offset = value.length;
-    }
-    const chunk = safeUtf16Chunk(cursor.carry, parts.join(""));
-    cursor.carry = chunk.carry;
+    if (dropped === undefined)
+      cursor.callIndex ??= nextCall(sourceId);
     if (call)
       call.cursor = cursor;
     else
       calls.set(key, { cursor });
-    if (chunk.emit)
-      emit({ sourceId, callId, kind: "delta", text: chunk.emit });
+    for (let i = cursor.block;i < blocks.length; i++) {
+      const block = blocks[i];
+      const thinking = block.type === "thinking" && !block.redacted;
+      if (!thinking)
+        done(sourceId, callId, cursor);
+      const value = thinking ? block.thinking ?? "" : block.type === "text" ? block.text ?? "" : "";
+      if (i !== cursor.block || value.length < cursor.offset)
+        cursor.offset = 0;
+      if (value.length > cursor.offset) {
+        const chunk = safeUtf16Chunk(cursor.carry, ownedSlice(value, cursor.offset));
+        cursor.carry = chunk.carry;
+        const callIndex = cursor.callIndex;
+        if (chunk.emit && thinking && callIndex !== undefined) {
+          cursor.reasoningSince ??= performance.now();
+          activity({ kind: "reasoning_delta", conversationId: sourceId, callIndex, textDelta: chunk.emit }, callId);
+        } else if (chunk.emit) {
+          emit({ sourceId, callId, kind: "delta", text: chunk.emit }, callIndex === undefined ? undefined : { kind: "output_delta", conversationId: sourceId, callIndex, textDelta: chunk.emit });
+        }
+      }
+      cursor.block = i;
+      cursor.offset = value.length;
+    }
+    return cursor;
   }
   const unassigned = new Map;
   function progress(id, live, ops) {
@@ -199293,8 +199774,12 @@ function createSessionEventStream(harness, rootId, options) {
         text(source, taskCall(live.run.taskId), message.content, live.generation?.attempt);
     }
     if (!live.tools && unassigned.has(id)) {
-      for (const callId of unassigned.get(id))
+      for (const callId of unassigned.get(id)) {
+        const call = tools.get(source + ":" + callId);
+        if (call)
+          toolResult(source, callId, call.toolName, true, "aborted");
         transition(source, callId, "aborted");
+      }
       unassigned.delete(id);
     }
     for (const field of ["tools", "nestedTools"]) {
@@ -199373,12 +199858,13 @@ function createSessionEventStream(harness, rootId, options) {
         if (mounts.get(id) !== mount)
           return;
         unmount(id);
-        emit({
-          kind: "structural",
-          sourceId: String(id),
-          callId: LiveDoc.definition.kind,
-          data: { kind: LiveDoc.definition.kind, error: error instanceof Error ? error.name : "observe_failed" }
-        });
+        activity({
+          kind: "error",
+          conversationId: String(id),
+          code: "observe_failed",
+          message: error instanceof Error ? error.message : "observe_failed",
+          recoverable: true
+        }, LiveDoc.definition.kind);
       }
     });
   }
@@ -199411,21 +199897,47 @@ function createSessionEventStream(harness, rootId, options) {
       return;
     const failedTools = new Set;
     for (const change of changes) {
+      if (change.type === "document" && change.kind === "change" && change.record.kind === MuxSeatsDocToken.definition.kind)
+        roster = change.value;
+      if (change.type !== "task" || change.value.kind !== ToolTask.definition.name)
+        continue;
+      const task = change.value;
+      const input = task.input;
+      if (input.kind === "nested" && task.state.status !== "terminal" && !nested.has(task.id)) {
+        const conversationId = String(task.conversationId);
+        nested.set(task.id, { conversationId, toolCallId: input.call.id });
+        const parent = tools.get(conversationId + ":" + input.parentCallId);
+        toolCall(conversationId, parent?.callIndex ?? callIndices.get(conversationId) ?? nextCall(conversationId), input.call);
+      }
+    }
+    for (const change of changes) {
       if (change.type === "entry") {
         const entry = change.value;
         const message = entry.model?.[0];
         if (AssistantEntry.is(entry) && message?.role === "assistant") {
           const source = String(entry.conversationId);
           const callId = entry.byTaskId !== undefined ? taskCall(entry.byTaskId) : `entry:${entry.id}`;
-          text(source, callId, message.content);
+          const cursor = text(source, callId, message.content);
+          done(source, callId, cursor);
+          if (message.stopReason !== "aborted" && message.stopReason !== "error") {
+            for (const block of message.content) {
+              if (block.type === "toolCall")
+                toolCall(source, cursor.callIndex, block);
+            }
+          }
+          if (message.stopReason === "error")
+            failure(source, entry.byTaskId ?? entry.id, "model_error", message.errorMessage ?? message.stopReason, true);
           const key = source + ":" + callId;
           const call = calls.get(key);
           if (call && entry.byTaskId !== undefined)
             delete call.cursor;
           else
             calls.delete(key);
-        } else if (ToolResultEntry.is(entry) && message?.role === "toolResult" && message.isError && entry.byTaskId) {
-          failedTools.add(entry.byTaskId);
+        } else if (ToolResultEntry.is(entry) && message?.role === "toolResult") {
+          toolResult(String(entry.conversationId), message.toolCallId, message.toolName, message.isError, message.content.flatMap((part) => part.type === "text" ? [part.text] : []).join(`
+`), message.durationMs);
+          if (message.isError && entry.byTaskId)
+            failedTools.add(entry.byTaskId);
         }
       } else if (change.type === "document" || change.type === "document.copy") {
         const { record } = change;
@@ -199434,10 +199946,33 @@ function createSessionEventStream(harness, rootId, options) {
           const live = change.value;
           if (!mounts.get(id)?.detach)
             progress(id, live);
+          const failed = live.runFailure;
+          if (failed && failed.reason !== "aborted" && failed.reason !== "reset")
+            failure(String(id), failed.taskId, failed.reason, failed.detail ?? failed.reason, failed.reason !== "orphaned");
           if (live.run)
             followLive(id);
           else
             unmount(id);
+        } else if (change.type === "document" && change.kind === "change" && record.kind === MuxMessageDocFamily.definition.kind) {
+          const message = change.value;
+          const sender = roster?.seats[message.fromSeatId]?.conversationId;
+          activity({
+            kind: "room_message",
+            conversationId: String(sender ?? id),
+            roomId: message.channelId,
+            fromActorId: canonicalizeActorId(message.fromSeatId),
+            bodyPreview: asMessage(message).text,
+            ...message.toSeatIds && { toActorIds: message.toSeatIds.map(canonicalizeActorId) }
+          }, `document:${record.id}`);
+        } else if (change.type === "document" && change.kind === "change" && record.kind === NestedCallDoc.definition.kind) {
+          const { taskId, result } = change.value;
+          const owner = taskId && nested.get(taskId);
+          if (owner && result) {
+            const { conversationId, toolCallId } = owner;
+            const call = tools.get(conversationId + ":" + toolCallId);
+            if (call)
+              toolResult(conversationId, toolCallId, call.toolName, result.isError, typeof result.structuredOutput === "string" ? result.structuredOutput : JSON.stringify(result.structuredOutput ?? result.diagnostics), result.durationMs);
+          }
         } else if (structural.has(record.kind)) {
           const value = change.type === "document" && change.kind === "change" ? change.value : undefined;
           emit({
@@ -199466,7 +200001,18 @@ function createSessionEventStream(harness, rootId, options) {
       if (state.status === "completing")
         continue;
       const status = state.status !== "terminal" ? state.status : state.outcome.status === "completed" && failedTools.has(task.id) ? "failed" : outcome2(state.outcome.status);
-      transition(String(task.conversationId), callId, status);
+      const source = String(task.conversationId);
+      if (state.status === "terminal") {
+        nested.delete(task.id);
+        done(source, callId, calls.get(source + ":" + callId)?.cursor);
+        const result = state.outcome;
+        const call = input && tools.get(source + ":" + callId);
+        if (call && result.status !== "completed")
+          toolResult(source, callId, call.toolName, true, result.error?.message ?? result.reason ?? result.status);
+        if (result.status !== "completed" && result.status !== "aborted")
+          failure(source, task.id, result.status, result.error?.message ?? result.reason ?? result.status, result.status !== "orphaned");
+      }
+      transition(source, callId, status);
     }
   }
   let detachGraph;
@@ -199482,9 +200028,17 @@ function createSessionEventStream(harness, rootId, options) {
     unassigned.clear();
     calls.clear();
     sourceSeq.clear();
+    callIndices.clear();
+    tools.clear();
+    nested.clear();
+    failures.clear();
+    actorRing.length = ring.length = 0;
   }
   let advanced = false;
   const ready = reserve(true).then(async () => {
+    if (closed)
+      return;
+    roster = await harness.snapshot(MuxSeatsDocToken, "roster", BACKGROUND_CONTEXT);
     if (closed)
       return;
     detachCommits = harness.observeCommits({ advance: committed, end: close }).detach;
@@ -199501,13 +200055,13 @@ function createSessionEventStream(harness, rootId, options) {
     close();
     throw error;
   });
-  return { headEventSeq, emit, readEvents, close, ready };
+  return { headEventSeq, emit, readEvents, readActorEvents, close, ready };
 }
 
 // src/daemon/workers/session-controls.ts
 async function queued(tx, root, input) {
   const { actorId, conversationId, requestId } = input;
-  const named = actorId === undefined ? undefined : (await tx.doc(Actors)).byId["actor:" + actorId];
+  const named = actorId === undefined ? undefined : (await tx.doc(Actors)).byId["actor:" + canonicalizeActorId(actorId)];
   if (actorId !== undefined && (!named || conversationId !== undefined && named.conversationId !== conversationId))
     return "not_found";
   const id = conversationId ?? named?.conversationId ?? root.id;
@@ -199548,6 +200102,16 @@ function createSessionControls(deps) {
   observeFailedRuns(harness);
   guardProviderAuth(deps.models, harness, deps.mux);
   return {
+    abortEpoch(input, ctx) {
+      if (input.sessionId !== undefined && input.sessionId !== sessionId)
+        throw new Error("session_mismatch");
+      return abortRunEpoch(harness, input, ctx);
+    },
+    cutoffActors(input, ctx) {
+      if (input.sessionId !== undefined && input.sessionId !== sessionId)
+        throw new Error("session_mismatch");
+      return cutoffActors(harness, input, ctx);
+    },
     editQueuedSubmission(input, ctx) {
       return harness.commit(async (tx) => {
         const target = await queued(tx, root, input);
@@ -199606,7 +200170,7 @@ function createSessionControls(deps) {
         return { ok: false };
       return harness.commit(async (tx) => {
         const { id } = conversation;
-        if ((await tx.doc(Actors)).byId["actor:" + actorId]?.conversationId !== id || (await isActorHeldInTx(tx, id)).held || (await tx.doc(LiveDoc, id)).run)
+        if ((await tx.doc(Actors)).byId["actor:" + canonicalizeActorId(actorId)]?.conversationId !== id || (await isActorHeldInTx(tx, id)).held || (await tx.doc(LiveDoc, id)).run)
           return { ok: false };
         if (requestId !== undefined) {
           const existing = await tx.submissionByRequest(id, requestId);
@@ -199625,6 +200189,8 @@ function createSessionControls(deps) {
       }, ctx);
     },
     async holdScope(input, ctx) {
+      if (input.targetId && (input.scope === "actor" || input.scope === "standing_actor"))
+        input = { ...input, targetId: canonicalizeActorId(input.targetId) };
       let tools;
       let acquired;
       try {
@@ -199666,7 +200232,7 @@ function resolveModel(models, ref) {
 }
 function normalizeEnsureActor(input) {
   const { id, actorId, model, systemPrompt, ...fields } = input;
-  const resolvedId = id ?? actorId;
+  const resolvedId = canonicalizeActorId(id ?? actorId ?? "");
   if (!resolvedId)
     throw new Error("actor_id");
   return { id: resolvedId, ...fields, agent: {
@@ -199704,7 +200270,7 @@ async function warmSessionModels(session, rootId, initialAgent, actors, ctx, hos
 }
 async function preemptListen(tx, id, content) {
   const actor = await tx.doc(ActorState, id);
-  const node = "actor:" + actor.id;
+  const node = "actor:" + canonicalizeActorId(actor.id);
   const edge = (await tx.doc(WaitGraph)).edges[node];
   if (edge?.kind !== "room_listen")
     return false;
@@ -199924,16 +200490,11 @@ function createSessionRoomRouter(getSession) {
       throw new Error("session_unbound");
     return bound;
   };
-  const norm = (who) => who.startsWith("@") ? who.slice(1) : who;
+  const norm = (who) => canonicalizeActorId(who.startsWith("@") ? who.slice(1) : who);
   return {
     actorId: (api, callCtx) => resolveEffectiveActorId(api, api.conversationId, callCtx),
     say: (actor, args, callCtx) => requireSession().rooms.say(actor, args, callCtx),
     listen: (args, api, callCtx) => requireSession().rooms.listen(args, api, callCtx),
-    cancel: async (_args, api, callCtx) => {
-      const effectiveId = await resolveEffectiveActorId(api, api.conversationId, callCtx);
-      if (effectiveId)
-        await api.commit((tx) => clearWaitEdge(tx, "actor:" + effectiveId, "wait:" + api.taskId), callCtx);
-    },
     makeRoom: async (actor, args, callCtx) => {
       const bound = requireSession();
       const existing = (await bound.harness.snapshot(Rooms, callCtx))?.byId["room:" + args.name];
@@ -199951,7 +200512,7 @@ function createSessionRoomRouter(getSession) {
         if (!ok)
           throw new Error("room_part_conflict");
       }
-      return bound.rooms.view(args.name, actor, callCtx);
+      return canonicalRoom(await bound.rooms.view(args.name, actor, callCtx));
     },
     changeMembers: async (actor, args, callCtx) => {
       const bound = requireSession();
@@ -199966,7 +200527,7 @@ function createSessionRoomRouter(getSession) {
         if (target)
           await bound.rooms.removeMember(args.name, target, callCtx);
       }
-      return bound.rooms.view(args.name, actor, callCtx);
+      return canonicalRoom(await bound.rooms.view(args.name, actor, callCtx));
     },
     writePart: async (actor, args, callCtx) => {
       const bound = requireSession();
@@ -199994,13 +200555,13 @@ function createSessionRoomRouter(getSession) {
       const bound = requireSession();
       const all = (await bound.harness.snapshot(Rooms, callCtx))?.byId ?? {};
       const key = seatId(actor);
-      return Object.values(all).filter((room) => visibleRoom(room, key));
+      return Object.values(all).filter((room) => visibleRoom(room, key)).map(canonicalRoom);
     },
     readRoom: async (actor, name, callCtx) => {
       const bound = requireSession();
       const all = (await bound.harness.snapshot(Rooms, callCtx))?.byId ?? {};
       const direct = all[name] ?? all["room:" + name] ?? Object.values(all).find((r) => r.id === name || r.id === "room:" + name || r.id.endsWith("/" + name));
-      return direct && visibleRoom(direct, seatId(actor)) ? direct : null;
+      return direct && visibleRoom(direct, seatId(actor)) ? canonicalRoom(direct) : null;
     }
   };
 }
@@ -200344,7 +200905,7 @@ function createSessionWorkerFacet(runtime, extensions = {}, onTrackConversation)
         view,
         taskGraph,
         actors: self2.derive([roster], ([a]) => Object.values(a.byId)),
-        rooms: self2.derive([index], ([r]) => Object.values(r.byId).filter((room) => visibleRoom(room, seatId(rootActorId)))),
+        rooms: self2.derive([index], ([r]) => Object.values(r.byId).filter((room) => visibleRoom(room, seatId(rootActorId))).map(canonicalRoom)),
         pendingApprovals: pending.pendingApprovals,
         pendingQuestions: pending.pendingQuestions,
         contextInventory: makeInventoryCell(self2, root.id, view),
@@ -200367,9 +200928,11 @@ function createSessionWorkerFacet(runtime, extensions = {}, onTrackConversation)
         wakeActorNow: controls.wakeActorNow,
         wakeActors: (input, ctx) => wakeStandingActors(harness, actors, input, ctx),
         joinActors: (input, ctx) => joinStandingActors(harness, actors, input, ctx),
-        abortEpoch: (input, ctx) => abortRunEpoch(harness, input, ctx),
+        abortEpoch: controls.abortEpoch,
+        cutoffActors: controls.cutoffActors,
         holdScope: controls.holdScope,
         hotSwapModel: controls.hotSwapModel,
+        readActorEvents: async (input) => eventStream.readActorEvents(input),
         readEvents: async (input) => eventStream.readEvents(input),
         async continueRun({ conversationId, requestId }, ctx) {
           const conversation = await target(conversationId, ctx);
@@ -200456,6 +201019,7 @@ function createSessionWorkerFacet(runtime, extensions = {}, onTrackConversation)
           return windowOp(await target(op.conversationId, ctx), op, ctx);
         },
         async excise({ actorId, entryIds, replacement, conversationId }, ctx) {
+          actorId = canonicalizeActorId(actorId);
           const listed = await actors.find(actorId, ctx);
           if (listed && (conversationId === undefined || conversationId === listed.id)) {
             return exciseActorEntries(harness, listed.id, entryIds, replacement, ctx);
@@ -200500,7 +201064,7 @@ function createSessionWorkerFacet(runtime, extensions = {}, onTrackConversation)
         },
         async listRoomsForActor({ actorId }, ctx) {
           const all = (await harness.snapshot(Rooms, ctx))?.byId ?? {};
-          return Object.values(all).filter((room) => visibleRoom(room, seatId(actorId)));
+          return Object.values(all).filter((room) => visibleRoom(room, seatId(actorId))).map(canonicalRoom);
         },
         answerApproval: controls.answerApproval,
         answerQuestion: controls.answerQuestion,
@@ -200521,12 +201085,12 @@ function createSessionWorkerFacet(runtime, extensions = {}, onTrackConversation)
 function resolveBundledAsset(envKey, siblingName) {
   const fromEnv = process.env[envKey];
   if (fromEnv) {
-    const resolved = isAbsolute4(fromEnv) ? fromEnv : fileURLToPath3(new URL(fromEnv, import.meta.url));
+    const resolved = isAbsolute4(fromEnv) ? fromEnv : fileURLToPath4(new URL(fromEnv, import.meta.url));
     if (existsSync6(resolved))
       return resolved;
   }
   for (const prefix of ["./", "./workers/", "../../workers/"]) {
-    const path = fileURLToPath3(new URL(prefix + siblingName, import.meta.url));
+    const path = fileURLToPath4(new URL(prefix + siblingName, import.meta.url));
     if (existsSync6(path))
       return path;
   }
@@ -200660,13 +201224,13 @@ async function openSessionWorker(start, ctx, extensions = {}) {
     storage = extensions.storage;
   } else if (start.pgUrl) {
     pgSql = createPostgresPool(start.pgUrl, { max: 4 });
-    storage = await openPostgresStorage(pgSql, start.id, { ownsPool: true });
+    storage = await openPostgresStorage(pgSql, start.id, { workerLeasePool: pgSql, ownsPool: true });
   } else if (start.dbPath) {
     storage = await openNodeSqliteStorage(start.dbPath, { busyTimeoutMs: 30000 });
   } else {
     ownedPgHandle = await ensurePostgresConnection({ dataDir: start.dataDir });
     pgSql = ownedPgHandle.sql;
-    storage = await openPostgresStorage(pgSql, start.id, { ownsPool: false });
+    storage = await openPostgresStorage(pgSql, start.id, { workerLeasePool: pgSql, ownsPool: false });
   }
   const defaults = { ...core.options, telemetry: ctx.telemetry };
   let harness;

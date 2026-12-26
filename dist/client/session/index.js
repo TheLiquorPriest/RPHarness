@@ -186,6 +186,16 @@ async function bindSession(host, id, scope, ref, sessionScope, sharedTranscript,
         continueRun: args => ref.continueRun({ ...target, ...args }, context),
         abort: args => ref.abort({ ...target, ...args }, context),
         abortEpoch: args => ref.abortEpoch(args, context),
+        cutoffActors: args => ref.cutoffActors(args, context),
+        async readActorEvents(args) {
+            const result = await ref.readActorEvents({ ...(child && { conversationId: String(child.conversationId) }), ...args }, context);
+            context.abortSignal?.throwIfAborted();
+            if (result.headEventSeq > headEventSeq) {
+                headEventSeq = result.headEventSeq;
+                store.refresh();
+            }
+            return result;
+        },
         holdScope: args => ref.holdScope(args, context),
         hotSwapModel: args => ref.hotSwapModel(args, context),
         async readEvents(args) {

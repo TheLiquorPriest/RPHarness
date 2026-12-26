@@ -63,6 +63,11 @@ export declare function createRphDaemon(options: RphDaemonOptions): Promise<{
             maxEntryId?: number;
             order?: "ascending" | "descending";
         }, ctx: import("@earendil-works/chord/context").Context) => Promise<import("rp-harness/contracts").ReadConversationResult | null>;
+        idleActorEvents(id: string, afterEventSeq: number): Promise<{
+            events: never[];
+            headEventSeq: number;
+            gapDetected: boolean;
+        }>;
         readContextInventory: (args: {
             id: string;
             conversationId?: number;

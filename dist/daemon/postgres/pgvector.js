@@ -17,7 +17,7 @@ export function enabledPgVector(version, halfvec) {
 const extension = (sql) => sql `
   SELECT default_version, installed_version FROM pg_catalog.pg_available_extensions WHERE name = 'vector'
 `;
-export async function probePgVector(sql) {
+export async function probePgVector(sql, managed = false) {
     let available = false;
     let version;
     try {
@@ -29,8 +29,16 @@ export async function probePgVector(sql) {
             available = true;
             version = row.installed_version ?? row.default_version ?? undefined;
             let installed = row.installed_version;
-            if (!installed && row.default_version) {
-                await tx `CREATE EXTENSION IF NOT EXISTS vector`;
+            const upgrade = managed && installed && !meetsPgVectorMinimum(installed) &&
+                row.default_version && meetsPgVectorMinimum(row.default_version);
+            if ((!installed && row.default_version) || upgrade) {
+                const [prior] = await tx `SHOW statement_timeout`;
+                await tx `SET LOCAL statement_timeout = '30s'`;
+                if (upgrade)
+                    await tx `ALTER EXTENSION vector UPDATE`;
+                else
+                    await tx `CREATE EXTENSION IF NOT EXISTS vector`;
+                await tx `SELECT set_config('statement_timeout', ${prior.statement_timeout}, true)`;
                 installed = (await extension(tx))[0]?.installed_version;
             }
             if (!installed) {
@@ -49,7 +57,7 @@ export async function probePgVector(sql) {
         };
         // Catch outside the callback so postgres.js has already rolled back on
         // failure, including when the caller owns the surrounding transaction.
-        return await ("savepoint" in sql ? sql.savepoint(probe) : sql.begin(probe));
+        return await ("savepoint" in sql ? sql.savepoint(probe) : sql.begin(tx => tx.savepoint(probe)));
     }
     catch (error) {
         const code = error?.code;

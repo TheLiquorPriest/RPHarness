@@ -2,7 +2,7 @@
 // CatalogContract hosts the worker-free PostgreSQL Read Plane; SessionContract hosts Execution-Plane mutations.
 import { arr, bool, hostKind, int, map, method, nul, num, obj, oneOf, opt, remote, str, union, unknown } from "@earendil-works/chord";
 import { CreateChannelOptionsSchema, MuxChannelDocSchema, MuxMessageDocSchema, MuxSeatRecordSchema, RegisterSeatInputSchema, SeatFaultRecordSchema, MuxDeliveryModeSchema, MuxDispositionSchema, MuxArtifactViewSchema } from "pi-multiplex/schemas";
-import { AbortEpochInputSchema, AbortEpochResultSchema, ActorSummarySchema, AnswerApprovalInputSchema, AnswerQuestionInputSchema, ArtifactListSchema, ArtifactReadSchema, RoomReadResultSchema, chordRecords, ArtifactMutationResultSchema, ArtifactMutationSchema, ConfigStateSchema, CurateWindowDirectInputSchema, CurateWindowDirectResultSchema, EditQueuedSubmissionInputSchema, EditQueuedSubmissionResultSchema, EnsureActorInputSchema, EnsureActorOutputSchema, ForkResultSchema, HoldsDocSchema, HostActorHeldEventSchema, HostGuidanceOverlayResultSchema, HostModelDefaultSchema, HostModelInfoSchema, HostModelResolvedSchema, HostToolCallSchema, HostToolResultSchema, HostToolSpecSchema, HotSwapModelInputSchema, HotSwapModelResultSchema, HumanGateResolveOutcomeSchema, JoinStandingActorsInputSchema, JoinStandingActorsResultSchema, MultiplexQuerySchema, MultiplexSummarySchema, PendingApprovalViewSchema, PendingQuestionViewSchema, ReadDocumentSliceInputSchema, ReadDocumentSliceResultSchema, ReadEventsInputSchema, ReadEventsResultSchema, RoomMessageSchema, RoomSummarySchema, RphDrainStageOptionsSchema, RphReadMultiplexViewResultSchema, ScopedHoldInputSchema, ScopedHoldResultSchema, SessionBranchSchema, SessionForkSchema, WaitGraphDocSchema, WakeActorNowInputSchema, WakeActorNowResultSchema, WakeStandingActorsInputSchema, WakeStandingActorsResultSchema, WithdrawQueuedSubmissionInputSchema, WithdrawQueuedSubmissionResultSchema } from "./models/schemas.js";
+import { AbortEpochInputSchema, AbortEpochResultSchema, ActorSummarySchema, AnswerApprovalInputSchema, AnswerQuestionInputSchema, ArtifactListSchema, ArtifactReadSchema, RoomReadResultSchema, chordRecords, ArtifactMutationResultSchema, ArtifactMutationSchema, ConfigStateSchema, CatalogActorEventsInputSchema, CutoffActorsInputSchema, CutoffActorsResultSchema, ReadActorEventsInputSchema, ReadActorEventsResultSchema, CurateWindowDirectInputSchema, CurateWindowDirectResultSchema, EditQueuedSubmissionInputSchema, EditQueuedSubmissionResultSchema, EnsureActorInputSchema, EnsureActorOutputSchema, ForkResultSchema, HoldsDocSchema, HostActorHeldEventSchema, HostGuidanceOverlayResultSchema, HostModelDefaultSchema, HostModelInfoSchema, HostModelResolvedSchema, HostToolCallSchema, HostToolResultSchema, HostToolSpecSchema, HotSwapModelInputSchema, HotSwapModelResultSchema, HumanGateResolveOutcomeSchema, JoinStandingActorsInputSchema, JoinStandingActorsResultSchema, MultiplexQuerySchema, MultiplexSummarySchema, PendingApprovalViewSchema, PendingQuestionViewSchema, ReadDocumentSliceInputSchema, ReadDocumentSliceResultSchema, ReadEventsInputSchema, ReadEventsResultSchema, RoomMessageSchema, RoomSummarySchema, RphDrainStageOptionsSchema, RphReadMultiplexViewResultSchema, ScopedHoldInputSchema, ScopedHoldResultSchema, SessionBranchSchema, SessionForkSchema, WaitGraphDocSchema, WakeActorNowInputSchema, WakeActorNowResultSchema, WakeStandingActorsInputSchema, WakeStandingActorsResultSchema, WithdrawQueuedSubmissionInputSchema, WithdrawQueuedSubmissionResultSchema } from "./models/schemas.js";
 export const ServerKind = hostKind("rph.server", {});
 export const SessionKind = hostKind("rph.session", { id: str() });
 const server = { version: 1, params: {}, hostAddress: () => ServerKind({}) };
@@ -46,6 +46,7 @@ export const CatalogContract = remote("rph.catalog", {
         deleteSession: method(byId, bool()),
         retryWorker: method(byId, bool()),
         migrateLegacy: method(empty, unknown()),
+        readActorEvents: method(CatalogActorEventsInputSchema, ReadActorEventsResultSchema),
         // Worker-free PostgreSQL Read Plane (< 5 ms, 0 SessionWorker spawns)
         readConversation: method(obj({
             ...readTarget,
@@ -110,6 +111,8 @@ export const SessionContract = remote("rph.session", {
         continueRun: method(obj({ ...target, requestId: opt(str()) }), receipt),
         abort: method(obj({ ...target, submissionId: opt(int()) }), bool()),
         abortEpoch: method(AbortEpochInputSchema, AbortEpochResultSchema),
+        cutoffActors: method(CutoffActorsInputSchema, CutoffActorsResultSchema),
+        readActorEvents: method(ReadActorEventsInputSchema, ReadActorEventsResultSchema),
         holdScope: method(ScopedHoldInputSchema, ScopedHoldResultSchema),
         hotSwapModel: method(HotSwapModelInputSchema, HotSwapModelResultSchema),
         readEvents: method(ReadEventsInputSchema, ReadEventsResultSchema),

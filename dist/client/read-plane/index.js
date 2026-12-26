@@ -312,6 +312,20 @@ function fromRead(catalog, initial, openTarget, parent, sharedTranscript) {
         continueRun: async (args) => (await ensureLive()).continueRun(args),
         abort: async (args) => (await ensureLive()).abort(args),
         abortEpoch: async (args) => (await ensureLive()).abortEpoch(args),
+        cutoffActors: async (args) => (await ensureLive()).cutoffActors(args),
+        async readActorEvents(args) {
+            if (liveClient)
+                return liveClient.readActorEvents(args);
+            const result = await catalog.readActorEvents(bound({ id,
+                ...(parent && { conversationId: String(latest.conversationId) }), ...args }));
+            if (closed)
+                throw new Error("client_closed");
+            if (result.headEventSeq > snapshot.headEventSeq) {
+                snapshot = { ...snapshot, headEventSeq: result.headEventSeq };
+                emit();
+            }
+            return result;
+        },
         holdScope: async (args) => (await ensureLive()).holdScope(args),
         hotSwapModel: async (args) => (await ensureLive()).hotSwapModel(args),
         readEvents: async (args) => (await ensureLive()).readEvents(args),

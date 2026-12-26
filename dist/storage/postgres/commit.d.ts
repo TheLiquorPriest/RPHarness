@@ -23,7 +23,7 @@ export declare class PgCommitState {
 }
 export declare class PgPendingWrites {
     #private;
-    constructor(sessionId: string);
+    constructor(sessionId: string, workerPid?: number);
     add(writes: readonly StorageWrite[], actions: Map<DocumentId, DocumentAction>, seq: Seq, state: PgCommitState): void;
     flush(tx: PgExecutor): Promise<void>;
 }

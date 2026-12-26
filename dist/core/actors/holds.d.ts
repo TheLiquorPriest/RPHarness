@@ -29,6 +29,15 @@ export declare const Admission: import("@earendil-works/pi-durable").Conversatio
     refresh?: TaskId;
     stopping?: TaskId;
 }>;
+type Wait = {
+    taskId: TaskId;
+    conversationId: ConversationId;
+    key: string;
+    runEpochId?: string;
+};
+export declare const Parked: import("@earendil-works/pi-durable").SessionDocToken<{
+    byTask: Record<string, Wait>;
+}>;
 export declare function waitForAdmission(tx: Tx, conversationId: ConversationId, runEpochId?: string): Promise<{
     taskId: TaskId<null>;
     key: string;

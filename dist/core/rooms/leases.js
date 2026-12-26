@@ -1,5 +1,6 @@
 import { arr, bool, int, num, obj, opt, str } from "@earendil-works/pi-schema";
 import { muxFamily } from "pi-multiplex";
+import { seatId as mailboxSeatId } from "../../multiplex/adapter/ids.js";
 import { preserveOverlay, resolveOverlay } from "../../multiplex/adapter/overlays.js";
 export const MuxLeaseDocFamily = muxFamily("mux.lease", obj({
     channelId: str(), seatId: str(), partitionKey: opt(str()), active: bool(), updatedAt: num(),
@@ -22,6 +23,7 @@ export function filterMessagesByLease(messages, lease, partitionKey) {
     return messages.filter(m => inLease(m.id, partitionKey, lease));
 }
 export async function leaseOf(tx, channelId, seatId, mux, ctx, joining = false) {
+    seatId = mailboxSeatId(seatId);
     const key = channelId + ":" + seatId;
     const inherited = mux?.source && mux.lineage.ancestry.length && ctx
         ? await resolveOverlay(mux.source, mux.lineage, MuxLeaseDocFamily, key, ctx, true) : undefined;

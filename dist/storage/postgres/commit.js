@@ -272,13 +272,16 @@ export class PgPendingWrites {
     #recordIds = new Map();
     #conversations = [];
     #entries = [];
+    #workerPid;
     #tasks = new Map();
+    #cancellations = [];
     #submissions = new Map();
     #documents = new Map();
     #cleared = new Set();
     #revisions = new Map();
-    constructor(sessionId) {
+    constructor(sessionId, workerPid) {
         this.#sessionId = sessionId;
+        this.#workerPid = workerPid;
     }
     add(writes, actions, seq, state) {
         for (const write of writes)
@@ -319,6 +322,7 @@ export class PgPendingWrites {
                     kind: write.value.kind,
                     status: write.value.state.status,
                     abort_requested: Boolean(write.value.abortRequested),
+                    worker_lease: write.value.state.status === "terminal" ? null : this.#workerPid ?? null,
                     background: Boolean(write.value.background),
                     record: encodeJson(write.value),
                 });
@@ -355,6 +359,14 @@ export class PgPendingWrites {
         }
         const content = action.content;
         if (content !== undefined) {
+            if (record.kind === "rph.task-cancellation" && record.scope.kind === "session") {
+                if (content.kind !== "base")
+                    throw new Error("cancellation_checkpoint_required");
+                const receipt = content.value;
+                if (receipt.taskIds.some(id => !this.#tasks.get(id)?.abort_requested))
+                    throw new Error("cancellation_mark_missing");
+                this.#cancellations.push(receipt);
+            }
             if (content.kind === "base" && isCurrentOnly(record))
                 this.#clear(id);
             const encoded = content.kind === "base" ? encodeJson(content.value) : encodeJson(content.ops);
@@ -393,15 +405,28 @@ export class PgPendingWrites {
             const slice = this.#entries.slice(i, i + CHUNK);
             await tx `INSERT INTO rph_entries ${tx(slice, "session_id", "id", "conversation_id", "head", "commit_seq", "record")}`;
         }
+        // All selected tasks were already committed when Pi scanned them. Apply
+        // each receipt before coalesced writes, including a terminal abort hook
+        // in the same batch. Later Pi checkpoints cannot resurrect the SQL row.
+        for (const { taskIds, finishedAt, reason } of this.#cancellations) {
+            await tx `
+        UPDATE rph_tasks SET status = 'cancelled', finished_at = ${finishedAt}, error_code = ${reason},
+          worker_lease = NULL, abort_requested = true
+        WHERE session_id = ${this.#sessionId} AND id = ANY(${taskIds}::bigint[])
+          AND status NOT IN ('terminal', 'cancelled')
+      `;
+        }
         const taskRows = [...this.#tasks.values()];
         for (let i = 0; i < taskRows.length; i += CHUNK) {
             const slice = taskRows.slice(i, i + CHUNK);
             await tx `
-        INSERT INTO rph_tasks ${tx(slice, "session_id", "id", "conversation_id", "kind", "status", "abort_requested", "background", "record")}
+        INSERT INTO rph_tasks ${tx(slice, "session_id", "id", "conversation_id", "kind", "status", "abort_requested", "worker_lease", "background", "record")}
         ON CONFLICT (session_id, id) DO UPDATE SET
           conversation_id = EXCLUDED.conversation_id,
           kind = EXCLUDED.kind,
-          status = EXCLUDED.status,
+          status = CASE WHEN rph_tasks.status = 'cancelled' THEN 'cancelled' ELSE EXCLUDED.status END,
+          worker_lease = CASE WHEN rph_tasks.status = 'cancelled' THEN NULL ELSE EXCLUDED.worker_lease END,
+          draining_status = CASE WHEN rph_tasks.status = 'cancelled' THEN NULLIF(EXCLUDED.status, 'terminal') END,
           abort_requested = EXCLUDED.abort_requested,
           background = EXCLUDED.background,
           record = EXCLUDED.record
@@ -445,6 +470,7 @@ export class PgPendingWrites {
         this.#conversations.length = 0;
         this.#entries.length = 0;
         this.#tasks.clear();
+        this.#cancellations.length = 0;
         this.#submissions.clear();
         this.#documents.clear();
         this.#cleared.clear();

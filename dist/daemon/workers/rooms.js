@@ -1,6 +1,6 @@
 // PLAN §§3–4. Chord's owner endpoint views private rooms as lead. Actor
 // tools use the same Pi room engine with their own conversation identity.
-import { seatId } from "../../multiplex/adapter/index.js";
+import { canonicalRoom, seatId } from "../../multiplex/adapter/ids.js";
 import { Cell } from "./supervisor.js";
 import { emptyRoom, Rooms, visibleRoom } from "../../core/index.js";
 // Subscribe before the initial read and coalesce commits while it runs.
@@ -56,7 +56,7 @@ export function createRoom({ harness, rooms, rootActorId }, id, self) {
     const index = self.follow((observer, ctx) => harness.observeDoc(Rooms, observer, ctx));
     const room = self.derive([index], ([all]) => {
         const found = all.byId["room:" + id];
-        return found && visibleRoom(found, seatId(rootActorId)) ? found : emptyRoom(id);
+        return found && visibleRoom(found, seatId(rootActorId)) ? canonicalRoom(found) : emptyRoom(id);
     });
     return {
         room,

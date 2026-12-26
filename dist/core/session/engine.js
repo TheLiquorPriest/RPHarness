@@ -2,6 +2,7 @@ import { createRegistry, defineExtension, section } from "@earendil-works/pi-dur
 import { createContextExtension } from "../../context/index.js";
 import { createGuidanceResolver, renderTemplate } from "../../guidance/index.js";
 import { createRetryExtension, createRphModels } from "../../models/index.js";
+import { activeToolSection } from "../../prompts/zones/tools.js";
 import { ActorState, createActorRegistry } from "../actors/registry.js";
 import { createDelegationManager, DelegationTask } from "../delegation/manager.js";
 import { SeatTurnTask } from "../../multiplex/adapter/turns.js";
@@ -21,6 +22,7 @@ export function createCoreSessionExtensions(deps = {}) {
         promptMap: deps.promptMap });
     const retry = createRetryExtension(getHarness, deps.retry);
     const core = defineExtension({ name: "rph.core", tasks: [RoomDelivery, DelegationTask, SeatTurnTask], sections: [
+            activeToolSection,
             section("rph.actor", async ({ read, conversationId }, ctx) => {
                 const actor = await read.snapshot(ActorState, conversationId, ctx);
                 if (!actor?.id)

@@ -357,7 +357,14 @@ export const JoinStandingActorsResultSchema = obj({
     cyclePath: opt(arr(str())),
     brokenEdge: opt(obj({ fromNodeId: name, toNodeId: name })),
 });
+export const CutoffActorsInputSchema = obj({
+    sessionId: opt(name), actorIds: arr(name, { minItems: 1 }), reason: opt(name),
+});
+export const CutoffActorsResultSchema = obj({
+    ok: bool(), tasksAborted: natural, submissionsAborted: natural,
+});
 export const AbortEpochInputSchema = obj({
+    sessionId: opt(name),
     runEpochId: name,
     silent: opt(bool()),
 });
@@ -437,6 +444,24 @@ export const HotSwapModelResultSchema = obj({
     handleRescueTokensEstimated: natural,
     prefixCacheResetRequired: lit(true),
     configGeneration: natural,
+});
+const actorEvent = { conversationId: name, eventSeq: positive };
+const actorCall = { ...actorEvent, callIndex: natural };
+const toolEvent = { ...actorCall, toolCallId: str(), toolName: str() };
+export const RphActorStreamEventSchema = union([
+    obj({ kind: lit("reasoning_delta"), ...actorCall, textDelta: str() }),
+    obj({ kind: lit("reasoning_done"), ...actorCall, durationMs: num({ minimum: 0 }) }),
+    obj({ kind: lit("tool_call"), ...toolEvent, argsPreviewJson: str() }),
+    obj({ kind: lit("tool_result"), ...toolEvent, isError: bool(), durationMs: num({ minimum: 0 }), summaryText: str() }),
+    obj({ kind: lit("room_message"), ...actorEvent, roomId: name, fromActorId: name, toActorIds: opt(arr(name)), bodyPreview: str() }),
+    obj({ kind: lit("output_delta"), ...actorCall, textDelta: str() }),
+    obj({ kind: lit("error"), ...actorEvent, code: name, message: str(), recoverable: bool() }),
+]);
+const actorCursor = { conversationId: opt(name), afterEventSeq: natural, limit: opt(int({ minimum: 1, maximum: 200 })) };
+export const ReadActorEventsInputSchema = obj(actorCursor);
+export const CatalogActorEventsInputSchema = obj({ id: name, ...actorCursor });
+export const ReadActorEventsResultSchema = obj({
+    events: arr(RphActorStreamEventSchema), headEventSeq: natural, gapDetected: bool(),
 });
 export const SessionStreamEventSchema = obj({
     eventSeq: positive,

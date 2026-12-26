@@ -3,7 +3,10 @@
 // session's ordered cross-source delta history for a reconnecting reader.
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ownedSlice } from "@earendil-works/chord/delta";
-import { AssistantEntry, defineDoc, GenerationTask, LiveDoc, ToolResultEntry, ToolTask, } from "@earendil-works/pi-durable";
+import { AssistantEntry, defineDoc, GenerationTask, LiveDoc, NestedCallDoc, ToolResultEntry, ToolTask, } from "@earendil-works/pi-durable";
+import { MuxMessageDocFamily, MuxSeatsDocToken } from "pi-multiplex";
+import { asMessage } from "../../multiplex/adapter/views.js";
+import { canonicalizeActorId } from "../../multiplex/adapter/ids.js";
 import { Cell } from "./supervisor.js";
 const structural = new Set([
     "rph.wait-graph", "rph.holds", "rph.actors", "rph.rooms", "rph.pending-approvals",
@@ -31,6 +34,12 @@ export function createSessionEventStream(harness, rootId, options) {
     if (!Number.isSafeInteger(capacity) || capacity < 1)
         throw new RangeError("invalid_ring_capacity");
     const ring = [];
+    const actorRing = [];
+    const callIndices = new Map();
+    const tools = new Map();
+    const nested = new Map();
+    const failures = new Map();
+    let roster;
     const headEventSeq = new Cell(0);
     const sourceSeq = new Map();
     const calls = new Map();
@@ -55,7 +64,7 @@ export function createSessionEventStream(harness, rootId, options) {
             headEventSeq.set(start);
         }
     }
-    function emit({ at = Date.now(), ...event }) {
+    function emit({ at = Date.now(), ...event }, actor) {
         if (closed)
             throw new Error("event_stream_closed");
         const eventSeq = headEventSeq.value + 1;
@@ -91,6 +100,7 @@ export function createSessionEventStream(harness, rootId, options) {
         }
         const item = { ...event, eventSeq, sourceSeq: seq, at };
         ring[(eventSeq - 1) % capacity] = item;
+        actorRing[(eventSeq - 1) % capacity] = actor && { ...actor, eventSeq };
         droppedBeforeSeq = Math.max(floor, eventSeq - capacity);
         // Publish last so a synchronous follower can already read through this head.
         headEventSeq.set(eventSeq);
@@ -108,6 +118,57 @@ export function createSessionEventStream(harness, rootId, options) {
         }
         return { events, headEventSeq: head, gapDetected };
     }
+    function readActorEvents({ afterEventSeq, conversationId, limit = 200 }) {
+        if (closed)
+            throw new Error("event_stream_closed");
+        const head = headEventSeq.value;
+        const events = [];
+        for (let i = Math.max(afterEventSeq, droppedBeforeSeq); i < head && events.length < Math.min(limit, 200); i++) {
+            const event = actorRing[i % capacity];
+            if (event && (conversationId === undefined || event.conversationId === conversationId))
+                events.push(event);
+        }
+        return { events, headEventSeq: head, gapDetected: afterEventSeq < droppedBeforeSeq };
+    }
+    // Publish both projections before advancing the single Chord watermark.
+    // Actor details never become generic transcript text.
+    function activity(event, callId) {
+        emit({ sourceId: event.conversationId, callId, kind: "structural", data: { kind: event.kind } }, event);
+    }
+    function nextCall(id) {
+        const index = (callIndices.get(id) ?? floor) + 1;
+        callIndices.set(id, index);
+        return index;
+    }
+    function done(conversationId, callId, cursor) {
+        if (cursor?.reasoningSince === undefined || cursor.callIndex === undefined)
+            return;
+        const durationMs = Math.max(0, performance.now() - cursor.reasoningSince);
+        delete cursor.reasoningSince;
+        activity({ kind: "reasoning_done", conversationId, callIndex: cursor.callIndex, durationMs }, callId);
+    }
+    function toolCall(conversationId, callIndex, call) {
+        const key = conversationId + ":" + call.id;
+        if (tools.has(key))
+            return;
+        tools.set(key, { callIndex, toolName: call.name, start: performance.now() });
+        activity({ kind: "tool_call", conversationId, callIndex, toolCallId: call.id,
+            toolName: call.name, argsPreviewJson: JSON.stringify(call.arguments) }, call.id);
+    }
+    function toolResult(conversationId, toolCallId, toolName, isError, summaryText, durationMs) {
+        const key = conversationId + ":" + toolCallId;
+        const call = tools.get(key);
+        tools.delete(key);
+        activity({ kind: "tool_result", conversationId, toolCallId, toolName, isError, summaryText,
+            callIndex: call?.callIndex ?? callIndices.get(conversationId) ?? nextCall(conversationId),
+            durationMs: durationMs ?? (call ? Math.max(0, performance.now() - call.start) : 0) }, toolCallId);
+    }
+    function failure(conversationId, taskId, code, message, recoverable) {
+        if (failures.get(conversationId) === taskId)
+            return;
+        failures.set(conversationId, taskId);
+        activity({ kind: "error", conversationId, code, message, recoverable }, taskCall(taskId));
+    }
     function transition(sourceId, callId, state) {
         const key = sourceId + ":" + callId;
         const call = calls.get(key);
@@ -122,6 +183,8 @@ export function createSessionEventStream(harness, rootId, options) {
         const call = calls.get(key);
         const cursor = call?.cursor ?? { block: 0, offset: 0, carry: "" };
         if (attempt !== undefined && cursor.attempt !== attempt) {
+            done(sourceId, callId, cursor);
+            delete cursor.callIndex;
             cursor.attempt = attempt;
             cursor.block = cursor.offset = 0;
             cursor.carry = "";
@@ -143,25 +206,37 @@ export function createSessionEventStream(harness, rootId, options) {
             cursor.output = blocks[0]?.text;
             cursor.dropped = dropped;
         }
-        const parts = [];
-        for (let i = cursor.block; i < blocks.length; i++) {
-            const block = blocks[i];
-            const value = block.type === "text" ? block.text ?? "" : "";
-            if (i !== cursor.block || value.length < cursor.offset)
-                cursor.offset = 0;
-            if (value.length > cursor.offset)
-                parts.push(ownedSlice(value, cursor.offset));
-            cursor.block = i;
-            cursor.offset = value.length;
-        }
-        const chunk = safeUtf16Chunk(cursor.carry, parts.join(""));
-        cursor.carry = chunk.carry;
+        if (dropped === undefined)
+            cursor.callIndex ??= nextCall(sourceId);
         if (call)
             call.cursor = cursor;
         else
             calls.set(key, { cursor });
-        if (chunk.emit)
-            emit({ sourceId, callId, kind: "delta", text: chunk.emit });
+        for (let i = cursor.block; i < blocks.length; i++) {
+            const block = blocks[i];
+            const thinking = block.type === "thinking" && !block.redacted;
+            if (!thinking)
+                done(sourceId, callId, cursor);
+            const value = thinking ? block.thinking ?? "" : block.type === "text" ? block.text ?? "" : "";
+            if (i !== cursor.block || value.length < cursor.offset)
+                cursor.offset = 0;
+            if (value.length > cursor.offset) {
+                const chunk = safeUtf16Chunk(cursor.carry, ownedSlice(value, cursor.offset));
+                cursor.carry = chunk.carry;
+                const callIndex = cursor.callIndex;
+                if (chunk.emit && thinking && callIndex !== undefined) {
+                    cursor.reasoningSince ??= performance.now();
+                    activity({ kind: "reasoning_delta", conversationId: sourceId, callIndex, textDelta: chunk.emit }, callId);
+                }
+                else if (chunk.emit) {
+                    emit({ sourceId, callId, kind: "delta", text: chunk.emit }, callIndex === undefined ? undefined :
+                        { kind: "output_delta", conversationId: sourceId, callIndex, textDelta: chunk.emit });
+                }
+            }
+            cursor.block = i;
+            cursor.offset = value.length;
+        }
+        return cursor;
     }
     const unassigned = new Map();
     function progress(id, live, ops) {
@@ -175,8 +250,12 @@ export function createSessionEventStream(harness, rootId, options) {
         // A sequential round can be interrupted before Pi assigns tasks to
         // every pending slot. Such calls never publish a terminal task record.
         if (!live.tools && unassigned.has(id)) {
-            for (const callId of unassigned.get(id))
+            for (const callId of unassigned.get(id)) {
+                const call = tools.get(source + ":" + callId);
+                if (call)
+                    toolResult(source, callId, call.toolName, true, "aborted");
                 transition(source, callId, "aborted");
+            }
             unassigned.delete(id);
         }
         for (const field of ["tools", "nestedTools"]) {
@@ -257,8 +336,8 @@ export function createSessionEventStream(harness, rootId, options) {
                 if (mounts.get(id) !== mount)
                     return;
                 unmount(id);
-                emit({ kind: "structural", sourceId: String(id), callId: LiveDoc.definition.kind,
-                    data: { kind: LiveDoc.definition.kind, error: error instanceof Error ? error.name : "observe_failed" } });
+                activity({ kind: "error", conversationId: String(id), code: "observe_failed",
+                    message: error instanceof Error ? error.message : "observe_failed", recoverable: true }, LiveDoc.definition.kind);
             }
         });
     }
@@ -295,13 +374,36 @@ export function createSessionEventStream(harness, rootId, options) {
         // and tool results before retiring the corresponding task cursors.
         const failedTools = new Set();
         for (const change of changes) {
+            if (change.type === "document" && change.kind === "change" && change.record.kind === MuxSeatsDocToken.definition.kind)
+                roster = change.value;
+            if (change.type !== "task" || change.value.kind !== ToolTask.definition.name)
+                continue;
+            const task = change.value;
+            const input = task.input;
+            if (input.kind === "nested" && task.state.status !== "terminal" && !nested.has(task.id)) {
+                const conversationId = String(task.conversationId);
+                nested.set(task.id, { conversationId, toolCallId: input.call.id });
+                const parent = tools.get(conversationId + ":" + input.parentCallId);
+                toolCall(conversationId, parent?.callIndex ?? callIndices.get(conversationId) ?? nextCall(conversationId), input.call);
+            }
+        }
+        for (const change of changes) {
             if (change.type === "entry") {
                 const entry = change.value;
                 const message = entry.model?.[0];
                 if (AssistantEntry.is(entry) && message?.role === "assistant") {
                     const source = String(entry.conversationId);
                     const callId = entry.byTaskId !== undefined ? taskCall(entry.byTaskId) : `entry:${entry.id}`;
-                    text(source, callId, message.content);
+                    const cursor = text(source, callId, message.content);
+                    done(source, callId, cursor);
+                    if (message.stopReason !== "aborted" && message.stopReason !== "error") {
+                        for (const block of message.content) {
+                            if (block.type === "toolCall")
+                                toolCall(source, cursor.callIndex, block);
+                        }
+                    }
+                    if (message.stopReason === "error")
+                        failure(source, entry.byTaskId ?? entry.id, "model_error", message.errorMessage ?? message.stopReason, true);
                     const key = source + ":" + callId;
                     const call = calls.get(key);
                     if (call && entry.byTaskId !== undefined)
@@ -309,8 +411,10 @@ export function createSessionEventStream(harness, rootId, options) {
                     else
                         calls.delete(key);
                 }
-                else if (ToolResultEntry.is(entry) && message?.role === "toolResult" && message.isError && entry.byTaskId) {
-                    failedTools.add(entry.byTaskId);
+                else if (ToolResultEntry.is(entry) && message?.role === "toolResult") {
+                    toolResult(String(entry.conversationId), message.toolCallId, message.toolName, message.isError, message.content.flatMap(part => part.type === "text" ? [part.text] : []).join("\n"), message.durationMs);
+                    if (message.isError && entry.byTaskId)
+                        failedTools.add(entry.byTaskId);
                 }
             }
             else if (change.type === "document" || change.type === "document.copy") {
@@ -320,10 +424,31 @@ export function createSessionEventStream(harness, rootId, options) {
                     const live = change.value;
                     if (!mounts.get(id)?.detach)
                         progress(id, live);
+                    const failed = live.runFailure;
+                    if (failed && failed.reason !== "aborted" && failed.reason !== "reset")
+                        failure(String(id), failed.taskId, failed.reason, failed.detail ?? failed.reason, failed.reason !== "orphaned");
                     if (live.run)
                         followLive(id);
                     else
                         unmount(id);
+                }
+                else if (change.type === "document" && change.kind === "change" && record.kind === MuxMessageDocFamily.definition.kind) {
+                    const message = change.value;
+                    const sender = roster?.seats[message.fromSeatId]?.conversationId;
+                    activity({ kind: "room_message", conversationId: String(sender ?? id), roomId: message.channelId,
+                        fromActorId: canonicalizeActorId(message.fromSeatId), bodyPreview: asMessage(message).text,
+                        ...(message.toSeatIds && { toActorIds: message.toSeatIds.map(canonicalizeActorId) }) }, `document:${record.id}`);
+                }
+                else if (change.type === "document" && change.kind === "change" && record.kind === NestedCallDoc.definition.kind) {
+                    const { taskId, result } = change.value;
+                    const owner = taskId && nested.get(taskId);
+                    if (owner && result) {
+                        const { conversationId, toolCallId } = owner;
+                        const call = tools.get(conversationId + ":" + toolCallId);
+                        if (call)
+                            toolResult(conversationId, toolCallId, call.toolName, result.isError, typeof result.structuredOutput === "string" ? result.structuredOutput :
+                                JSON.stringify(result.structuredOutput ?? result.diagnostics), result.durationMs);
+                    }
                 }
                 else if (structural.has(record.kind)) {
                     const value = change.type === "document" && change.kind === "change" ? change.value : undefined;
@@ -346,7 +471,18 @@ export function createSessionEventStream(harness, rootId, options) {
                 continue;
             const status = state.status !== "terminal" ? state.status
                 : state.outcome.status === "completed" && failedTools.has(task.id) ? "failed" : outcome(state.outcome.status);
-            transition(String(task.conversationId), callId, status);
+            const source = String(task.conversationId);
+            if (state.status === "terminal") {
+                nested.delete(task.id);
+                done(source, callId, calls.get(source + ":" + callId)?.cursor);
+                const result = state.outcome;
+                const call = input && tools.get(source + ":" + callId);
+                if (call && result.status !== "completed")
+                    toolResult(source, callId, call.toolName, true, result.error?.message ?? result.reason ?? result.status);
+                if (result.status !== "completed" && result.status !== "aborted")
+                    failure(source, task.id, result.status, result.error?.message ?? result.reason ?? result.status, result.status !== "orphaned");
+            }
+            transition(source, callId, status);
         }
     }
     let detachGraph;
@@ -362,9 +498,17 @@ export function createSessionEventStream(harness, rootId, options) {
         unassigned.clear();
         calls.clear();
         sourceSeq.clear();
+        callIndices.clear();
+        tools.clear();
+        nested.clear();
+        failures.clear();
+        actorRing.length = ring.length = 0;
     }
     let advanced = false;
     const ready = reserve(true).then(async () => {
+        if (closed)
+            return;
+        roster = await harness.snapshot(MuxSeatsDocToken, "roster", BACKGROUND_CONTEXT);
         if (closed)
             return;
         detachCommits = harness.observeCommits({ advance: committed, end: close }).detach;
@@ -381,6 +525,6 @@ export function createSessionEventStream(harness, rootId, options) {
         close();
         throw error;
     });
-    return { headEventSeq, emit, readEvents, close, ready };
+    return { headEventSeq, emit, readEvents, readActorEvents, close, ready };
 }
 //# sourceMappingURL=event-stream.js.map

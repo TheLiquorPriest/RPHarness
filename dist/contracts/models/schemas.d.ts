@@ -1,6 +1,6 @@
 import { type Schema } from "@earendil-works/pi-schema";
 import type { ActorLimits, ActorSampling, ActorToolsSpec, Effort, HoldScopeKind, HostActorHeldEvent, HostGuidanceOverlayFile, HostGuidanceOverlayResult, HostModelAuth, HostModelCost, HostModelDefault, HostModelInfo, HostModelResolved, HostToolCall, HostToolContentBlock, HostToolResult, HostToolSpec } from "../host-types.ts";
-import type { AbortEpochInput, AbortEpochResult, ActiveHoldsSummary, ActorSummary, AnswerApprovalInput, AnswerQuestionInput, CurateWindowDirectInput, CurateWindowDirectResult, EditQueuedSubmissionInput, EditQueuedSubmissionResult, HoldsDoc, HotSwapModelInput, HotSwapModelResult, HumanGateResolveOutcome, JoinStandingActorsInput, JoinStandingActorsResult, MuxArtifactLockState, MuxPartReadiness, PendingApprovalView, PendingQuestionView, ReadDocumentSliceInput, ReadDocumentSliceResult, ReadEventsInput, ReadEventsResult, ScopedHoldInput, ScopedHoldRecord, ScopedHoldResult, SessionStreamEvent, SubmissionDeliveryPhase, WaitGraphDoc, WaitGraphEdgeRecord, WakeActorNowInput, WakeActorNowResult, WakeStandingActorsInput, WakeStandingActorsResult, WithdrawQueuedSubmissionInput, WithdrawQueuedSubmissionResult } from "./types.ts";
+import type { AbortEpochInput, AbortEpochResult, ActiveHoldsSummary, ActorSummary, AnswerApprovalInput, AnswerQuestionInput, CutoffActorsInput, CutoffActorsResult, ReadActorEventsInput, ReadActorEventsResult, RphActorStreamEvent, CurateWindowDirectInput, CurateWindowDirectResult, EditQueuedSubmissionInput, EditQueuedSubmissionResult, HoldsDoc, HotSwapModelInput, HotSwapModelResult, HumanGateResolveOutcome, JoinStandingActorsInput, JoinStandingActorsResult, MuxArtifactLockState, MuxPartReadiness, PendingApprovalView, PendingQuestionView, ReadDocumentSliceInput, ReadDocumentSliceResult, ReadEventsInput, ReadEventsResult, ScopedHoldInput, ScopedHoldRecord, ScopedHoldResult, SessionStreamEvent, SubmissionDeliveryPhase, WaitGraphDoc, WaitGraphEdgeRecord, WakeActorNowInput, WakeActorNowResult, WakeStandingActorsInput, WakeStandingActorsResult, WithdrawQueuedSubmissionInput, WithdrawQueuedSubmissionResult } from "./types.ts";
 export declare function chordRecords<T>(schema: Schema<T>): Schema<T>;
 export declare const ConfigStateSchema: {
     settings: Schema<Record<string, import("pi-multiplex").JsonValue>>;
@@ -739,6 +739,8 @@ export declare const WakeStandingActorsInputSchema: Schema<WakeStandingActorsInp
 export declare const WakeStandingActorsResultSchema: Schema<WakeStandingActorsResult>;
 export declare const JoinStandingActorsInputSchema: Schema<JoinStandingActorsInput>;
 export declare const JoinStandingActorsResultSchema: Schema<JoinStandingActorsResult>;
+export declare const CutoffActorsInputSchema: Schema<CutoffActorsInput>;
+export declare const CutoffActorsResultSchema: Schema<CutoffActorsResult>;
 export declare const AbortEpochInputSchema: Schema<AbortEpochInput>;
 export declare const AbortEpochResultSchema: Schema<AbortEpochResult>;
 export declare const PendingQuestionViewSchema: Schema<PendingQuestionView>;
@@ -748,6 +750,15 @@ export declare const AnswerQuestionInputSchema: Schema<AnswerQuestionInput>;
 export declare const AnswerApprovalInputSchema: Schema<AnswerApprovalInput>;
 export declare const HotSwapModelInputSchema: Schema<HotSwapModelInput>;
 export declare const HotSwapModelResultSchema: Schema<HotSwapModelResult>;
+export declare const RphActorStreamEventSchema: Schema<RphActorStreamEvent>;
+export declare const ReadActorEventsInputSchema: Schema<ReadActorEventsInput>;
+export declare const CatalogActorEventsInputSchema: Schema<{
+    conversationId?: string | undefined;
+    afterEventSeq: number;
+    limit?: number | undefined;
+    id: string;
+}>;
+export declare const ReadActorEventsResultSchema: Schema<ReadActorEventsResult>;
 export declare const SessionStreamEventSchema: Schema<SessionStreamEvent>;
 export declare const ReadEventsInputSchema: Schema<ReadEventsInput>;
 export declare const ReadEventsResultSchema: Schema<ReadEventsResult>;

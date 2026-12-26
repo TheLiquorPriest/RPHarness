@@ -1,9 +1,7 @@
+import { canonicalizeActorId, seatId as actorSeatId } from "../../multiplex/adapter/ids.js";
 import { cleanDisplayName, formatTimestamp } from "./entry-helpers.js";
 export const seatKinds = { pi_agent: "AI Agent", human: "Human", external: "External (ACP)" };
 export const channelKinds = { public: "Public", private: "Private Whisper", backstage: "Backstage", ruling: "Artifact / Ruling" };
-function actorSeatId(id) {
-    return id.includes(":") || id.startsWith("actor%") ? "actor%" + encodeURIComponent(id) : id;
-}
 export function defaultSeat(session) {
     const actor = session.actors.find(a => a.conversationId === session.view.conversation.id);
     return actorSeatId(actor?.id ?? "lead");
@@ -22,7 +20,7 @@ export function channelName(room) {
         : channelKinds[room.archetype];
 }
 export function roomSummary(channel) {
-    return { id: channel.id, archetype: channel.archetype, members: channel.members,
+    return { id: channel.id, archetype: channel.archetype, members: channel.members.map(canonicalizeActorId),
         messageCount: channel.headMsgSeq, parts: {}, revision: 1 };
 }
 export function messageText(message) {

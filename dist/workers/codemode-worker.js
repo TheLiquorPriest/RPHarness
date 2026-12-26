@@ -1,6 +1,6 @@
 // src/tools/codemode/worker.ts
 import { parentPort, workerData } from "node:worker_threads";
-// node_modules/@earendil-works/pi-codemode/dist/runtime/execution.js
+// ../../node_modules/@earendil-works/pi-codemode/dist/runtime/execution.js
 var RESERVED_GLOBALS = new Set([
   "tools",
   "ALL_TOOLS",
@@ -15,7 +15,7 @@ var RESERVED_GLOBALS = new Set([
 function errorMessage(error) {
   return error instanceof Error ? error.message : String(error);
 }
-// node_modules/quickjs-wasi/dist/wasi-shim.js
+// ../../node_modules/quickjs-wasi/dist/wasi-shim.js
 function createWasiShim(memoryAccessor) {
   const ERRNO_SUCCESS = 0;
   const ERRNO_BADF = 8;
@@ -97,7 +97,7 @@ function createWasiShim(memoryAccessor) {
   };
 }
 
-// node_modules/quickjs-wasi/dist/extensions.js
+// ../../node_modules/quickjs-wasi/dist/extensions.js
 var decoder = new TextDecoder;
 function parseVersionString(memory, ptr) {
   const mem = new Uint8Array(memory.buffer);
@@ -351,10 +351,10 @@ async function restoreExtensions(descriptors, extensionMeta, mainExports, wasiBu
   return loaded;
 }
 
-// node_modules/quickjs-wasi/dist/version.js
+// ../../node_modules/quickjs-wasi/dist/version.js
 var VERSION = "3.6.2";
 
-// node_modules/quickjs-wasi/dist/index.js
+// ../../node_modules/quickjs-wasi/dist/index.js
 var __addDisposableResource = function(env, value, async) {
   if (value !== null && value !== undefined) {
     if (typeof value !== "object" && typeof value !== "function")
@@ -2190,7 +2190,7 @@ class JSValueHandle {
   }
 }
 
-// node_modules/@earendil-works/pi-codemode/dist/runtime/prelude-source.js
+// ../../node_modules/@earendil-works/pi-codemode/dist/runtime/prelude-source.js
 var MAX_STORE_VALUE_CHARS = 256 * 1024;
 var MAX_STORE_TOTAL_CHARS = 1024 * 1024;
 var MAX_OUTPUT_CHARS = 16 * 1024 * 1024;
@@ -2769,7 +2769,7 @@ var PRELUDE_SOURCE = `(function (bridge, toolsJson, globalsJson, storeJson, pend
 	};
 })`;
 
-// node_modules/@earendil-works/pi-codemode/dist/runtime/vm.js
+// ../../node_modules/@earendil-works/pi-codemode/dist/runtime/vm.js
 var DETERMINISTIC_VERSION = 1;
 function fnv1a(text) {
   let hash = 2166136261;
@@ -2988,7 +2988,7 @@ async function startVm(options) {
   return session;
 }
 
-// node_modules/@earendil-works/pi-codemode/dist/runtime/inline.js
+// ../../node_modules/@earendil-works/pi-codemode/dist/runtime/inline.js
 var DEFAULT_INTERRUPT_BUDGET = 1e5;
 var INLINE_MAX_STACK_SIZE = 256 * 1024;
 function inlineLauncher(wasm, interruptBudget = DEFAULT_INTERRUPT_BUDGET) {
@@ -3050,7 +3050,7 @@ function inlineLauncher(wasm, interruptBudget = DEFAULT_INTERRUPT_BUDGET) {
     };
   };
 }
-// node_modules/@earendil-works/pi-codemode/dist/runtime/remote.js
+// ../../node_modules/@earendil-works/pi-codemode/dist/runtime/remote.js
 var FLUSH_ITEMS = 1000;
 var FLUSH_CHARS = 1 << 20;
 function serveCodemodeRemote(request, exchange, options) {

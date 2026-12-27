@@ -58,7 +58,7 @@ export async function seatTools(api, ctx) {
         api.snapshot(AgentDoc, api.conversationId, ctx), api.snapshot(ActorState, api.conversationId, ctx)]);
     const allowed = selection(state?.tools, allowlist);
     // Project before either tool_search or codemode builds its discovery catalog.
-    const select = (items) => items.filter(t => allowed(t.name)).map(t => projectToolForRole(t, actor?.role));
+    const select = (items) => items.filter(t => allowed(t.name)).map(t => projectToolForRole(t, actor?.role ?? actor?.id));
     const selected = {
         ...agent,
         callable: select(agent.callable), deferred: select(agent.deferred), tools: select(agent.tools),

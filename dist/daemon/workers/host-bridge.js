@@ -192,7 +192,8 @@ export function createHostToolsExtension(startOrBridge, specs, getHost, extensio
     const byName = new Map(tools.filter((_, i) => specs[i].roleProjections).map(tool => [tool.name, tool]));
     const projection = hook(GenerationTask, {
         async beforeRequest(request, api, ctx) {
-            const role = (await api.snapshot(ActorState, api.conversationId, ctx))?.role;
+            const actor = await api.snapshot(ActorState, api.conversationId, ctx);
+            const role = actor?.role ?? actor?.id;
             if (!role)
                 return;
             function project(declaration) {

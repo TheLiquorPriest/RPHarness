@@ -48,7 +48,7 @@ export const activeToolSection = section("z0.tools", async ({ agent, read, conve
     if (!tools.length)
         return;
     return JSON.stringify(tools.map(tool => {
-        const projected = projectToolForRole(tool, actor?.role);
+        const projected = projectToolForRole(tool, actor?.role ?? actor?.id);
         return {
             name: projected.name,
             summary: projected.description.trim().split(/\r?\n/, 1)[0].replace(/\s+/g, " "),

@@ -185811,7 +185811,7 @@ var activeToolSection = section("z0.tools", async ({ agent, read, conversationId
   if (!tools.length)
     return;
   return JSON.stringify(tools.map((tool) => {
-    const projected = projectToolForRole(tool, actor?.role);
+    const projected = projectToolForRole(tool, actor?.role ?? actor?.id);
     return {
       name: projected.name,
       summary: projected.description.trim().split(/\r?\n/, 1)[0].replace(/\s+/g, " "),
@@ -189572,7 +189572,7 @@ async function seatTools(api, ctx) {
     api.snapshot(ActorState, api.conversationId, ctx)
   ]);
   const allowed = selection2(state?.tools, allowlist);
-  const select = (items) => items.filter((t) => allowed(t.name)).map((t) => projectToolForRole(t, actor?.role));
+  const select = (items) => items.filter((t) => allowed(t.name)).map((t) => projectToolForRole(t, actor?.role ?? actor?.id));
   const selected = {
     ...agent,
     callable: select(agent.callable),
@@ -200763,7 +200763,8 @@ function createHostToolsExtension(startOrBridge, specs, getHost, extensionName =
   const byName = new Map(tools.filter((_, i) => specs[i].roleProjections).map((tool) => [tool.name, tool]));
   const projection = hook(GenerationTask, {
     async beforeRequest(request, api, ctx) {
-      const role = (await api.snapshot(ActorState, api.conversationId, ctx))?.role;
+      const actor = await api.snapshot(ActorState, api.conversationId, ctx);
+      const role = actor?.role ?? actor?.id;
       if (!role)
         return;
       function project(declaration) {
@@ -201663,7 +201664,7 @@ function createRegistrySeatDispatcher(options) {
     const loaded = new Set(Array.isArray(selected) ? selected : selected?.add);
     const policy = actor?.tools;
     const permitted = (name) => allowed(name, policy) && allowed(name, state?.tools) && (!isActorToolMap(policy) || policy[name] !== "deferred" || loaded.has(name));
-    actorRole = actor?.role ?? options.actorRole;
+    actorRole = actor?.role ?? actor?.id ?? options.actorRole;
     return {
       tools: agent.tools.filter((tool) => tool.name !== submit && permitted(tool.name)),
       actorRole,
@@ -203201,7 +203202,7 @@ class AcpActorRuntime {
     let permit;
     const dispatcher = createRegistrySeatDispatcher({
       canInvoke: () => prompting,
-      actorRole: actor?.role,
+      actorRole: actor?.role ?? actor?.id,
       yieldPermit: (work) => {
         if (!prompting || !permit)
           throw new Error("acp_parent_inactive");

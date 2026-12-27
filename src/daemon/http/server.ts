@@ -159,7 +159,7 @@ export async function serve(services: Services, listen: { host: string; port: nu
 
   async function listModels(ask: { sessionId?: string; scope?: Record<string, string> }, callCtx: Context) {
     const models = await services.hostModels?.listModels?.(ask, callCtx) ?? [];
-    return models.map(({ auth, apiKey, authKind, env, baseUrl, headers, fallback, ...info }: HostModelResolved) => info);
+    return models.map(({ auth, apiKey, authKind, env, baseUrl, headers, fallback, acp, ...info }: HostModelResolved) => info);
   }
 
   // Storage mints IDs in the worker. Never insert behind its live session

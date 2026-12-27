@@ -1,4 +1,4 @@
-// CONTRACT §§3–5,8. Pi Durable's GenerationTask binds Pi AI stream options
+// CONTRACT §§3–5,8,11. Pi Durable's GenerationTask binds Pi AI stream options
 // and telemetry to a single attempt. Pi owns retries and provider dispatch.
 import type { Static } from "@earendil-works/chord";
 import type { Context } from "@earendil-works/chord/context";
@@ -20,12 +20,13 @@ import { resolveEffectiveActorId } from "../../core/actors/registry.ts";
 import { configureSeat } from "../../core/actors/state.ts";
 import { mapping, type GuidanceResolver } from "../../guidance/index.ts";
 import { clampThinkingLevel, createRetryExtension, type RetryPolicy, type RphModels } from "../../models/index.ts";
-import { canonicalModel } from "../../models/provider.ts";
+import { acpThinkingLevels, canonicalModel, isAcpModel } from "../../models/provider.ts";
 import { canonicalizeActorId, canonicalRoom, seatId } from "../../multiplex/adapter/ids.ts";
 import { thinkingAtDispatch } from "../../prompts/zones/requests.ts";
 import { recordCodemodeRunSpan, recordToolCallSpan, RPH_SPAN_NAMES } from "../../telemetry/index.ts";
 import type { createRphFitImagesExtension } from "../../tools/images/processor.ts";
 import type { RoomRouter } from "../../tools/room/tools.ts";
+import { createAcpGenerationExtension } from "./actor-acp.ts";
 import type { HostModelBridge } from "./host-bridge.ts";
 import type { FauxStep, Start } from "./supervisor.ts";
 
@@ -48,9 +49,14 @@ export async function readyModel(session: CoreSession, id: ConversationId, ctx: 
   const agent = await harness.snapshot(AgentDoc, id, ctx);
   if (!agent?.model) return;
   const ref = canonicalModel(agent.model);
-  let model = resolveModel(models, ref);
-  if (!model && await host?.hydrate(ref, ctx, session.mux.id)) model = resolveModel(models, ref);
   const level = agent.thinkingLevel;
+  let model = resolveModel(models, ref);
+  const levels = model && acpThinkingLevels(model);
+  // A stale public catalog must not rewrite the saved selection or prevent
+  // opening the session. Refresh once and let ACP validate at dispatch.
+  if ((!model || (level !== undefined && levels?.length && !levels.includes(level))) &&
+      await host?.hydrate(ref, ctx, session.mux.id)) model = resolveModel(models, ref);
+  if (model && isAcpModel(model)) return model;
   if (model && level !== undefined && clampThinkingLevel(model, level) !== level)
     return harness.commit(tx => configureSeat(models, tx, id), ctx);
   return model;
@@ -69,7 +75,9 @@ export async function warmSessionModels(
   let rootModel = await readyModel(session, rootId, ctx, host);
   if (!rootModel && initialAgent.model) {
     const { model, thinkingLevel } = initialAgent;
-    await session.harness.commit(tx => configureSeat(session.models, tx, rootId, { model, thinkingLevel }), ctx);
+    const target = resolveModel(session.models, model);
+    const models = target && isAcpModel(target) ? undefined : session.models;
+    await session.harness.commit(tx => configureSeat(models, tx, rootId, { model, thinkingLevel }), ctx);
     rootModel = await readyModel(session, rootId, ctx, host);
   }
   await Promise.all((actors ?? []).filter(actor => actor.id !== "lead").map(async actor => {
@@ -184,7 +192,7 @@ function actorStreamOptions(sampling: ActorSampling = {}, limits: ActorLimits = 
 }
 
 export function createActorRuntimeExtension(sessionId: string, models: RphModels) {
-  const seats = new WeakMap<AbortSignal, { id: string; options: StreamOptions }>();
+  const seats = new WeakMap<AbortSignal, { id: string; options: StreamOptions; thinkingLevel?: AgentState["thinkingLevel"] }>();
   const starts = new WeakMap<HookApi, number>();
   const actor = async (api: HookApi, ctx: Context) =>
     seatId((await api.snapshot(ActorState, api.conversationId, ctx))?.id || String(api.conversationId));
@@ -220,9 +228,12 @@ export function createActorRuntimeExtension(sessionId: string, models: RphModels
         if (!ctx.abortSignal) return;
         const state = await api.snapshot(ActorState, api.conversationId, ctx);
         seats.set(ctx.abortSignal, { id: seatId(state?.id || String(api.conversationId)),
-          options: actorStreamOptions(state?.sampling, state?.limits) });
+          thinkingLevel: state?.thinkingLevel, options: actorStreamOptions(state?.sampling, state?.limits) });
       },
     }),
+    // Saved seats may select just the core extension names. Bind ACP under
+    // the same required name and reuse the snapshot from the preceding hook.
+    ...createAcpGenerationExtension(models, signal => seats.get(signal)).hooks ?? [],
     hook(ToolTask, {
       beforeTool(_, api, ctx) { if (ctx.telemetry !== NOOP_TELEMETRY_CONTEXT) starts.set(api, performance.now()); },
       async afterTool(call, outcome, api, ctx) {

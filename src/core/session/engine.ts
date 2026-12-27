@@ -1,4 +1,4 @@
-// PLAN §§2–3. One registry per session, bound before scheduling. Pi owns
+// PLAN §§2–3, CONTRACT §11.1. One registry per session, bound before scheduling. Pi owns
 // generation, compaction, recovery, cancellation, and child task lifetimes.
 import type { Context } from "@earendil-works/chord/context";
 import { createRegistry, defineExtension, section, type Conversation, type Extension, type Harness,
@@ -7,6 +7,7 @@ import { createContextExtension, type ContextOptions, type AttachmentLimits } fr
 import { createGuidanceResolver, renderTemplate, type GuidanceResolver, type Selector } from "../../guidance/index.ts";
 import { createRetryExtension, createRphModels, type RetryPolicy, type RphModels } from "../../models/index.ts";
 import { activeToolSection } from "../../prompts/zones/tools.ts";
+import { AcpApprovalExtension } from "../../protocols/acp-client/bridge.ts";
 import { ActorState, createActorRegistry, type Actor } from "../actors/registry.ts";
 import { createDelegationManager, DelegationTask } from "../delegation/manager.ts";
 import { SeatTurnTask } from "../../multiplex/adapter/turns.ts";
@@ -82,10 +83,11 @@ export function createCoreSessionExtensions(deps: CoreDependencies = {}): {
       return parts.length > 0 ? parts.join("\n\n") : undefined;
     }, { tag: false }),
   ] });
-  for (const extension of [context, retry, core, ...deps.extensions ?? []]) registry.install(extension);
+  const builtins = [context, retry, core, AcpApprovalExtension];
+  for (const extension of [...builtins, ...deps.extensions ?? []]) registry.install(extension);
   const options: HarnessOptions = { models, registry, settings: () => ({
     ...deps.settings, compaction: models.calibration.policy(deps.settings?.compaction),
-    ...(deps.settings?.extensions ? { extensions: [context, retry, core, ...deps.settings.extensions] } : {}),
+    ...(deps.settings?.extensions ? { extensions: [...builtins, ...deps.settings.extensions] } : {}),
   }) };
   async function bind(harness: Harness, root: Conversation, ctx: Context, storage?: MuxOptions) {
     current = harness;

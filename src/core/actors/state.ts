@@ -4,6 +4,7 @@ import type { Models } from "@earendil-works/pi-ai";
 import { clampThinkingLevel } from "@earendil-works/pi-ai/models";
 import { AgentDoc, configure, defineDoc, ProviderDoc, type AgentChange, type ConversationId, type ModelRef, type Tx } from "@earendil-works/pi-durable";
 import type { ActorSummary, ActorToolsSpec } from "rp-harness/contracts";
+import { isAcpModel } from "../../models/provider.ts";
 
 export const Actors = defineDoc<{ byId: Record<string, ActorSummary> }>({
   kind: "rph.actors", version: 1, scope: "session", initial: () => ({ byId: {} }), checkpointWhen: () => true,
@@ -42,7 +43,8 @@ export async function configureSeat(models: Models | undefined, tx: Tx, id: Conv
   const provider = agent.model?.provider, modelId = agent.model?.modelId, effort = agent.thinkingLevel;
   if (change) await configure(tx, id, change);
   const model = agent.model && models?.getModel(agent.model.provider, agent.model.modelId);
-  if (model && agent.thinkingLevel !== undefined) {
+  // ACP validates effort against the live peer at dispatch (§11.2).
+  if (model && !isAcpModel(model) && agent.thinkingLevel !== undefined) {
     const level = clampThinkingLevel(model, agent.thinkingLevel);
     if (level !== agent.thinkingLevel) await configure(tx, id, { thinkingLevel: level });
   }

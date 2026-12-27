@@ -1,8 +1,8 @@
-// CONTRACT §§8.4–8.7. Use Pi Durable's indexed request lookup, inbox and
+// CONTRACT §§8.4–8.7, 10.5, 11.3. Use Pi Durable's indexed request lookup, inbox and
 // admission transaction. No queue decision survives a trip off the session line.
 import { isChordError, type Host } from "@earendil-works/chord";
-import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import { InboxDoc, LiveDoc, type Conversation, type ConversationId, type Harness, type TaskId, type Tx } from "@earendil-works/pi-durable";
+import { BACKGROUND_CONTEXT, createContextKey, withContextValue, type Context } from "@earendil-works/chord/context";
+import { GenerationTask, InboxDoc, LiveDoc, type Conversation, type ConversationId, type Harness, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import { HostToolsContract, type AbortEpochInput, type CutoffActorsInput, type AnswerApprovalInput, type AnswerQuestionInput, type EditQueuedSubmissionInput,
   type EditQueuedSubmissionResult, type HotSwapModelInput, type ScopedHoldInput, type WakeActorNowInput,
   type WakeActorNowResult, type WithdrawQueuedSubmissionInput, type WithdrawQueuedSubmissionResult } from "rp-harness/contracts";
@@ -21,6 +21,10 @@ import type { HostModelBridge } from "./host-bridge.ts";
 type Dependencies = {
   harness: Harness; root: Conversation; models: RphModels; actors: ActorRegistry;
   hostModels?: HostModelBridge; sessionId: string; getHost?: () => Host | undefined; mux?: Pick<Multiplex, "fault">;
+  acp?: {
+    cancelConversations(ids: Iterable<ConversationId>): Promise<void>;
+    closeConversation?(id: ConversationId): Promise<void>;
+  };
 };
 
 async function queued(tx: Tx, root: Conversation, input: WithdrawQueuedSubmissionInput) {
@@ -64,17 +68,48 @@ async function hostTools(host: Host, ctx: Context) {
 }
 
 export function createSessionControls(deps: Dependencies) {
-  const { harness, root, actors, sessionId } = deps;
+  const { harness, root, actors, sessionId, acp } = deps;
   observeFailedRuns(harness);
   guardProviderAuth(deps.models, harness, deps.mux);
+
+  // Use the generation marks from this exact stop transaction. Looking up
+  // actors or epoch inputs separately can cancel a successor on the same
+  // seat, miss a task-owned child, or stop a run on a rejected request.
+  async function stop<T>(ctx: Context, operation: (context: Context) => Promise<T>) {
+    if (!acp) return operation(ctx);
+    const request = createContextKey<boolean>("rph.acp.stop");
+    let drain: Promise<void | { error: unknown }> | undefined;
+    const observer = harness.observeCommits({
+      advance({ changes }, context) {
+        if (!context.value(request)) return;
+        const ids = new Set<ConversationId>();
+        for (const change of changes) {
+          if (change.type === "task" && change.value.abortRequested && change.value.kind === GenerationTask.definition.name)
+            ids.add(change.value.conversationId);
+        }
+        // Pi observers must return before an abort can call back into the
+        // session. Join the transport drain alongside Pi's own task drain.
+        if (ids.size) {
+          drain = Promise.resolve().then(() => acp.cancelConversations(ids)).catch(error => ({ error }));
+        }
+      },
+      end() { observer.detach(); },
+    });
+    try { return await operation(withContextValue(request, true, ctx)); }
+    finally {
+      observer.detach();
+      const failure = await drain;
+      if (failure) throw failure.error;
+    }
+  }
   return {
     abortEpoch(input: AbortEpochInput, ctx: Context) {
       if (input.sessionId !== undefined && input.sessionId !== sessionId) throw new Error("session_mismatch");
-      return abortRunEpoch(harness, input, ctx);
+      return stop(ctx, context => abortRunEpoch(harness, input, context));
     },
     cutoffActors(input: CutoffActorsInput, ctx: Context) {
       if (input.sessionId !== undefined && input.sessionId !== sessionId) throw new Error("session_mismatch");
-      return cutoffActors(harness, input, ctx);
+      return stop(ctx, context => cutoffActors(harness, input, context));
     },
     editQueuedSubmission(input: EditQueuedSubmissionInput, ctx: Context): Promise<EditQueuedSubmissionResult> {
       return harness.commit(async tx => {

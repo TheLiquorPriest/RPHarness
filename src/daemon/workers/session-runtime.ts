@@ -38,6 +38,7 @@ import { createPostgresPool, ensurePostgresConnection, type PostgresHandle } fro
 import { loadConversationChain, queryFullWindowEntries } from "../read-plane/index.ts";
 import { bindHostModels, createHostGuidanceOverlay, createHostToolsExtension, type HostBridgeContext, type HostModelBridge } from "./host-bridge.ts";
 import { createRoom } from "./rooms.ts";
+import { createSessionAcpBridge, type SessionAcpBridge } from "./actor-acp.ts";
 import { createSessionEventStream } from "./event-stream.ts";
 import { createSessionControls } from "./session-controls.ts";
 import { createActorRuntimeExtension, createFauxActorTagExtension, createListWindow, createSessionRoomRouter, hostRetry,
@@ -605,6 +606,7 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
   let detachActorProv: (() => void) | undefined;
   let provenanceTracker: ReturnType<typeof createProvenanceTracker> | undefined;
   let eventStream: ReturnType<typeof createSessionEventStream> | undefined;
+  let acp: SessionAcpBridge | undefined;
   let resumed = false;
   try {
     harness = await Harness.open(storage, extensions.options?.(start, defaults) ?? defaults, ctx);
@@ -674,7 +676,9 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
     const submitInput = workerInput(session, images, hostModelBridge);
     eventStream = createSessionEventStream(harness, root.id);
     await eventStream.ready;
+    acp = createSessionAcpBridge({ start, registry: core.registry, harness, models, hostModels: hostModelBridge, eventStream });
     const controls = createSessionControls({
+      acp,
       harness, root, models, actors: session.actors, hostModels: hostModelBridge,
       sessionId: start.id, getHost: extensions.getHost, mux: session.mux,
     });
@@ -743,6 +747,7 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
       readyGuidance,
       resume,
       async close(context: Context) {
+        await acp?.close().catch(() => console.error("acp.close_failed"));
         eventStream?.close();
         detachRootPreview?.();
         detachActorProv?.();
@@ -758,6 +763,7 @@ export async function openSessionWorker(start: Start, ctx: Context, extensions: 
       },
     };
   } catch (error) {
+    await acp?.close().catch(() => console.error("acp.close_failed"));
     eventStream?.close();
     detachRootPreview?.();
     detachActorProv?.();

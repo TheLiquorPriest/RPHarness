@@ -222,7 +222,7 @@ export class AcpActorRuntime {
     let prompting = false;
     let permit: AcpPromptPermit | undefined;
     const dispatcher = createRegistrySeatDispatcher({
-      canInvoke: () => prompting, actorRole: actor?.role,
+      canInvoke: () => prompting, actorRole: actor?.role ?? actor?.id,
       yieldPermit: work => {
         if (!prompting || !permit) throw new Error("acp_parent_inactive");
         return permit.suspend(work);

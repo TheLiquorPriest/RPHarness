@@ -230,7 +230,7 @@ export function createRegistrySeatDispatcher(options: RegistrySeatOptions) {
     const policy = actor?.tools;
     const permitted = (name: string) => allowed(name, policy) && allowed(name, state?.tools) &&
       (!isActorToolMap(policy) || policy[name] !== "deferred" || loaded.has(name));
-    actorRole = actor?.role ?? options.actorRole;
+    actorRole = actor?.role ?? actor?.id ?? options.actorRole;
     return { tools: agent.tools.filter(tool => tool.name !== submit && permitted(tool.name)), actorRole,
       canSubmit: permitted(submit) };
   };

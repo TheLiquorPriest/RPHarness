@@ -81,6 +81,7 @@ export const HostModelDefaultSchema: Schema<HostModelDefault> = obj({ ...model, 
 export const HostToolSpecSchema: Schema<HostToolSpec> = obj({
   name, description: str(), inputSchema: jsonObject, outputSchema: opt(jsonObject), namespace: opt(str()),
   deferred: opt(bool()), replay: opt(oneOf(["safe", "unsafe"])), requiresApproval: opt(bool()), approvalPreview: opt(jsonObject),
+  roleProjections: opt(chordRecords(map(obj({ description: opt(str()), inputSchema: jsonObject })))),
 });
 export const HostToolCallSchema: Schema<HostToolCall> = obj({
   sessionId: name, conversationId: positive, actorId: name, callId: name, tool: name, args: jsonObject, approved: opt(bool()),

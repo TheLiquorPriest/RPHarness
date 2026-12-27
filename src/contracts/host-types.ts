@@ -81,6 +81,7 @@ export interface HostToolSpec {
   readonly replay?: "safe" | "unsafe";
   readonly requiresApproval?: boolean;
   readonly approvalPreview?: JsonObject;
+  readonly roleProjections?: Readonly<Record<string, { readonly description?: string; readonly inputSchema: JsonSchema }>>;
 }
 
 export interface HostToolCall {

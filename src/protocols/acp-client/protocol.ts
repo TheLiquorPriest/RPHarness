@@ -7,9 +7,16 @@ import {
 import { failure, invalid, object, type Fields } from "../rpc.ts";
 
 export type AcpInitialize = { protocolVersion: number; clientCapabilities?: Fields; clientInfo?: Fields };
-export type AcpAgent = { protocolVersion: number; agentCapabilities: Fields; agentInfo?: Fields };
+export type AcpAgentCapabilities = Fields & {
+  mcpCapabilities?: Fields & { http?: boolean };
+  sessionCapabilities?: Fields & { load?: Fields; fork?: Fields; resume?: Fields; close?: Fields; list?: Fields };
+};
+export type AcpAgent = { protocolVersion: number; agentCapabilities: AcpAgentCapabilities; agentInfo?: Fields };
 export type AcpNew = { cwd: string; mcpServers: Fields[] };
 export type AcpLoad = AcpNew & { sessionId: string };
+export type AcpFork = AcpLoad;
+export type AcpSetModel = { sessionId: string; modelId: string };
+export type AcpSetConfigOption = { sessionId: string; configId: string; value: string };
 export type AcpContent = { type: "text"; text: string } | ({ type: string } & Fields);
 export type AcpPrompt = { sessionId: string; prompt: AcpContent[] };
 export type AcpStop = { stopReason: "end_turn" | "max_tokens" | "max_turn_requests" | "refusal" | "cancelled";
@@ -24,6 +31,9 @@ export interface AcpMethods {
   initialize: [AcpInitialize, AcpAgent];
   "session/new": [AcpNew, { sessionId: string } & Fields];
   "session/load": [AcpLoad, Fields];
+  "session/fork": [AcpFork, { sessionId: string } & Fields];
+  "session/set_model": [AcpSetModel, Fields];
+  "session/set_config_option": [AcpSetConfigOption, Fields];
   "session/prompt": [AcpPrompt, AcpStop];
   "session/request_permission": [AcpPermission, AcpDecision];
 }
@@ -93,6 +103,8 @@ export class AcpPeer {
     try {
       void this.#send({ jsonrpc: "2.0", id, method, params }).catch(call.reject);
       const result = await call.promise;
+      if (result === null && (method === "session/set_model" || method === "session/load"))
+        return {} as AcpMethods[K][1];
       if (!object(result)) invalid();
       return result as AcpMethods[K][1];
     } finally {

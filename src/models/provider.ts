@@ -1,6 +1,6 @@
-// PLAN §§3,6 and CONTRACT §4. Older host seats prefixed connection IDs. Pi ModelRefs and
+// PLAN §§3,6 and CONTRACT §§4, 11.2. Older host seats prefixed connection IDs. Pi ModelRefs and
 // the host registry now use the bare ID, including in browser-side lookups.
-import type { Api, Model } from "@earendil-works/pi-ai";
+import type { Api, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { HostModelInfo } from "rp-harness/contracts";
 
 // Review the catalog projection and provider dispatch on every Pi schema change.
@@ -51,4 +51,15 @@ export function normalizeModelProviders(value: unknown): boolean {
     if (normalizeModelProviders(child)) changed = true;
   }
   return changed;
+}
+
+export function isAcpModel(model: { api?: string; transport?: string }) {
+  return model.api === "acp" || model.transport === "acp";
+}
+
+// Prefer the exact thought_level values returned by discovery. A host that
+// serialized the catalog can instead supply the corresponding Pi level map.
+export function acpThinkingLevels(model: Model<Api> & { transport?: string;
+  supportedThinkingLevels?: readonly ModelThinkingLevel[]; efforts?: readonly ModelThinkingLevel[] }) {
+  if (isAcpModel(model)) return model.supportedThinkingLevels ?? model.efforts;
 }

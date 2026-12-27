@@ -4,11 +4,11 @@
 import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { copyJson, type JsonValue } from "@earendil-works/chord/json";
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type { AssistantMessage, AssistantMessageEventStream } from "@earendil-works/pi-ai";
 import {
   AssistantEntry, defineTask, LiveDoc, type Conversation, type Harness, type Registry,
 } from "@earendil-works/pi-durable";
-import type { PendingApproval } from "../../contracts/index.ts";
+import type { PendingApproval, RphActorStreamEvent } from "../../contracts/index.ts";
 import { ActorState } from "../../core/actors/state.ts";
 import { ApprovalSignal } from "../../daemon/workers/supervisor.ts";
 import { PendingApprovals, ResolvedGates } from "../../tools/room/gates.ts";
@@ -59,11 +59,17 @@ export interface AcpBridgeOptions {
   onApproval(pending: PendingApproval): void | Promise<void>;
   onSettled?(pending: PendingApproval): void;
   progressMs?: number;
+  callIndex?: number;
+  onStreamEvent?: (event: Omit<RphActorStreamEvent, "eventSeq">) => void;
+  // With a generation, Pi owns partial and terminal assistant commits.
+  stream?: AssistantMessageEventStream;
+  parentTaskId?: import("@earendil-works/pi-durable").TaskId;
+  message?: ReturnType<typeof acpMessage>;
 }
 
-function partial(agent: string) {
+export function acpMessage(agent: string, provider = "acp") {
   return {
-    role: "assistant", api: "acp", provider: "acp", model: agent, responseId: randomUUID(),
+    role: "assistant", api: "acp", provider, model: agent, responseId: randomUUID(),
     timestamp: Date.now(), stopReason: "stop" as AssistantMessage["stopReason"],
     content: [] as ({ type: "text"; text: string } | { type: "thinking"; thinking: string })[],
     usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
@@ -75,35 +81,93 @@ function partial(agent: string) {
 // into assistant model content would ask Pi to execute the agent's work again.
 export class AcpPiBridge implements AcpCallbacks {
   readonly #options: AcpBridgeOptions;
-  #message?: ReturnType<typeof partial> & { rawStopReason?: string; providerThinkingLevel?: string };
+  #message?: ReturnType<typeof acpMessage> & { rawStopReason?: string; providerThinkingLevel?: string };
+  readonly #calls = new Map<string, { name: string; started: number; complete: boolean }>();
+  #block?: { index: number; started: number };
   #last = 0;
 
   constructor(options: AcpBridgeOptions) {
     this.#options = options;
+    this.#message = options.message;
     if (!options.registry.snapshot().task(PermissionTask.definition.name))
       options.registry.install(AcpApprovalExtension);
   }
 
+  #emit(event: RphActorStreamEvent extends infer E
+    ? E extends RphActorStreamEvent ? Omit<E, "eventSeq" | "conversationId"> : never : never) {
+    this.#options.onStreamEvent?.({ conversationId: String(this.#options.conversation.id), ...event });
+  }
+
+  #endBlock() {
+    const partial = this.#message;
+    if (!partial || !this.#block) return;
+    const { index: contentIndex, started } = this.#block;
+    const block = partial.content[contentIndex];
+    this.#block = undefined;
+    if (block.type === "thinking") {
+      this.#emit({ kind: "reasoning_done", callIndex: this.#options.callIndex ?? 0,
+        durationMs: Math.max(0, performance.now() - started) });
+      this.#options.stream?.push({ type: "thinking_end", contentIndex, partial, content: block.thinking });
+    } else this.#options.stream?.push({ type: "text_end", contentIndex, partial, content: block.text });
+  }
+
+  #chunk(thinking: boolean, delta: string) {
+    const { stream, callIndex = 0 } = this.#options;
+    const partial = this.#message ??= acpMessage(this.#options.agent);
+    const type = thinking ? "thinking" : "text";
+    if (this.#block && partial.content[this.#block.index].type !== type) this.#endBlock();
+    if (!this.#block) {
+      this.#block = { index: partial.content.length, started: performance.now() };
+      partial.content.push(thinking ? { type: "thinking", thinking: "" } : { type: "text", text: "" });
+      stream?.push({ type: thinking ? "thinking_start" : "text_start", contentIndex: this.#block.index, partial });
+    }
+    const contentIndex = this.#block.index;
+    const block = partial.content[contentIndex];
+    if (block.type === "thinking") block.thinking += delta;
+    else block.text += delta;
+    this.#emit({ kind: thinking ? "reasoning_delta" : "output_delta", callIndex, textDelta: delta });
+    stream?.push({ type: thinking ? "thinking_delta" : "text_delta", contentIndex, partial, delta });
+  }
+
+  #tool(update: AcpUpdate["update"]) {
+    const { toolCallId, rawInput, title, rawOutput, content, status } = update;
+    if (typeof toolCallId !== "string") return;
+    const callIndex = this.#options.callIndex ?? 0;
+    let call = this.#calls.get(toolCallId);
+    if (!call) {
+      const toolName = typeof update.name === "string" ? update.name : typeof title === "string" ? title : toolCallId;
+      call = { name: toolName, started: performance.now(), complete: false };
+      this.#calls.set(toolCallId, call);
+      this.#emit({ kind: "tool_call", callIndex, toolCallId, toolName, argsPreviewJson: JSON.stringify(rawInput ?? {}) });
+    }
+    if (call.complete || (status !== "completed" && status !== "failed" && status !== "cancelled")) return;
+    call.complete = true;
+    const text = Array.isArray(content) ? content.flatMap(item =>
+      object(item) && object(item.content) && typeof item.content.text === "string" ? [item.content.text] : []).join("\n") : "";
+    this.#emit({ kind: "tool_result", callIndex, toolCallId, toolName: call.name, isError: status !== "completed",
+      durationMs: Math.max(0, performance.now() - call.started), summaryText: typeof rawOutput === "string"
+        ? rawOutput : rawOutput !== undefined ? JSON.stringify(rawOutput) : text || JSON.stringify(content ?? status) });
+  }
+
   async onUpdate(event: AcpUpdate, replay = false) {
-    if (event.sessionId !== this.#options.sessionId) throw new Error("acp_wrong_session");
     if (replay) return;
+    if (event.sessionId !== this.#options.sessionId) throw new Error("acp_wrong_session");
     const { sessionUpdate, content } = event.update;
     if ((sessionUpdate === "agent_message_chunk" || sessionUpdate === "agent_thought_chunk") &&
         object(content) && content.type === "text" && typeof content.text === "string") {
-      const message = this.#message ??= partial(this.#options.agent);
-      const last = message.content.at(-1);
-      if (sessionUpdate === "agent_message_chunk") {
-        if (last?.type === "text") last.text += content.text;
-        else message.content.push({ type: "text", text: content.text });
-      } else {
-        if (last?.type === "thinking") last.thinking += content.text;
-        else message.content.push({ type: "thinking", thinking: content.text });
-      }
-      if (performance.now() - this.#last >= (this.#options.progressMs ?? 100) || !this.#last)
+      this.#chunk(sessionUpdate === "agent_thought_chunk", content.text);
+      if (!this.#options.stream && (performance.now() - this.#last >= (this.#options.progressMs ?? 100) || !this.#last))
         await this.#publish();
       return;
     }
-    await this.#publish(event);
+    if (sessionUpdate === "tool_call" || sessionUpdate === "tool_call_update") {
+      this.#endBlock();
+      this.#tool(event.update);
+    } else if (sessionUpdate === "error") {
+      this.#endBlock();
+      this.#emit({ kind: "error", code: "acp_execution_error", message: "acp_execution_error", recoverable: true });
+    }
+    if (!this.#options.stream) await this.#publish(event);
   }
 
   async #publish(event?: AcpUpdate) {
@@ -123,8 +187,12 @@ export class AcpPiBridge implements AcpCallbacks {
 
   async onEnd(sessionId: string, stop?: AcpStop, provenance?: AcpProvenance) {
     if (sessionId !== this.#options.sessionId) throw new Error("acp_wrong_session");
+    this.#endBlock();
+    this.#calls.clear();
+    if (!stop && !this.#options.stream)
+      this.#emit({ kind: "error", code: "acp_execution_error", message: "acp_execution_error", recoverable: true });
     const message = this.#message;
-    if (!message) return;
+    if (!message || this.#options.stream) return;
     const { conversation } = this.#options;
     message.stopReason = !stop ? "error" : stop.stopReason === "cancelled" ? "aborted" :
       stop.stopReason === "max_tokens" ? "length" : "stop";
@@ -148,7 +216,7 @@ export class AcpPiBridge implements AcpCallbacks {
   async requestPermission(request: AcpPermission, signal: AbortSignal): Promise<AcpDecision> {
     const { conversation, harness, sessionId, onApproval, onSettled } = this.#options;
     if (signal.aborted || sessionId !== request.sessionId) return cancelled();
-    if (this.#message) await this.#publish();
+    if (this.#message && !this.#options.stream) await this.#publish();
     if (signal.aborted) return cancelled();
     const key = randomUUID();
     const digest = configFingerprint({ request, key, conversationId: conversation.id });
@@ -158,7 +226,8 @@ export class AcpPiBridge implements AcpCallbacks {
       if (!actorId) throw new Error("actor_missing");
       const revision = ++(await tx.doc(ResolvedGates)).revision;
       const taskId = await tx.createTask(PermissionTask, { key, digest, callId, revision },
-        { ownership: { kind: "conversation" }, abandonOnRestart: true });
+        { ownership: this.#options.parentTaskId ? { kind: "task", taskId: this.#options.parentTaskId }
+          : { kind: "conversation" }, abandonOnRestart: true });
       const gate = {
         id: key, kind: "tool_approval" as const, actorId, taskId, callId, revision, createdAt: Date.now(),
         key, digest, tool: callId, args: copyJson(request), conversationId: conversation.id,

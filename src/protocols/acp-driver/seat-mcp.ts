@@ -1,12 +1,12 @@
 // CONTRACT-SPEC §6.3. The existing Pi MCP dispatcher owns protocol and grants.
-// ACP v1 accepts stdio servers but has no Unix socket field. Its child speaks
-// stdio to this local relay, which can reach only this mount's HTTP socket.
+// Negotiate a private loopback listener or use a stdio relay over a Unix socket.
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
 import { chmod, mkdtemp, rm } from "node:fs/promises";
-import { createServer, type Server } from "node:http";
+import { createServer, type Server, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { STATELESS_PROTOCOL_VERSION } from "@earendil-works/pi-mcp";
 import type { McpDispatcher } from "../mcp-server/protocol.ts";
 import { createMcpHttpHandler } from "../mcp-server/transports.ts";
 
@@ -19,6 +19,18 @@ const relay = String.raw`
   delete process.env.RPH_SEAT_TOKEN;
   if (!socketPath || !require("node:path").isAbsolute(socketPath)) process.exit(1);
   let session, version;
+  function subscribe() {
+    const headers = { authorization, host: "seat", accept: "text/event-stream",
+      "mcp-session-id": session, "mcp-protocol-version": version };
+    http.get({ socketPath, path: "/mcp", headers }, response => {
+      if (response.statusCode !== 200) return response.resume();
+      const lines = require("node:readline").createInterface({ input: response });
+      lines.on("line", line => {
+        if (line.startsWith("data: ")) process.stdout.write(line.slice(6) + "\n");
+      });
+      lines.on("error", () => process.exit(1));
+    }).on("error", () => process.exit(1));
+  }
   function post(line) {
     return new Promise((resolve, reject) => {
       const headers = { authorization, host: "seat", "content-type": "application/json" };
@@ -31,6 +43,7 @@ const relay = String.raw`
         if (response.headers["mcp-session-id"]) {
           session = response.headers["mcp-session-id"];
           version = response.headers["mcp-protocol-version"];
+          subscribe();
         }
         let body = "";
         response.setEncoding("utf8").on("data", data => body += data).on("error", reject).on("end", () => {
@@ -57,55 +70,129 @@ const relay = String.raw`
 export class SeatMcp {
   readonly jail: string;
   readonly #preferredSocket: string;
+  readonly #seatId: string;
   #socketDir?: string;
-  readonly #token = randomBytes(32).toString("hex");
-  readonly #handler: ReturnType<typeof createMcpHttpHandler>;
+  #token = randomBytes(32).toString("hex");
+  #handler: ReturnType<typeof createMcpHttpHandler>;
   readonly #server: Server;
+  readonly #streams = new Set<ServerResponse>();
   #closing?: Promise<void>;
 
   private constructor(runDir: string, jail: string, seatId: string, dispatcher: McpDispatcher) {
     this.jail = jail;
+    this.#seatId = seatId;
     this.#preferredSocket = join(runDir, "acp-mcp-" + randomBytes(10).toString("hex") + ".sock");
+    this.#handler = this.#mount(dispatcher);
+    this.#server = createServer((req, res) => {
+      if (req.method !== "GET" || req.url !== "/mcp" || !req.headers.accept?.includes("text/event-stream"))
+        return this.#handler.node(req, res);
+      const headers = new Headers();
+      for (const [key, value] of Object.entries(req.headers))
+        if (typeof value === "string") headers.set(key, value);
+      const handler = this.#handler;
+      // The common handler checks origin, grant, protocol and session before
+      // reporting unsupported GET. Only a checked seat may subscribe here.
+      if (!headers.has("mcp-session-id")) { res.writeHead(400).end(); return; }
+      const url = this.httpUrl ?? "http://seat/mcp";
+      void handler(new Request(url, { headers })).then(reply => {
+        if (handler !== this.#handler || res.destroyed) { res.destroy(); return; }
+        if (reply.status !== 405) { res.writeHead(reply.status).end(); return; }
+        this.#streams.add(res);
+        res.once("close", () => this.#streams.delete(res));
+        res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
+        res.flushHeaders();
+      }).catch(() => res.destroy());
+    });
+    Object.freeze(this);
+  }
+
+  #mount(dispatcher: McpDispatcher) {
     const expected = Buffer.from("Bearer " + this.#token);
     let claimed = false;
-    this.#handler = createMcpHttpHandler(dispatcher, request => {
+    return createMcpHttpHandler(dispatcher, request => {
       const value = Buffer.from(request.headers.get("authorization") ?? "");
       if (value.length !== expected.length || !timingSafeEqual(value, expected)) return;
-      // A token grants exactly one MCP session. The handler checks the
-      // server-issued session id on every subsequent authenticated request.
       if (!request.headers.has("mcp-session-id")) {
         if (claimed || request.method !== "POST") return;
-        claimed = true;
+        if (request.headers.get("mcp-protocol-version") !== STATELESS_PROTOCOL_VERSION) claimed = true;
       }
-      return seatId;
+      return this.#seatId;
     });
-    this.#server = createServer(this.#handler.node);
-    Object.freeze(this);
+  }
+
+  // session/load and session/fork can establish a fresh MCP connection. Tear
+  // down the previous grant, including outstanding requests, before rebinding.
+  rebind(dispatcher: McpDispatcher) {
+    if (this.#closing) throw new Error("acp_closed");
+    this.#handler.close();
+    for (const stream of this.#streams) stream.end();
+    this.#streams.clear();
+    this.#token = randomBytes(32).toString("hex");
+    this.#handler = this.#mount(dispatcher);
+  }
+
+  toolsChanged() {
+    const changed = JSON.stringify({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
+    for (const stream of this.#streams) {
+      if (!stream.write("event: message\ndata: " + changed + "\n\n")) stream.end();
+    }
+  }
+
+  get httpUrl() {
+    const address = this.#server.address();
+    if (address && typeof address !== "string") return "http://127.0.0.1:" + address.port + "/mcp";
   }
 
   get socket() {
     return this.#socketDir ? join(this.#socketDir, "s.sock") : this.#preferredSocket;
   }
 
-  static async open(runDir: string, jail: string, seatId: string, dispatcher: McpDispatcher) {
-    const bridge = new SeatMcp(runDir, jail, seatId, dispatcher);
+  static async openHttp(jail: string, seatId: string, dispatcher: McpDispatcher) {
+    const seat = new SeatMcp(dirname(jail), jail, seatId, dispatcher);
     try {
-      // Reserve the terminating NUL in sun_path and mkdtemp's six-byte suffix.
-      const limit = process.platform === "darwin" ? 103 : 107;
-      if (Buffer.byteLength(bridge.socket) > limit) {
-        const prefix = join(resolve(tmpdir()), "rph-acp-");
-        const fits = Buffer.byteLength(join(prefix + "XXXXXX", "s.sock")) <= limit;
-        bridge.#socketDir = await mkdtemp(fits ? prefix : "/tmp/rph-acp-");
-        await chmod(bridge.#socketDir, 0o700);
-      }
-      bridge.#server.listen(bridge.socket);
-      await once(bridge.#server, "listening");
-      await chmod(bridge.socket, 0o600);
-      return bridge;
+      seat.#server.listen(0, "127.0.0.1");
+      await once(seat.#server, "listening");
+      return seat;
     } catch (error) {
-      await bridge.close();
+      await seat.close();
       throw error;
     }
+  }
+
+  static async open(runDir: string, jail: string, seatId: string, dispatcher: McpDispatcher) {
+    const seat = new SeatMcp(runDir, jail, seatId, dispatcher);
+    await seat.useRelay();
+    return seat;
+  }
+
+  async useRelay() {
+    if (this.#closing) throw new Error("acp_closed");
+    if (this.#server.listening && !this.httpUrl) return;
+    try {
+      if (this.httpUrl) await this.#stop();
+      const limit = process.platform === "darwin" ? 103 : 107;
+      if (Buffer.byteLength(this.socket) > limit) {
+        const prefix = join(resolve(tmpdir()), "rph-acp-");
+        if (Buffer.byteLength(join(prefix + "XXXXXX", "s.sock")) > limit)
+          throw new Error("acp_socket_path_too_long");
+        this.#socketDir = await mkdtemp(prefix);
+        await chmod(this.#socketDir, 0o700);
+      }
+      if (this.#closing) throw new Error("acp_closed");
+      this.#server.listen(this.socket);
+      await once(this.#server, "listening");
+      await chmod(this.socket, 0o600);
+    } catch (error) {
+      await this.close();
+      throw error;
+    }
+  }
+
+  static httpBinding(seat: SeatMcp) {
+    const url = seat.httpUrl;
+    if (!url) throw new Error("acp_http_inactive");
+    return { jail: seat.jail, url, server: { type: "http" as const, name: "rph-seat", url,
+      headers: [{ name: "Authorization", value: "Bearer " + seat.#token }] } };
   }
 
   // Private field access also enforces the brand at runtime. Session input
@@ -119,19 +206,25 @@ export class SeatMcp {
     } };
   }
 
+  #stop() {
+    const closed = new Promise<void>(resolve => this.#server.close(() => resolve()));
+    this.#server.closeAllConnections();
+    return closed;
+  }
+
   close() {
     return this.#closing ??= (async () => {
       const listening = this.#server.listening;
+      const socket = listening && !this.httpUrl;
       try {
         this.#handler.close();
-        if (!listening) return;
-        const closed = new Promise<void>(resolve => this.#server.close(() => resolve()));
-        this.#server.closeAllConnections();
-        await closed;
+        if (listening) await this.#stop();
       } finally {
         if (this.#socketDir) await rm(this.#socketDir, { recursive: true, force: true });
-        else if (listening) await rm(this.socket, { force: true });
+        else if (socket) await rm(this.socket, { force: true });
       }
     })();
   }
 }
+
+export { createRegistrySeatDispatcher, type RegistrySeatOptions } from "./registry.ts";

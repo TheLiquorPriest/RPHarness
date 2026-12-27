@@ -14,7 +14,7 @@ import { recordModelCallSpan } from "../telemetry/spans/index.ts";
 import { createCredentialStore, resolveModelAuth, signIns, type SignInOptions } from "./credentials/store.ts";
 import { createCalibration, type EstimateOptions } from "./estimate/calibration.ts";
 import { createMultimodal, type EmbeddingProvider } from "./multimodal/index.ts";
-export { MODEL_FIELD_EXHAUSTIVENESS } from "./provider.ts";
+export { MODEL_FIELD_EXHAUSTIVENESS, isAcpModel, acpThinkingLevels } from "./provider.ts";
 export { resolveModelInfo, type Classification, type ClassificationRequest, type EmbeddingInput,
   type EmbeddingModel, type EmbeddingOptions, type EmbeddingProvider, type EmbeddingResult } from "./multimodal/index.ts";
 export * from "./credentials/store.ts";

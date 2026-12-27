@@ -8,6 +8,7 @@ import { AgentDoc, defineEntry, defineExtension, defineTool, hook, LiveDoc, Nest
 import { McpError, normalizeMcpInputSchema } from "@earendil-works/pi-mcp";
 import { compile } from "@earendil-works/pi-schema";
 import { ActorState, isActorToolMap } from "../../core/actors/state.js";
+import { projectToolForRole } from "../../tools/projection.js";
 import { McpDispatcher } from "../mcp-server/protocol.js";
 import { invalid, object } from "../rpc.js";
 const submit = "submit_structured_output";
@@ -185,9 +186,10 @@ async function nested(options, admission, args, signal) {
         release();
     }
 }
-function describe(tool) {
-    return { name: tool.name, description: tool.description,
-        inputSchema: normalizeMcpInputSchema(tool.parameters),
+function describe(tool, actorRole) {
+    const projected = projectToolForRole(tool, actorRole);
+    return { name: tool.name, description: projected.description,
+        inputSchema: normalizeMcpInputSchema(projected.parameters),
         ...(tool.namespace && { _meta: { namespace: tool.namespace.name } }),
         ...(tool.structuredOutputSchema && { outputSchema: tool.structuredOutputSchema }) };
 }
@@ -204,6 +206,9 @@ class RegistrySeatDispatcher extends McpDispatcher {
 export function createRegistrySeatDispatcher(options) {
     const { registry, harness, conversationId, parentTaskId, structuredOutputSchema: schema } = options;
     const check = schema !== undefined ? compile(schema).check : undefined;
+    // Stateless MCP header checks are synchronous. Use the role for this seat's
+    // latest catalog, including the initial binding before its first tools/list.
+    let actorRole = options.actorRole;
     const active = async () => {
         options.signal?.throwIfAborted();
         const conversation = await harness.conversation(conversationId, ctx);
@@ -216,7 +221,8 @@ export function createRegistrySeatDispatcher(options) {
         const policy = actor?.tools;
         const permitted = (name) => allowed(name, policy) && allowed(name, state?.tools) &&
             (!isActorToolMap(policy) || policy[name] !== "deferred" || loaded.has(name));
-        return { tools: agent.tools.filter(tool => tool.name !== submit && permitted(tool.name)),
+        actorRole = actor?.role ?? options.actorRole;
+        return { tools: agent.tools.filter(tool => tool.name !== submit && permitted(tool.name)), actorRole,
             canSubmit: permitted(submit) };
     };
     // MCP requires an object argument even for scalar and array results.
@@ -242,7 +248,10 @@ export function createRegistrySeatDispatcher(options) {
     });
     const inFlight = new Set();
     async function invoke(admission, args, signal) {
-        const work = nested(options, admission, args, signal);
+        // Include the durable result and live-slot cleanup in the wait. A
+        // cancelled reacquisition must never strand a completed nested call.
+        const run = () => nested(options, admission, args, signal);
+        const work = options.yieldPermit ? options.yieldPermit(run) : run();
         inFlight.add(work);
         try {
             return await work;
@@ -255,13 +264,14 @@ export function createRegistrySeatDispatcher(options) {
         inputSchema(name) {
             if (name === submit && structured)
                 return structured;
-            return registry.snapshot().tools().findLast(entry => entry.tool.name === name)?.tool.parameters;
+            const tool = registry.snapshot().tools().findLast(entry => entry.tool.name === name)?.tool;
+            return tool && projectToolForRole(tool, actorRole).parameters;
         },
         async listTools(cursor) {
             if (cursor !== undefined)
                 invalid();
             const catalog = await active();
-            const tools = catalog.tools.map(describe);
+            const tools = catalog.tools.map(tool => describe(tool, catalog.actorRole));
             if (structured && catalog.canSubmit)
                 tools.push({ name: submit, inputSchema: structured });
             return { tools };

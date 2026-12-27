@@ -8,11 +8,12 @@ import { isChordError } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import { createAssistantMessageEventStream, } from "@earendil-works/pi-ai";
 import { MODEL_THINKING_LEVELS } from "@earendil-works/pi-ai/providers/model-schema";
-import { defineExtension, defineTool } from "@earendil-works/pi-durable";
+import { defineExtension, defineTool, GenerationTask, hook } from "@earendil-works/pi-durable";
 import { HostGuidanceContract, HostModelsContract, HostToolsContract, } from "rp-harness/contracts";
 import { ActorState } from "../../core/index.js";
 import { OPENAI_COMPATIBLE_PROVIDER } from "../../models/index.js";
 import { acpThinkingLevels, canonicalModel, canonicalProvider, isAcpModel } from "../../models/provider.js";
+import { attachRoleProjections, projectToolForRole } from "../../tools/projection.js";
 import { ApprovalSignal } from "./supervisor.js";
 async function fetchOverlay(host, ask, ctx) {
     // A call on a Chord hold waits through loading but rejects as soon as the
@@ -129,7 +130,7 @@ export function createHostToolsExtension(startOrBridge, specs, getHost, extensio
     const bridge = "resolveSessionId" in startOrBridge
         ? startOrBridge
         : defaultBridgeContext(startOrBridge, getHost);
-    const tools = specs.map(spec => defineTool({
+    const tools = specs.map(spec => attachRoleProjections(defineTool({
         name: spec.name,
         description: spec.description,
         parameters: spec.inputSchema,
@@ -185,8 +186,32 @@ export function createHostToolsExtension(startOrBridge, specs, getHost, extensio
                 ref.release();
             }
         },
-    }));
-    return defineExtension({ name: extensionName, tools });
+    }), spec.roleProjections));
+    // Pi serializes declarations into system deltas, stripping registration
+    // identity. Resolve them by name within this extension on each request.
+    const byName = new Map(tools.filter((_, i) => specs[i].roleProjections).map(tool => [tool.name, tool]));
+    const projection = hook(GenerationTask, {
+        async beforeRequest(request, api, ctx) {
+            const role = (await api.snapshot(ActorState, api.conversationId, ctx))?.role;
+            if (!role)
+                return;
+            function project(declaration) {
+                const tool = byName.get(declaration.name);
+                if (!tool)
+                    return declaration;
+                const projected = projectToolForRole(tool, role);
+                return projected === tool ? declaration :
+                    { ...declaration, description: projected.description, parameters: projected.parameters };
+            }
+            return {
+                ...request,
+                ...(request.tools && { tools: request.tools.map(project) }),
+                messages: request.messages.map(message => message.role === "system" && message.toolsAdded
+                    ? { ...message, toolsAdded: message.toolsAdded.map(project) } : message),
+            };
+        },
+    });
+    return defineExtension({ name: extensionName, tools, hooks: byName.size ? [projection] : [] });
 }
 async function resolveHostModel(bridge, provider, modelId, signal, sessionIdHint) {
     const sessionId = sessionIdHint ?? await bridge.resolveSessionId();

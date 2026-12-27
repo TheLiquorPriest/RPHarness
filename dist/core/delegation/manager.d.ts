@@ -57,7 +57,7 @@ export declare function registerDelegateWait(tx: Tx, api: ToolExecutionApi, help
         toNodeId: string;
     };
 } | {
-    status?: undefined;
+    readonly status?: undefined;
     readonly cyclePath?: undefined;
     readonly brokenEdge?: undefined;
     readonly ok: true;

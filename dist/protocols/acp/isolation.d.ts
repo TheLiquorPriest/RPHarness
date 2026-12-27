@@ -4,10 +4,5 @@ export interface AcpIsolatedDirs {
     geminiDir: string;
 }
 export declare function ensureAcpIsolatedDirs(rootDir: string, connectionId: string): Promise<AcpIsolatedDirs>;
-export declare function buildAcpIsolatedEnv(dirs: AcpIsolatedDirs): {
-    PATH: string | undefined;
-    LANG: string | undefined;
-    TMPDIR: string | undefined;
-    HOME: string;
-};
+export declare function buildAcpIsolatedEnv(dirs: AcpIsolatedDirs, overrides?: Record<string, string>): Record<string, string>;
 //# sourceMappingURL=isolation.d.ts.map

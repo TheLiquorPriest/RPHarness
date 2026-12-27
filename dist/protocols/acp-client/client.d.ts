@@ -1,3 +1,4 @@
+import { type AcpIsolatedDirs } from "../acp/isolation.ts";
 import type { AcpProvenance } from "../acp-driver/driver.ts";
 import { SeatMcp } from "../acp-driver/seat-mcp.ts";
 import { AcpJail } from "./process.ts";
@@ -19,11 +20,7 @@ export interface AgyAcpOptions {
     binaryPath?: string;
     cwd?: string;
     extraArgs?: readonly string[];
-    isolatedDirs?: {
-        baseDir: string;
-        appDataDir: string;
-        geminiDir: string;
-    };
+    isolatedDirs?: AcpIsolatedDirs;
     processPerSession?: boolean;
     env?: Record<string, string>;
 }
@@ -34,6 +31,11 @@ export interface AcpCallbacks {
     onEnd?(sessionId: string, stop?: AcpStop, provenance?: AcpProvenance): void | Promise<void>;
     onClose?(error?: Error): void;
 }
+export declare function configOption(info: Fields, category: string): {
+    id: string;
+    currentValue: unknown;
+    options: Fields[];
+} | undefined;
 export declare class AcpClient {
     #private;
     constructor(config: AcpConfig, gate: OwnerGate, callbacks?: AcpCallbacks, options?: {

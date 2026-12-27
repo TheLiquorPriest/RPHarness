@@ -3,6 +3,7 @@ import { type Conversation, type Harness, type Registry } from "@earendil-works/
 import type { PendingApproval, RphActorStreamEvent } from "../../contracts/index.ts";
 import type { AcpCallbacks } from "./client.ts";
 import type { AcpProvenance } from "../acp-driver/driver.ts";
+import type { AcpPromptPermit } from "../acp/semaphore.ts";
 import { type AcpDecision, type AcpPermission, type AcpStop, type AcpUpdate } from "./protocol.ts";
 type Approval = {
     key: string;
@@ -24,6 +25,7 @@ export interface AcpBridgeOptions {
     agent: string;
     onApproval(pending: PendingApproval): void | Promise<void>;
     onSettled?(pending: PendingApproval): void;
+    yieldPermit?: AcpPromptPermit["suspend"];
     progressMs?: number;
     callIndex?: number;
     onStreamEvent?: (event: Omit<RphActorStreamEvent, "eventSeq">) => void;

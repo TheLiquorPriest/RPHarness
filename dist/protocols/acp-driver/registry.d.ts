@@ -1,12 +1,15 @@
 import { type ConversationId, type Harness, type Registry, type TaskId } from "@earendil-works/pi-durable";
 import { type CallToolResult, type Tool } from "@earendil-works/pi-mcp";
 import { type JsonSchema } from "@earendil-works/pi-schema";
+import type { AcpPromptPermit } from "../acp/semaphore.ts";
 import { McpDispatcher } from "../mcp-server/protocol.ts";
 export interface RegistrySeatOptions {
     registry: Registry;
     harness: Harness;
     conversationId: ConversationId;
     parentTaskId: TaskId;
+    actorRole?: string;
+    yieldPermit?: AcpPromptPermit["suspend"];
     signal?: AbortSignal;
     canInvoke?(): boolean;
     structuredOutputSchema?: JsonSchema;

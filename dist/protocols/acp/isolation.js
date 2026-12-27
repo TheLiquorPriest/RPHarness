@@ -97,8 +97,14 @@ export async function ensureAcpIsolatedDirs(rootDir, connectionId) {
     await Promise.all([settings(geminiDir), settings(appDataDir)]);
     return { baseDir, appDataDir, geminiDir };
 }
-export function buildAcpIsolatedEnv(dirs) {
-    const { PATH, LANG, TMPDIR } = process.env;
-    return { PATH, LANG, TMPDIR, HOME: dirs.baseDir };
+export function buildAcpIsolatedEnv(dirs, overrides) {
+    const env = {};
+    for (const key of ["PATH", "LANG", "TMPDIR"]) {
+        const value = process.env[key];
+        if (value !== undefined)
+            env[key] = value;
+    }
+    // The CLI's system keychain entry is shared even across distinct homes.
+    return { ...env, ...overrides, HOME: dirs.baseDir, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "true" };
 }
 //# sourceMappingURL=isolation.js.map

@@ -2,6 +2,7 @@
 // request. Emit schema data only. The longer guides stay in tool_search.
 import { section } from "@earendil-works/pi-durable";
 import { ActorState, isActorToolMap } from "../../core/actors/state.js";
+import { projectToolForRole } from "../../tools/projection.js";
 function object(value) {
     return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -39,16 +40,20 @@ function parameters(schema) {
     return fields;
 }
 export const activeToolSection = section("z0.tools", async ({ agent, read, conversationId }, ctx) => {
-    const policy = (await read.snapshot(ActorState, conversationId, ctx))?.tools;
+    const actor = await read.snapshot(ActorState, conversationId, ctx);
+    const policy = actor?.tools;
     const overrides = isActorToolMap(policy) ? policy : undefined;
     const tools = agent.tools.filter(tool => !tool.deferred && overrides?.[tool.name] !== "deferred" &&
         overrides?.[tool.name] !== "off").sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
     if (!tools.length)
         return;
-    return JSON.stringify(tools.map(tool => ({
-        name: tool.name,
-        summary: tool.description.trim().split(/\r?\n/, 1)[0].replace(/\s+/g, " "),
-        parameters: parameters(tool.parameters),
-    })));
+    return JSON.stringify(tools.map(tool => {
+        const projected = projectToolForRole(tool, actor?.role);
+        return {
+            name: projected.name,
+            summary: projected.description.trim().split(/\r?\n/, 1)[0].replace(/\s+/g, " "),
+            parameters: parameters(projected.parameters),
+        };
+    }));
 }, { tag: false });
 //# sourceMappingURL=tools.js.map

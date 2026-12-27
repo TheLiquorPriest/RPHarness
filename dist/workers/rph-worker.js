@@ -156377,7 +156377,8 @@ var HostToolSpecSchema = obj({
   deferred: opt(bool()),
   replay: opt(oneOf(["safe", "unsafe"])),
   requiresApproval: opt(bool()),
-  approvalPreview: opt(jsonObject)
+  approvalPreview: opt(jsonObject),
+  roleProjections: opt(chordRecords(map(obj({ description: opt(str()), inputSchema: jsonObject }))))
 });
 var HostToolCallSchema = obj({
   sessionId: name2,
@@ -185747,6 +185748,28 @@ function createRphModels(options = {}) {
   });
 }
 
+// src/tools/projection.ts
+var projections = new WeakMap;
+function attachRoleProjections(tool, roleProjections) {
+  if (roleProjections)
+    projections.set(tool, roleProjections);
+  return tool;
+}
+function slug(role) {
+  return role.trim().toLowerCase().replace(/[\s_-]+/g, "-");
+}
+function projectToolForRole(tool, role) {
+  const roles = projections.get(tool);
+  if (!roles || !role)
+    return tool;
+  const normalized = slug(role);
+  const key = Object.hasOwn(roles, role) ? role : Object.keys(roles).find((name) => slug(name) === normalized);
+  if (key === undefined)
+    return tool;
+  const projection = roles[key];
+  return { ...tool, description: projection.description ?? tool.description, parameters: projection.inputSchema };
+}
+
 // src/prompts/zones/tools.ts
 function object2(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -185781,16 +185804,20 @@ function parameters(schema) {
   return fields;
 }
 var activeToolSection = section("z0.tools", async ({ agent, read, conversationId }, ctx) => {
-  const policy = (await read.snapshot(ActorState, conversationId, ctx))?.tools;
+  const actor = await read.snapshot(ActorState, conversationId, ctx);
+  const policy = actor?.tools;
   const overrides = isActorToolMap(policy) ? policy : undefined;
   const tools = agent.tools.filter((tool) => !tool.deferred && overrides?.[tool.name] !== "deferred" && overrides?.[tool.name] !== "off").sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
   if (!tools.length)
     return;
-  return JSON.stringify(tools.map((tool) => ({
-    name: tool.name,
-    summary: tool.description.trim().split(/\r?\n/, 1)[0].replace(/\s+/g, " "),
-    parameters: parameters(tool.parameters)
-  })));
+  return JSON.stringify(tools.map((tool) => {
+    const projected = projectToolForRole(tool, actor?.role);
+    return {
+      name: projected.name,
+      summary: projected.description.trim().split(/\r?\n/, 1)[0].replace(/\s+/g, " "),
+      parameters: parameters(projected.parameters)
+    };
+  }));
 }, { tag: false });
 
 // src/protocols/acp-client/bridge.ts
@@ -187477,7 +187504,7 @@ class AcpPiBridge {
     if (!message || this.#options.stream)
       return;
     const { conversation } = this.#options;
-    message.stopReason = !stop ? "error" : stop.stopReason === "cancelled" ? "aborted" : stop.stopReason === "max_tokens" ? "length" : "stop";
+    message.stopReason = !stop ? "error" : stop.stopReason === "cancelled" ? "aborted" : stop.stopReason === "max_tokens" || stop.stopReason === "max_turn_requests" ? "length" : "stop";
     if (stop)
       message.rawStopReason = stop.stopReason;
     if (provenance) {
@@ -187499,6 +187526,19 @@ class AcpPiBridge {
     this.#last = 0;
   }
   async requestPermission(request, signal) {
+    const { yieldPermit } = this.#options;
+    const wait = () => this.#permission(request, signal);
+    if (!yieldPermit)
+      return wait();
+    try {
+      return await yieldPermit(wait, signal);
+    } catch (error) {
+      if (signal.aborted)
+        return cancelled();
+      throw error;
+    }
+  }
+  async#permission(request, signal) {
     const { conversation, harness, sessionId, onApproval, onSettled } = this.#options;
     if (signal.aborted || sessionId !== request.sessionId)
       return cancelled();
@@ -189526,10 +189566,13 @@ function createToolAllowlistGuardExtension(getAllowlist) {
 async function seatTools(api, ctx) {
   const agent = await api.agent(ctx);
   const guard = agent.extensions.find((ext) => (seatPolicy in ext) && typeof ext[seatPolicy] === "function");
-  const allowlist = await guard?.[seatPolicy](api.conversationId, ctx);
-  const tools = (await api.snapshot(AgentDoc, api.conversationId, ctx))?.tools;
-  const allowed = selection2(tools, allowlist);
-  const select = (items) => items.filter((t) => allowed(t.name));
+  const [allowlist, state, actor] = await Promise.all([
+    guard?.[seatPolicy](api.conversationId, ctx),
+    api.snapshot(AgentDoc, api.conversationId, ctx),
+    api.snapshot(ActorState, api.conversationId, ctx)
+  ]);
+  const allowed = selection2(state?.tools, allowlist);
+  const select = (items) => items.filter((t) => allowed(t.name)).map((t) => projectToolForRole(t, actor?.role));
   const selected = {
     ...agent,
     callable: select(agent.callable),
@@ -200675,7 +200718,7 @@ function errorMessage4(model, error) {
 }
 function createHostToolsExtension(startOrBridge, specs, getHost, extensionName = "rph.host.tools") {
   const bridge = "resolveSessionId" in startOrBridge ? startOrBridge : defaultBridgeContext(startOrBridge, getHost);
-  const tools = specs.map((spec) => defineTool({
+  const tools = specs.map((spec) => attachRoleProjections(defineTool({
     name: spec.name,
     description: spec.description,
     parameters: spec.inputSchema,
@@ -200716,8 +200759,28 @@ function createHostToolsExtension(startOrBridge, specs, getHost, extensionName =
         ref.release();
       }
     }
-  }));
-  return defineExtension({ name: extensionName, tools });
+  }), spec.roleProjections));
+  const byName = new Map(tools.filter((_, i) => specs[i].roleProjections).map((tool) => [tool.name, tool]));
+  const projection = hook(GenerationTask, {
+    async beforeRequest(request, api, ctx) {
+      const role = (await api.snapshot(ActorState, api.conversationId, ctx))?.role;
+      if (!role)
+        return;
+      function project(declaration) {
+        const tool = byName.get(declaration.name);
+        if (!tool)
+          return declaration;
+        const projected = projectToolForRole(tool, role);
+        return projected === tool ? declaration : { ...declaration, description: projected.description, parameters: projected.parameters };
+      }
+      return {
+        ...request,
+        ...request.tools && { tools: request.tools.map(project) },
+        messages: request.messages.map((message) => message.role === "system" && message.toolsAdded ? { ...message, toolsAdded: message.toolsAdded.map(project) } : message)
+      };
+    }
+  });
+  return defineExtension({ name: extensionName, tools, hooks: byName.size ? [projection] : [] });
 }
 async function resolveHostModel(bridge, provider, modelId, signal, sessionIdHint) {
   const sessionId = sessionIdHint ?? await bridge.resolveSessionId();
@@ -200979,16 +201042,115 @@ function bindHostModels(models, startOrBridge, getHost) {
   };
 }
 
+// src/protocols/acp/isolation.ts
+import { randomUUID as randomUUID4 } from "node:crypto";
+import { constants as constants3 } from "node:fs";
+import { chmod as chmod3, lstat as lstat3, mkdir as mkdir7, open as open5, readlink, rename as rename5, rm as rm4, symlink, writeFile as writeFile4 } from "node:fs/promises";
+import { join as join9, resolve as resolve8 } from "node:path";
+var rules = compile(arr(str()));
+var deny = ["read_file(*)", "write_file(*)", "command(*)"];
+function code2(error) {
+  return error.code;
+}
+async function directory(path) {
+  try {
+    await mkdir7(path, { mode: 448 });
+  } catch (error) {
+    if (code2(error) !== "EEXIST")
+      throw error;
+  }
+  const stat = await lstat3(path);
+  if (!stat.isDirectory() || process.getuid && stat.uid !== process.getuid())
+    throw new Error("acp_invalid_directory");
+  if ((stat.mode & 511) !== 448)
+    await chmod3(path, 448);
+}
+async function alias(path, target) {
+  try {
+    await symlink(target, path, "dir");
+  } catch (error) {
+    if (code2(error) !== "EEXIST")
+      throw error;
+    if (await readlink(path) !== target)
+      throw new Error("acp_profile_conflict");
+  }
+}
+async function settings(dir) {
+  const path = join9(dir, "settings.json");
+  let current = {};
+  try {
+    const file = await open5(path, constants3.O_RDONLY | constants3.O_NOFOLLOW | constants3.O_NONBLOCK);
+    try {
+      const info = await file.stat();
+      if (!info.isFile() || info.nlink !== 1)
+        throw new Error("acp_invalid_settings");
+      try {
+        current = JSON.parse(await file.readFile("utf8"));
+      } catch {
+        throw new Error("acp_invalid_settings");
+      }
+    } finally {
+      await file.close();
+    }
+  } catch (error) {
+    if (code2(error) !== "ENOENT")
+      throw error;
+  }
+  if (!object3(current))
+    throw new Error("acp_invalid_settings");
+  const permissions = current.permissions === undefined ? {} : current.permissions;
+  if (!object3(permissions))
+    throw new Error("acp_invalid_settings");
+  const prior = permissions.deny === undefined ? [] : permissions.deny;
+  if (!rules.check(prior))
+    throw new Error("acp_invalid_settings");
+  if (deny.every((item) => prior.includes(item)))
+    return;
+  const next = { ...current, permissions: { ...permissions, deny: [...new Set([...prior, ...deny])] } };
+  const temp = path + "." + randomUUID4();
+  try {
+    await writeFile4(temp, JSON.stringify(next, null, 2) + `
+`, { flag: "wx", mode: 384 });
+    await rename5(temp, path);
+  } finally {
+    await rm4(temp, { force: true });
+  }
+}
+async function ensureAcpIsolatedDirs(rootDir, connectionId) {
+  if (!rootDir || !/^[a-zA-Z0-9_-][a-zA-Z0-9._-]*$/.test(connectionId))
+    throw new Error("acp_invalid_profile");
+  const root = resolve8(rootDir);
+  await mkdir7(root, { recursive: true, mode: 448 });
+  const profiles = join9(root, "acp");
+  const baseDir = join9(profiles, connectionId);
+  const appDataDir = join9(baseDir, "app-data"), geminiDir = join9(baseDir, "gemini");
+  for (const path of [profiles, baseDir, appDataDir, geminiDir])
+    await directory(path);
+  await alias(join9(baseDir, ".gemini"), "gemini");
+  await alias(join9(geminiDir, "antigravity-cli"), "../app-data");
+  await Promise.all([settings(geminiDir), settings(appDataDir)]);
+  return { baseDir, appDataDir, geminiDir };
+}
+function buildAcpIsolatedEnv(dirs, overrides) {
+  const env = {};
+  for (const key of ["PATH", "LANG", "TMPDIR"]) {
+    const value = process.env[key];
+    if (value !== undefined)
+      env[key] = value;
+  }
+  return { ...env, ...overrides, HOME: dirs.baseDir, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "true" };
+}
+
 // src/protocols/acp-driver/seat-mcp.ts
 import { randomBytes as randomBytes4, timingSafeEqual } from "node:crypto";
 import { once as once2 } from "node:events";
-import { chmod as chmod3, mkdtemp as mkdtemp2, rm as rm4 } from "node:fs/promises";
+import { chmod as chmod4, mkdtemp as mkdtemp2, rm as rm5 } from "node:fs/promises";
 import { createServer as createServer4 } from "node:http";
 import { tmpdir } from "node:os";
-import { dirname as dirname5, join as join9, resolve as resolve8 } from "node:path";
+import { dirname as dirname5, join as join10, resolve as resolve9 } from "node:path";
 
 // src/protocols/mcp-server/transports.ts
-import { randomUUID as randomUUID4 } from "node:crypto";
+import { randomUUID as randomUUID5 } from "node:crypto";
 import { Readable as Readable3 } from "node:stream";
 
 // src/protocols/mcp-server/protocol.ts
@@ -201208,7 +201370,7 @@ function createMcpHttpHandler(dispatcher, auth, idleMs = 30 * 60000) {
       return status(202);
     const responseHeaders = new Headers({ "MCP-Protocol-Version": version ?? LATEST_PROTOCOL_VERSION });
     if (init && state && !("error" in reply)) {
-      const key = randomUUID4();
+      const key = randomUUID5();
       const timer = setTimeout(() => remove(key), idleMs);
       timer.unref();
       sessions.set(key, { principal, state, timer });
@@ -201287,7 +201449,7 @@ data: ` + JSON.stringify(reply) + `
 }
 
 // src/protocols/acp-driver/registry.ts
-import { randomUUID as randomUUID5 } from "node:crypto";
+import { randomUUID as randomUUID6 } from "node:crypto";
 var submit = "submit_structured_output";
 var CallEntry = defineEntry("rph.acp.tool_call");
 var ResultEntry = defineEntry("rph.acp.tool_result");
@@ -201367,7 +201529,7 @@ function mcpOutput(result) {
 async function nested(options, admission, args, signal) {
   const { harness, registry, conversationId, parentTaskId } = options;
   const { name } = admission.tool;
-  const key = randomUUID5(), parentCallId = "acp:" + parentTaskId;
+  const key = randomUUID6(), parentCallId = "acp:" + parentTaskId;
   const id = parentCallId + "/" + key;
   const call = { type: "toolCall", id, name, arguments: copyJson(args) };
   const release = admit2(registry, id, admission);
@@ -201463,11 +201625,12 @@ async function nested(options, admission, args, signal) {
     release();
   }
 }
-function describe3(tool) {
+function describe3(tool, actorRole) {
+  const projected = projectToolForRole(tool, actorRole);
   return {
     name: tool.name,
-    description: tool.description,
-    inputSchema: normalizeMcpInputSchema(tool.parameters),
+    description: projected.description,
+    inputSchema: normalizeMcpInputSchema(projected.parameters),
     ...tool.namespace && { _meta: { namespace: tool.namespace.name } },
     ...tool.structuredOutputSchema && { outputSchema: tool.structuredOutputSchema }
   };
@@ -201485,6 +201648,7 @@ class RegistrySeatDispatcher extends McpDispatcher {
 function createRegistrySeatDispatcher(options) {
   const { registry, harness, conversationId, parentTaskId, structuredOutputSchema: schema } = options;
   const check = schema !== undefined ? compile(schema).check : undefined;
+  let actorRole = options.actorRole;
   const active = async () => {
     options.signal?.throwIfAborted();
     const conversation = await harness.conversation(conversationId, BACKGROUND_CONTEXT);
@@ -201499,8 +201663,10 @@ function createRegistrySeatDispatcher(options) {
     const loaded = new Set(Array.isArray(selected) ? selected : selected?.add);
     const policy = actor?.tools;
     const permitted = (name) => allowed(name, policy) && allowed(name, state?.tools) && (!isActorToolMap(policy) || policy[name] !== "deferred" || loaded.has(name));
+    actorRole = actor?.role ?? options.actorRole;
     return {
       tools: agent.tools.filter((tool) => tool.name !== submit && permitted(tool.name)),
+      actorRole,
       canSubmit: permitted(submit)
     };
   };
@@ -201533,7 +201699,8 @@ function createRegistrySeatDispatcher(options) {
   });
   const inFlight = new Set;
   async function invoke(admission, args, signal) {
-    const work = nested(options, admission, args, signal);
+    const run = () => nested(options, admission, args, signal);
+    const work = options.yieldPermit ? options.yieldPermit(run) : run();
     inFlight.add(work);
     try {
       return await work;
@@ -201545,13 +201712,14 @@ function createRegistrySeatDispatcher(options) {
     inputSchema(name) {
       if (name === submit && structured)
         return structured;
-      return registry.snapshot().tools().findLast((entry) => entry.tool.name === name)?.tool.parameters;
+      const tool = registry.snapshot().tools().findLast((entry) => entry.tool.name === name)?.tool;
+      return tool && projectToolForRole(tool, actorRole).parameters;
     },
     async listTools(cursor) {
       if (cursor !== undefined)
         invalid3();
       const catalog = await active();
-      const tools = catalog.tools.map(describe3);
+      const tools = catalog.tools.map((tool) => describe3(tool, catalog.actorRole));
       if (structured && catalog.canSubmit)
         tools.push({ name: submit, inputSchema: structured });
       return { tools };
@@ -201656,7 +201824,7 @@ class SeatMcp {
   constructor(runDir, jail, seatId, dispatcher) {
     this.jail = jail;
     this.#seatId = seatId;
-    this.#preferredSocket = join9(runDir, "acp-mcp-" + randomBytes4(10).toString("hex") + ".sock");
+    this.#preferredSocket = join10(runDir, "acp-mcp-" + randomBytes4(10).toString("hex") + ".sock");
     this.#handler = this.#mount(dispatcher);
     this.#server = createServer4((req, res) => {
       if (req.method !== "GET" || req.url !== "/mcp" || !req.headers.accept?.includes("text/event-stream"))
@@ -201730,7 +201898,7 @@ data: ` + changed + `
       return "http://127.0.0.1:" + address.port + "/mcp";
   }
   get socket() {
-    return this.#socketDir ? join9(this.#socketDir, "s.sock") : this.#preferredSocket;
+    return this.#socketDir ? join10(this.#socketDir, "s.sock") : this.#preferredSocket;
   }
   static async openHttp(jail, seatId, dispatcher) {
     const seat = new SeatMcp(dirname5(jail), jail, seatId, dispatcher);
@@ -201758,17 +201926,17 @@ data: ` + changed + `
         await this.#stop();
       const limit = process.platform === "darwin" ? 103 : 107;
       if (Buffer.byteLength(this.socket) > limit) {
-        const prefix = join9(resolve8(tmpdir()), "rph-acp-");
-        if (Buffer.byteLength(join9(prefix + "XXXXXX", "s.sock")) > limit)
+        const prefix = join10(resolve9(tmpdir()), "rph-acp-");
+        if (Buffer.byteLength(join10(prefix + "XXXXXX", "s.sock")) > limit)
           throw new Error("acp_socket_path_too_long");
         this.#socketDir = await mkdtemp2(prefix);
-        await chmod3(this.#socketDir, 448);
+        await chmod4(this.#socketDir, 448);
       }
       if (this.#closing)
         throw new Error("acp_closed");
       this.#server.listen(this.socket);
       await once2(this.#server, "listening");
-      await chmod3(this.socket, 384);
+      await chmod4(this.socket, 384);
     } catch (error) {
       await this.close();
       throw error;
@@ -201811,9 +201979,9 @@ data: ` + changed + `
           await this.#stop();
       } finally {
         if (this.#socketDir)
-          await rm4(this.#socketDir, { recursive: true, force: true });
+          await rm5(this.#socketDir, { recursive: true, force: true });
         else if (socket)
-          await rm4(this.socket, { force: true });
+          await rm5(this.socket, { force: true });
       }
     })();
   }
@@ -201821,8 +201989,8 @@ data: ` + changed + `
 
 // src/protocols/acp-client/process.ts
 import { spawn as spawn4 } from "node:child_process";
-import { chmod as chmod4, mkdtemp as mkdtemp3, rm as rm5 } from "node:fs/promises";
-import { join as join10 } from "node:path";
+import { chmod as chmod5, mkdtemp as mkdtemp3, rm as rm6 } from "node:fs/promises";
+import { join as join11 } from "node:path";
 
 // src/protocols/mcp-client/process-group.ts
 import { setTimeout as delay2 } from "node:timers/promises";
@@ -201874,12 +202042,12 @@ class AcpJail {
     this.#path = path;
   }
   static async open(root) {
-    const path = await mkdtemp3(join10(root, "acp-jail-"));
+    const path = await mkdtemp3(join11(root, "acp-jail-"));
     try {
-      await chmod4(path, 448);
+      await chmod5(path, 448);
       return new AcpJail(path);
     } catch (error) {
-      await rm5(path, { force: true, recursive: true });
+      await rm6(path, { force: true, recursive: true });
       throw error;
     }
   }
@@ -201887,7 +202055,7 @@ class AcpJail {
     return jail.#path;
   }
   close() {
-    return rm5(this.#path, { force: true, recursive: true });
+    return rm6(this.#path, { force: true, recursive: true });
   }
 }
 var watchdog = String.raw`
@@ -201997,7 +202165,7 @@ function openAcpProcess(config, handlers, grace, lost, jail) {
 }
 
 // src/protocols/acp-driver/driver.ts
-import { resolve as resolve9 } from "node:path";
+import { resolve as resolve10 } from "node:path";
 function missingSession(error) {
   if (!(error instanceof McpError))
     return false;
@@ -202039,6 +202207,7 @@ class AcpSeatDriver {
   #sessionId;
   #attachment = "new";
   #sessionInfo = {};
+  #loading;
   #model;
   #effort;
   #completed;
@@ -202052,7 +202221,16 @@ class AcpSeatDriver {
     const { config, gate, callbacks, reapGraceMs } = options;
     this.#client = new AcpClient(config, gate, {
       onUpdate: (event, replay) => {
-        this.#reported(event.update);
+        if (replay && this.#loading) {
+          const { configOptions, models } = event.update;
+          if (Array.isArray(configOptions))
+            this.#loading.configOptions = configOptions;
+          if (object3(models))
+            this.#loading.models = models;
+        } else if (event.sessionId === this.#sessionId)
+          this.#reported(event.update);
+        else
+          return;
         return callbacks?.onUpdate?.(event, replay);
       },
       requestPermission: async (request, signal) => callbacks?.requestPermission ? callbacks.requestPermission(request, signal) : cancelled(),
@@ -202084,7 +202262,7 @@ class AcpSeatDriver {
       throw new Error("acp_posix_required");
     if (!seatId || /[\/\\\0]/.test(seatId))
       throw new Error("invalid_seat_id");
-    const runDir = resolve9(options.runDir);
+    const runDir = resolve10(options.runDir);
     const workspace = await AcpJail.open(runDir);
     const jail = AcpJail.path(workspace);
     let seat, driver;
@@ -202135,7 +202313,8 @@ class AcpSeatDriver {
   }
   #attached(kind, id, result) {
     const resume = kind === "load" && this.#sessionId === id;
-    this.#sessionInfo = resume ? { ...this.#sessionInfo, ...result } : result;
+    const { models, configOptions, ...metadata } = result;
+    this.#sessionInfo = { ...resume && this.#sessionInfo, ...metadata };
     if (!resume)
       this.#model = this.#effort = undefined;
     this.#sessionId = id;
@@ -202155,14 +202334,17 @@ class AcpSeatDriver {
         this.#seat.rebind(this.#options.dispatcher);
       }
     } else if (!forkFrom && sessionId !== undefined) {
+      this.#loading = {};
       try {
         const info = await this.#client.loadSession({ ...this.#request(), sessionId });
-        this.#attached("load", sessionId, info);
+        this.#attached("load", sessionId, { ...this.#loading, ...info });
         return;
       } catch (error) {
         if (!recoverMissing || !missingSession(error))
           throw error;
         this.#seat.rebind(this.#options.dispatcher);
+      } finally {
+        this.#loading = undefined;
       }
     }
     const result = await this.#client.newSession(this.#request());
@@ -202181,16 +202363,18 @@ class AcpSeatDriver {
     return result;
   }
   async setModel(modelId) {
+    const prior = this.#sessionInfo.configOptions;
     const result = await this.#client.setModel(this.#sessionId, modelId);
-    this.#model = modelId;
-    this.#reported(result);
+    this.#reported(result, modelId, prior);
     return result;
   }
   async setConfigOption(configId, value) {
+    const prior = this.#sessionInfo.configOptions;
+    const model = configId === "model" || configId === configOption(this.#sessionInfo, "model")?.id;
     const result = await this.#client.setConfigOption(this.#sessionId, configId, value);
-    if (configId === "thought_level")
+    if (configId === "thought_level" || configId === configOption(this.#sessionInfo, "thought_level")?.id)
       this.#effort = value;
-    this.#reported(result);
+    this.#reported(result, model ? value : undefined, prior);
     return result;
   }
   toolsChanged() {
@@ -202199,18 +202383,26 @@ class AcpSeatDriver {
   cancel() {
     return this.#client.cancel(this.#sessionId);
   }
-  #reported(info) {
-    if (object3(info.models) && typeof info.models.currentModelId === "string")
-      this.#model = info.models.currentModelId;
-    if (Array.isArray(info.configOptions)) {
-      for (const option of info.configOptions) {
-        if (!object3(option) || typeof option.currentValue !== "string")
-          continue;
-        if (option.category === "model")
-          this.#model = option.currentValue;
-        if (option.category === "thought_level" || option.id === "effort")
-          this.#effort = option.currentValue;
+  #reported(info, selected, prior) {
+    const session = this.#sessionInfo;
+    const models = object3(info.models) ? info.models : undefined;
+    if (models)
+      session.models = { ...object3(session.models) ? session.models : {}, ...models };
+    const current = models?.currentModelId ?? configOption(info, "model")?.currentValue ?? selected;
+    if (typeof current === "string") {
+      if (current !== this.#model && object3(session.models) && Array.isArray(session.models.availableModels) && session.models.availableModels.length && !Array.isArray(info.configOptions) && (!selected || session.configOptions === prior)) {
+        this.#effort = undefined;
+        if (Array.isArray(session.configOptions))
+          session.configOptions = session.configOptions.filter((option) => !object3(option) || option.id !== "thought_level" && option.category !== "thought_level");
       }
+      this.#model = current;
+      if (object3(session.models))
+        session.models.currentModelId = current;
+    }
+    if (Array.isArray(info.configOptions)) {
+      session.configOptions = structuredClone(info.configOptions);
+      const value = configOption(info, "thought_level")?.currentValue ?? configOption(info, "effort")?.currentValue;
+      this.#effort = typeof value === "string" ? value : undefined;
     }
     for (const fields of [info, info._meta]) {
       if (!object3(fields))
@@ -202298,9 +202490,18 @@ function createAgyAcpConfig(options = {}) {
       ] : [],
       ...extraArgs ?? []
     ],
-    env: { ...isolatedDirs ? { HOME: isolatedDirs.baseDir } : {}, ...options.env },
+    env: isolatedDirs ? buildAcpIsolatedEnv(isolatedDirs, options.env) : { ...options.env },
     ...cwd ? { cwd } : {}
   };
+}
+function configOption(info, category) {
+  if (!Array.isArray(info.configOptions))
+    return;
+  const config = info.configOptions.find((item) => object3(item) && (item.id === category || item.category === category));
+  if (!object3(config))
+    return;
+  const options = Array.isArray(config.options) ? config.options.filter(object3).flatMap((option) => Array.isArray(option.options) ? option.options.filter(object3) : [option]) : [];
+  return { id: typeof config.id === "string" ? config.id : category, currentValue: config.currentValue, options };
 }
 
 class AcpClient {
@@ -202483,6 +202684,8 @@ class AcpClient {
     if (typeof sessionId !== "string")
       throw new McpError(-32601, "method_missing");
     const turn = this.#turns.get(sessionId);
+    if (!turn && notification && method === "session/update" && object3(update) && update.sessionUpdate === "config_option_update")
+      return this.#callbacks.onUpdate?.(params, false);
     if (!turn || turn.controller.signal.aborted)
       return cancelled();
     if (notification && method === "session/update") {
@@ -202553,105 +202756,18 @@ class AcpClient {
   }
 }
 
-// src/protocols/acp/isolation.ts
-import { randomUUID as randomUUID6 } from "node:crypto";
-import { constants as constants3 } from "node:fs";
-import { chmod as chmod5, lstat as lstat3, mkdir as mkdir7, open as open5, readlink, rename as rename5, rm as rm6, symlink, writeFile as writeFile4 } from "node:fs/promises";
-import { join as join11, resolve as resolve10 } from "node:path";
-var rules = compile(arr(str()));
-var deny = ["read_file(*)", "write_file(*)", "command(*)"];
-function code2(error) {
-  return error.code;
-}
-async function directory(path) {
-  try {
-    await mkdir7(path, { mode: 448 });
-  } catch (error) {
-    if (code2(error) !== "EEXIST")
-      throw error;
-  }
-  const stat = await lstat3(path);
-  if (!stat.isDirectory() || process.getuid && stat.uid !== process.getuid())
-    throw new Error("acp_invalid_directory");
-  if ((stat.mode & 511) !== 448)
-    await chmod5(path, 448);
-}
-async function alias(path, target) {
-  try {
-    await symlink(target, path, "dir");
-  } catch (error) {
-    if (code2(error) !== "EEXIST")
-      throw error;
-    if (await readlink(path) !== target)
-      throw new Error("acp_profile_conflict");
-  }
-}
-async function settings(dir) {
-  const path = join11(dir, "settings.json");
-  let current = {};
-  try {
-    const file = await open5(path, constants3.O_RDONLY | constants3.O_NOFOLLOW | constants3.O_NONBLOCK);
-    try {
-      const info = await file.stat();
-      if (!info.isFile() || info.nlink !== 1)
-        throw new Error("acp_invalid_settings");
-      try {
-        current = JSON.parse(await file.readFile("utf8"));
-      } catch {
-        throw new Error("acp_invalid_settings");
-      }
-    } finally {
-      await file.close();
-    }
-  } catch (error) {
-    if (code2(error) !== "ENOENT")
-      throw error;
-  }
-  if (!object3(current))
-    throw new Error("acp_invalid_settings");
-  const permissions = current.permissions === undefined ? {} : current.permissions;
-  if (!object3(permissions))
-    throw new Error("acp_invalid_settings");
-  const prior = permissions.deny === undefined ? [] : permissions.deny;
-  if (!rules.check(prior))
-    throw new Error("acp_invalid_settings");
-  if (deny.every((item) => prior.includes(item)))
-    return;
-  const next = { ...current, permissions: { ...permissions, deny: [...new Set([...prior, ...deny])] } };
-  const temp = path + "." + randomUUID6();
-  try {
-    await writeFile4(temp, JSON.stringify(next, null, 2) + `
-`, { flag: "wx", mode: 384 });
-    await rename5(temp, path);
-  } finally {
-    await rm6(temp, { force: true });
-  }
-}
-async function ensureAcpIsolatedDirs(rootDir, connectionId) {
-  if (!rootDir || !/^[a-zA-Z0-9_-][a-zA-Z0-9._-]*$/.test(connectionId))
-    throw new Error("acp_invalid_profile");
-  const root = resolve10(rootDir);
-  await mkdir7(root, { recursive: true, mode: 448 });
-  const profiles = join11(root, "acp");
-  const baseDir = join11(profiles, connectionId);
-  const appDataDir = join11(baseDir, "app-data"), geminiDir = join11(baseDir, "gemini");
-  for (const path of [profiles, baseDir, appDataDir, geminiDir])
-    await directory(path);
-  await alias(join11(baseDir, ".gemini"), "gemini");
-  await alias(join11(geminiDir, "antigravity-cli"), "../app-data");
-  await Promise.all([settings(geminiDir), settings(appDataDir)]);
-  return { baseDir, appDataDir, geminiDir };
-}
-
 // src/protocols/acp/discovery.ts
 var effort2 = compile(ModelThinkingLevelSchema);
-function options(info, category) {
-  if (!Array.isArray(info.configOptions))
-    return [];
-  const config = info.configOptions.filter(object3).find((item) => item.id === category || item.category === category);
-  if (!Array.isArray(config?.options))
-    return [];
-  return config.options.filter(object3).flatMap((option) => Array.isArray(option.options) ? option.options.filter(object3) : [option]);
+function thinkingLevel(value) {
+  return value === "none" ? "off" : effort2.check(value) ? value : undefined;
+}
+function variantOf(id) {
+  const separator = id.lastIndexOf("-");
+  if (separator < 1)
+    return;
+  const level = thinkingLevel(id.slice(separator + 1));
+  if (level)
+    return { base: id.slice(0, separator), level };
 }
 function positive3(...values) {
   return values.find((value) => typeof value === "number" && Number.isSafeInteger(value) && value > 0);
@@ -202659,38 +202775,65 @@ function positive3(...values) {
 function acpModelCatalog(info, defaults) {
   const models = new Map;
   const variants = new Map;
-  const levels = [...new Set(options(info, "thought_level").map((item) => item.value).filter(effort2.check))];
-  for (const item of options(info, "model")) {
+  const selector = configOption(info, "model");
+  const levels = new Set;
+  for (const item of configOption(info, "thought_level")?.options ?? []) {
+    const level = thinkingLevel(item.value);
+    if (level)
+      levels.add(level);
+  }
+  for (const item of selector?.options ?? []) {
     if (typeof item.value === "string" && item.value)
       models.set(item.value, item);
   }
-  const available = object3(info.models) && Array.isArray(info.models.availableModels) ? info.models.availableModels.filter(object3) : [];
-  for (const item of available) {
-    const id = item.modelId;
-    if (typeof id !== "string" || !id)
+  const reported = object3(info.models) ? info.models : {};
+  const available = new Map;
+  const families = new Map;
+  for (const item of Array.isArray(reported.availableModels) ? reported.availableModels : []) {
+    if (!object3(item) || typeof item.modelId !== "string" || !item.modelId)
       continue;
-    const base = id.slice(0, id.lastIndexOf("-"));
-    const level = id.slice(id.lastIndexOf("-") + 1);
-    if (!models.has(id) && models.has(base) && effort2.check(level)) {
-      const group = variants.get(base) ?? {};
-      group[level] = id;
-      variants.set(base, group);
-    } else
-      models.set(id, { ...item, ...models.get(id) });
+    available.set(item.modelId, item);
+    const variant = variantOf(item.modelId);
+    if (variant) {
+      const ids = families.get(variant.base) ?? [];
+      ids.push(item.modelId);
+      families.set(variant.base, ids);
+    }
   }
+  for (const [id, item] of available) {
+    const variant = variantOf(id);
+    const siblings = variant && families.get(variant.base);
+    if (!variant || models.has(id) || !siblings) {
+      models.set(id, { ...item, ...models.get(id) });
+      continue;
+    }
+    const base = models.has(variant.base) || available.has(variant.base) ? variant.base : siblings[0];
+    if (!models.has(base))
+      models.set(base, available.get(base));
+    if (base === id && siblings.length === 1 && !id.endsWith("-none"))
+      continue;
+    const group = variants.get(base) ?? {};
+    if (!group[variant.level] || id.endsWith("-none"))
+      group[variant.level] = id;
+    variants.set(base, group);
+  }
+  const current = typeof reported.currentModelId === "string" ? reported.currentModelId : selector?.currentValue;
+  const active = typeof current === "string" && !models.has(current) ? variantOf(current)?.base : current;
+  const prompt = object3(info.agentCapabilities) && info.agentCapabilities.promptCapabilities;
+  const image = object3(prompt) && prompt.image === true;
   const descriptors = [];
   for (const [id, item] of models) {
     const variantModelIds = variants.get(id) ?? {};
     const variantLevels = MODEL_THINKING_LEVELS.filter((level) => variantModelIds[level]);
-    const supportedThinkingLevels = variantLevels.length ? variantLevels : levels.length ? [...levels] : ["off"];
-    const sample = available.find((model) => Object.values(variantModelIds).includes(String(model.modelId)));
+    const supportedThinkingLevels = variantLevels.length ? variantLevels : levels.size && (!available.size || active === id) ? [...levels] : ["off"];
+    const sample = available.get(Object.values(variantModelIds)[0]);
     descriptors.push({
       id,
       name: typeof item.name === "string" && item.name ? item.name : id,
       provider: defaults.provider ?? defaults.connectionId,
       api: "acp",
       transport: "acp",
-      input: ["text"],
+      input: image ? ["text", "image"] : ["text"],
       baseUrl: "",
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       supportedThinkingLevels,
@@ -202796,6 +202939,54 @@ class AcpPromptSemaphore {
   #validate(limit) {
     if (!Number.isSafeInteger(limit) || limit < 1)
       throw new RangeError("invalid_acp_concurrency");
+  }
+  async acquirePrompt(connectionId, signal, limit) {
+    const end = new AbortController;
+    const lifetime = AbortSignal.any([signal, end.signal]);
+    let held = await this.acquire(connectionId, lifetime, limit);
+    let suspended = 0;
+    let resuming;
+    const finish = () => end.abort();
+    const resume = async () => {
+      try {
+        const release = await this.acquire(connectionId, lifetime, limit);
+        if (lifetime.aborted || suspended)
+          release();
+        else
+          held = release;
+        lifetime.throwIfAborted();
+      } finally {
+        resuming = undefined;
+      }
+    };
+    return {
+      async suspend(work, promptSignal) {
+        lifetime.throwIfAborted();
+        if (++suspended === 1) {
+          held?.();
+          held = undefined;
+        }
+        try {
+          return await work();
+        } finally {
+          if (promptSignal?.aborted)
+            finish();
+          if (--suspended === 0 && !lifetime.aborted) {
+            promptSignal?.addEventListener("abort", finish, { once: true });
+            try {
+              await (resuming ??= resume());
+            } finally {
+              promptSignal?.removeEventListener("abort", finish);
+            }
+          }
+        }
+      },
+      release() {
+        end.abort();
+        held?.();
+        held = undefined;
+      }
+    };
   }
   async acquire(connectionId, signal, limit = this.maxConcurrentAcpPrompts) {
     signal?.throwIfAborted();
@@ -202919,24 +203110,40 @@ class AcpActorRuntime {
   }
   async#select(warm, modelId, effort) {
     const { driver, connectionId } = warm;
-    const catalog = acpModelCatalog(driver.sessionInfo, { connectionId });
+    const info = driver.sessionInfo;
+    const catalog = acpModelCatalog(info, { connectionId });
     const model = catalog.find((item) => item.id === modelId || Object.values(item.variantModelIds).includes(modelId));
-    if (effort !== undefined && model && !model.supportedThinkingLevels.includes(effort))
-      throw new Error("invalid_effort");
     const variant = effort && model?.variantModelIds[effort];
-    if (variant || model?.id !== modelId) {
+    if (effort && model && Object.keys(model.variantModelIds).length && !variant)
+      throw new Error("invalid_effort");
+    const selector = configOption(info, "model");
+    if (variant || model?.id !== modelId || !selector) {
       await driver.setModel(variant ?? modelId);
     } else {
       try {
-        await driver.setConfigOption("model", model.id);
+        await driver.setConfigOption(selector.id, model.id);
       } catch (error) {
         if (!(error instanceof McpError) || error.code === -32800 || faultCode(error) !== "execution_error")
           throw error;
         await driver.setModel(model.id);
       }
     }
-    if (effort !== undefined && (effort !== "off" || model?.reasoning))
-      await driver.setConfigOption("thought_level", effort);
+    if (variant || effort === undefined)
+      return;
+    const thought = configOption(driver.sessionInfo, "thought_level");
+    if (!thought) {
+      if (model && !model.supportedThinkingLevels.includes(effort))
+        throw new Error("invalid_effort");
+      return;
+    }
+    const choices = thought.options.map((option) => option.value);
+    const value = effort === "off" && choices.includes("none") ? "none" : effort;
+    if (!choices.includes(value)) {
+      if (thought.currentValue === value || effort === "off" && thought.currentValue === "none")
+        return;
+      throw new Error("invalid_effort");
+    }
+    await driver.setConfigOption(thought.id, value);
   }
   #watch(id, provider, driver) {
     const { harness, log } = this.#options;
@@ -202991,8 +203198,15 @@ class AcpActorRuntime {
     const structured = schema !== undefined ? structuredTurn(schema) : undefined;
     const turn = new AbortController;
     let prompting = false;
+    let permit;
     const dispatcher = createRegistrySeatDispatcher({
       canInvoke: () => prompting,
+      actorRole: actor?.role,
+      yieldPermit: (work) => {
+        if (!prompting || !permit)
+          throw new Error("acp_parent_inactive");
+        return permit.suspend(work);
+      },
       registry,
       harness,
       conversationId: id,
@@ -203013,7 +203227,6 @@ class AcpActorRuntime {
         warm.driver.close().catch(() => log?.error("acp.close_failed", { conversationId: id }));
     };
     let binding = { lost: new AbortController };
-    let release;
     try {
       signal.addEventListener("abort", abortSetup, { once: true });
       if (warm && (warm.connectionId !== connectionId || warm.digest !== digest || warm.driver.closed)) {
@@ -203066,7 +203279,7 @@ class AcpActorRuntime {
       signal.removeEventListener("abort", abortSetup);
       const waiting = AbortSignal.any([signal, approval, binding.lost.signal]);
       for (let attempt = 0;; attempt++) {
-        release = await this.#semaphore.acquire(connectionId, waiting, config.maxConcurrentPrompts);
+        permit = await this.#semaphore.acquirePrompt(connectionId, waiting, config.maxConcurrentPrompts);
         waiting.throwIfAborted();
         signal.addEventListener("abort", abortSetup, { once: true });
         await this.#select(warm, resolved.modelId, effort);
@@ -203101,14 +203314,15 @@ class AcpActorRuntime {
           parentTaskId,
           callIndex: (input.callIndex ?? 0) + attempt,
           onSettled,
+          yieldPermit: permit.suspend,
           onApproval: onApproval ?? ((pending) => log?.info("acp.approval.pending", { conversationId: id, taskId: pending.taskId })),
           onStreamEvent: input.onStreamEvent ?? this.#options.onStreamEvent
         });
         prompting = true;
         const stop = await driver.prompt(prompt, signal);
         prompting = false;
-        release();
-        release = undefined;
+        permit.release();
+        permit = undefined;
         signal.throwIfAborted();
         if (stop.stopReason === "cancelled")
           throw new DOMException("acp_cancelled", "AbortError");
@@ -203136,7 +203350,7 @@ class AcpActorRuntime {
         throw new Error(binding.fault.code);
       throw error;
     } finally {
-      release?.();
+      permit?.release();
       prompting = false;
       turn.abort();
       await dispatcher.drain();

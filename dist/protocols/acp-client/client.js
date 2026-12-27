@@ -1,6 +1,7 @@
 // CONTRACT-SPEC §6.3. Pi MCP owns framing. PipeTransport lets us supervise
 // POSIX descendants past their leader's exit. ACP agents own their login.
 import { McpError, PipeTransport, StdioTransport } from "@earendil-works/pi-mcp";
+import { buildAcpIsolatedEnv } from "../acp/isolation.js";
 import { SeatMcp } from "../acp-driver/seat-mcp.js";
 import { AcpJail, openAcpProcess } from "./process.js";
 import { configFingerprint } from "../mcp-client/gate.js";
@@ -14,8 +15,19 @@ export function createAgyAcpConfig(options = {}) {
             // agy requires --app-data-dir to name a subdirectory relative to --gemini-dir.
             ...(isolatedDirs ? ["--app-data-dir", "antigravity-cli", "--gemini-dir", isolatedDirs.geminiDir,
                 "--include-default-customizations=false", "--disable-telemetry"] : []), ...(extraArgs ?? [])],
-        env: { ...(isolatedDirs ? { HOME: isolatedDirs.baseDir } : {}), ...options.env },
+        env: isolatedDirs ? buildAcpIsolatedEnv(isolatedDirs, options.env) : { ...options.env },
         ...(cwd ? { cwd } : {}) };
+}
+// ACP selectors may group choices and may use a peer-specific id for a
+// standard category. Discovery and selection must see the same wire values.
+export function configOption(info, category) {
+    if (!Array.isArray(info.configOptions))
+        return;
+    const config = info.configOptions.find(item => object(item) && (item.id === category || item.category === category));
+    if (!object(config))
+        return;
+    const options = Array.isArray(config.options) ? config.options.filter(object).flatMap(option => Array.isArray(option.options) ? option.options.filter(object) : [option]) : [];
+    return { id: typeof config.id === "string" ? config.id : category, currentValue: config.currentValue, options };
 }
 export class AcpClient {
     #callbacks;
@@ -193,6 +205,10 @@ export class AcpClient {
         if (typeof sessionId !== "string")
             throw new McpError(-32601, "method_missing");
         const turn = this.#turns.get(sessionId);
+        // Model changes can publish their selectors before the next prompt.
+        if (!turn && notification && method === "session/update" && object(update) &&
+            update.sessionUpdate === "config_option_update")
+            return this.#callbacks.onUpdate?.(params, false);
         if (!turn || turn.controller.signal.aborted)
             return cancelled();
         if (notification && method === "session/update") {

@@ -3,17 +3,20 @@
 import { AcpJail } from "../acp-client/process.js";
 import { MODEL_THINKING_LEVELS, ModelThinkingLevelSchema } from "@earendil-works/pi-ai/providers/model-schema";
 import { compile } from "@earendil-works/pi-schema";
-import { AcpClient, createAgyAcpConfig } from "../acp-client/client.js";
+import { AcpClient, configOption, createAgyAcpConfig } from "../acp-client/client.js";
 import { object } from "../rpc.js";
 import { ensureAcpIsolatedDirs } from "./isolation.js";
 const effort = compile(ModelThinkingLevelSchema);
-function options(info, category) {
-    if (!Array.isArray(info.configOptions))
-        return [];
-    const config = info.configOptions.filter(object).find(item => item.id === category || item.category === category);
-    if (!Array.isArray(config?.options))
-        return [];
-    return config.options.filter(object).flatMap(option => Array.isArray(option.options) ? option.options.filter(object) : [option]);
+function thinkingLevel(value) {
+    return value === "none" ? "off" : effort.check(value) ? value : undefined;
+}
+function variantOf(id) {
+    const separator = id.lastIndexOf("-");
+    if (separator < 1)
+        return;
+    const level = thinkingLevel(id.slice(separator + 1));
+    if (level)
+        return { base: id.slice(0, separator), level };
 }
 function positive(...values) {
     return values.find((value) => typeof value === "number" && Number.isSafeInteger(value) && value > 0);
@@ -21,37 +24,68 @@ function positive(...values) {
 export function acpModelCatalog(info, defaults) {
     const models = new Map();
     const variants = new Map();
-    const levels = [...new Set(options(info, "thought_level").map(item => item.value).filter(effort.check))];
-    for (const item of options(info, "model")) {
+    const selector = configOption(info, "model");
+    const levels = new Set();
+    for (const item of configOption(info, "thought_level")?.options ?? []) {
+        const level = thinkingLevel(item.value);
+        if (level)
+            levels.add(level);
+    }
+    for (const item of selector?.options ?? []) {
         if (typeof item.value === "string" && item.value)
             models.set(item.value, item);
     }
-    const available = object(info.models) && Array.isArray(info.models.availableModels)
-        ? info.models.availableModels.filter(object) : [];
-    for (const item of available) {
-        const id = item.modelId;
-        if (typeof id !== "string" || !id)
+    const reported = object(info.models) ? info.models : {};
+    const available = new Map();
+    const families = new Map();
+    for (const item of Array.isArray(reported.availableModels) ? reported.availableModels : []) {
+        if (!object(item) || typeof item.modelId !== "string" || !item.modelId)
             continue;
-        const base = id.slice(0, id.lastIndexOf("-"));
-        const level = id.slice(id.lastIndexOf("-") + 1);
-        if (!models.has(id) && models.has(base) && effort.check(level)) {
-            const group = variants.get(base) ?? {};
-            group[level] = id;
-            variants.set(base, group);
+        available.set(item.modelId, item);
+        const variant = variantOf(item.modelId);
+        if (variant) {
+            const ids = families.get(variant.base) ?? [];
+            ids.push(item.modelId);
+            families.set(variant.base, ids);
         }
-        else
-            models.set(id, { ...item, ...models.get(id) });
     }
+    // Some peers list the base after its variants or expose only sibling ids.
+    for (const [id, item] of available) {
+        const variant = variantOf(id);
+        const siblings = variant && families.get(variant.base);
+        if (!variant || models.has(id) || !siblings) {
+            models.set(id, { ...item, ...models.get(id) });
+            continue;
+        }
+        // Without a selectable base, retain a real wire id for calls that
+        // leave effort unspecified. A lone suffix can be part of a model name.
+        const base = models.has(variant.base) || available.has(variant.base) ? variant.base : siblings[0];
+        if (!models.has(base))
+            models.set(base, available.get(base));
+        if (base === id && siblings.length === 1 && !id.endsWith("-none"))
+            continue;
+        const group = variants.get(base) ?? {};
+        if (!group[variant.level] || id.endsWith("-none"))
+            group[variant.level] = id;
+        variants.set(base, group);
+    }
+    const current = typeof reported.currentModelId === "string" ? reported.currentModelId : selector?.currentValue;
+    const active = typeof current === "string" && !models.has(current) ? variantOf(current)?.base : current;
+    const prompt = object(info.agentCapabilities) && info.agentCapabilities.promptCapabilities;
+    const image = object(prompt) && prompt.image === true;
     const descriptors = [];
     for (const [id, item] of models) {
         const variantModelIds = variants.get(id) ?? {};
         const variantLevels = MODEL_THINKING_LEVELS.filter(level => variantModelIds[level]);
-        const supportedThinkingLevels = variantLevels.length ? variantLevels : levels.length ? [...levels] : ["off"];
-        const sample = available.find(model => Object.values(variantModelIds).includes(String(model.modelId)));
+        // The live effort selector describes only the current model when a
+        // peer also supplies its per-model list.
+        const supportedThinkingLevels = variantLevels.length ? variantLevels :
+            levels.size && (!available.size || active === id) ? [...levels] : ["off"];
+        const sample = available.get(Object.values(variantModelIds)[0]);
         descriptors.push({
             id, name: typeof item.name === "string" && item.name ? item.name : id,
             provider: defaults.provider ?? defaults.connectionId, api: "acp", transport: "acp",
-            input: ["text"], baseUrl: "", cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+            input: image ? ["text", "image"] : ["text"], baseUrl: "", cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
             supportedThinkingLevels, variantModelIds, supportsStructuredOutput: true,
             reasoning: supportedThinkingLevels.some(level => level !== "off"),
             thinkingLevelMap: Object.fromEntries(MODEL_THINKING_LEVELS.map(level => [level, supportedThinkingLevels.includes(level) ? level : null])),
@@ -75,8 +109,8 @@ export async function discoverAcpModels(options) {
         signal?.throwIfAborted();
         client = new AcpClient(config, gate, {}, { jail });
         signal?.addEventListener("abort", cancel, { once: true });
-        await client.initialize();
-        const models = acpModelCatalog(await client.newSession(), options);
+        const { agentCapabilities } = await client.initialize();
+        const models = acpModelCatalog({ ...await client.newSession(), agentCapabilities }, options);
         if (!models.length)
             throw new Error("acp_catalog_empty");
         return models;

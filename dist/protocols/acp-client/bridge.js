@@ -173,7 +173,7 @@ export class AcpPiBridge {
             return;
         const { conversation } = this.#options;
         message.stopReason = !stop ? "error" : stop.stopReason === "cancelled" ? "aborted" :
-            stop.stopReason === "max_tokens" ? "length" : "stop";
+            stop.stopReason === "max_tokens" || stop.stopReason === "max_turn_requests" ? "length" : "stop";
         if (stop)
             message.rawStopReason = stop.stopReason;
         if (provenance) {
@@ -195,6 +195,20 @@ export class AcpPiBridge {
         this.#last = 0;
     }
     async requestPermission(request, signal) {
+        const { yieldPermit } = this.#options;
+        const wait = () => this.#permission(request, signal);
+        if (!yieldPermit)
+            return wait();
+        try {
+            return await yieldPermit(wait, signal);
+        }
+        catch (error) {
+            if (signal.aborted)
+                return cancelled();
+            throw error;
+        }
+    }
+    async #permission(request, signal) {
         const { conversation, harness, sessionId, onApproval, onSettled } = this.#options;
         if (signal.aborted || sessionId !== request.sessionId)
             return cancelled();

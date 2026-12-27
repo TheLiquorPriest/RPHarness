@@ -39099,7 +39099,8 @@ var HostToolSpecSchema = obj({
   deferred: opt(bool()),
   replay: opt(oneOf(["safe", "unsafe"])),
   requiresApproval: opt(bool()),
-  approvalPreview: opt(jsonObject)
+  approvalPreview: opt(jsonObject),
+  roleProjections: opt(chordRecords(map(obj({ description: opt(str()), inputSchema: jsonObject }))))
 });
 var HostToolCallSchema = obj({
   sessionId: name2,
@@ -56617,6 +56618,12 @@ data: ` + JSON.stringify(reply) + `
       remove(key);
   } });
 }
+// src/protocols/acp/isolation.ts
+var rules = compile(arr(str()));
+
+// src/tools/projection.ts
+var projections = new WeakMap;
+
 // src/protocols/acp-driver/registry.ts
 var CallEntry = defineEntry("rph.acp.tool_call");
 var ResultEntry = defineEntry("rph.acp.tool_result");

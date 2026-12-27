@@ -7,7 +7,7 @@ import { JsonValueSchema, MuxArtifactActionSchema, MuxArtifactDocSchema, MuxArti
   SeatFaultRecordSchema } from "pi-multiplex/schemas";
 import type { ActorLimits, ActorSampling, ActorToolsSpec, Effort, HoldScopeKind, HostActorHeldEvent,
   HostGuidanceOverlayFile, HostGuidanceOverlayResult,
-  HostModelAuth, HostModelCost, HostModelDefault, HostModelInfo, HostModelResolved,
+  HostModelAcpConfig, HostModelAuth, HostModelCost, HostModelDefault, HostModelInfo, HostModelResolved,
   HostToolCall, HostToolContentBlock, HostToolResult, HostToolSpec } from "../host-types.ts";
 import type {
   AbortEpochInput, AbortEpochResult, ActiveHoldsSummary, ActorSummary, AnswerApprovalInput, AnswerQuestionInput,
@@ -55,8 +55,17 @@ export const HostModelAuthSchema: Schema<HostModelAuth> = union([
 const model = { provider: name, modelId: name };
 export const EffortSchema: Schema<Effort> = oneOf(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 const effort = EffortSchema;
+export const HostModelAcpConfigSchema: Schema<HostModelAcpConfig> = obj({
+  connectionId: name,
+  binaryPath: opt(str()),
+  rootDir: opt(str()),
+  maxConcurrentPrompts: opt(positive),
+  extraArgs: opt(arr(str())),
+  structuredOutputSchema: opt(jsonObject),
+});
 const info = {
   ...model, targetProvider: opt(str()), name: opt(str()), connectionName: opt(str()), api: opt(str()),
+  transport: opt(str()),
   contextWindow: opt(num()), maxTokens: opt(num()), supportsImages: opt(bool()), supportsAudio: opt(bool()),
   supportsVideo: opt(bool()), reasoning: opt(bool()), cost: opt(HostModelCostSchema), thinkingLevel: opt(str()),
   efforts: opt(arr(effort)), defaultEffort: opt(effort),
@@ -65,6 +74,7 @@ export const HostModelInfoSchema: Schema<HostModelInfo> = obj(info);
 export const HostModelResolvedSchema: Schema<HostModelResolved> = obj({
   ...info, auth: opt(HostModelAuthSchema), authKind: opt(oneOf(["oauth", "api_key", "none", "env"])),
   env: opt(map(str())), baseUrl: opt(str()), apiKey: opt(str()), headers: opt(map(union([str(), nul()]))),
+  acp: opt(HostModelAcpConfigSchema),
   fallback: opt(obj(model)),
 });
 export const HostModelDefaultSchema: Schema<HostModelDefault> = obj({ ...model, thinkingLevel: opt(str()) });

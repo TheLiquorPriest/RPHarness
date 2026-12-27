@@ -11,11 +11,13 @@ import {
   type Api,
   type AssistantMessage,
   type AssistantMessageEventStream,
+  type Message,
   type Model,
   type StreamOptions,
+  type Tool,
 } from "@earendil-works/pi-ai";
 import { MODEL_THINKING_LEVELS } from "@earendil-works/pi-ai/providers/model-schema";
-import { defineExtension, defineTool, type Extension } from "@earendil-works/pi-durable";
+import { defineExtension, defineTool, GenerationTask, hook, type Extension } from "@earendil-works/pi-durable";
 import {
   HostGuidanceContract,
   HostModelsContract,
@@ -34,6 +36,7 @@ import { ActorState } from "../../core/index.ts";
 import type { GuidanceOverlaySource } from "../../guidance/index.ts";
 import { OPENAI_COMPATIBLE_PROVIDER, type RphModels, type SignInOptions } from "../../models/index.ts";
 import { acpThinkingLevels, canonicalModel, canonicalProvider, isAcpModel } from "../../models/provider.ts";
+import { attachRoleProjections, projectToolForRole } from "../../tools/projection.ts";
 import { ApprovalSignal, type Start } from "./supervisor.ts";
 
 export interface HostBridgeContext {
@@ -168,7 +171,7 @@ export function createHostToolsExtension(
     ? startOrBridge
     : defaultBridgeContext(startOrBridge, getHost);
   const tools = specs.map(spec =>
-    defineTool({
+    attachRoleProjections(defineTool({
       name: spec.name,
       description: spec.description,
       parameters: spec.inputSchema,
@@ -222,9 +225,31 @@ export function createHostToolsExtension(
           ref.release();
         }
       },
-    }),
+    }), spec.roleProjections),
   );
-  return defineExtension({ name: extensionName, tools });
+  // Pi serializes declarations into system deltas, stripping registration
+  // identity. Resolve them by name within this extension on each request.
+  const byName = new Map(tools.filter((_, i) => specs[i].roleProjections).map(tool => [tool.name, tool]));
+  const projection = hook(GenerationTask, {
+    async beforeRequest(request: { readonly messages: readonly Message[]; readonly tools?: readonly Tool[] }, api, ctx) {
+      const role = (await api.snapshot(ActorState, api.conversationId, ctx))?.role;
+      if (!role) return;
+      function project(declaration: Tool): Tool {
+        const tool = byName.get(declaration.name);
+        if (!tool) return declaration;
+        const projected = projectToolForRole(tool, role);
+        return projected === tool ? declaration :
+          { ...declaration, description: projected.description, parameters: projected.parameters };
+      }
+      return {
+        ...request,
+        ...(request.tools && { tools: request.tools.map(project) }),
+        messages: request.messages.map(message => message.role === "system" && message.toolsAdded
+          ? { ...message, toolsAdded: message.toolsAdded.map(project) } : message),
+      };
+    },
+  });
+  return defineExtension({ name: extensionName, tools, hooks: byName.size ? [projection] : [] });
 }
 
 async function resolveHostModel(

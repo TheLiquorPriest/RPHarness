@@ -3,7 +3,7 @@
 import { resolve } from "node:path";
 import { AcpJail } from "../acp-client/process.ts";
 import { McpError } from "@earendil-works/pi-mcp";
-import { AcpClient, type AcpCallbacks, type AcpConfig } from "../acp-client/client.ts";
+import { AcpClient, configOption, type AcpCallbacks, type AcpConfig } from "../acp-client/client.ts";
 import { cancelled, type AcpContent, type AcpStop } from "../acp-client/protocol.ts";
 import type { OwnerGate } from "../mcp-client/gate.ts";
 import type { McpDispatcher } from "../mcp-server/protocol.ts";
@@ -84,6 +84,7 @@ export class AcpSeatDriver {
   #sessionId!: string;
   #attachment: "new" | "load" | "fork" = "new";
   #sessionInfo: Fields = {};
+  #loading?: Fields;
   #model?: string;
   #effort?: string;
   #completed?: AcpProvenance;
@@ -98,7 +99,14 @@ export class AcpSeatDriver {
     const { config, gate, callbacks, reapGraceMs } = options;
     this.#client = new AcpClient(config, gate, {
       onUpdate: (event, replay) => {
-        this.#reported(event.update);
+        if (replay && this.#loading) {
+          // A sparse load response may rely on selectors sent during replay.
+          // Do not publish them to the previous session if the load fails.
+          const { configOptions, models } = event.update;
+          if (Array.isArray(configOptions)) this.#loading.configOptions = configOptions;
+          if (object(models)) this.#loading.models = models;
+        } else if (event.sessionId === this.#sessionId) this.#reported(event.update);
+        else return;
         return callbacks?.onUpdate?.(event, replay);
       },
       requestPermission: async (request, signal) =>
@@ -163,7 +171,8 @@ export class AcpSeatDriver {
 
   #attached(kind: "new" | "load" | "fork", id: string, result: Fields) {
     const resume = kind === "load" && this.#sessionId === id;
-    this.#sessionInfo = resume ? { ...this.#sessionInfo, ...result } : result;
+    const { models, configOptions, ...metadata } = result;
+    this.#sessionInfo = { ...(resume && this.#sessionInfo), ...metadata };
     if (!resume) this.#model = this.#effort = undefined;
     this.#sessionId = id;
     this.#attachment = kind;
@@ -183,14 +192,15 @@ export class AcpSeatDriver {
         this.#seat.rebind(this.#options.dispatcher);
       }
     } else if (!forkFrom && sessionId !== undefined) {
+      this.#loading = {};
       try {
         const info = await this.#client.loadSession({ ...this.#request(), sessionId });
-        this.#attached("load", sessionId, info);
+        this.#attached("load", sessionId, { ...this.#loading, ...info });
         return;
       } catch (error) {
         if (!recoverMissing || !missingSession(error)) throw error;
         this.#seat.rebind(this.#options.dispatcher);
-      }
+      } finally { this.#loading = undefined; }
     }
     const result = await this.#client.newSession(this.#request());
     this.#attached("new", result.sessionId, result);
@@ -210,16 +220,19 @@ export class AcpSeatDriver {
   }
 
   async setModel(modelId: string) {
+    const prior = this.#sessionInfo.configOptions;
     const result = await this.#client.setModel(this.#sessionId, modelId);
-    this.#model = modelId;
-    this.#reported(result);
+    this.#reported(result, modelId, prior);
     return result;
   }
 
   async setConfigOption(configId: string, value: string) {
+    const prior = this.#sessionInfo.configOptions;
+    const model = configId === "model" || configId === configOption(this.#sessionInfo, "model")?.id;
     const result = await this.#client.setConfigOption(this.#sessionId, configId, value);
-    if (configId === "thought_level") this.#effort = value;
-    this.#reported(result);
+    if (configId === "thought_level" || configId === configOption(this.#sessionInfo, "thought_level")?.id)
+      this.#effort = value;
+    this.#reported(result, model ? value : undefined, prior);
     return result;
   }
 
@@ -229,14 +242,29 @@ export class AcpSeatDriver {
 
   // ACP's session models, config_option_update and per-turn metadata are
   // authoritative. Leave unreported values absent rather than guessing.
-  #reported(info: Fields) {
-    if (object(info.models) && typeof info.models.currentModelId === "string") this.#model = info.models.currentModelId;
-    if (Array.isArray(info.configOptions)) {
-      for (const option of info.configOptions) {
-        if (!object(option) || typeof option.currentValue !== "string") continue;
-        if (option.category === "model") this.#model = option.currentValue;
-        if (option.category === "thought_level" || option.id === "effort") this.#effort = option.currentValue;
+  #reported(info: Fields, selected?: string, prior?: unknown) {
+    const session = this.#sessionInfo;
+    const models = object(info.models) ? info.models : undefined;
+    if (models) session.models = { ...(object(session.models) ? session.models : {}), ...models };
+    const current = models?.currentModelId ?? configOption(info, "model")?.currentValue ?? selected;
+    if (typeof current === "string") {
+      // A successful switch may return no selectors. Discard the old effort
+      // unless a config_option_update already replaced it during the call.
+      if (current !== this.#model && object(session.models) && Array.isArray(session.models.availableModels) &&
+          session.models.availableModels.length && !Array.isArray(info.configOptions) &&
+          (!selected || session.configOptions === prior)) {
+        this.#effort = undefined;
+        if (Array.isArray(session.configOptions))
+          session.configOptions = session.configOptions.filter(option => !object(option) ||
+            (option.id !== "thought_level" && option.category !== "thought_level"));
       }
+      this.#model = current;
+      if (object(session.models)) session.models.currentModelId = current;
+    }
+    if (Array.isArray(info.configOptions)) {
+      session.configOptions = structuredClone(info.configOptions);
+      const value = configOption(info, "thought_level")?.currentValue ?? configOption(info, "effort")?.currentValue;
+      this.#effort = typeof value === "string" ? value : undefined;
     }
     for (const fields of [info, info._meta]) {
       if (!object(fields)) continue;

@@ -14,7 +14,7 @@ import { onConfigGenerationChange } from "../../models/hotswap.ts";
 import { canonicalProvider, isAcpModel } from "../../models/provider.ts";
 import { seatId } from "../../multiplex/adapter/ids.ts";
 import { AcpPiBridge, acpMessage, type AcpBridgeOptions } from "../acp-client/bridge.ts";
-import { createAgyAcpConfig } from "../acp-client/client.ts";
+import { configOption, createAgyAcpConfig } from "../acp-client/client.ts";
 import { cancelled } from "../acp-client/protocol.ts";
 import { AcpSeatDriver, faultCode, type AcpSeatFault } from "../acp-driver/driver.ts";
 import { createRegistrySeatDispatcher } from "../acp-driver/seat-mcp.ts";
@@ -22,7 +22,7 @@ import { configFingerprint, type OwnerGate } from "../mcp-client/gate.ts";
 import { acpModelCatalog } from "./discovery.ts";
 import { ensureAcpIsolatedDirs } from "./isolation.ts";
 import { AcpSchemaError, actorPrompt, structuredTurn } from "./prompt.ts";
-import { AcpPromptSemaphore } from "./semaphore.ts";
+import { AcpPromptSemaphore, type AcpPromptPermit } from "./semaphore.ts";
 
 export type AcpSessionState = {
   acpConnectionId?: string;
@@ -138,23 +138,36 @@ export class AcpActorRuntime {
 
   async #select(warm: Warm, modelId: string, effort?: ModelThinkingLevel) {
     const { driver, connectionId } = warm;
-    const catalog = acpModelCatalog(driver.sessionInfo, { connectionId });
+    const info = driver.sessionInfo;
+    const catalog = acpModelCatalog(info, { connectionId });
     const model = catalog.find(item => item.id === modelId || Object.values(item.variantModelIds).includes(modelId));
-    if (effort !== undefined && model && !model.supportedThinkingLevels.includes(effort))
-      throw new Error("invalid_effort");
     const variant = effort && model?.variantModelIds[effort];
-    if (variant || model?.id !== modelId) {
+    if (effort && model && Object.keys(model.variantModelIds).length && !variant) throw new Error("invalid_effort");
+    const selector = configOption(info, "model");
+    if (variant || model?.id !== modelId || !selector) {
       await driver.setModel(variant ?? modelId);
     } else {
       // Base IDs belong to the model selector. Some peers only expose set_model.
-      try { await driver.setConfigOption("model", model.id); }
+      try { await driver.setConfigOption(selector.id, model.id); }
       catch (error) {
         if (!(error instanceof McpError) || error.code === -32800 || faultCode(error) !== "execution_error") throw error;
         await driver.setModel(model.id);
       }
     }
-    if (effort !== undefined && (effort !== "off" || model?.reasoning))
-      await driver.setConfigOption("thought_level", effort);
+    if (variant || effort === undefined) return;
+    // Selecting a base can replace or remove the previous model's selector.
+    const thought = configOption(driver.sessionInfo, "thought_level");
+    if (!thought) {
+      if (model && !model.supportedThinkingLevels.includes(effort)) throw new Error("invalid_effort");
+      return;
+    }
+    const choices = thought.options.map(option => option.value);
+    const value = effort === "off" && choices.includes("none") ? "none" : effort;
+    if (!choices.includes(value)) {
+      if (thought.currentValue === value || (effort === "off" && thought.currentValue === "none")) return;
+      throw new Error("invalid_effort");
+    }
+    await driver.setConfigOption(thought.id, value);
   }
 
   #watch(id: ConversationId, provider: string, driver: AcpSeatDriver) {
@@ -207,8 +220,13 @@ export class AcpActorRuntime {
     const structured = schema !== undefined ? structuredTurn(schema) : undefined;
     const turn = new AbortController();
     let prompting = false;
+    let permit: AcpPromptPermit | undefined;
     const dispatcher = createRegistrySeatDispatcher({
-      canInvoke: () => prompting,
+      canInvoke: () => prompting, actorRole: actor?.role,
+      yieldPermit: work => {
+        if (!prompting || !permit) throw new Error("acp_parent_inactive");
+        return permit.suspend(work);
+      },
       registry, harness, conversationId: id, parentTaskId, signal: AbortSignal.any([signal, turn.signal]),
       structuredOutputSchema: schema, onStructuredOutput: structured?.submit,
       onToolsChanged: () => this.#warm.get(id)?.driver.toolsChanged(),
@@ -223,7 +241,6 @@ export class AcpActorRuntime {
       if (warm) void warm.driver.close().catch(() => log?.error("acp.close_failed", { conversationId: id }));
     };
     let binding: Binding = { lost: new AbortController() };
-    let release: (() => void) | undefined;
     try {
       signal.addEventListener("abort", abortSetup, { once: true });
       if (warm && (warm.connectionId !== connectionId || warm.digest !== digest || warm.driver.closed)) {
@@ -265,7 +282,7 @@ export class AcpActorRuntime {
       signal.removeEventListener("abort", abortSetup);
       const waiting = AbortSignal.any([signal, approval, binding.lost.signal]);
       for (let attempt = 0; ; attempt++) {
-        release = await this.#semaphore.acquire(connectionId, waiting, config.maxConcurrentPrompts);
+        permit = await this.#semaphore.acquirePrompt(connectionId, waiting, config.maxConcurrentPrompts);
         waiting.throwIfAborted();
         signal.addEventListener("abort", abortSetup, { once: true });
         await this.#select(warm, resolved.modelId, effort);
@@ -287,15 +304,15 @@ export class AcpActorRuntime {
         const start = message.content.length;
         binding.bridge = new AcpPiBridge({
           harness, registry, conversation, sessionId: driver.sessionId, agent: resolved.modelId, stream, message,
-          parentTaskId, callIndex: (input.callIndex ?? 0) + attempt, onSettled,
+          parentTaskId, callIndex: (input.callIndex ?? 0) + attempt, onSettled, yieldPermit: permit.suspend,
           onApproval: onApproval ?? (pending => log?.info("acp.approval.pending", { conversationId: id, taskId: pending.taskId })),
           onStreamEvent: input.onStreamEvent ?? this.#options.onStreamEvent,
         });
         prompting = true;
         const stop = await driver.prompt(prompt, signal);
         prompting = false;
-        release();
-        release = undefined;
+        permit.release();
+        permit = undefined;
         signal.throwIfAborted();
         if (stop.stopReason === "cancelled") throw new DOMException("acp_cancelled", "AbortError");
         if (stop.stopReason === "refusal") throw new Error("policy_refusal");
@@ -318,7 +335,7 @@ export class AcpActorRuntime {
       if (binding.fault && !signal.aborted) throw new Error(binding.fault.code);
       throw error;
     } finally {
-      release?.();
+      permit?.release();
       prompting = false;
       turn.abort();
       await dispatcher.drain();

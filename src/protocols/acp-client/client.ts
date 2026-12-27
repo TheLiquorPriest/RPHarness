@@ -1,6 +1,7 @@
 // CONTRACT-SPEC §6.3. Pi MCP owns framing. PipeTransport lets us supervise
 // POSIX descendants past their leader's exit. ACP agents own their login.
 import { McpError, PipeTransport, StdioTransport } from "@earendil-works/pi-mcp";
+import { buildAcpIsolatedEnv, type AcpIsolatedDirs } from "../acp/isolation.ts";
 import type { AcpProvenance } from "../acp-driver/driver.ts";
 import { SeatMcp } from "../acp-driver/seat-mcp.ts";
 import { AcpJail, openAcpProcess, type AcpProcess } from "./process.ts";
@@ -29,7 +30,7 @@ export interface AgyAcpOptions {
   binaryPath?: string;
   cwd?: string;
   extraArgs?: readonly string[];
-  isolatedDirs?: { baseDir: string; appDataDir: string; geminiDir: string };
+  isolatedDirs?: AcpIsolatedDirs;
   processPerSession?: boolean;
   env?: Record<string, string>;
 }
@@ -41,7 +42,7 @@ export function createAgyAcpConfig(options: AgyAcpOptions = {}): AcpConfig {
       // agy requires --app-data-dir to name a subdirectory relative to --gemini-dir.
       ...(isolatedDirs ? ["--app-data-dir", "antigravity-cli", "--gemini-dir", isolatedDirs.geminiDir,
         "--include-default-customizations=false", "--disable-telemetry"] : []), ...(extraArgs ?? [])],
-    env: { ...(isolatedDirs ? { HOME: isolatedDirs.baseDir } : {}), ...options.env },
+    env: isolatedDirs ? buildAcpIsolatedEnv(isolatedDirs, options.env) : { ...options.env },
     ...(cwd ? { cwd } : {}) };
 }
 
@@ -50,6 +51,17 @@ export interface AcpCallbacks {
   requestPermission?(request: AcpPermission, signal: AbortSignal): Promise<AcpDecision>;
   onEnd?(sessionId: string, stop?: AcpStop, provenance?: AcpProvenance): void | Promise<void>;
   onClose?(error?: Error): void;
+}
+
+// ACP selectors may group choices and may use a peer-specific id for a
+// standard category. Discovery and selection must see the same wire values.
+export function configOption(info: Fields, category: string) {
+  if (!Array.isArray(info.configOptions)) return;
+  const config = info.configOptions.find(item => object(item) && (item.id === category || item.category === category));
+  if (!object(config)) return;
+  const options = Array.isArray(config.options) ? config.options.filter(object).flatMap(option =>
+    Array.isArray(option.options) ? option.options.filter(object) : [option]) : [];
+  return { id: typeof config.id === "string" ? config.id : category, currentValue: config.currentValue, options };
 }
 
 type Turn = { sent: boolean; replay: boolean; controller: AbortController; updates: Promise<void>;
@@ -225,6 +237,10 @@ export class AcpClient {
     const { sessionId, update, options, toolCall } = params;
     if (typeof sessionId !== "string") throw new McpError(-32601, "method_missing");
     const turn = this.#turns.get(sessionId);
+    // Model changes can publish their selectors before the next prompt.
+    if (!turn && notification && method === "session/update" && object(update) &&
+        update.sessionUpdate === "config_option_update")
+      return this.#callbacks.onUpdate?.(params as AcpUpdate, false);
     if (!turn || turn.controller.signal.aborted) return cancelled();
     if (notification && method === "session/update") {
       if (!object(update) || typeof update.sessionUpdate !== "string") invalid();

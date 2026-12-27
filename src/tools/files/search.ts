@@ -8,6 +8,8 @@ import { AgentDoc, defineExtension, defineTool, hook, ToolTask, type Agent, type
   type ConversationId, type ToolExecutionApi, type ToolRegistration } from "@earendil-works/pi-durable";
 import { DEFAULT_TOOL_SEARCH_LIMIT } from "@earendil-works/pi-durable/tool-search";
 import { bool, int, obj, opt, str } from "@earendil-works/pi-schema";
+import { ActorState } from "../../core/actors/state.ts";
+import { projectToolForRole } from "../projection.ts";
 import { guidanceText, result } from "./guidance-text.ts";
 
 export type SeatToolAllowlist = Readonly<Record<string, "on" | "off" | "deferred">>;
@@ -68,10 +70,11 @@ export async function seatTools(api: ToolExecutionApi, ctx: Context) {
   const agent = await api.agent(ctx);
   const guard = agent.extensions.find((ext): ext is typeof ext & { [seatPolicy]: GetAllowlist } =>
     seatPolicy in ext && typeof ext[seatPolicy] === "function");
-  const allowlist = await guard?.[seatPolicy](api.conversationId, ctx);
-  const tools = (await api.snapshot(AgentDoc, api.conversationId, ctx))?.tools;
-  const allowed = selection(tools, allowlist);
-  const select = (items: Agent["tools"]) => items.filter(t => allowed(t.name));
+  const [allowlist, state, actor] = await Promise.all([guard?.[seatPolicy](api.conversationId, ctx),
+    api.snapshot(AgentDoc, api.conversationId, ctx), api.snapshot(ActorState, api.conversationId, ctx)]);
+  const allowed = selection(state?.tools, allowlist);
+  // Project before either tool_search or codemode builds its discovery catalog.
+  const select = (items: Agent["tools"]) => items.filter(t => allowed(t.name)).map(t => projectToolForRole(t, actor?.role));
   const selected: Agent = {
     ...agent,
     callable: select(agent.callable), deferred: select(agent.deferred), tools: select(agent.tools),

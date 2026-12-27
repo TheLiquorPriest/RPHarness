@@ -5,9 +5,21 @@ export type AcpInitialize = {
     clientCapabilities?: Fields;
     clientInfo?: Fields;
 };
+export type AcpAgentCapabilities = Fields & {
+    mcpCapabilities?: Fields & {
+        http?: boolean;
+    };
+    sessionCapabilities?: Fields & {
+        load?: Fields;
+        fork?: Fields;
+        resume?: Fields;
+        close?: Fields;
+        list?: Fields;
+    };
+};
 export type AcpAgent = {
     protocolVersion: number;
-    agentCapabilities: Fields;
+    agentCapabilities: AcpAgentCapabilities;
     agentInfo?: Fields;
 };
 export type AcpNew = {
@@ -16,6 +28,16 @@ export type AcpNew = {
 };
 export type AcpLoad = AcpNew & {
     sessionId: string;
+};
+export type AcpFork = AcpLoad;
+export type AcpSetModel = {
+    sessionId: string;
+    modelId: string;
+};
+export type AcpSetConfigOption = {
+    sessionId: string;
+    configId: string;
+    value: string;
 };
 export type AcpContent = {
     type: "text";
@@ -65,6 +87,11 @@ export interface AcpMethods {
         sessionId: string;
     } & Fields];
     "session/load": [AcpLoad, Fields];
+    "session/fork": [AcpFork, {
+        sessionId: string;
+    } & Fields];
+    "session/set_model": [AcpSetModel, Fields];
+    "session/set_config_option": [AcpSetConfigOption, Fields];
     "session/prompt": [AcpPrompt, AcpStop];
     "session/request_permission": [AcpPermission, AcpDecision];
 }

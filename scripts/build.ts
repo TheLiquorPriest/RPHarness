@@ -15,7 +15,7 @@ const nodeBundles = {
   "workers/codemode-worker.js": "src/tools/codemode/worker.ts",
   "workers/pi-images-worker.js": "src/tools/images/worker.ts",
 };
-const entries = ["index", "contracts/index", "helpers/index", "protocols/mcp/index", "client/index", "ui/index", "cli/index"];
+const entries = ["index", "contracts/index", "helpers/index", "protocols/mcp/index", "protocols/acp/index", "client/index", "ui/index", "cli/index"];
 const required = [
   ...entries.flatMap(entry => [".js", ".js.map", ".d.ts", ".d.ts.map"].map(ext => entry + ext)),
   ...Object.keys(nodeBundles), "rph-app.js", "workers/quickjs.wasm", "workers/photon_rs_bg.wasm",

@@ -1,5 +1,6 @@
+import type { AssistantMessage, AssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { type Conversation, type Harness, type Registry } from "@earendil-works/pi-durable";
-import type { PendingApproval } from "../../contracts/index.ts";
+import type { PendingApproval, RphActorStreamEvent } from "../../contracts/index.ts";
 import type { AcpCallbacks } from "./client.ts";
 import type { AcpProvenance } from "../acp-driver/driver.ts";
 import { type AcpDecision, type AcpPermission, type AcpStop, type AcpUpdate } from "./protocol.ts";
@@ -24,7 +25,42 @@ export interface AcpBridgeOptions {
     onApproval(pending: PendingApproval): void | Promise<void>;
     onSettled?(pending: PendingApproval): void;
     progressMs?: number;
+    callIndex?: number;
+    onStreamEvent?: (event: Omit<RphActorStreamEvent, "eventSeq">) => void;
+    stream?: AssistantMessageEventStream;
+    parentTaskId?: import("@earendil-works/pi-durable").TaskId;
+    message?: ReturnType<typeof acpMessage>;
 }
+export declare function acpMessage(agent: string, provider?: string): {
+    role: "assistant";
+    api: "acp";
+    provider: string;
+    model: string;
+    responseId: `${string}-${string}-${string}-${string}-${string}`;
+    timestamp: number;
+    stopReason: AssistantMessage["stopReason"];
+    content: ({
+        type: "text";
+        text: string;
+    } | {
+        type: "thinking";
+        thinking: string;
+    })[];
+    usage: {
+        input: number;
+        output: number;
+        cacheRead: number;
+        cacheWrite: number;
+        totalTokens: number;
+        cost: {
+            input: number;
+            output: number;
+            cacheRead: number;
+            cacheWrite: number;
+            total: number;
+        };
+    };
+};
 export declare class AcpPiBridge implements AcpCallbacks {
     #private;
     constructor(options: AcpBridgeOptions);

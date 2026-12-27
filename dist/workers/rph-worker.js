@@ -320,6 +320,10 @@ function getCurrentSystemMessage(messages) {
     timestamp: timestamp ?? 0
   };
 }
+function getCurrentSystemPrompt(messages) {
+  const message = getCurrentSystemMessage(messages);
+  return message ? getSystemMessageText(message) : "";
+}
 function collapseSystemMessages(context) {
   const head = getCurrentSystemMessage(context.messages);
   const messages = context.messages.filter((message) => message.role !== "system");
@@ -119957,6 +119961,518 @@ var init_all = __esm(() => {
   init_zai_coding_cn2();
 });
 
+// ../../node_modules/isexe/windows.js
+var require_windows = __commonJS(function(exports, module) {
+  module.exports = isexe;
+  isexe.sync = sync;
+  var fs = __require("fs");
+  function checkPathExt(path, options) {
+    var pathext = options.pathExt !== undefined ? options.pathExt : process.env.PATHEXT;
+    if (!pathext) {
+      return true;
+    }
+    pathext = pathext.split(";");
+    if (pathext.indexOf("") !== -1) {
+      return true;
+    }
+    for (var i = 0;i < pathext.length; i++) {
+      var p = pathext[i].toLowerCase();
+      if (p && path.substr(-p.length).toLowerCase() === p) {
+        return true;
+      }
+    }
+    return false;
+  }
+  function checkStat(stat, path, options) {
+    if (!stat.isSymbolicLink() && !stat.isFile()) {
+      return false;
+    }
+    return checkPathExt(path, options);
+  }
+  function isexe(path, options, cb) {
+    fs.stat(path, function(er, stat) {
+      cb(er, er ? false : checkStat(stat, path, options));
+    });
+  }
+  function sync(path, options) {
+    return checkStat(fs.statSync(path), path, options);
+  }
+});
+
+// ../../node_modules/isexe/mode.js
+var require_mode = __commonJS(function(exports, module) {
+  module.exports = isexe;
+  isexe.sync = sync;
+  var fs = __require("fs");
+  function isexe(path, options, cb) {
+    fs.stat(path, function(er, stat) {
+      cb(er, er ? false : checkStat(stat, options));
+    });
+  }
+  function sync(path, options) {
+    return checkStat(fs.statSync(path), options);
+  }
+  function checkStat(stat, options) {
+    return stat.isFile() && checkMode(stat, options);
+  }
+  function checkMode(stat, options) {
+    var mod = stat.mode;
+    var uid = stat.uid;
+    var gid = stat.gid;
+    var myUid = options.uid !== undefined ? options.uid : process.getuid && process.getuid();
+    var myGid = options.gid !== undefined ? options.gid : process.getgid && process.getgid();
+    var u = parseInt("100", 8);
+    var g = parseInt("010", 8);
+    var o = parseInt("001", 8);
+    var ug = u | g;
+    var ret = mod & o || mod & g && gid === myGid || mod & u && uid === myUid || mod & ug && myUid === 0;
+    return ret;
+  }
+});
+
+// ../../node_modules/isexe/index.js
+var require_isexe = __commonJS(function(exports, module) {
+  var fs = __require("fs");
+  var core;
+  if (process.platform === "win32" || global.TESTING_WINDOWS) {
+    core = require_windows();
+  } else {
+    core = require_mode();
+  }
+  module.exports = isexe;
+  isexe.sync = sync;
+  function isexe(path, options, cb) {
+    if (typeof options === "function") {
+      cb = options;
+      options = {};
+    }
+    if (!cb) {
+      if (typeof Promise !== "function") {
+        throw new TypeError("callback not provided");
+      }
+      return new Promise(function(resolve, reject) {
+        isexe(path, options || {}, function(er, is) {
+          if (er) {
+            reject(er);
+          } else {
+            resolve(is);
+          }
+        });
+      });
+    }
+    core(path, options || {}, function(er, is) {
+      if (er) {
+        if (er.code === "EACCES" || options && options.ignoreErrors) {
+          er = null;
+          is = false;
+        }
+      }
+      cb(er, is);
+    });
+  }
+  function sync(path, options) {
+    try {
+      return core.sync(path, options || {});
+    } catch (er) {
+      if (options && options.ignoreErrors || er.code === "EACCES") {
+        return false;
+      } else {
+        throw er;
+      }
+    }
+  }
+});
+
+// ../../node_modules/which/which.js
+var require_which = __commonJS(function(exports, module) {
+  var isWindows = process.platform === "win32" || process.env.OSTYPE === "cygwin" || process.env.OSTYPE === "msys";
+  var path = __require("path");
+  var COLON = isWindows ? ";" : ":";
+  var isexe = require_isexe();
+  var getNotFoundError = (cmd) => Object.assign(new Error(`not found: ${cmd}`), { code: "ENOENT" });
+  var getPathInfo = (cmd, opt) => {
+    const colon = opt.colon || COLON;
+    const pathEnv = cmd.match(/\//) || isWindows && cmd.match(/\\/) ? [""] : [
+      ...isWindows ? [process.cwd()] : [],
+      ...(opt.path || process.env.PATH || "").split(colon)
+    ];
+    const pathExtExe = isWindows ? opt.pathExt || process.env.PATHEXT || ".EXE;.CMD;.BAT;.COM" : "";
+    const pathExt = isWindows ? pathExtExe.split(colon) : [""];
+    if (isWindows) {
+      if (cmd.indexOf(".") !== -1 && pathExt[0] !== "")
+        pathExt.unshift("");
+    }
+    return {
+      pathEnv,
+      pathExt,
+      pathExtExe
+    };
+  };
+  var which = (cmd, opt, cb) => {
+    if (typeof opt === "function") {
+      cb = opt;
+      opt = {};
+    }
+    if (!opt)
+      opt = {};
+    const { pathEnv, pathExt, pathExtExe } = getPathInfo(cmd, opt);
+    const found = [];
+    const step = (i) => new Promise((resolve, reject) => {
+      if (i === pathEnv.length)
+        return opt.all && found.length ? resolve(found) : reject(getNotFoundError(cmd));
+      const ppRaw = pathEnv[i];
+      const pathPart = /^".*"$/.test(ppRaw) ? ppRaw.slice(1, -1) : ppRaw;
+      const pCmd = path.join(pathPart, cmd);
+      const p = !pathPart && /^\.[\\\/]/.test(cmd) ? cmd.slice(0, 2) + pCmd : pCmd;
+      resolve(subStep(p, i, 0));
+    });
+    const subStep = (p, i, ii) => new Promise((resolve, reject) => {
+      if (ii === pathExt.length)
+        return resolve(step(i + 1));
+      const ext = pathExt[ii];
+      isexe(p + ext, { pathExt: pathExtExe }, (er, is) => {
+        if (!er && is) {
+          if (opt.all)
+            found.push(p + ext);
+          else
+            return resolve(p + ext);
+        }
+        return resolve(subStep(p, i, ii + 1));
+      });
+    });
+    return cb ? step(0).then((res) => cb(null, res), cb) : step(0);
+  };
+  var whichSync = (cmd, opt) => {
+    opt = opt || {};
+    const { pathEnv, pathExt, pathExtExe } = getPathInfo(cmd, opt);
+    const found = [];
+    for (let i = 0;i < pathEnv.length; i++) {
+      const ppRaw = pathEnv[i];
+      const pathPart = /^".*"$/.test(ppRaw) ? ppRaw.slice(1, -1) : ppRaw;
+      const pCmd = path.join(pathPart, cmd);
+      const p = !pathPart && /^\.[\\\/]/.test(cmd) ? cmd.slice(0, 2) + pCmd : pCmd;
+      for (let j = 0;j < pathExt.length; j++) {
+        const cur = p + pathExt[j];
+        try {
+          const is = isexe.sync(cur, { pathExt: pathExtExe });
+          if (is) {
+            if (opt.all)
+              found.push(cur);
+            else
+              return cur;
+          }
+        } catch (ex) {}
+      }
+    }
+    if (opt.all && found.length)
+      return found;
+    if (opt.nothrow)
+      return null;
+    throw getNotFoundError(cmd);
+  };
+  module.exports = which;
+  which.sync = whichSync;
+});
+
+// ../../node_modules/path-key/index.js
+var require_path_key = __commonJS(function(exports, module) {
+  var pathKey = (options = {}) => {
+    const environment = options.env || process.env;
+    const platform = options.platform || process.platform;
+    if (platform !== "win32") {
+      return "PATH";
+    }
+    return Object.keys(environment).reverse().find((key) => key.toUpperCase() === "PATH") || "Path";
+  };
+  module.exports = pathKey;
+  module.exports.default = pathKey;
+});
+
+// ../../node_modules/cross-spawn/lib/util/resolveCommand.js
+var require_resolveCommand = __commonJS(function(exports, module) {
+  var path = __require("path");
+  var which = require_which();
+  var getPathKey = require_path_key();
+  function getPathExt(env) {
+    const key = Object.keys(env).find((name) => name.toUpperCase() === "PATHEXT");
+    return key ? env[key] : undefined;
+  }
+  function resolveCommandAttempt(parsed, withoutPathExt) {
+    const env = parsed.options.env || process.env;
+    const cwd = process.cwd();
+    const hasCustomCwd = parsed.options.cwd != null;
+    const shouldSwitchCwd = hasCustomCwd && process.chdir !== undefined && !process.chdir.disabled;
+    if (shouldSwitchCwd) {
+      try {
+        process.chdir(parsed.options.cwd);
+      } catch (err) {}
+    }
+    let resolved;
+    try {
+      resolved = which.sync(parsed.command, {
+        path: env[getPathKey({ env })],
+        pathExt: withoutPathExt ? path.delimiter : getPathExt(env)
+      });
+    } catch (e) {} finally {
+      if (shouldSwitchCwd) {
+        process.chdir(cwd);
+      }
+    }
+    if (resolved) {
+      resolved = path.resolve(hasCustomCwd ? parsed.options.cwd : "", resolved);
+    }
+    return resolved;
+  }
+  function resolveCommand(parsed) {
+    return resolveCommandAttempt(parsed) || resolveCommandAttempt(parsed, true);
+  }
+  module.exports = resolveCommand;
+});
+
+// ../../node_modules/cross-spawn/lib/util/escape.js
+var require_escape = __commonJS(function(exports, module) {
+  var metaCharsRegExp = /([()\][!^"`<>&|;, *?])/g;
+  var lineBreakRegExp = /[\r\n]/;
+  function assertNoLineBreaks(arg) {
+    if (lineBreakRegExp.test(arg)) {
+      throw new TypeError("The command and its arguments cannot contain line breaks when executed through cmd.exe");
+    }
+  }
+  function escapePercent(arg) {
+    return arg.replace(/%/g, "%%cd:~,%");
+  }
+  function quoteArgument(arg, escapedQuote) {
+    let quoted = '"';
+    let backslashes = 0;
+    for (const char of arg) {
+      if (char === "\\") {
+        backslashes += 1;
+        continue;
+      }
+      if (char === '"') {
+        quoted += "\\".repeat(backslashes * 2) + escapedQuote;
+      } else {
+        quoted += "\\".repeat(backslashes) + char;
+      }
+      backslashes = 0;
+    }
+    return `${quoted}${"\\".repeat(backslashes * 2)}"`;
+  }
+  function escapeCommand(arg) {
+    assertNoLineBreaks(arg);
+    return `"${escapePercent(arg)}"`;
+  }
+  function escapeArgument(arg) {
+    arg = `${arg}`;
+    assertNoLineBreaks(arg);
+    arg = quoteArgument(arg, "\\\"");
+    arg = escapePercent(arg.replace(metaCharsRegExp, "^$1"));
+    return arg;
+  }
+  function escapeBatchCommand(arg) {
+    assertNoLineBreaks(arg);
+    return `"${escapePercent(arg)}"`;
+  }
+  function escapeBatchArgument(arg) {
+    arg = `${arg}`;
+    assertNoLineBreaks(arg);
+    return escapePercent(quoteArgument(arg, '""'));
+  }
+  exports.command = escapeCommand;
+  exports.argument = escapeArgument;
+  exports.batchCommand = escapeBatchCommand;
+  exports.batchArgument = escapeBatchArgument;
+});
+
+// ../../node_modules/shebang-regex/index.js
+var require_shebang_regex = __commonJS(function(exports, module) {
+  module.exports = /^#!(.*)/;
+});
+
+// ../../node_modules/shebang-command/index.js
+var require_shebang_command = __commonJS(function(exports, module) {
+  var shebangRegex = require_shebang_regex();
+  module.exports = (string = "") => {
+    const match = string.match(shebangRegex);
+    if (!match) {
+      return null;
+    }
+    const [path, argument] = match[0].replace(/#! ?/, "").split(" ");
+    const binary = path.split("/").pop();
+    if (binary === "env") {
+      return argument;
+    }
+    return argument ? `${binary} ${argument}` : binary;
+  };
+});
+
+// ../../node_modules/cross-spawn/lib/util/readShebang.js
+var require_readShebang = __commonJS(function(exports, module) {
+  var fs = __require("fs");
+  var shebangCommand = require_shebang_command();
+  function readShebang(command) {
+    const size = 150;
+    const buffer = Buffer.alloc(size);
+    let fd;
+    try {
+      fd = fs.openSync(command, "r");
+      fs.readSync(fd, buffer, 0, size, 0);
+    } catch (e) {} finally {
+      if (fd !== undefined) {
+        try {
+          fs.closeSync(fd);
+        } catch (e) {}
+      }
+    }
+    return shebangCommand(buffer.toString());
+  }
+  module.exports = readShebang;
+});
+
+// ../../node_modules/cross-spawn/lib/parse.js
+var require_parse2 = __commonJS(function(exports, module) {
+  var path = __require("path");
+  var resolveCommand = require_resolveCommand();
+  var escape2 = require_escape();
+  var readShebang = require_readShebang();
+  var isWin = process.platform === "win32";
+  var isExecutableRegExp = /\.(?:com|exe)$/i;
+  var isBatchFileRegExp = /\.(?:bat|cmd)$/i;
+  var trailingDotsAndSpacesRegExp = /[.\s]+$/;
+  function detectShebang(parsed) {
+    parsed.file = resolveCommand(parsed);
+    const shebang = parsed.file && readShebang(parsed.file);
+    if (shebang) {
+      parsed.args.unshift(parsed.file);
+      parsed.command = shebang;
+      return resolveCommand(parsed);
+    }
+    return parsed.file;
+  }
+  function isBatchFile(parsed, commandFile) {
+    if (commandFile) {
+      return isBatchFileRegExp.test(commandFile.replace(trailingDotsAndSpacesRegExp, ""));
+    }
+    const command = parsed.command.replace(trailingDotsAndSpacesRegExp, "");
+    const file = command !== parsed.command ? resolveCommand(Object.assign({}, parsed, { command })) : null;
+    return isBatchFileRegExp.test(file || command);
+  }
+  function parseNonShell(parsed) {
+    if (!isWin) {
+      return parsed;
+    }
+    parsed.command = parsed.command.replace(/"/g, "");
+    const commandFile = detectShebang(parsed);
+    const needsShell = !isExecutableRegExp.test(commandFile);
+    if (parsed.options.forceShell || needsShell) {
+      parsed.command = path.normalize(parsed.command);
+      if (isBatchFile(parsed, commandFile)) {
+        parsed.command = escape2.batchCommand(commandFile ? path.normalize(commandFile) : parsed.command);
+        parsed.args = parsed.args.map((arg) => escape2.batchArgument(arg));
+      } else {
+        parsed.command = escape2.command(parsed.command);
+        parsed.args = parsed.args.map((arg) => escape2.argument(arg));
+      }
+      const shellCommand = [parsed.command].concat(parsed.args).join(" ");
+      parsed.args = ["/d", "/e:on", "/v:off", "/s", "/c", `"${shellCommand}"`];
+      parsed.command = process.env.comspec || "cmd.exe";
+      parsed.options.windowsVerbatimArguments = true;
+    }
+    return parsed;
+  }
+  function parse(command, args, options) {
+    if (args && !Array.isArray(args)) {
+      options = args;
+      args = null;
+    }
+    args = args ? args.slice(0) : [];
+    options = Object.assign({}, options);
+    const parsed = {
+      command,
+      args,
+      options,
+      file: undefined,
+      original: {
+        command,
+        args
+      }
+    };
+    return options.shell ? parsed : parseNonShell(parsed);
+  }
+  module.exports = parse;
+});
+
+// ../../node_modules/cross-spawn/lib/enoent.js
+var require_enoent = __commonJS(function(exports, module) {
+  var isWin = process.platform === "win32";
+  function notFoundError(original, syscall) {
+    return Object.assign(new Error(`${syscall} ${original.command} ENOENT`), {
+      code: "ENOENT",
+      errno: "ENOENT",
+      syscall: `${syscall} ${original.command}`,
+      path: original.command,
+      spawnargs: original.args
+    });
+  }
+  function hookChildProcess(cp, parsed) {
+    if (!isWin) {
+      return;
+    }
+    const originalEmit = cp.emit;
+    cp.emit = function(name, arg1) {
+      if (name === "exit") {
+        const err = verifyENOENT(arg1, parsed);
+        if (err) {
+          return originalEmit.call(cp, "error", err);
+        }
+      }
+      return originalEmit.apply(cp, arguments);
+    };
+  }
+  function verifyENOENT(status, parsed) {
+    if (isWin && status === 1 && !parsed.file) {
+      return notFoundError(parsed.original, "spawn");
+    }
+    return null;
+  }
+  function verifyENOENTSync(status, parsed) {
+    if (isWin && status === 1 && !parsed.file) {
+      return notFoundError(parsed.original, "spawnSync");
+    }
+    return null;
+  }
+  module.exports = {
+    hookChildProcess,
+    verifyENOENT,
+    verifyENOENTSync,
+    notFoundError
+  };
+});
+
+// ../../node_modules/cross-spawn/index.js
+var require_cross_spawn = __commonJS(function(exports, module) {
+  var cp = __require("child_process");
+  var parse = require_parse2();
+  var enoent = require_enoent();
+  function spawn(command, args, options) {
+    const parsed = parse(command, args, options);
+    const spawned = cp.spawn(parsed.command, parsed.args, parsed.options);
+    enoent.hookChildProcess(spawned, parsed);
+    return spawned;
+  }
+  function spawnSync(command, args, options) {
+    const parsed = parse(command, args, options);
+    const result = cp.spawnSync(parsed.command, parsed.args, parsed.options);
+    result.error = result.error || enoent.verifyENOENTSync(result.status, parsed);
+    return result;
+  }
+  module.exports = spawn;
+  module.exports.spawn = spawn;
+  module.exports.sync = spawnSync;
+  module.exports._parse = parse;
+  module.exports._enoent = enoent;
+});
+
 // ../../node_modules/@earendil-works/chord/dist/contracts/cache-forms.js
 class ByEq {
   kind = "eq";
@@ -155813,12 +156329,21 @@ var HostModelAuthSchema = union([
 var model = { provider: name2, modelId: name2 };
 var EffortSchema = oneOf(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 var effort = EffortSchema;
+var HostModelAcpConfigSchema = obj({
+  connectionId: name2,
+  binaryPath: opt(str()),
+  rootDir: opt(str()),
+  maxConcurrentPrompts: opt(positive2),
+  extraArgs: opt(arr(str())),
+  structuredOutputSchema: opt(jsonObject)
+});
 var info = {
   ...model,
   targetProvider: opt(str()),
   name: opt(str()),
   connectionName: opt(str()),
   api: opt(str()),
+  transport: opt(str()),
   contextWindow: opt(num()),
   maxTokens: opt(num()),
   supportsImages: opt(bool()),
@@ -155839,6 +156364,7 @@ var HostModelResolvedSchema = obj({
   baseUrl: opt(str()),
   apiKey: opt(str()),
   headers: opt(map(union([str(), nul()]))),
+  acp: opt(HostModelAcpConfigSchema),
   fallback: opt(obj(model))
 });
 var HostModelDefaultSchema = obj({ ...model, thinkingLevel: opt(str()) });
@@ -156772,7 +157298,7 @@ function formatShortDate(timestamp) {
 }
 // src/daemon/workers/session-runtime.ts
 import { existsSync as existsSync6 } from "node:fs";
-import { dirname as dirname5, isAbsolute as isAbsolute4, join as join9 } from "node:path";
+import { dirname as dirname6, isAbsolute as isAbsolute4, join as join12 } from "node:path";
 import { fileURLToPath as fileURLToPath4, pathToFileURL } from "node:url";
 
 // ../../node_modules/@earendil-works/pi-codemode/dist/names.js
@@ -168953,6 +169479,9 @@ function section(key, render, options) {
 function hook(task, handlers) {
   return { task: task.definition.name, handlers };
 }
+function wrapTool(tool, wrapper) {
+  return { kind: "tool", tool: tool.name, wrap: wrapper };
+}
 // ../../node_modules/@earendil-works/pi-durable/dist/harness/harness.js
 init_session_resources();
 init_identity();
@@ -170884,6 +171413,44 @@ function canonicalRoom(room) {
 
 // src/core/actors/state.ts
 init_models();
+
+// src/models/provider.ts
+function canonicalProvider(provider) {
+  return provider.replace(/^connection:/, "");
+}
+function canonicalModel(model) {
+  const provider = canonicalProvider(model.provider);
+  return provider === model.provider ? model : { ...model, provider };
+}
+function matchModel(models, provider, modelId) {
+  if (!modelId)
+    return;
+  const key = provider && canonicalProvider(provider);
+  let fallback;
+  let ambiguous = false;
+  for (const m of models) {
+    if (m.modelId !== modelId)
+      continue;
+    if (canonicalProvider(m.provider) === key)
+      return m;
+    if (!key || m.targetProvider && canonicalProvider(m.targetProvider) === key) {
+      if (fallback)
+        ambiguous = true;
+      fallback = m;
+    }
+  }
+  if (!ambiguous)
+    return fallback;
+}
+function isAcpModel(model) {
+  return model.api === "acp" || model.transport === "acp";
+}
+function acpThinkingLevels(model) {
+  if (isAcpModel(model))
+    return model.supportedThinkingLevels ?? model.efforts;
+}
+
+// src/core/actors/state.ts
 var Actors = defineDoc({
   kind: "rph.actors",
   version: 1,
@@ -170925,7 +171492,7 @@ async function configureSeat(models, tx, id, change, listed, forceGeneration = f
   if (change)
     await configure(tx, id, change);
   const model = agent.model && models?.getModel(agent.model.provider, agent.model.modelId);
-  if (model && agent.thinkingLevel !== undefined) {
+  if (model && !isAcpModel(model) && agent.thinkingLevel !== undefined) {
     const level = clampThinkingLevel(model, agent.thinkingLevel);
     if (level !== agent.thinkingLevel)
       await configure(tx, id, { thinkingLevel: level });
@@ -184506,6 +185073,29 @@ async function signIns(models, provider, options) {
 }
 
 // src/models/multimodal/index.ts
+init_models();
+function resolveModelInfo(model) {
+  const { provider, id: modelId, name, api, contextWindow, maxTokens, reasoning } = model;
+  const { input, output, cacheRead, cacheWrite } = model.cost;
+  const efforts = acpThinkingLevels(model) ?? getSupportedThinkingLevels(model);
+  const modalities = model.input;
+  return {
+    provider,
+    modelId,
+    name,
+    api,
+    ...isAcpModel(model) && { transport: "acp" },
+    contextWindow,
+    maxTokens,
+    reasoning,
+    efforts,
+    defaultEffort: efforts[0],
+    supportsImages: modalities.includes("image"),
+    supportsAudio: modalities.includes("audio"),
+    supportsVideo: modalities.includes("video"),
+    cost: { input, output, cacheRead, cacheWrite }
+  };
+}
 function createMultimodal(models) {
   const decision = models.classify.bind(models);
   async function classify(model, request, options) {
@@ -184557,35 +185147,6 @@ function createMultimodal(models) {
     return result;
   }
   return { classify, embed };
-}
-
-// src/models/provider.ts
-function canonicalProvider(provider) {
-  return provider.replace(/^connection:/, "");
-}
-function canonicalModel(model) {
-  const provider = canonicalProvider(model.provider);
-  return provider === model.provider ? model : { ...model, provider };
-}
-function matchModel(models, provider, modelId) {
-  if (!modelId)
-    return;
-  const key = provider && canonicalProvider(provider);
-  let fallback;
-  let ambiguous = false;
-  for (const m of models) {
-    if (m.modelId !== modelId)
-      continue;
-    if (canonicalProvider(m.provider) === key)
-      return m;
-    if (!key || m.targetProvider && canonicalProvider(m.targetProvider) === key) {
-      if (fallback)
-        ambiguous = true;
-      fallback = m;
-    }
-  }
-  if (!ambiguous)
-    return fallback;
 }
 // src/models/hotswap.ts
 init_models();
@@ -184673,7 +185234,10 @@ async function executeHotSwapModel({ harness, models, actors, hostModels, sessio
     target = models.getModel(model.provider, model.modelId);
   if (!target)
     return failed("expired");
-  if (thinkingLevel !== undefined && !getSupportedThinkingLevels(target).includes(thinkingLevel))
+  const acp = isAcpModel(target);
+  const levels = acpThinkingLevels(target) ?? getSupportedThinkingLevels(target);
+  const requested = thinkingLevel ?? (acp ? state.thinkingLevel ?? (await harness.snapshot(AgentDoc, id, ctx))?.thinkingLevel : undefined);
+  if (requested !== undefined && !levels.includes(requested))
     return failed("invalid_effort", target.contextWindow);
   const sizing = await measure(conversation, target, ctx);
   const result = { ok: true, ...sizing, prefixCacheResetRequired: true };
@@ -184698,8 +185262,11 @@ async function executeHotSwapModel({ harness, models, actors, hostModels, sessio
     configGeneration = current.configGeneration;
     if (expectedExecutionRev !== undefined && expectedExecutionRev !== current.executionRev)
       return failed("target_changed");
+    const agent = await tx.doc(AgentDoc, id);
+    const nextEffort = thinkingLevel ?? agent.thinkingLevel ?? actor.thinkingLevel;
+    if (acp && nextEffort !== undefined && !levels.includes(nextEffort))
+      return failed("invalid_effort", sizing.targetContextWindow);
     if (input.persistDefault === false) {
-      const agent = await tx.doc(AgentDoc, id);
       if (actor.restoreDefault?.generation === configGeneration) {
         actor.restoreDefault.generation++;
       } else {
@@ -184717,7 +185284,7 @@ async function executeHotSwapModel({ harness, models, actors, hostModels, sessio
       delete actor.sampling;
     else if (sampling !== undefined)
       actor.sampling = sampling;
-    await configureSeat(models, tx, id, { model, thinkingLevel }, true, true);
+    await configureSeat(acp || thinkingLevel === undefined ? undefined : models, tx, id, { model, ...nextEffort !== undefined && { thinkingLevel: nextEffort } }, true, true);
     (await tx.doc(ProviderDoc, id)).sessionId = ProviderDoc.definition.initial().sessionId;
     return { ...result, status: current.running ? "pending_next_call" : "applied", configGeneration: actor.configGeneration };
   }, ctx);
@@ -185226,6 +185793,1777 @@ var activeToolSection = section("z0.tools", async ({ agent, read, conversationId
   })));
 }, { tag: false });
 
+// src/protocols/acp-client/bridge.ts
+import { randomUUID as randomUUID2 } from "node:crypto";
+
+// src/daemon/workers/supervisor.ts
+var ApprovalSignal = defineSignal({
+  name: "rph.approval",
+  version: 1,
+  schema: obj({
+    digest: str(),
+    approved: bool(),
+    callId: opt(str()),
+    expectedRevision: opt(int()),
+    decision: opt(oneOf(["approve", "deny", "approve_spend_limit", "end_job"])),
+    nextSpendLimitUsd: opt(num())
+  })
+});
+var QuestionSignal = defineSignal({
+  name: "rph.question",
+  version: 1,
+  schema: obj({
+    answer: str(),
+    callId: opt(str()),
+    expectedRevision: opt(int()),
+    action: opt(oneOf(["pass_empty", "answer"]))
+  })
+});
+function formatChordError(error, depth = 0) {
+  if (error instanceof Error) {
+    const code = error.code;
+    const prefix = typeof code === "string" && code ? `${error.name}[${code}]` : error.name;
+    const msg = error.message ? `${prefix}: ${error.message}` : prefix;
+    const cause = error.cause;
+    return cause !== undefined && depth < 3 ? `${msg} (${formatChordError(cause, depth + 1)})` : msg;
+  }
+  if (error && typeof error === "object" && !Array.isArray(error)) {
+    const rec = error;
+    const parts = [];
+    if (typeof rec.kind === "string" && rec.kind)
+      parts.push(`kind=${rec.kind}`);
+    if (typeof rec.reason === "string" && rec.reason)
+      parts.push(`reason=${rec.reason}`);
+    if (typeof rec.role === "string" && rec.role)
+      parts.push(`role=${rec.role}`);
+    if (typeof rec.address === "string" && rec.address)
+      parts.push(`address=${rec.address}`);
+    if (typeof rec.code === "string" && rec.code)
+      parts.push(`code=${rec.code}`);
+    if (typeof rec.message === "string" && rec.message)
+      parts.push(rec.message);
+    if ("error" in rec && rec.error !== undefined && depth < 3) {
+      parts.push(formatChordError(rec.error, depth + 1));
+    }
+    if (parts.length)
+      return parts.join(" ");
+    try {
+      return JSON.stringify(error);
+    } catch {
+      return Object.prototype.toString.call(error);
+    }
+  }
+  return String(error);
+}
+function createMuxLink(sendFrame, notifyClose) {
+  const messageListeners = new Set;
+  const closeListeners = new Set;
+  const queued = [];
+  let closed = false;
+  const fireClose = () => {
+    if (closed)
+      return;
+    closed = true;
+    queued.length = 0;
+    for (const fn of [...closeListeners])
+      fn();
+    closeListeners.clear();
+    messageListeners.clear();
+  };
+  const link = {
+    send(bytes) {
+      if (closed)
+        return;
+      try {
+        sendFrame(bytes);
+      } catch {
+        fireClose();
+      }
+    },
+    onMessage(listener) {
+      if (closed)
+        return () => {};
+      messageListeners.add(listener);
+      if (queued.length) {
+        const pending = queued.splice(0, queued.length);
+        for (const frame of pending) {
+          if (closed)
+            break;
+          listener(frame);
+        }
+      }
+      return () => {
+        messageListeners.delete(listener);
+      };
+    },
+    close() {
+      if (closed)
+        return;
+      fireClose();
+      notifyClose();
+    },
+    onClose(listener) {
+      if (closed) {
+        listener();
+        return () => {};
+      }
+      closeListeners.add(listener);
+      return () => {
+        closeListeners.delete(listener);
+      };
+    }
+  };
+  return {
+    link,
+    deliver(bytes) {
+      if (closed)
+        return;
+      if (!messageListeners.size) {
+        queued.push(bytes);
+        return;
+      }
+      for (const fn of [...messageListeners])
+        fn(bytes);
+    },
+    end: fireClose
+  };
+}
+
+class Cell {
+  watches = new Set;
+  observers = new Set;
+  value;
+  constructor(initial) {
+    this.value = initial;
+  }
+  set(value) {
+    this.value = value;
+    for (const send of this.observers)
+      send(value);
+    for (const watch of this.watches) {
+      watch.advance({ kind: "value", value, retired: false, ops: [["r", value]] }, BACKGROUND_CONTEXT);
+    }
+  }
+  async watch(ctx) {
+    const watch = new Watch(this.value, () => this.watches.delete(watch), () => {});
+    this.watches.add(watch);
+    if (ctx.abortSignal)
+      watch.observeAbort(ctx.abortSignal);
+    return watch;
+  }
+  follow = async (observer) => {
+    const send = (value) => observer.advance({
+      kind: "value",
+      value,
+      ops: [["r", value]],
+      retired: false
+    }, BACKGROUND_CONTEXT);
+    this.observers.add(send);
+    return { value: this.value, detach: () => this.observers.delete(send) };
+  };
+}
+
+// src/tools/room/gates.ts
+import { createHash as createHash4 } from "node:crypto";
+
+// src/tools/files/guidance-text.ts
+import { readFileSync } from "node:fs";
+import { join as join3 } from "node:path";
+function fill(template, fields) {
+  const values = { nl: `
+`, ...fields };
+  return template.replace(/\{\{([#^])(\w+)\}\}([\s\S]*?)\{\{\/\2\}\}/g, (_, flag, key, body) => Boolean(values[key]) === (flag === "#") ? body : "").replace(/\{\{(\w+)\}\}|\{(\w+)\}/g, (_, double, single) => Object.hasOwn(values, double ?? single) ? String(values[double ?? single]) : "");
+}
+function guidanceText(...roots) {
+  const dirs = [...new Set(roots.filter((r) => typeof r === "string" && r.length > 0))];
+  if (!dirs.length)
+    dirs.push(resolveShippedGuidanceDir());
+  const cache = new Map;
+  function read(kind, name) {
+    if (!/^[\w.-]+$/.test(name))
+      throw new Error("invalid_template");
+    const key = `${kind}/${name}`;
+    const saved = cache.get(key);
+    if (saved !== undefined)
+      return saved;
+    for (const root of dirs) {
+      const path = join3(root, kind, name + ".md");
+      try {
+        const body = readFileSync(path, "utf8").replace(/\r\n/g, `
+`).replace(/^---\n[\s\S]*?\n---\n/, "").trim();
+        cache.set(key, body);
+        return body;
+      } catch (cause) {
+        if (cause.code !== "ENOENT")
+          throw cause;
+      }
+    }
+    cache.set(key, "");
+    return "";
+  }
+  return {
+    tool(name) {
+      return read(".tools", name);
+    },
+    prompt(name, fields = {}, line) {
+      const body = read(".prompts", name);
+      const value = line === undefined ? body : body.split(`
+`).find((row) => row.startsWith(line + ":"))?.slice(line.length + 1).trimStart();
+      return fill(value ?? "", fields);
+    }
+  };
+}
+function result(value, isError = false) {
+  const structuredOutput = copyJson(value, { omitUndefinedProperties: true });
+  return { structuredOutput, isError, output: [{ type: "text", text: JSON.stringify(structuredOutput) }] };
+}
+function failure(code) {
+  return result({ code }, true);
+}
+
+// src/tools/room/workflow.ts
+var semantics = {
+  scope: "conversation",
+  history: "rewindable",
+  fork: "asOf",
+  version: 1,
+  checkpointWhen: () => true
+};
+var Artifacts2 = defineDoc({
+  ...semantics,
+  kind: "rph.artifact.index",
+  initial: () => ({ items: {} })
+});
+var WorkflowObligations = defineDoc({
+  ...semantics,
+  kind: "rph.workflow.obligations",
+  initial: () => ({ workflow: null, turnId: null, required: [], facts: {} })
+});
+var Revision = defineDocFamily({
+  ...semantics,
+  kind: "rph.artifact.revision",
+  family: true,
+  initial: (text) => ({ text })
+});
+function whenMatches(rule, facts) {
+  if (!rule)
+    return true;
+  const actual = facts[rule.field];
+  if (actual === undefined)
+    return false;
+  switch (rule.op) {
+    case "eq":
+      return actual === rule.value;
+    case "gt":
+      return typeof actual === "number" && typeof rule.value === "number" && actual > rule.value;
+    case "gte":
+      return typeof actual === "number" && typeof rule.value === "number" && actual >= rule.value;
+    case "lt":
+      return typeof actual === "number" && typeof rule.value === "number" && actual < rule.value;
+    case "lte":
+      return typeof actual === "number" && typeof rule.value === "number" && actual <= rule.value;
+  }
+}
+function toolMatchesBefore(toolName, before, globalBefore) {
+  const list = before?.length ? before : globalBefore;
+  if (!list?.length)
+    return false;
+  return list.some((entry) => entry === toolName || entry.endsWith("." + toolName) || entry.replaceAll(".", "_") === toolName);
+}
+function parseRequirements(source) {
+  const yaml = source.trim().replace(/^---\r?\n/, "").split(/\r?\n---/)[0];
+  if (yaml.startsWith("{"))
+    return JSON.parse(yaml);
+  const section = yaml.replace(/[ \t]+#.*$/gm, "").match(/^requiredArtifacts:\s*([\s\S]*)$/);
+  if (!section)
+    throw new Error("invalid_workflow");
+  const list = section[1].trim();
+  const rows = list.startsWith("[") && list.endsWith("]") ? list.slice(1, -1).trim().split(/(?<=})\s*,\s*(?=\{)/) : list.split(/^\s*-\s+/m);
+  return { requiredArtifacts: rows.filter(Boolean).map((row) => {
+    const fields = Object.create(null);
+    for (const pair of row.trim().replace(/^\{(.*)\}$/, "$1").split(/[,\n](?=\s*[\w]+\s*:)/)) {
+      const before = pair.trim().match(/^before:\s*\[([^\]]*)\]$/);
+      if (before) {
+        if ("before" in fields)
+          throw new Error("invalid_obligation");
+        fields.before = before[1].trim() ? before[1].split(",").map((entry) => {
+          const name = entry.trim().match(/^(["']?)([\w.\/:-]+)\1$/);
+          if (!name)
+            throw new Error("invalid_obligation");
+          return name[2];
+        }) : [];
+        continue;
+      }
+      const match = pair.trim().match(/^(id|kind|mustLock|requiresFreshLock):\s*(["']?)([\w.\/:-]+)\2$/);
+      if (!match || match[1] in fields)
+        throw new Error("invalid_obligation");
+      const [, key, , value] = match;
+      fields[key] = key === "mustLock" && /^(true|false)$/.test(value) ? value === "true" : value;
+    }
+    return fields;
+  }) };
+}
+async function resolveRequirements(reader, conversationId, ctx, ids, index, shared, artifacts) {
+  const values = new Map;
+  const [effectiveId, roster] = await Promise.all([
+    resolveEffectiveActorId(reader, conversationId, ctx),
+    reader.snapshot(MuxSeatsDocToken, "roster", ctx)
+  ]);
+  const seat = effectiveId && roster?.seats[seatId(effectiveId)];
+  await Promise.all([...ids].map(async (id) => {
+    if (shared?.has(id)) {
+      const meta = shared.get(id);
+      if (meta)
+        values.set(id, meta);
+      return;
+    }
+    const doc = await reader.snapshot(MuxArtifactDocFamily, id, ctx);
+    if (doc) {
+      if (seat && canSeatObserve(seat, doc.membrane)) {
+        const state = await reader.snapshot(ArtifactAmendments, id, ctx);
+        values.set(id, artifactMeta(doc, state));
+      }
+      return;
+    }
+    const local = index[artifactKey(id)];
+    const item = artifacts ? await artifacts.read(conversationId, id, undefined, ctx) : local;
+    if (item)
+      values.set(id, item);
+  }));
+  return values;
+}
+function fresh(item) {
+  return item?.lockState === undefined ? item?.locked === true : item.lockState === "locked";
+}
+function satisfied(rule, items, local) {
+  const item = items.get(rule.id);
+  return !!item && item.kind === rule.kind && (!!local && !rule.mustLock || fresh(item)) && (!rule.requiresFreshLock || fresh(items.get(rule.requiresFreshLock)));
+}
+function createWorkflowObligationsExtension(options = {}) {
+  const text = options.text ?? guidanceText();
+  let staticRequired = [];
+  if (options.yaml !== undefined) {
+    const contract = (options.parseYaml ?? parseRequirements)(options.yaml);
+    if (!Array.isArray(contract?.requiredArtifacts))
+      throw new Error("invalid_obligations");
+    staticRequired = contract.requiredArtifacts;
+    if (staticRequired.some((r) => !r || typeof r.id !== "string" || !r.id || typeof r.kind !== "string" || !r.kind || r.before !== undefined && (!Array.isArray(r.before) || r.before.some((name) => typeof name !== "string" || !name)) || r.requiresFreshLock !== undefined && (typeof r.requiresFreshLock !== "string" || !r.requiresFreshLock) || r.mustLock !== undefined && typeof r.mustLock !== "boolean") || new Set(staticRequired.map((r) => r.id)).size !== staticRequired.length)
+      throw new Error("invalid_obligations");
+  }
+  const key = (id) => "artifact:" + id;
+  const revisionKey = (id, revision) => key(id) + ":" + revision;
+  const identity = str({ minLength: 1 });
+  const artifacts = options.artifacts;
+  function outcome({ ok, item, error }) {
+    return ok && item ? result(item) : failure(error ?? "artifact_unavailable");
+  }
+  const create = defineTool({
+    name: "artifact_create",
+    description: text.tool("artifact_create"),
+    structuredOutputSchema: {},
+    parameters: obj({ id: identity, kind: identity, text: str() }),
+    async execute({ id, kind, text }, api, ctx) {
+      if (artifacts) {
+        if (staticRequired.some((rule) => rule.id === id && rule.kind !== kind))
+          return failure("kind_mismatch");
+        return artifacts.mutate(api.conversationId, { action: "create", id, kind, text }, ctx).then(outcome);
+      }
+      return api.commit(async (tx) => {
+        const index = await tx.doc(Artifacts2, api.conversationId);
+        const dynamic = await tx.doc(WorkflowObligations, api.conversationId);
+        const required = [...staticRequired, ...dynamic.required];
+        if (index.items[key(id)])
+          return failure("artifact_exists");
+        if (required.some((rule) => rule.id === id && rule.kind !== kind))
+          return failure("kind_mismatch");
+        const meta = { id, kind, revision: 1, locked: false };
+        await tx.doc(Revision, api.conversationId, revisionKey(id, 1), text);
+        index.items[key(id)] = meta;
+        return result(meta);
+      }, ctx);
+    }
+  });
+  function update(lock) {
+    const name = lock ? "artifact_lock" : "artifact_revise";
+    return defineTool({
+      name,
+      description: text.tool(name),
+      structuredOutputSchema: {},
+      parameters: obj({ id: identity, revision: int(), text: opt(str()) }),
+      async execute({ id, revision, text }, api, ctx) {
+        if (artifacts) {
+          if (lock)
+            return artifacts.mutate(api.conversationId, { action: "lock", id, revision }, ctx).then(outcome);
+          if (text === undefined)
+            return failure("text_missing");
+          return artifacts.mutate(api.conversationId, { action: "revise", id, revision, text }, ctx).then(outcome);
+        }
+        return api.commit(async (tx) => {
+          const meta = (await tx.doc(Artifacts2, api.conversationId)).items[key(id)];
+          if (!meta)
+            return failure("missing");
+          if (meta.revision !== revision)
+            return failure("revision_mismatch");
+          if (meta.locked)
+            return failure("locked");
+          if (lock)
+            meta.locked = true;
+          else {
+            if (text === undefined)
+              return failure("text_missing");
+            meta.revision++;
+            await tx.doc(Revision, api.conversationId, revisionKey(id, meta.revision), text);
+          }
+          return result({ ...meta });
+        }, ctx);
+      }
+    });
+  }
+  const read = defineTool({
+    name: "artifact_read",
+    description: text.tool("artifact_read"),
+    structuredOutputSchema: {},
+    replay: "safe",
+    parameters: obj({ id: identity, revision: opt(int()) }),
+    async execute({ id, revision }, api, ctx) {
+      if (artifacts) {
+        const item = await artifacts.read(api.conversationId, id, revision, ctx);
+        return item ? result(item) : failure("missing");
+      }
+      const meta = (await api.snapshot(Artifacts2, api.conversationId, ctx))?.items[key(id)];
+      if (!meta)
+        return failure("missing");
+      const rev = revision ?? meta.revision;
+      const record = await api.snapshot(Revision, api.conversationId, revisionKey(id, rev), ctx);
+      return record ? result({ ...meta, revision: rev, locked: meta.locked && rev === meta.revision, ...record }) : failure("missing");
+    }
+  });
+  const list = defineTool({
+    name: "artifact_list",
+    description: text.tool("artifact_list"),
+    structuredOutputSchema: {},
+    replay: "safe",
+    parameters: obj({}),
+    async execute(_, api, ctx) {
+      if (artifacts)
+        return result({ items: (await artifacts.list(api.conversationId, ctx)).items });
+      return result({ items: Object.values((await api.snapshot(Artifacts2, api.conversationId, ctx))?.items ?? {}) });
+    }
+  });
+  async function check(api, ctx, beforeTool) {
+    const dynamic = await api.snapshot(WorkflowObligations, api.conversationId, ctx);
+    const facts = dynamic?.facts ?? {};
+    const active = [...staticRequired, ...dynamic?.required ?? []].filter((r) => whenMatches(r.when, facts) && (beforeTool === undefined || toolMatchesBefore(beforeTool, r.before, options.beforeTools)));
+    if (!active.length)
+      return;
+    const index = await api.snapshot(Artifacts2, api.conversationId, ctx);
+    const ids = new Set(active.flatMap((r) => r.requiresFreshLock ? [r.id, r.requiresFreshLock] : [r.id]));
+    const items = await resolveRequirements(api, api.conversationId, ctx, ids, index?.items ?? {}, undefined, artifacts);
+    const missing = active.filter((r) => !satisfied(r, items, index?.items[key(r.id)]));
+    if (!missing.length)
+      return;
+    return text.prompt("workflow-obligations", { missing: JSON.stringify(missing) }) || JSON.stringify({ code: "required_artifacts", missing });
+  }
+  return defineExtension({
+    name: "rph.workflow",
+    tools: [create, update(false), update(true), read, list],
+    hooks: [
+      hook(GenerationTask, { async onYield(_, api, ctx) {
+        const message = await check(api, ctx);
+        if (message)
+          return { kind: "continue", continue: message };
+      } }),
+      hook(ToolTask, { async beforeTool(call, api, ctx) {
+        const block = await check(api, ctx, call.name);
+        if (block)
+          return { block: await api.memo("rph.workflow.block", block, ctx) };
+      }, async afterTool(_, outcome, api, ctx) {
+        if (!outcome.diagnostics?.some((item) => item.code === "blocked"))
+          return;
+        const block = await api.memo("rph.workflow.block", ctx);
+        if (block)
+          return { isError: true, output: [{ type: "text", text: block }] };
+      } })
+    ]
+  });
+}
+var artifactKey = (id) => "artifact:" + id;
+var artifactRevKey = (id, revision) => artifactKey(id) + ":" + revision;
+async function listSessionArtifacts(harness, conversationId, ctx, limit = 100, shared) {
+  const max = Math.max(1, Math.min(500, limit));
+  const index = await harness.snapshot(Artifacts2, conversationId, ctx);
+  const dynamic = await harness.snapshot(WorkflowObligations, conversationId, ctx);
+  const required = dynamic?.required ?? [];
+  const ids = new Set([
+    ...Object.values(index?.items ?? {}).map((item) => item.id),
+    ...required.flatMap((r) => r.requiresFreshLock ? [r.id, r.requiresFreshLock] : [r.id]),
+    ...shared?.keys() ?? []
+  ]);
+  const items = await resolveRequirements(harness, conversationId, ctx, ids, index?.items ?? {}, shared);
+  const all = [...items.values()].sort((a, b) => a.id.localeCompare(b.id));
+  const facts = dynamic?.facts ?? {};
+  const obligations = required.map((rule) => {
+    const { requiresFreshLock, ...req } = rule;
+    const active = whenMatches(req.when, facts);
+    const item = items.get(req.id);
+    return {
+      ...req,
+      active,
+      satisfied: !active || satisfied(rule, items, index?.items[artifactKey(req.id)]),
+      ...item ? { currentRevision: item.revision, locked: fresh(item) } : {}
+    };
+  });
+  return {
+    items: all.slice(0, max),
+    total: all.length,
+    workflow: dynamic?.workflow ?? null,
+    turnId: dynamic?.turnId ?? null,
+    facts,
+    obligations
+  };
+}
+async function readSessionArtifact(harness, conversationId, id, ctx, options = {}) {
+  const meta = (await harness.snapshot(Artifacts2, conversationId, ctx))?.items[artifactKey(id)];
+  if (!meta)
+    return null;
+  const rev = options.revision ?? meta.revision;
+  const record = await harness.snapshot(Revision, conversationId, artifactRevKey(id, rev), ctx);
+  if (!record)
+    return null;
+  let history;
+  if (options.includeHistory) {
+    const cap = Math.max(1, Math.min(100, options.historyLimit ?? 25));
+    const start = Math.max(1, meta.revision - cap + 1);
+    const rows = await Promise.all(Array.from({ length: meta.revision - start + 1 }, async (_, idx) => {
+      const r = start + idx;
+      const doc = await harness.snapshot(Revision, conversationId, artifactRevKey(id, r), ctx);
+      return doc ? { revision: r, text: doc.text } : undefined;
+    }));
+    history = rows.filter((row) => row !== undefined);
+  }
+  return {
+    ...meta,
+    revision: rev,
+    locked: meta.locked && rev === meta.revision,
+    text: record.text,
+    ...history ? { history } : {}
+  };
+}
+
+// src/tools/room/gates.ts
+var PendingApprovals = defineDoc({
+  kind: "rph.pending-approvals",
+  version: 1,
+  scope: "session",
+  checkpointWhen: () => true,
+  initial: () => ({ byTask: {} })
+});
+var PendingQuestions = defineDoc({
+  kind: "rph.pending-questions",
+  version: 1,
+  scope: "session",
+  checkpointWhen: () => true,
+  initial: () => ({ byTask: {} })
+});
+function pendingViews(harness, self2, belongs, deps = []) {
+  const approvals = self2.follow(async (observer, ctx) => {
+    await harness.commit(async (tx) => {
+      await tx.doc(PendingApprovals);
+    }, ctx);
+    return harness.observeDoc(PendingApprovals, observer, ctx);
+  });
+  const questions = self2.follow(async (observer, ctx) => {
+    await harness.commit(async (tx) => {
+      await tx.doc(PendingQuestions);
+    }, ctx);
+    return harness.observeDoc(PendingQuestions, observer, ctx);
+  });
+  const filter = (items, depValues) => belongs ? items.filter((item) => belongs(item, depValues)) : items;
+  return {
+    pendingApprovals: self2.derive([approvals, ...deps], ([doc, ...rest]) => filter(Object.values(doc.byTask), rest)),
+    pendingQuestions: self2.derive([questions, ...deps], ([doc, ...rest]) => filter(Object.values(doc.byTask), rest))
+  };
+}
+function canonical2(value) {
+  if (value === null || typeof value !== "object")
+    return JSON.stringify(value);
+  if (Array.isArray(value))
+    return "[" + value.map(canonical2).join(",") + "]";
+  return "{" + Object.keys(value).sort().map((k) => JSON.stringify(k) + ":" + canonical2(value[k])).join(",") + "}";
+}
+function approvalDigest(tool, args, kind = "tool_approval", baseStateRevision) {
+  return createHash4("sha256").update(canonical2({
+    kind,
+    tool,
+    args: copyJson(args),
+    ...baseStateRevision !== undefined && { baseStateRevision }
+  })).digest("hex");
+}
+var ResolvedGates = defineDoc({
+  kind: "rph.resolved-gates",
+  version: 1,
+  scope: "session",
+  checkpointWhen: () => true,
+  initial: () => ({ recent: [], revision: 0 })
+});
+var SpendLimit3 = defineDoc({
+  kind: "rph.spend-limit",
+  version: 1,
+  scope: "conversation",
+  history: "latest",
+  fork: "initial",
+  checkpointWhen: () => true,
+  initial: () => ({})
+});
+function spendRun(epoch, submission) {
+  if (epoch)
+    return "epoch:" + epoch;
+  if (submission === undefined)
+    throw new Error("spend_run_missing");
+  return "submission:" + submission;
+}
+async function gateBase(tx, api, key, callId) {
+  const { conversationId, taskId } = api;
+  const resolved = await tx.doc(ResolvedGates);
+  if (resolved.recent.some((item) => item.taskId === taskId && item.key === key))
+    return;
+  const actorId = (await tx.doc(ActorState, conversationId)).id;
+  if (!actorId)
+    throw new Error("actor_missing");
+  const runEpochId = await currentRunEpoch(tx, conversationId);
+  return {
+    id: key,
+    actorId,
+    callId,
+    taskId,
+    revision: ++resolved.revision,
+    createdAt: api.now(),
+    ...runEpochId && { runEpochId }
+  };
+}
+function changed(record) {
+  return { status: "target_changed", currentRevision: String(record.revision) };
+}
+async function resolveGate(harness, input, ctx) {
+  const { key, taskId, callId, expectedRevision } = input;
+  const approval = "decision" in input;
+  let abort;
+  const outcome = await harness.commit(async (tx) => {
+    const pending = approval ? await tx.doc(PendingApprovals) : await tx.doc(PendingQuestions);
+    const { recent } = await tx.doc(ResolvedGates);
+    const record = pending.byTask[taskId];
+    if (!record || record.key !== key || record.taskId !== taskId) {
+      if (recent.some((item) => item.taskId === taskId && item.key === key && item.callId === callId && item.revision === expectedRevision && item.digest === (approval ? input.digest : undefined)))
+        return { status: "already_answered" };
+      return { status: "expired" };
+    }
+    if (record.callId !== callId || record.revision !== expectedRevision)
+      return changed(record);
+    if (approval) {
+      if (!("digest" in record) || record.digest !== input.digest)
+        return changed(record);
+      const spend = record.kind === "spend_limit";
+      if (input.decision !== "end_job" && spend !== (input.decision === "approve_spend_limit"))
+        return changed(record);
+      if (input.nextSpendLimitUsd !== undefined && (input.decision !== "approve_spend_limit" || !Number.isFinite(input.nextSpendLimitUsd) || input.nextSpendLimitUsd < 0))
+        return changed(record);
+    }
+    const task = await tx.task(taskId);
+    const token = approval ? ApprovalSignal : QuestionSignal;
+    if (!task || task.abortRequested || task.state.status === "terminal" || task.state.status === "completing" || task.conversationId !== record.conversationId || task.state.status === "sleeping" && !task.state.signals?.some((s) => s.signal === token.name && s.key === key)) {
+      delete pending.byTask[taskId];
+      return { status: "expired" };
+    }
+    const live = await tx.doc(LiveDoc, task.conversationId);
+    const spend = record.kind === "spend_limit";
+    const permission = task.kind === "rph.acp.permission";
+    const binding = task.input;
+    const matches = spend ? task.kind === SpendWait.definition.name && task.owner === live.run?.taskId : permission ? approval && record.kind === "tool_approval" && binding && typeof binding === "object" && !Array.isArray(binding) && binding.key === key && binding.digest === input.digest && binding.callId === callId && binding.revision === expectedRevision && (await tx.doc(ActorState, task.conversationId)).id === record.actorId : record.kind === "artifact_hold" || task.kind === ToolTask.definition.name && (live.tools?.some((slot) => slot.taskId === taskId && slot.callId === callId && slot.status !== "done") || live.nestedTools?.some((slot) => slot.taskId === taskId && slot.callId === callId && slot.status !== "done"));
+    if (!matches) {
+      delete pending.byTask[taskId];
+      return { status: "expired" };
+    }
+    const { id, runEpochId } = record;
+    const limit = spend && approval && input.decision === "approve_spend_limit" ? await tx.doc(SpendLimit3, task.conversationId) : undefined;
+    const sent = approval ? await tx.signal(task.id, ApprovalSignal, key, {
+      digest: input.digest,
+      callId,
+      expectedRevision,
+      approved: input.decision === "approve" || input.decision === "approve_spend_limit",
+      decision: input.decision,
+      ...input.nextSpendLimitUsd !== undefined && { nextSpendLimitUsd: input.nextSpendLimitUsd }
+    }) : await tx.signal(task.id, QuestionSignal, key, {
+      action: input.action,
+      callId,
+      expectedRevision,
+      answer: input.action === "pass_empty" ? "" : input.answer ?? ""
+    });
+    if (sent === "invalid")
+      throw new Error("invalid_gate_signal");
+    delete pending.byTask[taskId];
+    if (sent !== "delivered")
+      return { status: "expired" };
+    if (limit && approval) {
+      limit.run = spendRun(runEpochId, live.run?.inputs[0]);
+      if (input.nextSpendLimitUsd === undefined) {
+        limit.approved = true;
+        delete limit.nextSpendLimitUsd;
+      } else {
+        delete limit.approved;
+        limit.nextSpendLimitUsd = input.nextSpendLimitUsd;
+      }
+    }
+    if (approval && input.decision === "end_job" && !permission)
+      abort = live.run?.taskId;
+    recent.push({ id, key, taskId, callId, revision: expectedRevision, ...approval && { digest: input.digest } });
+    if (recent.length > 500)
+      recent.splice(0, recent.length - 500);
+    return { status: "resolved" };
+  }, ctx);
+  if (abort !== undefined)
+    await harness.abortTask(abort, BACKGROUND_CONTEXT);
+  return outcome;
+}
+function resolvePendingApproval(harness, input, ctx) {
+  return resolveGate(harness, input, ctx);
+}
+function resolvePendingQuestion(harness, input, ctx) {
+  return resolveGate(harness, input, ctx);
+}
+function createApprovalGateExtension({ harness, requiresApproval, preview, text = guidanceText() }) {
+  return defineExtension({ name: "rph.approvals", hooks: [hook(ToolTask, {
+    async beforeTool(call, api, ctx) {
+      const previous = await api.memo("rph.approval.digest", ctx);
+      if (previous === undefined && !await requiresApproval(call, api))
+        return;
+      const args = copyJson(call.arguments, { omitUndefinedProperties: true });
+      const previewData = await preview?.(call, api);
+      const baseStateRevision = typeof previewData?.baseStateRevision === "string" ? previewData.baseStateRevision : undefined;
+      const digest = approvalDigest(call.name, args, "tool_approval", baseStateRevision);
+      const expected = previous ?? await api.memo("rph.approval.digest", digest, ctx);
+      const key = "approval-" + api.taskId;
+      const signal = await api.readSignal(ApprovalSignal, key, ctx);
+      const waiting = digest === expected && !signal;
+      await harness().commit(async (tx) => {
+        const doc = await tx.doc(PendingApprovals);
+        if (!waiting) {
+          delete doc.byTask[api.taskId];
+          return;
+        }
+        if (doc.byTask[api.taskId])
+          return;
+        const base = await gateBase(tx, api, key, call.id);
+        if (base)
+          doc.byTask[api.taskId] = {
+            ...base,
+            key,
+            kind: "tool_approval",
+            tool: call.name,
+            args,
+            digest,
+            conversationId: api.conversationId,
+            ...previewData && { preview: previewData },
+            ...baseStateRevision !== undefined && { baseStateRevision }
+          };
+      }, ctx);
+      if (waiting)
+        return { sleep: { signals: [ApprovalSignal.key(key)] } };
+      const block = digest !== expected || signal?.kind !== "value" || signal.value.digest !== expected || signal.value.callId !== undefined && signal.value.callId !== call.id ? "digest_mismatch" : !signal.value.approved || signal.value.decision === "end_job" ? "approval_denied" : undefined;
+      if (block)
+        return { block: await api.memo("rph.approval.block", block, ctx) };
+    },
+    async afterTool(_call, outcome, api, ctx) {
+      if (!outcome.isError)
+        return;
+      if ((await api.snapshot(PendingApprovals, ctx))?.byTask[api.taskId]) {
+        await harness().commit(async (tx) => {
+          delete (await tx.doc(PendingApprovals)).byTask[api.taskId];
+        }, ctx);
+      }
+      if (!outcome.diagnostics?.some((item) => item.code === "blocked"))
+        return;
+      const code = await api.memo("rph.approval.block", ctx);
+      if (!code)
+        return;
+      return { isError: true, output: [{ type: "text", text: text.prompt("tool-gates", {}, code) || code }] };
+    }
+  })] });
+}
+function createAskUserTool(text = guidanceText()) {
+  return defineTool({
+    name: "ask_user",
+    description: text.tool("ask_user"),
+    replay: "safe",
+    structuredOutputSchema: {},
+    parameters: obj({ question: str(), choices: opt(arr(str())) }),
+    async execute({ question, choices }, api, ctx) {
+      const key = "question-" + api.taskId;
+      const signal = await api.readSignal(QuestionSignal, key, ctx);
+      await api.commit(async (tx) => {
+        const doc = await tx.doc(PendingQuestions);
+        if (signal)
+          delete doc.byTask[api.taskId];
+        else if (!doc.byTask[api.taskId]) {
+          const base = await gateBase(tx, api, key, api.callId);
+          if (base)
+            doc.byTask[api.taskId] = {
+              ...base,
+              key,
+              kind: "question",
+              question,
+              conversationId: api.conversationId,
+              ...choices && { choices }
+            };
+        }
+      }, ctx);
+      if (!signal)
+        return { kind: "sleep", signals: [QuestionSignal.key(key)] };
+      if (signal.kind !== "value" || signal.value.callId !== undefined && signal.value.callId !== api.callId)
+        return failure("question_expired");
+      return result({ answer: signal.value.action === "pass_empty" ? "" : signal.value.answer });
+    },
+    async cancel(_args, api, ctx) {
+      await api.commit(async (tx) => {
+        delete (await tx.doc(PendingQuestions)).byTask[api.taskId];
+      }, ctx);
+    }
+  });
+}
+var SpendWait = defineTask({
+  name: "rph.spend.wait",
+  version: 1,
+  initial: () => ({ phase: "check" }),
+  phases: {
+    async check({ input }, runtime, ctx) {
+      const { taskId, conversationId } = runtime;
+      const { spendSnapshot, callId } = input;
+      const key = "spend-" + taskId;
+      const digest = approvalDigest("spend_limit", spendSnapshot, "spend_limit");
+      const signal = await runtime.readSignal(ApprovalSignal, key, ctx);
+      await runtime.commit(async (tx) => {
+        const { byTask } = await tx.doc(PendingApprovals);
+        if (signal) {
+          delete byTask[taskId];
+          const approved = signal.kind === "value" && signal.value.callId === callId && signal.value.digest === digest && signal.value.approved && signal.value.decision === "approve_spend_limit";
+          return { status: "terminal", outcome: { status: "completed", result: approved } };
+        }
+        const base = byTask[taskId] ?? await gateBase(tx, runtime, key, callId);
+        if (base)
+          byTask[taskId] = {
+            ...base,
+            key,
+            kind: "spend_limit",
+            tool: "spend_limit",
+            args: spendSnapshot,
+            digest,
+            spendSnapshot,
+            conversationId
+          };
+        return { status: "sleeping", signals: [ApprovalSignal.key(key)], checkpoint: { phase: "check" } };
+      }, ctx);
+    }
+  },
+  async abort(_, runtime, ctx) {
+    await runtime.commit(async (tx) => {
+      delete (await tx.doc(PendingApprovals)).byTask[runtime.taskId];
+      return { status: "terminal", outcome: { status: "aborted" } };
+    }, ctx);
+  }
+});
+function createSpendLimitGate(getHarness, readSpend) {
+  return defineExtension({ name: "rph.spend", tasks: [SpendWait], hooks: [hook(GenerationTask, {
+    async beforeRequest(_, api, ctx) {
+      const harness = getHarness();
+      await runGenerationGate(harness, api.taskId, ctx, async () => {
+        const snapshot = await readSpend(api, ctx);
+        if (!snapshot)
+          return;
+        const wait = await harness.commit(async (tx) => {
+          const limit = await tx.doc(SpendLimit3, api.conversationId);
+          const live = await tx.doc(LiveDoc, api.conversationId);
+          const run = spendRun(await currentRunEpoch(tx, api.conversationId), live.run?.inputs[0]);
+          if (limit.run !== run) {
+            limit.run = run;
+            limit.baseUsd = snapshot.currentUsd;
+            limit.baseTokens = snapshot.tokensUsed;
+            delete limit.nextSpendLimitUsd;
+            delete limit.approved;
+          }
+          const currentUsd = Math.max(0, snapshot.currentUsd - (limit.baseUsd ?? 0));
+          const tokensUsed = Math.max(0, snapshot.tokensUsed - (limit.baseTokens ?? 0));
+          const limitUsd = limit.nextSpendLimitUsd ?? snapshot.limitUsd;
+          if (limit.approved || currentUsd < limitUsd)
+            return;
+          const callId = `spend:${api.taskId}:${live.generation?.attempt ?? 1}`;
+          return tx.createTask(SpendWait, { callId, spendSnapshot: { currentUsd, tokensUsed, limitUsd } }, { ownership: { kind: "task", taskId: api.taskId }, abandonOnRestart: true });
+        }, ctx);
+        if (wait === undefined)
+          return;
+        const { outcome } = (await harness.waitForTask(wait, ctx)).state;
+        if (outcome.status !== "completed" || !outcome.result)
+          await stopGeneration(harness, api.taskId, ctx);
+      });
+    }
+  })] });
+}
+
+// src/protocols/mcp-client/gate.ts
+import { createHash as createHash5 } from "node:crypto";
+function configFingerprint(config) {
+  const json = JSON.stringify(config, (_, value) => {
+    if (typeof value === "function" || typeof value === "symbol" || typeof value === "number" && !Number.isFinite(value))
+      throw new Error("invalid_config");
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      return Object.fromEntries(Object.keys(value).sort().map((key) => [key, value[key]]));
+    }
+    return value;
+  });
+  return createHash5("sha256").update(json).digest("hex");
+}
+
+class OwnerGate {
+  #approvals = new Map;
+  enable(config) {
+    const digest = configFingerprint(config);
+    if (this.#approvals.get(config.name)?.digest !== digest) {
+      this.disable(config.name);
+      this.#approvals.set(config.name, { digest, lifetime: new AbortController });
+    }
+    return digest;
+  }
+  disable(name) {
+    this.revoke(name);
+  }
+  revoke(name, digest) {
+    const approval = this.#approvals.get(name);
+    if (digest !== undefined && approval?.digest !== digest)
+      return;
+    this.#approvals.delete(name);
+    approval?.lifetime.abort();
+  }
+  enabled(config) {
+    const approval = this.#approvals.get(config.name);
+    if (!approval)
+      return false;
+    if (approval.digest === configFingerprint(config))
+      return true;
+    this.disable(config.name);
+    return false;
+  }
+  require(config) {
+    if (!this.enabled(config))
+      throw new Error("connection_disabled");
+    return this.#approvals.get(config.name).lifetime.signal;
+  }
+}
+// ../../node_modules/@earendil-works/pi-mcp/dist/input-schema.js
+function normalizeMcpInputSchema(schema) {
+  return {
+    ...schema,
+    type: schema.type ?? "object",
+    ...schema.properties === undefined ? { properties: {} } : {}
+  };
+}
+// ../../node_modules/@earendil-works/pi-mcp/dist/protocol/jsonrpc.js
+var JSON_RPC_ERROR_CODES = {
+  parseError: -32700,
+  invalidRequest: -32600,
+  methodNotFound: -32601,
+  invalidParams: -32602,
+  internalError: -32603
+};
+
+class McpError extends Error {
+  code;
+  data;
+  constructor(code, message, data) {
+    super(message);
+    this.name = "McpError";
+    this.code = code;
+    this.data = data;
+  }
+}
+
+class McpConnectionClosedError extends Error {
+  constructor(message = "MCP connection closed") {
+    super(message);
+    this.name = "McpConnectionClosedError";
+  }
+}
+class McpMessageTooLargeError extends Error {
+  maxMessageBytes;
+  constructor(maxMessageBytes) {
+    super(`MCP message exceeds ${maxMessageBytes} bytes`);
+    this.name = "McpMessageTooLargeError";
+    this.maxMessageBytes = maxMessageBytes;
+  }
+}
+function isObject3(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function toError3(value) {
+  return value instanceof Error ? value : new Error(String(value));
+}
+function isJsonRpcId(value) {
+  return typeof value === "string" || typeof value === "number" && Number.isFinite(value);
+}
+function isJsonRpcRequest(message) {
+  return isObject3(message) && message.jsonrpc === "2.0" && isJsonRpcId(message.id) && typeof message.method === "string";
+}
+function isJsonRpcNotification(message) {
+  return isObject3(message) && message.jsonrpc === "2.0" && !("id" in message) && typeof message.method === "string";
+}
+function isJsonRpcResponse(message) {
+  if (!isObject3(message) || message.jsonrpc !== "2.0" || !isJsonRpcId(message.id))
+    return false;
+  if ("result" in message)
+    return !("error" in message);
+  if (!("error" in message) || !isObject3(message.error))
+    return false;
+  return typeof message.error.code === "number" && typeof message.error.message === "string";
+}
+function parseJsonRpcMessage(value) {
+  if (isJsonRpcRequest(value) || isJsonRpcNotification(value) || isJsonRpcResponse(value))
+    return value;
+  throw new McpError(JSON_RPC_ERROR_CODES.invalidRequest, "Invalid JSON-RPC message");
+}
+// ../../node_modules/@earendil-works/pi-mcp/dist/protocol/types.js
+var LATEST_PROTOCOL_VERSION = "2025-11-25";
+var STATELESS_PROTOCOL_VERSION = "2026-07-28";
+// ../../node_modules/@earendil-works/pi-mcp/dist/transports/transport.js
+var DEFAULT_MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
+
+class TransportEvents {
+  messageListeners = new Set;
+  errorListeners = new Set;
+  closeListeners = new Set;
+  closeEmitted = false;
+  onMessage(listener) {
+    this.messageListeners.add(listener);
+    return () => this.messageListeners.delete(listener);
+  }
+  onError(listener) {
+    this.errorListeners.add(listener);
+    return () => this.errorListeners.delete(listener);
+  }
+  onClose(listener) {
+    this.closeListeners.add(listener);
+    return () => this.closeListeners.delete(listener);
+  }
+  emitMessage(message) {
+    for (const listener of this.messageListeners)
+      listener(message);
+  }
+  emitError(error) {
+    const normalized = toError3(error);
+    for (const listener of this.errorListeners)
+      listener(normalized);
+  }
+  emitClose() {
+    if (this.closeEmitted)
+      return;
+    this.closeEmitted = true;
+    for (const listener of this.closeListeners)
+      listener();
+  }
+}
+
+// ../../node_modules/@earendil-works/pi-mcp/dist/transports/lines.js
+var DEFAULT_MAX_STDERR_BYTES = 64 * 1024;
+
+class JsonRpcLineReader {
+  options;
+  stdoutChunks = [];
+  stdoutPendingBytes = 0;
+  discarding = false;
+  stderrBuffer = Buffer.alloc(0);
+  constructor(options) {
+    this.options = options;
+  }
+  get stderr() {
+    return this.stderrBuffer.toString("utf8");
+  }
+  readStdout(chunk) {
+    const data = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    const maxMessageBytes = this.options.maxMessageBytes ?? DEFAULT_MAX_MESSAGE_BYTES;
+    let start = 0;
+    while (true) {
+      const newline = data.indexOf(10, start);
+      if (this.discarding) {
+        if (newline < 0)
+          return;
+        this.discarding = false;
+        start = newline + 1;
+        continue;
+      }
+      if (newline < 0) {
+        if (start < data.length) {
+          this.stdoutChunks.push(Buffer.from(data.subarray(start)));
+          this.stdoutPendingBytes += data.length - start;
+        }
+        if (this.stdoutPendingBytes > maxMessageBytes) {
+          this.stdoutChunks = [];
+          this.stdoutPendingBytes = 0;
+          this.discarding = true;
+          this.options.onError(new McpMessageTooLargeError(maxMessageBytes));
+        }
+        return;
+      }
+      let line = data.subarray(start, newline);
+      if (this.stdoutChunks.length > 0) {
+        this.stdoutChunks.push(line);
+        line = Buffer.concat(this.stdoutChunks, this.stdoutPendingBytes + line.length);
+        this.stdoutChunks = [];
+        this.stdoutPendingBytes = 0;
+      }
+      start = newline + 1;
+      if (line.length > maxMessageBytes) {
+        this.options.onError(new McpMessageTooLargeError(maxMessageBytes));
+        continue;
+      }
+      const text = line.toString("utf8").replace(/\r$/, "");
+      if (!text.trim())
+        continue;
+      try {
+        this.options.onMessage(parseJsonRpcMessage(JSON.parse(text)));
+      } catch (error) {
+        this.options.onError(error);
+      }
+    }
+  }
+  readStderr(chunk) {
+    const maxStderrBytes = this.options.maxStderrBytes ?? DEFAULT_MAX_STDERR_BYTES;
+    this.stderrBuffer = Buffer.concat([this.stderrBuffer, chunk]);
+    if (this.stderrBuffer.length > maxStderrBytes)
+      this.stderrBuffer = this.stderrBuffer.subarray(-maxStderrBytes);
+    this.options.onStderr?.(Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength).toString("utf8"));
+  }
+  end() {
+    if (Buffer.concat(this.stdoutChunks).toString("utf8").trim()) {
+      this.options.onError(new Error("MCP stdio server closed with an incomplete JSON-RPC message"));
+    }
+    this.stdoutChunks = [];
+    this.stdoutPendingBytes = 0;
+  }
+}
+
+// ../../node_modules/@earendil-works/pi-mcp/dist/transports/pipe.js
+var DEFAULT_CLOSE_TIMEOUT_MS = 2000;
+
+class PipeTransport extends TransportEvents {
+  options;
+  lines;
+  pipe;
+  started = false;
+  closed = false;
+  ended = false;
+  constructor(options) {
+    super();
+    this.options = Object.freeze({ ...options });
+    this.lines = new JsonRpcLineReader({
+      maxMessageBytes: this.options.maxMessageBytes,
+      maxStderrBytes: this.options.maxStderrBytes,
+      onStderr: this.options.onStderr,
+      onMessage: (message) => this.emitMessage(message),
+      onError: (error) => this.emitError(error)
+    });
+  }
+  get stderr() {
+    return this.lines.stderr;
+  }
+  async start() {
+    if (this.started)
+      throw new Error("MCP pipe transport already started");
+    if (this.closed)
+      throw new McpConnectionClosedError;
+    this.started = true;
+    const pipe = await this.options.open({
+      onStdout: (bytes) => this.lines.readStdout(bytes),
+      onStderr: (bytes) => this.lines.readStderr(bytes)
+    });
+    if (this.closed) {
+      pipe.exited.catch(() => {});
+      pipe.close();
+      throw new McpConnectionClosedError;
+    }
+    this.pipe = pipe;
+    pipe.exited.then(() => this.exit(), (error) => this.fail(error));
+  }
+  async send(message) {
+    if (!this.pipe || this.closed || this.ended)
+      throw new McpConnectionClosedError;
+    this.pipe.write(`${JSON.stringify(message)}
+`);
+  }
+  async close() {
+    if (this.closed)
+      return;
+    this.closed = true;
+    const pipe = this.pipe;
+    if (!pipe) {
+      this.emitClose();
+      return;
+    }
+    if (this.ended)
+      return;
+    pipe.closeStdin();
+    let timer;
+    const exitedInTime = await Promise.race([
+      pipe.exited.then(() => true, () => true),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(false), this.options.closeTimeoutMs ?? DEFAULT_CLOSE_TIMEOUT_MS);
+      })
+    ]);
+    clearTimeout(timer);
+    if (exitedInTime)
+      return;
+    pipe.close();
+    await pipe.exited.catch(() => {});
+  }
+  exit() {
+    this.ended = true;
+    this.lines.end();
+    this.emitClose();
+  }
+  fail(error) {
+    if (!this.closed)
+      this.emitError(error);
+    this.exit();
+  }
+}
+// ../../node_modules/@earendil-works/pi-mcp/dist/transports/stdio.js
+var import_cross_spawn = __toESM(require_cross_spawn(), 1);
+import { spawn as spawn2, spawnSync } from "node:child_process";
+import process2 from "node:process";
+var DEFAULT_CLOSE_TIMEOUT_MS2 = 2000;
+var STDIN_CLOSE_GRACE_MS = 500;
+var USE_PROCESS_GROUPS = process2.platform !== "win32";
+var liveServers = new Set;
+var exitHookInstalled = false;
+function killProcessTree(child, signal) {
+  const pid = child.pid;
+  if (process2.platform === "win32" && pid !== undefined) {
+    if (child.exitCode !== null)
+      return;
+    spawn2("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }).on("error", () => {});
+    return;
+  }
+  if (USE_PROCESS_GROUPS && pid !== undefined) {
+    try {
+      process2.kill(-pid, signal);
+      return;
+    } catch {}
+  }
+  try {
+    child.kill(signal);
+  } catch {}
+}
+function installExitHook() {
+  if (exitHookInstalled)
+    return;
+  exitHookInstalled = true;
+  process2.once("exit", killLiveServers);
+}
+function killLiveServers() {
+  if (liveServers.size === 0)
+    return;
+  if (!USE_PROCESS_GROUPS) {
+    const pidArgs = [...liveServers].flatMap((pid) => ["/PID", String(pid)]);
+    spawnSync("taskkill", ["/F", "/T", ...pidArgs], { stdio: "ignore", timeout: 2000, windowsHide: true });
+    return;
+  }
+  for (const pid of liveServers) {
+    try {
+      process2.kill(-pid, "SIGTERM");
+    } catch {}
+  }
+}
+
+class StdioTransport extends TransportEvents {
+  options;
+  child;
+  lines;
+  started = false;
+  closed = false;
+  constructor(options) {
+    super();
+    this.options = Object.freeze({ ...options, args: options.args ? [...options.args] : undefined });
+    this.lines = new JsonRpcLineReader({
+      maxMessageBytes: this.options.maxMessageBytes,
+      maxStderrBytes: this.options.maxStderrBytes,
+      onStderr: this.options.onStderr,
+      onMessage: (message) => this.emitMessage(message),
+      onError: (error) => this.emitError(error)
+    });
+  }
+  get pid() {
+    return this.child?.pid;
+  }
+  get stderr() {
+    return this.lines.stderr;
+  }
+  async start() {
+    if (this.started)
+      throw new Error("MCP stdio transport already started");
+    if (this.closed)
+      throw new McpConnectionClosedError;
+    this.started = true;
+    const env = this.options.inheritEnv === false ? { ...this.options.env } : { ...process2.env, ...this.options.env };
+    const child = import_cross_spawn.default(this.options.command, this.options.args ?? [], {
+      cwd: this.options.cwd,
+      env,
+      stdio: ["pipe", "pipe", this.options.stderr === "inherit" ? "inherit" : "pipe"],
+      windowsHide: true,
+      detached: USE_PROCESS_GROUPS
+    });
+    this.child = child;
+    const pid = child.pid;
+    if (pid !== undefined) {
+      installExitHook();
+      liveServers.add(pid);
+      child.once(USE_PROCESS_GROUPS ? "close" : "exit", () => liveServers.delete(pid));
+    }
+    child.stdout?.on("data", (chunk) => this.lines.readStdout(chunk));
+    child.stdout?.on("error", (error) => this.emitError(error));
+    child.stdin?.on("error", (error) => {
+      if (!this.closed)
+        this.emitError(error);
+    });
+    child.stderr?.on("data", (chunk) => this.lines.readStderr(chunk));
+    child.stderr?.on("error", (error) => this.emitError(error));
+    child.on("close", () => {
+      if (!this.closed && USE_PROCESS_GROUPS)
+        killProcessTree(child, "SIGTERM");
+      this.child = undefined;
+      this.lines.end();
+      this.emitClose();
+    });
+    await new Promise((resolve, reject) => {
+      const onSpawn = () => {
+        child.off("error", onError);
+        resolve();
+      };
+      const onError = (error) => {
+        child.off("spawn", onSpawn);
+        reject(error);
+      };
+      child.once("spawn", onSpawn);
+      child.once("error", onError);
+    });
+    child.on("error", (error) => {
+      if (!this.closed)
+        this.emitError(error);
+    });
+  }
+  async send(message) {
+    const stdin = this.child?.stdin;
+    if (!this.started || this.closed || !stdin?.writable)
+      throw new McpConnectionClosedError;
+    const payload = `${JSON.stringify(message)}
+`;
+    await new Promise((resolve, reject) => {
+      stdin.write(payload, (error) => error ? reject(error) : resolve());
+    });
+  }
+  async close() {
+    if (this.closed)
+      return;
+    this.closed = true;
+    const child = this.child;
+    if (!child) {
+      this.emitClose();
+      return;
+    }
+    if (!USE_PROCESS_GROUPS && (child.exitCode !== null || child.signalCode !== null)) {
+      child.stdin?.end();
+      return;
+    }
+    const closeTimeoutMs = this.options.closeTimeoutMs ?? DEFAULT_CLOSE_TIMEOUT_MS2;
+    await new Promise((resolve) => {
+      const timers = [];
+      child.once("close", () => {
+        for (const timer of timers)
+          clearTimeout(timer);
+        killProcessTree(child, "SIGTERM");
+        resolve();
+      });
+      const grace = Math.min(STDIN_CLOSE_GRACE_MS, closeTimeoutMs);
+      timers.push(setTimeout(() => killProcessTree(child, "SIGTERM"), grace));
+      timers.push(setTimeout(() => {
+        killProcessTree(child, "SIGKILL");
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      }, grace + closeTimeoutMs));
+      child.stdin?.end();
+    });
+  }
+}
+// src/protocols/rpc.ts
+function object3(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function invalid3() {
+  throw new McpError(-32602, "invalid_params");
+}
+function failure2(id, error) {
+  const { code, message } = error instanceof McpError ? error : new McpError(-32603, "internal_error");
+  return { jsonrpc: "2.0", id, error: { code, message } };
+}
+
+// src/protocols/acp-client/protocol.ts
+function cancelled() {
+  return { outcome: { outcome: "cancelled" } };
+}
+function decision(request, value) {
+  if (!object3(value) || !object3(value.outcome))
+    return cancelled();
+  const { outcome, optionId } = value.outcome;
+  if (outcome !== "selected" || typeof optionId !== "string" || !request.options.some((item) => item.optionId === optionId))
+    return cancelled();
+  return { outcome: { outcome, optionId } };
+}
+
+class AcpPeer {
+  #pending = new Map;
+  #send;
+  #handler;
+  #next = 0;
+  #closed = false;
+  constructor(send, handler) {
+    this.#send = send;
+    this.#handler = handler;
+  }
+  async receive(input) {
+    if (this.#closed)
+      return;
+    if (isJsonRpcResponse(input) && !("method" in input)) {
+      const call = this.#pending.get(input.id);
+      if (!call && this.#pending.size && (typeof input.id !== "number" || input.id < 1 || input.id > this.#next))
+        throw new Error("acp_protocol_error");
+      this.#pending.delete(input.id);
+      if ("error" in input)
+        call?.reject(new McpError(input.error.code, input.error.message, input.error.data));
+      else
+        call?.resolve(input.result);
+      return;
+    }
+    if (!isJsonRpcRequest(input) && !isJsonRpcNotification(input) || "result" in input || "error" in input)
+      return failure2(null, new McpError(-32600, "invalid_request"));
+    try {
+      if (!object3(input.params))
+        invalid3();
+      const result = await this.#handler(input.method, input.params, !isJsonRpcRequest(input));
+      if (isJsonRpcRequest(input))
+        return { jsonrpc: "2.0", id: input.id, result: result ?? {} };
+    } catch (error) {
+      if (isJsonRpcRequest(input))
+        return failure2(input.id, error);
+      if (input.method === "session/update")
+        throw error;
+    }
+  }
+  async request(method, params, signal) {
+    if (this.#closed)
+      throw new Error("acp_closed");
+    signal?.throwIfAborted();
+    const id = ++this.#next;
+    const call = Promise.withResolvers();
+    const abort = () => call.reject(signal?.reason);
+    this.#pending.set(id, call);
+    signal?.addEventListener("abort", abort, { once: true });
+    try {
+      this.#send({ jsonrpc: "2.0", id, method, params }).catch(call.reject);
+      const result = await call.promise;
+      if (result === null && (method === "session/set_model" || method === "session/load"))
+        return {};
+      if (!object3(result))
+        invalid3();
+      return result;
+    } finally {
+      signal?.removeEventListener("abort", abort);
+      this.#pending.delete(id);
+    }
+  }
+  notify(method, params) {
+    if (this.#closed)
+      return Promise.reject(new Error("acp_closed"));
+    return this.#send({ jsonrpc: "2.0", method, params });
+  }
+  close(error = new Error("acp_closed")) {
+    this.#closed = true;
+    for (const call of this.#pending.values())
+      call.reject(error);
+    this.#pending.clear();
+  }
+}
+
+// src/protocols/acp-client/bridge.ts
+var PermissionTask = defineTask({
+  name: "rph.acp.permission",
+  version: 1,
+  initial: () => ({ phase: "permission" }),
+  phases: {
+    async permission({ input }, runtime, context) {
+      const answer = await runtime.readSignal(ApprovalSignal, input.key, context);
+      if (!answer) {
+        await runtime.commit(() => ({
+          status: "sleeping",
+          signals: [ApprovalSignal.key(input.key)],
+          checkpoint: { phase: "permission" }
+        }), context);
+        return;
+      }
+      const result = answer.kind === "value" && answer.value.digest === input.digest && answer.value.callId === input.callId && answer.value.expectedRevision === input.revision && answer.value.decision === "approve" && answer.value.approved;
+      await runtime.commit(async (tx) => {
+        delete (await tx.doc(PendingApprovals)).byTask[runtime.taskId];
+        return { status: "terminal", outcome: { status: "completed", result } };
+      }, context);
+    }
+  },
+  async abort(_task, runtime, context) {
+    await runtime.commit(async (tx) => {
+      delete (await tx.doc(PendingApprovals)).byTask[runtime.taskId];
+      return { status: "terminal", outcome: { status: "aborted" } };
+    }, context);
+  }
+});
+var AcpApprovalExtension = { name: "rph.acp", tasks: [PermissionTask] };
+function acpMessage(agent, provider = "acp") {
+  return {
+    role: "assistant",
+    api: "acp",
+    provider,
+    model: agent,
+    responseId: randomUUID2(),
+    timestamp: Date.now(),
+    stopReason: "stop",
+    content: [],
+    usage: {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }
+    }
+  };
+}
+
+class AcpPiBridge {
+  #options;
+  #message;
+  #calls = new Map;
+  #block;
+  #last = 0;
+  constructor(options) {
+    this.#options = options;
+    this.#message = options.message;
+    if (!options.registry.snapshot().task(PermissionTask.definition.name))
+      options.registry.install(AcpApprovalExtension);
+  }
+  #emit(event) {
+    this.#options.onStreamEvent?.({ conversationId: String(this.#options.conversation.id), ...event });
+  }
+  #endBlock() {
+    const partial = this.#message;
+    if (!partial || !this.#block)
+      return;
+    const { index: contentIndex, started } = this.#block;
+    const block = partial.content[contentIndex];
+    this.#block = undefined;
+    if (block.type === "thinking") {
+      this.#emit({
+        kind: "reasoning_done",
+        callIndex: this.#options.callIndex ?? 0,
+        durationMs: Math.max(0, performance.now() - started)
+      });
+      this.#options.stream?.push({ type: "thinking_end", contentIndex, partial, content: block.thinking });
+    } else
+      this.#options.stream?.push({ type: "text_end", contentIndex, partial, content: block.text });
+  }
+  #chunk(thinking, delta) {
+    const { stream, callIndex = 0 } = this.#options;
+    const partial = this.#message ??= acpMessage(this.#options.agent);
+    const type = thinking ? "thinking" : "text";
+    if (this.#block && partial.content[this.#block.index].type !== type)
+      this.#endBlock();
+    if (!this.#block) {
+      this.#block = { index: partial.content.length, started: performance.now() };
+      partial.content.push(thinking ? { type: "thinking", thinking: "" } : { type: "text", text: "" });
+      stream?.push({ type: thinking ? "thinking_start" : "text_start", contentIndex: this.#block.index, partial });
+    }
+    const contentIndex = this.#block.index;
+    const block = partial.content[contentIndex];
+    if (block.type === "thinking")
+      block.thinking += delta;
+    else
+      block.text += delta;
+    this.#emit({ kind: thinking ? "reasoning_delta" : "output_delta", callIndex, textDelta: delta });
+    stream?.push({ type: thinking ? "thinking_delta" : "text_delta", contentIndex, partial, delta });
+  }
+  #tool(update) {
+    const { toolCallId, rawInput, title, rawOutput, content, status } = update;
+    if (typeof toolCallId !== "string")
+      return;
+    const callIndex = this.#options.callIndex ?? 0;
+    let call = this.#calls.get(toolCallId);
+    if (!call) {
+      const toolName = typeof update.name === "string" ? update.name : typeof title === "string" ? title : toolCallId;
+      call = { name: toolName, started: performance.now(), complete: false };
+      this.#calls.set(toolCallId, call);
+      this.#emit({ kind: "tool_call", callIndex, toolCallId, toolName, argsPreviewJson: JSON.stringify(rawInput ?? {}) });
+    }
+    if (call.complete || status !== "completed" && status !== "failed" && status !== "cancelled")
+      return;
+    call.complete = true;
+    const text = Array.isArray(content) ? content.flatMap((item) => object3(item) && object3(item.content) && typeof item.content.text === "string" ? [item.content.text] : []).join(`
+`) : "";
+    this.#emit({
+      kind: "tool_result",
+      callIndex,
+      toolCallId,
+      toolName: call.name,
+      isError: status !== "completed",
+      durationMs: Math.max(0, performance.now() - call.started),
+      summaryText: typeof rawOutput === "string" ? rawOutput : rawOutput !== undefined ? JSON.stringify(rawOutput) : text || JSON.stringify(content ?? status)
+    });
+  }
+  async onUpdate(event, replay = false) {
+    if (replay)
+      return;
+    if (event.sessionId !== this.#options.sessionId)
+      throw new Error("acp_wrong_session");
+    const { sessionUpdate, content } = event.update;
+    if ((sessionUpdate === "agent_message_chunk" || sessionUpdate === "agent_thought_chunk") && object3(content) && content.type === "text" && typeof content.text === "string") {
+      this.#chunk(sessionUpdate === "agent_thought_chunk", content.text);
+      if (!this.#options.stream && (performance.now() - this.#last >= (this.#options.progressMs ?? 100) || !this.#last))
+        await this.#publish();
+      return;
+    }
+    if (sessionUpdate === "tool_call" || sessionUpdate === "tool_call_update") {
+      this.#endBlock();
+      this.#tool(event.update);
+    } else if (sessionUpdate === "error") {
+      this.#endBlock();
+      this.#emit({ kind: "error", code: "acp_execution_error", message: "acp_execution_error", recoverable: true });
+    }
+    if (!this.#options.stream)
+      await this.#publish(event);
+  }
+  async#publish(event) {
+    const { conversation } = this.#options;
+    const message = this.#message;
+    await conversation.commit(async (tx) => {
+      if (message) {
+        const live = await tx.doc(LiveDoc, conversation.id);
+        if (live.run || live.generation && live.generation.message?.responseId !== message.responseId)
+          throw new Error("conversation_busy");
+        live.generation = { attempt: 1, message: structuredClone(message) };
+      }
+      if (event)
+        await tx.appendEntry(conversation.id, { kind: "rph.acp.event", data: event });
+    }, BACKGROUND_CONTEXT, event ? undefined : { persistence: { kind: "deferred" } });
+    if (message)
+      this.#last = performance.now();
+  }
+  async onEnd(sessionId, stop, provenance) {
+    if (sessionId !== this.#options.sessionId)
+      throw new Error("acp_wrong_session");
+    this.#endBlock();
+    this.#calls.clear();
+    if (!stop && !this.#options.stream)
+      this.#emit({ kind: "error", code: "acp_execution_error", message: "acp_execution_error", recoverable: true });
+    const message = this.#message;
+    if (!message || this.#options.stream)
+      return;
+    const { conversation } = this.#options;
+    message.stopReason = !stop ? "error" : stop.stopReason === "cancelled" ? "aborted" : stop.stopReason === "max_tokens" ? "length" : "stop";
+    if (stop)
+      message.rawStopReason = stop.stopReason;
+    if (provenance) {
+      message.provider = provenance.provider;
+      if (provenance.model)
+        message.model = provenance.model;
+      message.timestamp = provenance.timestamp;
+      if (provenance.effort)
+        message.providerThinkingLevel = provenance.effort;
+    }
+    await conversation.commit(async (tx) => {
+      const live = await tx.doc(LiveDoc, conversation.id);
+      if (live.run || live.generation?.message?.responseId !== message.responseId)
+        throw new Error("conversation_busy");
+      delete live.generation;
+      await tx.appendEntry(AssistantEntry, conversation.id, { model: [message] });
+    }, BACKGROUND_CONTEXT);
+    this.#message = undefined;
+    this.#last = 0;
+  }
+  async requestPermission(request, signal) {
+    const { conversation, harness, sessionId, onApproval, onSettled } = this.#options;
+    if (signal.aborted || sessionId !== request.sessionId)
+      return cancelled();
+    if (this.#message && !this.#options.stream)
+      await this.#publish();
+    if (signal.aborted)
+      return cancelled();
+    const key = randomUUID2();
+    const digest = configFingerprint({ request, key, conversationId: conversation.id });
+    const callId = request.toolCall.toolCallId;
+    const pending = await conversation.commit(async (tx) => {
+      const actorId = (await tx.doc(ActorState, conversation.id)).id;
+      if (!actorId)
+        throw new Error("actor_missing");
+      const revision = ++(await tx.doc(ResolvedGates)).revision;
+      const taskId = await tx.createTask(PermissionTask, { key, digest, callId, revision }, { ownership: this.#options.parentTaskId ? { kind: "task", taskId: this.#options.parentTaskId } : { kind: "conversation" }, abandonOnRestart: true });
+      const gate = {
+        id: key,
+        kind: "tool_approval",
+        actorId,
+        taskId,
+        callId,
+        revision,
+        createdAt: Date.now(),
+        key,
+        digest,
+        tool: callId,
+        args: copyJson(request),
+        conversationId: conversation.id
+      };
+      (await tx.doc(PendingApprovals)).byTask[taskId] = gate;
+      await tx.appendEntry(conversation.id, {
+        kind: "rph.acp.event",
+        data: { method: "session/request_permission", taskId, key, digest, request: gate.args }
+      });
+      return gate;
+    }, BACKGROUND_CONTEXT);
+    const { taskId } = pending;
+    const abort = () => {
+      harness.abortTask(taskId, BACKGROUND_CONTEXT).catch((error) => console.error("acp_permission_abort_failed", error instanceof Error ? error.name : "unknown"));
+    };
+    signal.addEventListener("abort", abort, { once: true });
+    try {
+      harness.resume();
+      if (signal.aborted)
+        abort();
+      else
+        await onApproval(pending);
+      const { outcome } = (await harness.waitForTask(taskId, BACKGROUND_CONTEXT)).state;
+      if (signal.aborted || outcome.status !== "completed")
+        return cancelled();
+      const option = request.options.find((o) => o.kind === (outcome.result ? "allow_once" : "reject_once"));
+      if (!option)
+        return cancelled();
+      return { outcome: { outcome: "selected", optionId: option.optionId } };
+    } catch (error) {
+      await harness.abortTask(taskId, BACKGROUND_CONTEXT);
+      throw error;
+    } finally {
+      signal.removeEventListener("abort", abort);
+      onSettled?.(pending);
+    }
+  }
+}
+
 // src/core/session/engine.ts
 function createCoreSessionExtensions(deps = {}) {
   const models = deps.models ?? createRphModels();
@@ -185278,12 +187616,13 @@ function createCoreSessionExtensions(deps = {}) {
 `) : undefined;
     }, { tag: false })
   ] });
-  for (const extension of [context, retry, core, ...deps.extensions ?? []])
+  const builtins = [context, retry, core, AcpApprovalExtension];
+  for (const extension of [...builtins, ...deps.extensions ?? []])
     registry.install(extension);
   const options = { models, registry, settings: () => ({
     ...deps.settings,
     compaction: models.calibration.policy(deps.settings?.compaction),
-    ...deps.settings?.extensions ? { extensions: [context, retry, core, ...deps.settings.extensions] } : {}
+    ...deps.settings?.extensions ? { extensions: [...builtins, ...deps.settings.extensions] } : {}
   }) };
   async function bind(harness, root, ctx, storage) {
     current = harness;
@@ -186575,917 +188914,6 @@ async function openNodeSqliteStorage(path, options = {}) {
   return SqliteStorage.open(await openNodeSqliteDatabase(path, databaseOptions), { prefix });
 }
 
-// src/tools/room/gates.ts
-import { createHash as createHash4 } from "node:crypto";
-
-// src/daemon/workers/supervisor.ts
-var ApprovalSignal = defineSignal({
-  name: "rph.approval",
-  version: 1,
-  schema: obj({
-    digest: str(),
-    approved: bool(),
-    callId: opt(str()),
-    expectedRevision: opt(int()),
-    decision: opt(oneOf(["approve", "deny", "approve_spend_limit", "end_job"])),
-    nextSpendLimitUsd: opt(num())
-  })
-});
-var QuestionSignal = defineSignal({
-  name: "rph.question",
-  version: 1,
-  schema: obj({
-    answer: str(),
-    callId: opt(str()),
-    expectedRevision: opt(int()),
-    action: opt(oneOf(["pass_empty", "answer"]))
-  })
-});
-function formatChordError(error, depth = 0) {
-  if (error instanceof Error) {
-    const code = error.code;
-    const prefix = typeof code === "string" && code ? `${error.name}[${code}]` : error.name;
-    const msg = error.message ? `${prefix}: ${error.message}` : prefix;
-    const cause = error.cause;
-    return cause !== undefined && depth < 3 ? `${msg} (${formatChordError(cause, depth + 1)})` : msg;
-  }
-  if (error && typeof error === "object" && !Array.isArray(error)) {
-    const rec = error;
-    const parts = [];
-    if (typeof rec.kind === "string" && rec.kind)
-      parts.push(`kind=${rec.kind}`);
-    if (typeof rec.reason === "string" && rec.reason)
-      parts.push(`reason=${rec.reason}`);
-    if (typeof rec.role === "string" && rec.role)
-      parts.push(`role=${rec.role}`);
-    if (typeof rec.address === "string" && rec.address)
-      parts.push(`address=${rec.address}`);
-    if (typeof rec.code === "string" && rec.code)
-      parts.push(`code=${rec.code}`);
-    if (typeof rec.message === "string" && rec.message)
-      parts.push(rec.message);
-    if ("error" in rec && rec.error !== undefined && depth < 3) {
-      parts.push(formatChordError(rec.error, depth + 1));
-    }
-    if (parts.length)
-      return parts.join(" ");
-    try {
-      return JSON.stringify(error);
-    } catch {
-      return Object.prototype.toString.call(error);
-    }
-  }
-  return String(error);
-}
-function createMuxLink(sendFrame, notifyClose) {
-  const messageListeners = new Set;
-  const closeListeners = new Set;
-  const queued = [];
-  let closed = false;
-  const fireClose = () => {
-    if (closed)
-      return;
-    closed = true;
-    queued.length = 0;
-    for (const fn of [...closeListeners])
-      fn();
-    closeListeners.clear();
-    messageListeners.clear();
-  };
-  const link = {
-    send(bytes) {
-      if (closed)
-        return;
-      try {
-        sendFrame(bytes);
-      } catch {
-        fireClose();
-      }
-    },
-    onMessage(listener) {
-      if (closed)
-        return () => {};
-      messageListeners.add(listener);
-      if (queued.length) {
-        const pending = queued.splice(0, queued.length);
-        for (const frame of pending) {
-          if (closed)
-            break;
-          listener(frame);
-        }
-      }
-      return () => {
-        messageListeners.delete(listener);
-      };
-    },
-    close() {
-      if (closed)
-        return;
-      fireClose();
-      notifyClose();
-    },
-    onClose(listener) {
-      if (closed) {
-        listener();
-        return () => {};
-      }
-      closeListeners.add(listener);
-      return () => {
-        closeListeners.delete(listener);
-      };
-    }
-  };
-  return {
-    link,
-    deliver(bytes) {
-      if (closed)
-        return;
-      if (!messageListeners.size) {
-        queued.push(bytes);
-        return;
-      }
-      for (const fn of [...messageListeners])
-        fn(bytes);
-    },
-    end: fireClose
-  };
-}
-
-class Cell {
-  watches = new Set;
-  observers = new Set;
-  value;
-  constructor(initial) {
-    this.value = initial;
-  }
-  set(value) {
-    this.value = value;
-    for (const send of this.observers)
-      send(value);
-    for (const watch of this.watches) {
-      watch.advance({ kind: "value", value, retired: false, ops: [["r", value]] }, BACKGROUND_CONTEXT);
-    }
-  }
-  async watch(ctx) {
-    const watch = new Watch(this.value, () => this.watches.delete(watch), () => {});
-    this.watches.add(watch);
-    if (ctx.abortSignal)
-      watch.observeAbort(ctx.abortSignal);
-    return watch;
-  }
-  follow = async (observer) => {
-    const send = (value) => observer.advance({
-      kind: "value",
-      value,
-      ops: [["r", value]],
-      retired: false
-    }, BACKGROUND_CONTEXT);
-    this.observers.add(send);
-    return { value: this.value, detach: () => this.observers.delete(send) };
-  };
-}
-
-// src/tools/files/guidance-text.ts
-import { readFileSync } from "node:fs";
-import { join as join3 } from "node:path";
-function fill(template, fields) {
-  const values = { nl: `
-`, ...fields };
-  return template.replace(/\{\{([#^])(\w+)\}\}([\s\S]*?)\{\{\/\2\}\}/g, (_, flag, key, body) => Boolean(values[key]) === (flag === "#") ? body : "").replace(/\{\{(\w+)\}\}|\{(\w+)\}/g, (_, double, single) => Object.hasOwn(values, double ?? single) ? String(values[double ?? single]) : "");
-}
-function guidanceText(...roots) {
-  const dirs = [...new Set(roots.filter((r) => typeof r === "string" && r.length > 0))];
-  if (!dirs.length)
-    dirs.push(resolveShippedGuidanceDir());
-  const cache = new Map;
-  function read(kind, name) {
-    if (!/^[\w.-]+$/.test(name))
-      throw new Error("invalid_template");
-    const key = `${kind}/${name}`;
-    const saved = cache.get(key);
-    if (saved !== undefined)
-      return saved;
-    for (const root of dirs) {
-      const path = join3(root, kind, name + ".md");
-      try {
-        const body = readFileSync(path, "utf8").replace(/\r\n/g, `
-`).replace(/^---\n[\s\S]*?\n---\n/, "").trim();
-        cache.set(key, body);
-        return body;
-      } catch (cause) {
-        if (cause.code !== "ENOENT")
-          throw cause;
-      }
-    }
-    cache.set(key, "");
-    return "";
-  }
-  return {
-    tool(name) {
-      return read(".tools", name);
-    },
-    prompt(name, fields = {}, line) {
-      const body = read(".prompts", name);
-      const value = line === undefined ? body : body.split(`
-`).find((row) => row.startsWith(line + ":"))?.slice(line.length + 1).trimStart();
-      return fill(value ?? "", fields);
-    }
-  };
-}
-function result(value, isError = false) {
-  const structuredOutput = copyJson(value, { omitUndefinedProperties: true });
-  return { structuredOutput, isError, output: [{ type: "text", text: JSON.stringify(structuredOutput) }] };
-}
-function failure(code) {
-  return result({ code }, true);
-}
-
-// src/tools/room/workflow.ts
-var semantics = {
-  scope: "conversation",
-  history: "rewindable",
-  fork: "asOf",
-  version: 1,
-  checkpointWhen: () => true
-};
-var Artifacts2 = defineDoc({
-  ...semantics,
-  kind: "rph.artifact.index",
-  initial: () => ({ items: {} })
-});
-var WorkflowObligations = defineDoc({
-  ...semantics,
-  kind: "rph.workflow.obligations",
-  initial: () => ({ workflow: null, turnId: null, required: [], facts: {} })
-});
-var Revision = defineDocFamily({
-  ...semantics,
-  kind: "rph.artifact.revision",
-  family: true,
-  initial: (text) => ({ text })
-});
-function whenMatches(rule, facts) {
-  if (!rule)
-    return true;
-  const actual = facts[rule.field];
-  if (actual === undefined)
-    return false;
-  switch (rule.op) {
-    case "eq":
-      return actual === rule.value;
-    case "gt":
-      return typeof actual === "number" && typeof rule.value === "number" && actual > rule.value;
-    case "gte":
-      return typeof actual === "number" && typeof rule.value === "number" && actual >= rule.value;
-    case "lt":
-      return typeof actual === "number" && typeof rule.value === "number" && actual < rule.value;
-    case "lte":
-      return typeof actual === "number" && typeof rule.value === "number" && actual <= rule.value;
-  }
-}
-function toolMatchesBefore(toolName, before, globalBefore) {
-  const list = before?.length ? before : globalBefore;
-  if (!list?.length)
-    return false;
-  return list.some((entry) => entry === toolName || entry.endsWith("." + toolName) || entry.replaceAll(".", "_") === toolName);
-}
-function parseRequirements(source) {
-  const yaml = source.trim().replace(/^---\r?\n/, "").split(/\r?\n---/)[0];
-  if (yaml.startsWith("{"))
-    return JSON.parse(yaml);
-  const section = yaml.replace(/[ \t]+#.*$/gm, "").match(/^requiredArtifacts:\s*([\s\S]*)$/);
-  if (!section)
-    throw new Error("invalid_workflow");
-  const list = section[1].trim();
-  const rows = list.startsWith("[") && list.endsWith("]") ? list.slice(1, -1).trim().split(/(?<=})\s*,\s*(?=\{)/) : list.split(/^\s*-\s+/m);
-  return { requiredArtifacts: rows.filter(Boolean).map((row) => {
-    const fields = Object.create(null);
-    for (const pair of row.trim().replace(/^\{(.*)\}$/, "$1").split(/[,\n](?=\s*[\w]+\s*:)/)) {
-      const before = pair.trim().match(/^before:\s*\[([^\]]*)\]$/);
-      if (before) {
-        if ("before" in fields)
-          throw new Error("invalid_obligation");
-        fields.before = before[1].trim() ? before[1].split(",").map((entry) => {
-          const name = entry.trim().match(/^(["']?)([\w.\/:-]+)\1$/);
-          if (!name)
-            throw new Error("invalid_obligation");
-          return name[2];
-        }) : [];
-        continue;
-      }
-      const match = pair.trim().match(/^(id|kind|mustLock|requiresFreshLock):\s*(["']?)([\w.\/:-]+)\2$/);
-      if (!match || match[1] in fields)
-        throw new Error("invalid_obligation");
-      const [, key, , value] = match;
-      fields[key] = key === "mustLock" && /^(true|false)$/.test(value) ? value === "true" : value;
-    }
-    return fields;
-  }) };
-}
-async function resolveRequirements(reader, conversationId, ctx, ids, index, shared, artifacts) {
-  const values = new Map;
-  const [effectiveId, roster] = await Promise.all([
-    resolveEffectiveActorId(reader, conversationId, ctx),
-    reader.snapshot(MuxSeatsDocToken, "roster", ctx)
-  ]);
-  const seat = effectiveId && roster?.seats[seatId(effectiveId)];
-  await Promise.all([...ids].map(async (id) => {
-    if (shared?.has(id)) {
-      const meta = shared.get(id);
-      if (meta)
-        values.set(id, meta);
-      return;
-    }
-    const doc = await reader.snapshot(MuxArtifactDocFamily, id, ctx);
-    if (doc) {
-      if (seat && canSeatObserve(seat, doc.membrane)) {
-        const state = await reader.snapshot(ArtifactAmendments, id, ctx);
-        values.set(id, artifactMeta(doc, state));
-      }
-      return;
-    }
-    const local = index[artifactKey(id)];
-    const item = artifacts ? await artifacts.read(conversationId, id, undefined, ctx) : local;
-    if (item)
-      values.set(id, item);
-  }));
-  return values;
-}
-function fresh(item) {
-  return item?.lockState === undefined ? item?.locked === true : item.lockState === "locked";
-}
-function satisfied(rule, items, local) {
-  const item = items.get(rule.id);
-  return !!item && item.kind === rule.kind && (!!local && !rule.mustLock || fresh(item)) && (!rule.requiresFreshLock || fresh(items.get(rule.requiresFreshLock)));
-}
-function createWorkflowObligationsExtension(options = {}) {
-  const text = options.text ?? guidanceText();
-  let staticRequired = [];
-  if (options.yaml !== undefined) {
-    const contract = (options.parseYaml ?? parseRequirements)(options.yaml);
-    if (!Array.isArray(contract?.requiredArtifacts))
-      throw new Error("invalid_obligations");
-    staticRequired = contract.requiredArtifacts;
-    if (staticRequired.some((r) => !r || typeof r.id !== "string" || !r.id || typeof r.kind !== "string" || !r.kind || r.before !== undefined && (!Array.isArray(r.before) || r.before.some((name) => typeof name !== "string" || !name)) || r.requiresFreshLock !== undefined && (typeof r.requiresFreshLock !== "string" || !r.requiresFreshLock) || r.mustLock !== undefined && typeof r.mustLock !== "boolean") || new Set(staticRequired.map((r) => r.id)).size !== staticRequired.length)
-      throw new Error("invalid_obligations");
-  }
-  const key = (id) => "artifact:" + id;
-  const revisionKey = (id, revision) => key(id) + ":" + revision;
-  const identity = str({ minLength: 1 });
-  const artifacts = options.artifacts;
-  function outcome({ ok, item, error }) {
-    return ok && item ? result(item) : failure(error ?? "artifact_unavailable");
-  }
-  const create = defineTool({
-    name: "artifact_create",
-    description: text.tool("artifact_create"),
-    structuredOutputSchema: {},
-    parameters: obj({ id: identity, kind: identity, text: str() }),
-    async execute({ id, kind, text }, api, ctx) {
-      if (artifacts) {
-        if (staticRequired.some((rule) => rule.id === id && rule.kind !== kind))
-          return failure("kind_mismatch");
-        return artifacts.mutate(api.conversationId, { action: "create", id, kind, text }, ctx).then(outcome);
-      }
-      return api.commit(async (tx) => {
-        const index = await tx.doc(Artifacts2, api.conversationId);
-        const dynamic = await tx.doc(WorkflowObligations, api.conversationId);
-        const required = [...staticRequired, ...dynamic.required];
-        if (index.items[key(id)])
-          return failure("artifact_exists");
-        if (required.some((rule) => rule.id === id && rule.kind !== kind))
-          return failure("kind_mismatch");
-        const meta = { id, kind, revision: 1, locked: false };
-        await tx.doc(Revision, api.conversationId, revisionKey(id, 1), text);
-        index.items[key(id)] = meta;
-        return result(meta);
-      }, ctx);
-    }
-  });
-  function update(lock) {
-    const name = lock ? "artifact_lock" : "artifact_revise";
-    return defineTool({
-      name,
-      description: text.tool(name),
-      structuredOutputSchema: {},
-      parameters: obj({ id: identity, revision: int(), text: opt(str()) }),
-      async execute({ id, revision, text }, api, ctx) {
-        if (artifacts) {
-          if (lock)
-            return artifacts.mutate(api.conversationId, { action: "lock", id, revision }, ctx).then(outcome);
-          if (text === undefined)
-            return failure("text_missing");
-          return artifacts.mutate(api.conversationId, { action: "revise", id, revision, text }, ctx).then(outcome);
-        }
-        return api.commit(async (tx) => {
-          const meta = (await tx.doc(Artifacts2, api.conversationId)).items[key(id)];
-          if (!meta)
-            return failure("missing");
-          if (meta.revision !== revision)
-            return failure("revision_mismatch");
-          if (meta.locked)
-            return failure("locked");
-          if (lock)
-            meta.locked = true;
-          else {
-            if (text === undefined)
-              return failure("text_missing");
-            meta.revision++;
-            await tx.doc(Revision, api.conversationId, revisionKey(id, meta.revision), text);
-          }
-          return result({ ...meta });
-        }, ctx);
-      }
-    });
-  }
-  const read = defineTool({
-    name: "artifact_read",
-    description: text.tool("artifact_read"),
-    structuredOutputSchema: {},
-    replay: "safe",
-    parameters: obj({ id: identity, revision: opt(int()) }),
-    async execute({ id, revision }, api, ctx) {
-      if (artifacts) {
-        const item = await artifacts.read(api.conversationId, id, revision, ctx);
-        return item ? result(item) : failure("missing");
-      }
-      const meta = (await api.snapshot(Artifacts2, api.conversationId, ctx))?.items[key(id)];
-      if (!meta)
-        return failure("missing");
-      const rev = revision ?? meta.revision;
-      const record = await api.snapshot(Revision, api.conversationId, revisionKey(id, rev), ctx);
-      return record ? result({ ...meta, revision: rev, locked: meta.locked && rev === meta.revision, ...record }) : failure("missing");
-    }
-  });
-  const list = defineTool({
-    name: "artifact_list",
-    description: text.tool("artifact_list"),
-    structuredOutputSchema: {},
-    replay: "safe",
-    parameters: obj({}),
-    async execute(_, api, ctx) {
-      if (artifacts)
-        return result({ items: (await artifacts.list(api.conversationId, ctx)).items });
-      return result({ items: Object.values((await api.snapshot(Artifacts2, api.conversationId, ctx))?.items ?? {}) });
-    }
-  });
-  async function check(api, ctx, beforeTool) {
-    const dynamic = await api.snapshot(WorkflowObligations, api.conversationId, ctx);
-    const facts = dynamic?.facts ?? {};
-    const active = [...staticRequired, ...dynamic?.required ?? []].filter((r) => whenMatches(r.when, facts) && (beforeTool === undefined || toolMatchesBefore(beforeTool, r.before, options.beforeTools)));
-    if (!active.length)
-      return;
-    const index = await api.snapshot(Artifacts2, api.conversationId, ctx);
-    const ids = new Set(active.flatMap((r) => r.requiresFreshLock ? [r.id, r.requiresFreshLock] : [r.id]));
-    const items = await resolveRequirements(api, api.conversationId, ctx, ids, index?.items ?? {}, undefined, artifacts);
-    const missing = active.filter((r) => !satisfied(r, items, index?.items[key(r.id)]));
-    if (!missing.length)
-      return;
-    return text.prompt("workflow-obligations", { missing: JSON.stringify(missing) }) || JSON.stringify({ code: "required_artifacts", missing });
-  }
-  return defineExtension({
-    name: "rph.workflow",
-    tools: [create, update(false), update(true), read, list],
-    hooks: [
-      hook(GenerationTask, { async onYield(_, api, ctx) {
-        const message = await check(api, ctx);
-        if (message)
-          return { kind: "continue", continue: message };
-      } }),
-      hook(ToolTask, { async beforeTool(call, api, ctx) {
-        const block = await check(api, ctx, call.name);
-        if (block)
-          return { block: await api.memo("rph.workflow.block", block, ctx) };
-      }, async afterTool(_, outcome, api, ctx) {
-        if (!outcome.diagnostics?.some((item) => item.code === "blocked"))
-          return;
-        const block = await api.memo("rph.workflow.block", ctx);
-        if (block)
-          return { isError: true, output: [{ type: "text", text: block }] };
-      } })
-    ]
-  });
-}
-var artifactKey = (id) => "artifact:" + id;
-var artifactRevKey = (id, revision) => artifactKey(id) + ":" + revision;
-async function listSessionArtifacts(harness, conversationId, ctx, limit = 100, shared) {
-  const max = Math.max(1, Math.min(500, limit));
-  const index = await harness.snapshot(Artifacts2, conversationId, ctx);
-  const dynamic = await harness.snapshot(WorkflowObligations, conversationId, ctx);
-  const required = dynamic?.required ?? [];
-  const ids = new Set([
-    ...Object.values(index?.items ?? {}).map((item) => item.id),
-    ...required.flatMap((r) => r.requiresFreshLock ? [r.id, r.requiresFreshLock] : [r.id]),
-    ...shared?.keys() ?? []
-  ]);
-  const items = await resolveRequirements(harness, conversationId, ctx, ids, index?.items ?? {}, shared);
-  const all = [...items.values()].sort((a, b) => a.id.localeCompare(b.id));
-  const facts = dynamic?.facts ?? {};
-  const obligations = required.map((rule) => {
-    const { requiresFreshLock, ...req } = rule;
-    const active = whenMatches(req.when, facts);
-    const item = items.get(req.id);
-    return {
-      ...req,
-      active,
-      satisfied: !active || satisfied(rule, items, index?.items[artifactKey(req.id)]),
-      ...item ? { currentRevision: item.revision, locked: fresh(item) } : {}
-    };
-  });
-  return {
-    items: all.slice(0, max),
-    total: all.length,
-    workflow: dynamic?.workflow ?? null,
-    turnId: dynamic?.turnId ?? null,
-    facts,
-    obligations
-  };
-}
-async function readSessionArtifact(harness, conversationId, id, ctx, options = {}) {
-  const meta = (await harness.snapshot(Artifacts2, conversationId, ctx))?.items[artifactKey(id)];
-  if (!meta)
-    return null;
-  const rev = options.revision ?? meta.revision;
-  const record = await harness.snapshot(Revision, conversationId, artifactRevKey(id, rev), ctx);
-  if (!record)
-    return null;
-  let history;
-  if (options.includeHistory) {
-    const cap = Math.max(1, Math.min(100, options.historyLimit ?? 25));
-    const start = Math.max(1, meta.revision - cap + 1);
-    const rows = await Promise.all(Array.from({ length: meta.revision - start + 1 }, async (_, idx) => {
-      const r = start + idx;
-      const doc = await harness.snapshot(Revision, conversationId, artifactRevKey(id, r), ctx);
-      return doc ? { revision: r, text: doc.text } : undefined;
-    }));
-    history = rows.filter((row) => row !== undefined);
-  }
-  return {
-    ...meta,
-    revision: rev,
-    locked: meta.locked && rev === meta.revision,
-    text: record.text,
-    ...history ? { history } : {}
-  };
-}
-
-// src/tools/room/gates.ts
-var PendingApprovals = defineDoc({
-  kind: "rph.pending-approvals",
-  version: 1,
-  scope: "session",
-  checkpointWhen: () => true,
-  initial: () => ({ byTask: {} })
-});
-var PendingQuestions = defineDoc({
-  kind: "rph.pending-questions",
-  version: 1,
-  scope: "session",
-  checkpointWhen: () => true,
-  initial: () => ({ byTask: {} })
-});
-function pendingViews(harness, self2, belongs, deps = []) {
-  const approvals = self2.follow(async (observer, ctx) => {
-    await harness.commit(async (tx) => {
-      await tx.doc(PendingApprovals);
-    }, ctx);
-    return harness.observeDoc(PendingApprovals, observer, ctx);
-  });
-  const questions = self2.follow(async (observer, ctx) => {
-    await harness.commit(async (tx) => {
-      await tx.doc(PendingQuestions);
-    }, ctx);
-    return harness.observeDoc(PendingQuestions, observer, ctx);
-  });
-  const filter = (items, depValues) => belongs ? items.filter((item) => belongs(item, depValues)) : items;
-  return {
-    pendingApprovals: self2.derive([approvals, ...deps], ([doc, ...rest]) => filter(Object.values(doc.byTask), rest)),
-    pendingQuestions: self2.derive([questions, ...deps], ([doc, ...rest]) => filter(Object.values(doc.byTask), rest))
-  };
-}
-function canonical2(value) {
-  if (value === null || typeof value !== "object")
-    return JSON.stringify(value);
-  if (Array.isArray(value))
-    return "[" + value.map(canonical2).join(",") + "]";
-  return "{" + Object.keys(value).sort().map((k) => JSON.stringify(k) + ":" + canonical2(value[k])).join(",") + "}";
-}
-function approvalDigest(tool, args, kind = "tool_approval", baseStateRevision) {
-  return createHash4("sha256").update(canonical2({
-    kind,
-    tool,
-    args: copyJson(args),
-    ...baseStateRevision !== undefined && { baseStateRevision }
-  })).digest("hex");
-}
-var ResolvedGates = defineDoc({
-  kind: "rph.resolved-gates",
-  version: 1,
-  scope: "session",
-  checkpointWhen: () => true,
-  initial: () => ({ recent: [], revision: 0 })
-});
-var SpendLimit3 = defineDoc({
-  kind: "rph.spend-limit",
-  version: 1,
-  scope: "conversation",
-  history: "latest",
-  fork: "initial",
-  checkpointWhen: () => true,
-  initial: () => ({})
-});
-function spendRun(epoch, submission) {
-  if (epoch)
-    return "epoch:" + epoch;
-  if (submission === undefined)
-    throw new Error("spend_run_missing");
-  return "submission:" + submission;
-}
-async function gateBase(tx, api, key, callId) {
-  const { conversationId, taskId } = api;
-  const resolved = await tx.doc(ResolvedGates);
-  if (resolved.recent.some((item) => item.taskId === taskId && item.key === key))
-    return;
-  const actorId = (await tx.doc(ActorState, conversationId)).id;
-  if (!actorId)
-    throw new Error("actor_missing");
-  const runEpochId = await currentRunEpoch(tx, conversationId);
-  return {
-    id: key,
-    actorId,
-    callId,
-    taskId,
-    revision: ++resolved.revision,
-    createdAt: api.now(),
-    ...runEpochId && { runEpochId }
-  };
-}
-function changed(record) {
-  return { status: "target_changed", currentRevision: String(record.revision) };
-}
-async function resolveGate(harness, input, ctx) {
-  const { key, taskId, callId, expectedRevision } = input;
-  const approval = "decision" in input;
-  let abort;
-  const outcome = await harness.commit(async (tx) => {
-    const pending = approval ? await tx.doc(PendingApprovals) : await tx.doc(PendingQuestions);
-    const { recent } = await tx.doc(ResolvedGates);
-    const record = pending.byTask[taskId];
-    if (!record || record.key !== key || record.taskId !== taskId) {
-      if (recent.some((item) => item.taskId === taskId && item.key === key && item.callId === callId && item.revision === expectedRevision && item.digest === (approval ? input.digest : undefined)))
-        return { status: "already_answered" };
-      return { status: "expired" };
-    }
-    if (record.callId !== callId || record.revision !== expectedRevision)
-      return changed(record);
-    if (approval) {
-      if (!("digest" in record) || record.digest !== input.digest)
-        return changed(record);
-      const spend = record.kind === "spend_limit";
-      if (input.decision !== "end_job" && spend !== (input.decision === "approve_spend_limit"))
-        return changed(record);
-      if (input.nextSpendLimitUsd !== undefined && (input.decision !== "approve_spend_limit" || !Number.isFinite(input.nextSpendLimitUsd) || input.nextSpendLimitUsd < 0))
-        return changed(record);
-    }
-    const task = await tx.task(taskId);
-    const token = approval ? ApprovalSignal : QuestionSignal;
-    if (!task || task.abortRequested || task.state.status === "terminal" || task.state.status === "completing" || task.conversationId !== record.conversationId || task.state.status === "sleeping" && !task.state.signals?.some((s) => s.signal === token.name && s.key === key)) {
-      delete pending.byTask[taskId];
-      return { status: "expired" };
-    }
-    const live = await tx.doc(LiveDoc, task.conversationId);
-    const spend = record.kind === "spend_limit";
-    const permission = task.kind === "rph.acp.permission";
-    const binding = task.input;
-    const matches = spend ? task.kind === SpendWait.definition.name && task.owner === live.run?.taskId : permission ? approval && record.kind === "tool_approval" && binding && typeof binding === "object" && !Array.isArray(binding) && binding.key === key && binding.digest === input.digest && binding.callId === callId && binding.revision === expectedRevision && (await tx.doc(ActorState, task.conversationId)).id === record.actorId : record.kind === "artifact_hold" || task.kind === ToolTask.definition.name && (live.tools?.some((slot) => slot.taskId === taskId && slot.callId === callId && slot.status !== "done") || live.nestedTools?.some((slot) => slot.taskId === taskId && slot.callId === callId && slot.status !== "done"));
-    if (!matches) {
-      delete pending.byTask[taskId];
-      return { status: "expired" };
-    }
-    const { id, runEpochId } = record;
-    const limit = spend && approval && input.decision === "approve_spend_limit" ? await tx.doc(SpendLimit3, task.conversationId) : undefined;
-    const sent = approval ? await tx.signal(task.id, ApprovalSignal, key, {
-      digest: input.digest,
-      callId,
-      expectedRevision,
-      approved: input.decision === "approve" || input.decision === "approve_spend_limit",
-      decision: input.decision,
-      ...input.nextSpendLimitUsd !== undefined && { nextSpendLimitUsd: input.nextSpendLimitUsd }
-    }) : await tx.signal(task.id, QuestionSignal, key, {
-      action: input.action,
-      callId,
-      expectedRevision,
-      answer: input.action === "pass_empty" ? "" : input.answer ?? ""
-    });
-    if (sent === "invalid")
-      throw new Error("invalid_gate_signal");
-    delete pending.byTask[taskId];
-    if (sent !== "delivered")
-      return { status: "expired" };
-    if (limit && approval) {
-      limit.run = spendRun(runEpochId, live.run?.inputs[0]);
-      if (input.nextSpendLimitUsd === undefined) {
-        limit.approved = true;
-        delete limit.nextSpendLimitUsd;
-      } else {
-        delete limit.approved;
-        limit.nextSpendLimitUsd = input.nextSpendLimitUsd;
-      }
-    }
-    if (approval && input.decision === "end_job" && !permission)
-      abort = live.run?.taskId;
-    recent.push({ id, key, taskId, callId, revision: expectedRevision, ...approval && { digest: input.digest } });
-    if (recent.length > 500)
-      recent.splice(0, recent.length - 500);
-    return { status: "resolved" };
-  }, ctx);
-  if (abort !== undefined)
-    await harness.abortTask(abort, BACKGROUND_CONTEXT);
-  return outcome;
-}
-function resolvePendingApproval(harness, input, ctx) {
-  return resolveGate(harness, input, ctx);
-}
-function resolvePendingQuestion(harness, input, ctx) {
-  return resolveGate(harness, input, ctx);
-}
-function createApprovalGateExtension({ harness, requiresApproval, preview, text = guidanceText() }) {
-  return defineExtension({ name: "rph.approvals", hooks: [hook(ToolTask, {
-    async beforeTool(call, api, ctx) {
-      const previous = await api.memo("rph.approval.digest", ctx);
-      if (previous === undefined && !await requiresApproval(call, api))
-        return;
-      const args = copyJson(call.arguments, { omitUndefinedProperties: true });
-      const previewData = await preview?.(call, api);
-      const baseStateRevision = typeof previewData?.baseStateRevision === "string" ? previewData.baseStateRevision : undefined;
-      const digest = approvalDigest(call.name, args, "tool_approval", baseStateRevision);
-      const expected = previous ?? await api.memo("rph.approval.digest", digest, ctx);
-      const key = "approval-" + api.taskId;
-      const signal = await api.readSignal(ApprovalSignal, key, ctx);
-      const waiting = digest === expected && !signal;
-      await harness().commit(async (tx) => {
-        const doc = await tx.doc(PendingApprovals);
-        if (!waiting) {
-          delete doc.byTask[api.taskId];
-          return;
-        }
-        if (doc.byTask[api.taskId])
-          return;
-        const base = await gateBase(tx, api, key, call.id);
-        if (base)
-          doc.byTask[api.taskId] = {
-            ...base,
-            key,
-            kind: "tool_approval",
-            tool: call.name,
-            args,
-            digest,
-            conversationId: api.conversationId,
-            ...previewData && { preview: previewData },
-            ...baseStateRevision !== undefined && { baseStateRevision }
-          };
-      }, ctx);
-      if (waiting)
-        return { sleep: { signals: [ApprovalSignal.key(key)] } };
-      const block = digest !== expected || signal?.kind !== "value" || signal.value.digest !== expected || signal.value.callId !== undefined && signal.value.callId !== call.id ? "digest_mismatch" : !signal.value.approved || signal.value.decision === "end_job" ? "approval_denied" : undefined;
-      if (block)
-        return { block: await api.memo("rph.approval.block", block, ctx) };
-    },
-    async afterTool(_call, outcome, api, ctx) {
-      if (!outcome.isError)
-        return;
-      if ((await api.snapshot(PendingApprovals, ctx))?.byTask[api.taskId]) {
-        await harness().commit(async (tx) => {
-          delete (await tx.doc(PendingApprovals)).byTask[api.taskId];
-        }, ctx);
-      }
-      if (!outcome.diagnostics?.some((item) => item.code === "blocked"))
-        return;
-      const code = await api.memo("rph.approval.block", ctx);
-      if (!code)
-        return;
-      return { isError: true, output: [{ type: "text", text: text.prompt("tool-gates", {}, code) || code }] };
-    }
-  })] });
-}
-function createAskUserTool(text = guidanceText()) {
-  return defineTool({
-    name: "ask_user",
-    description: text.tool("ask_user"),
-    replay: "safe",
-    structuredOutputSchema: {},
-    parameters: obj({ question: str(), choices: opt(arr(str())) }),
-    async execute({ question, choices }, api, ctx) {
-      const key = "question-" + api.taskId;
-      const signal = await api.readSignal(QuestionSignal, key, ctx);
-      await api.commit(async (tx) => {
-        const doc = await tx.doc(PendingQuestions);
-        if (signal)
-          delete doc.byTask[api.taskId];
-        else if (!doc.byTask[api.taskId]) {
-          const base = await gateBase(tx, api, key, api.callId);
-          if (base)
-            doc.byTask[api.taskId] = {
-              ...base,
-              key,
-              kind: "question",
-              question,
-              conversationId: api.conversationId,
-              ...choices && { choices }
-            };
-        }
-      }, ctx);
-      if (!signal)
-        return { kind: "sleep", signals: [QuestionSignal.key(key)] };
-      if (signal.kind !== "value" || signal.value.callId !== undefined && signal.value.callId !== api.callId)
-        return failure("question_expired");
-      return result({ answer: signal.value.action === "pass_empty" ? "" : signal.value.answer });
-    },
-    async cancel(_args, api, ctx) {
-      await api.commit(async (tx) => {
-        delete (await tx.doc(PendingQuestions)).byTask[api.taskId];
-      }, ctx);
-    }
-  });
-}
-var SpendWait = defineTask({
-  name: "rph.spend.wait",
-  version: 1,
-  initial: () => ({ phase: "check" }),
-  phases: {
-    async check({ input }, runtime, ctx) {
-      const { taskId, conversationId } = runtime;
-      const { spendSnapshot, callId } = input;
-      const key = "spend-" + taskId;
-      const digest = approvalDigest("spend_limit", spendSnapshot, "spend_limit");
-      const signal = await runtime.readSignal(ApprovalSignal, key, ctx);
-      await runtime.commit(async (tx) => {
-        const { byTask } = await tx.doc(PendingApprovals);
-        if (signal) {
-          delete byTask[taskId];
-          const approved = signal.kind === "value" && signal.value.callId === callId && signal.value.digest === digest && signal.value.approved && signal.value.decision === "approve_spend_limit";
-          return { status: "terminal", outcome: { status: "completed", result: approved } };
-        }
-        const base = byTask[taskId] ?? await gateBase(tx, runtime, key, callId);
-        if (base)
-          byTask[taskId] = {
-            ...base,
-            key,
-            kind: "spend_limit",
-            tool: "spend_limit",
-            args: spendSnapshot,
-            digest,
-            spendSnapshot,
-            conversationId
-          };
-        return { status: "sleeping", signals: [ApprovalSignal.key(key)], checkpoint: { phase: "check" } };
-      }, ctx);
-    }
-  },
-  async abort(_, runtime, ctx) {
-    await runtime.commit(async (tx) => {
-      delete (await tx.doc(PendingApprovals)).byTask[runtime.taskId];
-      return { status: "terminal", outcome: { status: "aborted" } };
-    }, ctx);
-  }
-});
-function createSpendLimitGate(getHarness, readSpend) {
-  return defineExtension({ name: "rph.spend", tasks: [SpendWait], hooks: [hook(GenerationTask, {
-    async beforeRequest(_, api, ctx) {
-      const harness = getHarness();
-      await runGenerationGate(harness, api.taskId, ctx, async () => {
-        const snapshot = await readSpend(api, ctx);
-        if (!snapshot)
-          return;
-        const wait = await harness.commit(async (tx) => {
-          const limit = await tx.doc(SpendLimit3, api.conversationId);
-          const live = await tx.doc(LiveDoc, api.conversationId);
-          const run = spendRun(await currentRunEpoch(tx, api.conversationId), live.run?.inputs[0]);
-          if (limit.run !== run) {
-            limit.run = run;
-            limit.baseUsd = snapshot.currentUsd;
-            limit.baseTokens = snapshot.tokensUsed;
-            delete limit.nextSpendLimitUsd;
-            delete limit.approved;
-          }
-          const currentUsd = Math.max(0, snapshot.currentUsd - (limit.baseUsd ?? 0));
-          const tokensUsed = Math.max(0, snapshot.tokensUsed - (limit.baseTokens ?? 0));
-          const limitUsd = limit.nextSpendLimitUsd ?? snapshot.limitUsd;
-          if (limit.approved || currentUsd < limitUsd)
-            return;
-          const callId = `spend:${api.taskId}:${live.generation?.attempt ?? 1}`;
-          return tx.createTask(SpendWait, { callId, spendSnapshot: { currentUsd, tokensUsed, limitUsd } }, { ownership: { kind: "task", taskId: api.taskId }, abandonOnRestart: true });
-        }, ctx);
-        if (wait === undefined)
-          return;
-        const { outcome } = (await harness.waitForTask(wait, ctx)).state;
-        if (outcome.status !== "completed" || !outcome.result)
-          await stopGeneration(harness, api.taskId, ctx);
-      });
-    }
-  })] });
-}
-
 // ../../node_modules/@earendil-works/pi-codemode/dist/ranking.js
 function rankDocuments(query, documents, limit) {
   const queryTerms = new Set(tokenize2(query));
@@ -187588,22 +189016,22 @@ function toolSearchText(tool) {
   schemaText(tool.inputSchema, tool.inputSchema, parts, new Set([tool.inputSchema]));
   return parts.filter((part) => part.trim() !== "").join(" ");
 }
-function isObject3(value) {
+function isObject4(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function schemaText(schema, root, parts, seen) {
-  if (!isObject3(schema))
+  if (!isObject4(schema))
     return;
   if (typeof schema.$ref === "string") {
     const target = resolveSchemaRef(schema.$ref, root);
-    if (isObject3(target) && !seen.has(target)) {
+    if (isObject4(target) && !seen.has(target)) {
       seen.add(target);
       schemaText(target, root, parts, seen);
     }
   }
   if (typeof schema.description === "string")
     parts.push(schema.description);
-  if (isObject3(schema.properties)) {
+  if (isObject4(schema.properties)) {
     for (const [name, property] of Object.entries(schema.properties)) {
       parts.push(name);
       schemaText(property, root, parts, seen);
@@ -187637,7 +189065,7 @@ var PENDING_NOTE = "connecting: its tools are not listed yet; a call to one by n
 function isConnecting(namespace, tools) {
   return namespace.pending === true && tools.length === 0;
 }
-function isObject4(value) {
+function isObject5(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 function searchTools(catalog, args) {
@@ -187720,7 +189148,7 @@ var INSTRUCTIONS_CHARS = 400;
 function answerApi(catalog, args) {
   const answer = new Answer(catalog);
   for (const arg of args) {
-    if (isObject4(arg)) {
+    if (isObject5(arg)) {
       const query = typeof arg.query === "string" ? arg.query.trim() : "";
       const namespace = typeof arg.namespace === "string" ? arg.namespace : undefined;
       const limit = typeof arg.limit === "number" && arg.limit > 0 ? Math.ceil(arg.limit) : API_SEARCH_LIMIT;
@@ -187879,9 +189307,9 @@ function signature(tool, detail, types) {
 `);
 }
 function brief(tool) {
-  const schema = isObject4(tool.inputSchema) ? tool.inputSchema : {};
+  const schema = isObject5(tool.inputSchema) ? tool.inputSchema : {};
   const required = new Set(Array.isArray(schema.required) ? schema.required : []);
-  const params = Object.keys(isObject4(schema.properties) ? schema.properties : {}).map((name) => required.has(name) ? name : `${name}?`);
+  const params = Object.keys(isObject5(schema.properties) ? schema.properties : {}).map((name) => required.has(name) ? name : `${name}?`);
   return `${toCodemodeIdentifier(tool.name)}(${params.join(", ")}) — ${firstSentence(tool.description?.trim() ?? "")}`;
 }
 function firstSentence(text) {
@@ -187923,7 +189351,7 @@ class TypeWriter {
       return "unknown";
     if (schema === false)
       return "never";
-    if (!isObject4(schema))
+    if (!isObject5(schema))
       return "unknown";
     if (typeof schema.$ref === "string")
       return this.reference(schema.$ref, depth, context);
@@ -187958,7 +189386,7 @@ class TypeWriter {
       case "object":
         return this.object(schema, depth, context);
       case undefined:
-        if (isObject4(schema.properties) || "additionalProperties" in schema)
+        if (isObject5(schema.properties) || "additionalProperties" in schema)
           return this.object(schema, depth, context);
         if ("items" in schema)
           return this.type({ ...schema, type: "array" }, depth, context);
@@ -187982,12 +189410,12 @@ class TypeWriter {
     }
   }
   object(schema, depth, context) {
-    const properties = isObject4(schema.properties) ? Object.entries(schema.properties) : [];
+    const properties = isObject5(schema.properties) ? Object.entries(schema.properties) : [];
     if (properties.length === 0) {
       const additional = schema.additionalProperties;
-      if (isObject4(additional))
+      if (isObject5(additional))
         return `Record<string, ${this.type(additional, depth + 1, context)}>`;
-      return isObject4(schema.properties) && additional !== true ? "{}" : "object";
+      return isObject5(schema.properties) && additional !== true ? "{}" : "object";
     }
     if (depth >= context.depthLimit)
       return "{…}";
@@ -188009,7 +189437,7 @@ class TypeWriter {
   }
 }
 function note(property, context) {
-  if (context.notes === "none" || !isObject4(property) || typeof property.description !== "string")
+  if (context.notes === "none" || !isObject5(property) || typeof property.description !== "string")
     return "";
   let text = property.description.replace(/\s+/g, " ").trim().replace(/\.$/, "");
   if (text === "")
@@ -190808,7 +192236,7 @@ function createRoom({ harness, rooms, rootActorId }, id, self2) {
 init_transcript();
 
 // src/prompts/zones/compiler.ts
-import { createHash as createHash5 } from "node:crypto";
+import { createHash as createHash6 } from "node:crypto";
 class PromptZoneViolationError extends Error {
   code = "prompt_zone_violation";
   blockId;
@@ -190837,7 +192265,7 @@ function compileZonedPrompt(blocks, options = {}) {
     return { block, order };
   }).sort((a, b) => a.block.zone - b.block.zone || a.order - b.order || (a.block.id < b.block.id ? -1 : a.block.id > b.block.id ? 1 : 0)).map((item) => item.block);
   const ephemeral = options.supportsEphemeralBreakpoints ?? (options.provider === "anthropic" || options.api === "anthropic-messages" || options.cacheControlFormat === "anthropic");
-  const prefix = createHash5("sha256");
+  const prefix = createHash6("sha256");
   const systemBlocks = [];
   const workingSetBlocks = [];
   const volatileBlocks = [];
@@ -191210,7 +192638,7 @@ var CodemodeStoreDoc = defineDoc({
 var codemodeSchema = obj({ code: str({ description: "Raw JavaScript source." }) }, { open: true });
 var OUTPUT_LIMITS = { maxBytes: 4 * 1024 * 1024, maxLines: 1e5 };
 // src/tools/codemode/replay.ts
-import { createHash as createHash6, randomBytes as randomBytes2 } from "node:crypto";
+import { createHash as createHash7, randomBytes as randomBytes2 } from "node:crypto";
 
 // src/tools/codemode/sandbox.ts
 import { Worker as Worker2 } from "node:worker_threads";
@@ -191302,7 +192730,7 @@ var previousStore = defineDoc({
   initial: () => ({ values: {} })
 });
 async function begin(api, ctx, code, catalog, timeout) {
-  const codeHash = createHash6("sha256").update(code).digest("hex");
+  const codeHash = createHash7("sha256").update(code).digest("hex");
   const { taskId, conversationId } = api;
   const previous = await api.snapshot(CodemodeStoreDoc, conversationId, ctx) ? undefined : await api.snapshot(previousStore, conversationId, ctx);
   const saved = await api.commit(async (tx) => {
@@ -192082,11 +193510,11 @@ function createDelegateExtension(options) {
 }
 
 // src/tools/files/layered.ts
-import { createHash as createHash7 } from "node:crypto";
+import { createHash as createHash8 } from "node:crypto";
 import { lstat, mkdir as mkdir3, open as open2, opendir, realpath as realpath3, rename, unlink } from "node:fs/promises";
 import { constants as constants2 } from "node:fs";
 import { join as join4, matchesGlob, resolve as resolve4, sep as sep2 } from "node:path";
-var digest = (bytes) => createHash7("sha256").update(bytes).digest("hex");
+var digest = (bytes) => createHash8("sha256").update(bytes).digest("hex");
 var lockPrefix = ".rph-cas-";
 function permitted(path, paths) {
   if (paths === undefined)
@@ -192706,7 +194134,7 @@ function createRphToolsExtensions(options) {
 
 // src/daemon/postgres/binaries.ts
 import { execFile as execFile2 } from "node:child_process";
-import { createHash as createHash9, randomBytes as randomBytes3 } from "node:crypto";
+import { createHash as createHash10, randomBytes as randomBytes3 } from "node:crypto";
 import { createWriteStream as createWriteStream3, existsSync as existsSync4 } from "node:fs";
 import { chmod, mkdir as mkdir5, readdir as readdir3, readFile as readFile5, rename as rename3, rm as rm2 } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -192819,7 +194247,7 @@ async function withFileLock(lockPath, fn, waitMs = 180000) {
 
 // src/daemon/postgres/pgvector-bundle.ts
 import { execFile } from "node:child_process";
-import { createHash as createHash8 } from "node:crypto";
+import { createHash as createHash9 } from "node:crypto";
 import { createReadStream as createReadStream3, createWriteStream as createWriteStream2, existsSync as existsSync3 } from "node:fs";
 import { copyFile, link, lstat as lstat2, mkdir as mkdir4, mkdtemp, readFile as readFile4, readdir as readdir2, realpath as realpath4, rename as rename2, rm, writeFile as writeFile2 } from "node:fs/promises";
 import { basename as basename3, dirname as dirname4, join as join5, resolve as resolve5 } from "node:path";
@@ -192910,7 +194338,7 @@ async function unpack(spec, stage, expected) {
     return realpath4(spec.directory);
   const source = "archive" in spec ? createReadStream3(spec.archive) : await download(spec.url);
   const archive = join5(stage, "bundle");
-  const hash = createHash8("sha256");
+  const hash = createHash9("sha256");
   await pipeline2(source, async function* (chunks) {
     for await (const bytes of chunks) {
       hash.update(bytes);
@@ -192984,13 +194412,13 @@ async function filesFor(layout, library, scripts) {
 async function manifest(files) {
   const lines = [];
   for (const file of files) {
-    const hash = createHash8("sha256");
+    const hash = createHash9("sha256");
     for await (const chunk of createReadStream3(file))
       hash.update(chunk);
     lines.push(hash.digest("hex") + "  " + basename3(file) + `
 `);
   }
-  return createHash8("sha256").update(lines.sort().join("")).digest("hex");
+  return createHash9("sha256").update(lines.sort().join("")).digest("hex");
 }
 async function versionOf(controlFile) {
   const text = await readFile4(controlFile, "utf8");
@@ -193229,7 +194657,7 @@ async function resolvePortablePostgres(cacheDir, onProgress) {
         throw new Error(`Failed to download portable PostgreSQL (${response.status} ${response.statusText})`);
       }
       const total = Number(response.headers.get("content-length") ?? 0);
-      const hash = createHash9("sha256");
+      const hash = createHash10("sha256");
       let received = 0;
       let lastPercent = -1;
       const out = createWriteStream3(archivePath, { mode: 384 });
@@ -193346,7 +194774,7 @@ async function resolvePostgresBinaries(options = {}) {
   }
 }
 // src/daemon/postgres/cluster.ts
-import { execFile as execFile3, spawn as spawn2 } from "node:child_process";
+import { execFile as execFile3, spawn as spawn3 } from "node:child_process";
 import { existsSync as existsSync5 } from "node:fs";
 import { chmod as chmod2, mkdir as mkdir6, readFile as readFile6, rm as rm3, writeFile as writeFile3 } from "node:fs/promises";
 import { createServer as createServer3 } from "node:net";
@@ -198920,7 +200348,7 @@ async function ensurePostgresConnection(options = {}) {
     pgArgs.push("-h", "127.0.0.1", "-k", "");
   }
   const stderrLines = [];
-  const child = spawn2(bins.postgres, pgArgs, {
+  const child = spawn3(bins.postgres, pgArgs, {
     stdio: ["ignore", "ignore", "pipe"],
     env: { ...process.env, LC_ALL: "C", LANG: "C" }
   });
@@ -199056,7 +200484,7 @@ async function queryFullWindowEntries(sql, sessionId, segments) {
   return collected;
 }
 // src/daemon/workers/host-bridge.ts
-import { randomUUID as randomUUID2 } from "node:crypto";
+import { randomUUID as randomUUID3 } from "node:crypto";
 import { linkSync, mkdirSync, readFileSync as readFileSync2, unlinkSync, writeFileSync } from "node:fs";
 import { join as join8 } from "node:path";
 
@@ -199327,7 +200755,7 @@ function getDeviceId(dataDir) {
       throw error;
   }
   mkdirSync(dataDir, { recursive: true, mode: 448 });
-  const id = randomUUID2();
+  const id = randomUUID3();
   const temp = path + "." + id;
   writeFileSync(temp, id, { mode: 384, flag: "wx" });
   try {
@@ -199418,6 +200846,7 @@ function bindHostModels(models, startOrBridge, getHost) {
   };
   const requests = new WeakMap;
   const attempts = new WeakMap;
+  let streamAcp;
   const origStream = models.stream.bind(models);
   const origSimple = models.streamSimple.bind(models);
   const hydrated = new Map;
@@ -199427,24 +200856,27 @@ function bindHostModels(models, startOrBridge, getHost) {
       return false;
     const rawTarget = canonicalProvider(info.targetProvider || info.provider);
     const saved = hydrated.get(`${keyProvider}\x00${info.modelId}`);
-    const known = saved?.targetProvider === rawTarget ? saved.model : origGetModel(rawTarget, info.modelId);
-    const provider = models.getProvider(rawTarget);
+    const acp = isAcpModel(info);
+    const reuse = saved?.targetProvider === rawTarget && !(isAcpModel(saved.model) && info.transport !== undefined && !acp);
+    const known = reuse ? saved.model : origGetModel(rawTarget, info.modelId);
+    const provider = acp ? undefined : models.getProvider(rawTarget);
     const protocols = !known || info.api && info.api !== known.api ? new Set(provider?.getModels().map((m) => m.api)) : undefined;
-    const api = info.api ?? known?.api ?? (rawTarget === OPENAI_COMPATIBLE_PROVIDER ? "openai-completions" : protocols?.size === 1 ? protocols.values().next().value : undefined);
+    const api = acp ? "acp" : info.api ?? known?.api ?? (rawTarget === OPENAI_COMPATIBLE_PROVIDER ? "openai-completions" : protocols?.size === 1 ? protocols.values().next().value : undefined);
     if (!api)
       return false;
     const targetProvider = api === "openai-completions" && protocols && !protocols.has(api) ? OPENAI_COMPATIBLE_PROVIDER : rawTarget;
     const base = known?.api === api ? known : hostModel(info, keyProvider, api, provider?.baseUrl ?? "");
-    const levels = info.efforts;
+    const levels = info.efforts ?? acpThinkingLevels(base);
     const synthesized = {
       ...base,
       id: info.modelId,
       provider: keyProvider,
       name: info.name ?? (info.connectionName ? `${info.connectionName} · ${info.modelId}` : info.modelId),
       api,
+      ...api === "acp" && { transport: "acp", ...levels && { supportedThinkingLevels: [...levels] } },
       contextWindow: info.contextWindow ?? base.contextWindow,
       maxTokens: info.maxTokens ?? base.maxTokens,
-      reasoning: info.reasoning ?? levels?.some((level) => level !== "off") ?? base.reasoning,
+      reasoning: api === "acp" && levels?.length ? levels.some((level) => level !== "off") : info.reasoning ?? levels?.some((level) => level !== "off") ?? base.reasoning,
       ...levels?.length && { thinkingLevelMap: Object.fromEntries(MODEL_THINKING_LEVELS.map((level) => [level, levels.includes(level) ? base.thinkingLevelMap?.[level] ?? level : null])) },
       input: info.supportsImages === true ? ["text", "image"] : info.supportsImages === false ? ["text"] : base.input,
       cost: info.cost ? { ...base.cost, ...info.cost } : base.cost
@@ -199472,11 +200904,15 @@ function bindHostModels(models, startOrBridge, getHost) {
     return origGetModel(provider, id);
   };
   models.getAuth = async (input, options) => {
+    if (typeof input !== "string" && isAcpModel(input))
+      return;
     if (typeof input !== "string" && requests.has(input))
       return requests.get(input);
     const provider = typeof input === "string" ? input : input.provider;
     const id = typeof input === "string" ? "" : input.id;
     const resolved = await resolveHostModel(bridge, provider, id, options?.signal);
+    if (resolved && isAcpModel(resolved))
+      return;
     if (resolved)
       return requestAuth(models, resolved, resolved.targetProvider ?? resolved.provider);
     return typeof input === "string" ? getAuth(input, options) : getAuth(input, options);
@@ -199487,22 +200923,30 @@ function bindHostModels(models, startOrBridge, getHost) {
       (async () => {
         try {
           const resolved = await resolveHostModel(bridge, model.provider, model.id, options?.signal);
-          if (resolved)
-            register(resolved, model.provider);
+          const registered = resolved && register(resolved, model.provider);
           const entry = hydrated.get(`${canonicalProvider(model.provider)}\x00${model.id}`);
-          if (entry && !resolved)
+          if (entry && !registered)
             throw new Error("host_model_unavailable");
           const targetProvider = entry?.targetProvider ?? canonicalProvider(resolved?.targetProvider ?? model.provider);
-          const effectiveModel = { ...model, ...entry?.model, provider: targetProvider };
+          const effectiveModel = { ...entry?.model ?? model, estimate: model.estimate, provider: targetProvider };
           if (resolved && options?.signal)
             attempts.set(options.signal, {
               provider: model.provider,
               modelId: model.id,
               fallback: resolved.fallback && canonicalModel(resolved.fallback)
             });
-          if (resolved)
-            requests.set(effectiveModel, await requestAuth(models, resolved, targetProvider));
-          const inner = invoke(effectiveModel, context, options);
+          let inner;
+          if (resolved && isAcpModel(resolved) || isAcpModel(effectiveModel)) {
+            if (!resolved)
+              throw new Error("host_model_unavailable");
+            if (!streamAcp)
+              throw new Error("acp_unavailable");
+            inner = streamAcp(resolved, effectiveModel, context, options);
+          } else {
+            if (resolved)
+              requests.set(effectiveModel, await requestAuth(models, resolved, targetProvider));
+            inner = invoke(effectiveModel, context, options);
+          }
           for await (const event of inner)
             out.push(event);
           out.end();
@@ -199521,8 +200965,2434 @@ function bindHostModels(models, startOrBridge, getHost) {
     registerAll,
     hydrate,
     getDeviceId: deviceId,
+    setAcpStreamHandler(handler) {
+      if (streamAcp)
+        throw new Error("acp_already_bound");
+      streamAcp = handler;
+      return () => {
+        if (streamAcp === handler)
+          streamAcp = undefined;
+      };
+    },
     signIns: (provider, options) => models.signIns(provider, { ...options, getDeviceId: deviceId }),
     attempt: (signal) => signal && attempts.get(signal)
+  };
+}
+
+// src/protocols/acp-driver/seat-mcp.ts
+import { randomBytes as randomBytes4, timingSafeEqual } from "node:crypto";
+import { once as once2 } from "node:events";
+import { chmod as chmod3, mkdtemp as mkdtemp2, rm as rm4 } from "node:fs/promises";
+import { createServer as createServer4 } from "node:http";
+import { tmpdir } from "node:os";
+import { dirname as dirname5, join as join9, resolve as resolve8 } from "node:path";
+
+// src/protocols/mcp-server/transports.ts
+import { randomUUID as randomUUID4 } from "node:crypto";
+import { Readable as Readable3 } from "node:stream";
+
+// src/protocols/mcp-server/protocol.ts
+var capabilities = { tools: {}, resources: {} };
+var serverInfo = { name: "rph", version: "2.1.1" };
+var prefix2 = "io.modelcontextprotocol/";
+
+class McpSession {
+  phase = "new";
+  pending = new Map;
+  close() {
+    for (const controller of this.pending.values())
+      controller.abort();
+    this.pending.clear();
+  }
+}
+function requestVersion(input) {
+  if (!object3(input) || !object3(input.params) || !object3(input.params._meta))
+    return;
+  return input.params._meta[prefix2 + "protocolVersion"];
+}
+
+class McpDispatcher {
+  #registry;
+  constructor(registry) {
+    this.#registry = registry;
+  }
+  inputSchema(name) {
+    return this.#registry.inputSchema(name);
+  }
+  async dispatch(input, session, principal, signal) {
+    const revision = requestVersion(input);
+    if (isJsonRpcNotification(input)) {
+      if (session && revision === undefined) {
+        if (input.method === "notifications/initialized" && session.phase === "initializing")
+          session.phase = "ready";
+        if (input.method === "notifications/cancelled" && object3(input.params))
+          session.pending.get(input.params.requestId)?.abort();
+      }
+      return;
+    }
+    if (!isJsonRpcRequest(input) || "result" in input || "error" in input)
+      return failure2(null, new McpError(-32600, "invalid_request"));
+    const { id, method } = input;
+    const params = input.params === undefined ? {} : input.params;
+    const control = new AbortController;
+    try {
+      if (!object3(params))
+        invalid3();
+      if (revision !== undefined) {
+        if (revision !== STATELESS_PROTOCOL_VERSION)
+          throw new McpError(-32022, "unsupported_version");
+        const meta = params._meta;
+        if (!object3(meta) || !object3(meta[prefix2 + "clientInfo"]) || !object3(meta[prefix2 + "clientCapabilities"]))
+          invalid3();
+        if (method === "server/discover") {
+          return { jsonrpc: "2.0", id, result: {
+            supportedVersions: [STATELESS_PROTOCOL_VERSION, LATEST_PROTOCOL_VERSION],
+            capabilities,
+            _meta: { [prefix2 + "serverInfo"]: serverInfo }
+          } };
+        }
+      } else {
+        if (!session)
+          throw new McpError(-32002, "session_required");
+        if (method === "initialize") {
+          if (session.phase !== "new" || typeof params.protocolVersion !== "string" || !object3(params.clientInfo) || !object3(params.capabilities))
+            invalid3();
+          session.phase = "initializing";
+          return { jsonrpc: "2.0", id, result: { protocolVersion: LATEST_PROTOCOL_VERSION, capabilities, serverInfo } };
+        }
+        if (method === "ping")
+          return { jsonrpc: "2.0", id, result: {} };
+        if (session.phase !== "ready")
+          throw new McpError(-32002, "not_initialized");
+        if (session.pending.has(id))
+          invalid3();
+        session.pending.set(id, control);
+      }
+      const active = signal ? AbortSignal.any([signal, control.signal]) : control.signal;
+      active.throwIfAborted();
+      const result = await this.#run(method, params, { principal, signal: active });
+      return { jsonrpc: "2.0", id, result };
+    } catch (error) {
+      return failure2(id, error);
+    } finally {
+      if (session?.pending.get(id) === control)
+        session.pending.delete(id);
+    }
+  }
+  #run(method, params, context) {
+    const { cursor, name, uri } = params;
+    if (cursor !== undefined && typeof cursor !== "string")
+      invalid3();
+    switch (method) {
+      case "tools/list":
+        return this.#registry.listTools(cursor);
+      case "tools/call":
+        if (typeof name !== "string" || params.arguments !== undefined && !object3(params.arguments))
+          invalid3();
+        return this.#registry.callTool(name, params.arguments ?? {}, context);
+      case "resources/list":
+        return this.#registry.listResources(cursor, context);
+      case "resources/read":
+        if (typeof uri !== "string")
+          invalid3();
+        return this.#registry.readResource(uri, context);
+      default:
+        throw new McpError(-32601, "method_missing");
+    }
+  }
+}
+
+// src/protocols/mcp-server/transports.ts
+function headerValue2(value) {
+  if (/^[\x20-\x7e]*$/.test(value) && value.trim() === value && !/^=\?base64\?.*\?=$/.test(value))
+    return value;
+  return "=?base64?" + Buffer.from(value).toString("base64") + "?=";
+}
+function matchingParams(headers, schema, args) {
+  const expected = new Map;
+  function visit(node, values) {
+    if (!object3(node) || !object3(node.properties) || !object3(values))
+      return;
+    for (const [key, property] of Object.entries(node.properties)) {
+      if (!object3(property) || !Object.hasOwn(values, key))
+        continue;
+      const value = values[key], header = property["x-mcp-header"];
+      if (typeof header === "string" && (typeof value === "string" || typeof value === "boolean" || Number.isInteger(value)))
+        expected.set("mcp-param-" + header.toLowerCase(), headerValue2(String(value)));
+      visit(property, value);
+    }
+  }
+  visit(schema, args);
+  for (const [key, value] of headers) {
+    if (!key.startsWith("mcp-param-"))
+      continue;
+    if (expected.get(key) !== value)
+      return false;
+    expected.delete(key);
+  }
+  return expected.size === 0;
+}
+function createMcpHttpHandler(dispatcher, auth, idleMs = 30 * 60000) {
+  const lifetime = new AbortController;
+  const sessions = new Map;
+  const remove = (id) => {
+    const session = sessions.get(id);
+    if (!session)
+      return;
+    clearTimeout(session.timer);
+    sessions.delete(id);
+    session.state.close();
+  };
+  async function handle(request, chordId) {
+    const { headers, method } = request;
+    const url = new URL(request.url);
+    const status = (status) => new Response(null, { status });
+    if (lifetime.signal.aborted)
+      return status(503);
+    if (url.pathname !== "/mcp")
+      return status(404);
+    if (headers.has("origin") && headers.get("origin") !== url.origin)
+      return status(403);
+    const principal = auth ? await auth(request) : chordId;
+    if (auth && !principal)
+      return status(401);
+    const version = headers.get("MCP-Protocol-Version");
+    if (version !== null && version !== LATEST_PROTOCOL_VERSION && version !== STATELESS_PROTOCOL_VERSION)
+      return status(400);
+    const id = headers.get("Mcp-Session-Id");
+    const existing = id ? sessions.get(id) : undefined;
+    if (id !== null && (!existing || existing.principal !== principal))
+      return status(404);
+    if (existing && version !== LATEST_PROTOCOL_VERSION)
+      return status(400);
+    if (method === "DELETE" && id) {
+      remove(id);
+      return status(204);
+    }
+    if (method !== "POST")
+      return new Response(null, { status: 405, headers: { Allow: "POST, DELETE" } });
+    if (headers.get("content-type")?.split(";")[0].trim() !== "application/json")
+      return status(415);
+    const accept = headers.get("accept") ?? "*/*";
+    const sse = accept.includes("text/event-stream") && !accept.includes("application/json");
+    if (!sse && !accept.includes("application/json") && !accept.includes("*/*"))
+      return status(406);
+    let input;
+    try {
+      input = await request.json();
+    } catch {
+      return Response.json(failure2(null, new McpError(-32700, "parse_error")), { status: 400 });
+    }
+    const init = isJsonRpcRequest(input) && input.method === "initialize";
+    if (version === STATELESS_PROTOCOL_VERSION || requestVersion(input) !== undefined) {
+      if (version !== STATELESS_PROTOCOL_VERSION || requestVersion(input) !== STATELESS_PROTOCOL_VERSION || id !== null)
+        return status(400);
+      if (isJsonRpcRequest(input)) {
+        const params = object3(input.params) ? input.params : {};
+        const name = input.method === "tools/call" ? params.name : input.method === "resources/read" ? params.uri : undefined;
+        const schema = input.method === "tools/call" && typeof name === "string" && dispatcher.inputSchema(name);
+        if (!matchingParams(headers, schema, params.arguments) || headers.get("Mcp-Method") !== input.method || headers.get("Mcp-Name") !== (typeof name === "string" ? headerValue2(name) : null))
+          return Response.json(failure2(input.id, new McpError(-32020, "header_mismatch")), { status: 400 });
+      }
+    } else if (init ? existing : !existing)
+      return status(400);
+    if (existing && sessions.get(id) !== existing)
+      return status(404);
+    existing?.timer.refresh();
+    const state = existing?.state ?? (init ? new McpSession : undefined);
+    const signal = AbortSignal.any([lifetime.signal, request.signal]);
+    const reply = await dispatcher.dispatch(input, state, principal, signal);
+    if (signal.aborted)
+      return status(503);
+    if (!reply)
+      return status(202);
+    const responseHeaders = new Headers({ "MCP-Protocol-Version": version ?? LATEST_PROTOCOL_VERSION });
+    if (init && state && !("error" in reply)) {
+      const key = randomUUID4();
+      const timer = setTimeout(() => remove(key), idleMs);
+      timer.unref();
+      sessions.set(key, { principal, state, timer });
+      responseHeaders.set("Mcp-Session-Id", key);
+    }
+    if (sse) {
+      responseHeaders.set("Content-Type", "text/event-stream");
+      return new Response(`event: message
+data: ` + JSON.stringify(reply) + `
+
+`, { headers: responseHeaders });
+    }
+    return Response.json(reply, { headers: responseHeaders });
+  }
+  const node = async (req, res) => {
+    const controller = new AbortController;
+    res.once("close", () => {
+      if (!res.writableFinished)
+        controller.abort();
+    });
+    try {
+      const headers = new Headers;
+      for (const [key, value] of Object.entries(req.headers)) {
+        if (value !== undefined)
+          headers.set(key, Array.isArray(value) ? value.join(", ") : value);
+      }
+      const init = {
+        headers,
+        method: req.method,
+        signal: controller.signal,
+        duplex: "half",
+        body: req.method === "POST" ? Readable3.toWeb(req) : undefined
+      };
+      const response = await handle(new Request("http://" + req.headers.host + req.url, init));
+      res.writeHead(response.status, Object.fromEntries(response.headers));
+      res.end(await response.text());
+    } catch {
+      if (!res.headersSent)
+        res.writeHead(500);
+      res.end();
+    }
+  };
+  function chord(identity) {
+    const route = async (req, ctx) => {
+      const principal = ctx.principal && identity(ctx.principal);
+      if (!principal)
+        return { kind: "error", status: 401 };
+      const response = await handle(new Request(req.origin + req.path, {
+        method: req.method,
+        headers: req.headers,
+        signal: ctx.abortSignal,
+        body: req.method === "POST" ? JSON.stringify(await req.json()) : undefined
+      }), principal);
+      const { status } = response;
+      const headers = Object.fromEntries(response.headers);
+      if (!response.body)
+        return { kind: "error", status, headers, message: "" };
+      if (status !== 200)
+        return { kind: "json", status, headers, value: await response.json() };
+      const body = new Uint8Array(await response.arrayBuffer());
+      return {
+        kind: "bytes",
+        headers,
+        mime: headers["content-type"],
+        size: body.length,
+        read: async (offset, length) => body.subarray(offset, offset + length)
+      };
+    };
+    return { "POST /mcp": route, "GET /mcp": route, "DELETE /mcp": route };
+  }
+  return Object.assign((request, principal) => handle(request, principal), { node, chord, close() {
+    lifetime.abort();
+    for (const key of sessions.keys())
+      remove(key);
+  } });
+}
+
+// src/protocols/acp-driver/registry.ts
+import { randomUUID as randomUUID5 } from "node:crypto";
+var submit = "submit_structured_output";
+var CallEntry = defineEntry("rph.acp.tool_call");
+var ResultEntry = defineEntry("rph.acp.tool_result");
+function allowed(name, policy) {
+  if (!policy)
+    return true;
+  if (Array.isArray(policy))
+    return policy.includes(name);
+  return isActorToolMap(policy) ? policy[name] !== "off" : !policy.remove.includes(name);
+}
+var modelCaller = Symbol("acp.modelCaller");
+var admissions = new WeakMap;
+function admit2(registry, callId, admission) {
+  const calls = admissions.get(registry) ?? new Map;
+  admissions.set(registry, calls);
+  const name = "rph.acp.nested";
+  const publish = () => {
+    const registrations = new Map([...calls.values()].map(({ tool }) => [tool.name, tool]));
+    const modelOnly = [...registrations.values()].filter((tool) => (modelCaller in tool) || tool.callers && !tool.callers.includes("tools"));
+    const extension = defineExtension({
+      name,
+      wraps: modelOnly.map((tool) => wrapTool(tool, (base) => ({ ...base, [modelCaller]: true, callers: ["model", "tools"] }))),
+      tools: registrations.has(submit) ? [registrations.get(submit)] : undefined,
+      hooks: [hook(ToolTask, {
+        async beforeTool(call, api, context) {
+          if (!call.parent)
+            return;
+          const source = calls.get(call.id);
+          if (!source) {
+            if (call.name === submit || modelOnly.some((tool) => tool.name === call.name))
+              return { block: "tool_forbidden" };
+            return;
+          }
+          const actor = await api.snapshot(ActorState, api.conversationId, context);
+          if (source.conversationId !== api.conversationId || source.parentTaskId !== call.parent.taskId || source.tool.name !== call.name || !allowed(call.name, actor?.tools))
+            return { block: "tool_forbidden" };
+        },
+        afterTool(call, result) {
+          const source = calls.get(call.id);
+          if (source && !result.isError)
+            source.added = result.control?.addTools;
+        }
+      })]
+    });
+    if (calls.size)
+      registry.install(extension);
+    else
+      registry.uninstall(extension);
+  };
+  calls.set(callId, admission);
+  try {
+    publish();
+  } catch (error) {
+    calls.delete(callId);
+    throw error;
+  }
+  return () => {
+    calls.delete(callId);
+    publish();
+  };
+}
+function mcpOutput(result) {
+  const { structuredOutput: value, isError, diagnostics } = result;
+  const content = [];
+  for (const block of !result.structured && Array.isArray(value) ? value : [value]) {
+    if (block === undefined)
+      continue;
+    if (!result.structured && object3(block) && block.type === "image" && typeof block.data === "string" && typeof block.mimeType === "string")
+      content.push({ type: "image", data: block.data, mimeType: block.mimeType });
+    else
+      content.push({ type: "text", text: typeof block === "string" ? block : !result.structured && object3(block) && block.type === "text" && typeof block.text === "string" ? block.text : JSON.stringify(block) });
+  }
+  for (const d of diagnostics)
+    content.push({ type: "text", text: JSON.stringify(d) });
+  return { content, isError, ...result.structured && value !== undefined && { structuredContent: value } };
+}
+async function nested(options, admission, args, signal) {
+  const { harness, registry, conversationId, parentTaskId } = options;
+  const { name } = admission.tool;
+  const key = randomUUID5(), parentCallId = "acp:" + parentTaskId;
+  const id = parentCallId + "/" + key;
+  const call = { type: "toolCall", id, name, arguments: copyJson(args) };
+  const release = admit2(registry, id, admission);
+  try {
+    const taskId = await harness.commit(async (tx) => {
+      const owner = await tx.task(parentTaskId);
+      if (!owner || owner.conversationId !== conversationId || owner.abortRequested || owner.state.status !== "running")
+        throw new McpError(-32002, "acp_parent_inactive");
+      signal.throwIfAborted();
+      if (options.canInvoke && !options.canInvoke())
+        throw new McpError(-32002, "acp_parent_inactive");
+      const taskId = await tx.createTask(ToolTask, { kind: "nested", parent: parentTaskId, parentCallId, key, call }, { ownership: { kind: "task", taskId: parentTaskId }, conversationId, abandonOnRestart: true });
+      const state = await tx.doc(NestedCallDoc, parentTaskId, key, null);
+      state.kind = "nested";
+      state.taskId = taskId;
+      const live = await tx.doc(LiveDoc, conversationId);
+      (live.nestedTools ??= []).push({
+        taskId,
+        parentTaskId,
+        parentCallId,
+        callId: id,
+        name,
+        arguments: call.arguments,
+        status: "pending"
+      });
+      await tx.appendEntry(CallEntry, conversationId, { data: { taskId, parentTaskId, call } });
+      return taskId;
+    }, BACKGROUND_CONTEXT);
+    const abort = () => {
+      harness.abortTask(taskId, BACKGROUND_CONTEXT).catch(() => console.error("acp_tool_abort_failed"));
+    };
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted)
+      abort();
+    try {
+      harness.resume();
+      const { state: { outcome } } = await harness.waitForTask(taskId, BACKGROUND_CONTEXT);
+      const result = (await harness.snapshot(NestedCallDoc, parentTaskId, key, BACKGROUND_CONTEXT))?.result;
+      const success = outcome.status === "completed" && result && !result.isError;
+      const changed = await harness.commit(async (tx) => {
+        const live = await tx.doc(LiveDoc, conversationId);
+        if (live.nestedTools) {
+          live.nestedTools = live.nestedTools.filter((slot) => slot.taskId !== taskId);
+          if (!live.nestedTools.length)
+            delete live.nestedTools;
+        }
+        await tx.appendEntry(ResultEntry, conversationId, { data: copyJson({
+          taskId,
+          parentTaskId,
+          callId: id,
+          name,
+          result: result ?? { isError: true, code: outcome.status }
+        }) });
+        if (!success || signal.aborted)
+          return false;
+        const actor = await tx.doc(ActorState, conversationId);
+        const agent = await tx.doc(AgentDoc, conversationId);
+        const additions = new Set(admission.added);
+        if (name === "tool_search" && isActorToolMap(actor.tools) && object3(result.structuredOutput)) {
+          const match = result.structuredOutput;
+          for (const item of Array.isArray(match.matches) ? match.matches : [match.tool]) {
+            if (object3(item) && typeof item.name === "string" && actor.tools[item.name] === "deferred")
+              additions.add(item.name);
+          }
+        }
+        let changed = false;
+        for (const tool of additions) {
+          if (!allowed(tool, actor.tools) || !allowed(tool, agent.tools))
+            continue;
+          const filter = agent.modelTools ??= {};
+          const names = Array.isArray(filter) ? filter : filter.add ??= [];
+          if (!Array.isArray(filter) && filter.remove?.includes(tool))
+            continue;
+          if (!names.includes(tool)) {
+            names.push(tool);
+            changed = true;
+          }
+        }
+        return changed;
+      }, BACKGROUND_CONTEXT);
+      if (changed)
+        options.onToolsChanged?.();
+      signal.throwIfAborted();
+      if (!result || result.taskId !== taskId)
+        throw new McpError(-32603, "acp_tool_" + outcome.status);
+      if (name === submit && success)
+        options.onStructuredOutput?.(result.structuredOutput);
+      return mcpOutput(result);
+    } finally {
+      signal.removeEventListener("abort", abort);
+    }
+  } finally {
+    release();
+  }
+}
+function describe3(tool) {
+  return {
+    name: tool.name,
+    description: tool.description,
+    inputSchema: normalizeMcpInputSchema(tool.parameters),
+    ...tool.namespace && { _meta: { namespace: tool.namespace.name } },
+    ...tool.structuredOutputSchema && { outputSchema: tool.structuredOutputSchema }
+  };
+}
+
+class RegistrySeatDispatcher extends McpDispatcher {
+  async dispatch(...args) {
+    const response = await super.dispatch(...args);
+    const input = args[0];
+    if (object3(input) && (input.method === "initialize" || input.method === "server/discover") && response && "result" in response && object3(response.result))
+      Object.assign(response.result, { capabilities: { tools: { listChanged: true } } });
+    return response;
+  }
+}
+function createRegistrySeatDispatcher(options) {
+  const { registry, harness, conversationId, parentTaskId, structuredOutputSchema: schema } = options;
+  const check = schema !== undefined ? compile(schema).check : undefined;
+  const active = async () => {
+    options.signal?.throwIfAborted();
+    const conversation = await harness.conversation(conversationId, BACKGROUND_CONTEXT);
+    if (!conversation)
+      throw new McpError(-32002, "conversation_missing");
+    const [agent, actor, state] = await Promise.all([
+      conversation.agent(BACKGROUND_CONTEXT),
+      harness.snapshot(ActorState, conversationId, BACKGROUND_CONTEXT),
+      harness.snapshot(AgentDoc, conversationId, BACKGROUND_CONTEXT)
+    ]);
+    const selected = state?.modelTools;
+    const loaded = new Set(Array.isArray(selected) ? selected : selected?.add);
+    const policy = actor?.tools;
+    const permitted = (name) => allowed(name, policy) && allowed(name, state?.tools) && (!isActorToolMap(policy) || policy[name] !== "deferred" || loaded.has(name));
+    return {
+      tools: agent.tools.filter((tool) => tool.name !== submit && permitted(tool.name)),
+      canSubmit: permitted(submit)
+    };
+  };
+  const direct = object3(schema) && (schema.type === "object" || object3(schema.properties));
+  const structured = check && normalizeMcpInputSchema(direct ? schema : {
+    type: "object",
+    properties: { value: schema },
+    required: ["value"],
+    additionalProperties: false
+  });
+  const validateArgs = structured && compile(structured);
+  function validatedValue(args) {
+    const value = direct ? args : args.value;
+    if (validateArgs?.check(args) && check?.(value))
+      return value;
+  }
+  const submission = defineTool({
+    name: submit,
+    parameters: {},
+    description: submit,
+    callers: ["tools"],
+    structuredOutputSchema: {},
+    async execute(args, api) {
+      const source = admissions.get(registry)?.get(api.callId);
+      const value = object3(args) ? source?.validatedValue?.(args) : undefined;
+      if (value === undefined || source?.conversationId !== api.conversationId)
+        return { isError: true, output: [{ type: "text", text: "schema_invalid" }] };
+      return { structuredOutput: copyJson(value), output: [{ type: "text", text: JSON.stringify(value) }] };
+    }
+  });
+  const inFlight = new Set;
+  async function invoke(admission, args, signal) {
+    const work = nested(options, admission, args, signal);
+    inFlight.add(work);
+    try {
+      return await work;
+    } finally {
+      inFlight.delete(work);
+    }
+  }
+  const actions = {
+    inputSchema(name) {
+      if (name === submit && structured)
+        return structured;
+      return registry.snapshot().tools().findLast((entry) => entry.tool.name === name)?.tool.parameters;
+    },
+    async listTools(cursor) {
+      if (cursor !== undefined)
+        invalid3();
+      const catalog = await active();
+      const tools = catalog.tools.map(describe3);
+      if (structured && catalog.canSubmit)
+        tools.push({ name: submit, inputSchema: structured });
+      return { tools };
+    },
+    async callTool(name, args, invocation) {
+      const signal = options.signal ? AbortSignal.any([options.signal, invocation.signal]) : invocation.signal;
+      signal.throwIfAborted();
+      if (options.canInvoke && !options.canInvoke())
+        throw new McpError(-32002, "acp_parent_inactive");
+      const { tools, canSubmit } = await active();
+      signal.throwIfAborted();
+      if (name === submit && structured && canSubmit) {
+        if (validatedValue(args) === undefined)
+          throw new McpError(-32602, "schema_invalid");
+        return invoke({ conversationId, parentTaskId, tool: submission, validatedValue }, args, signal);
+      }
+      const tool = tools.find((tool) => tool.name === name);
+      if (!tool)
+        throw new McpError(-32602, "tool_forbidden");
+      return invoke({ conversationId, parentTaskId, tool }, args, signal);
+    },
+    async listResources() {
+      throw new McpError(-32601, "method_missing");
+    },
+    async readResource() {
+      throw new McpError(-32601, "method_missing");
+    }
+  };
+  return Object.assign(new RegistrySeatDispatcher(actions), {
+    async drain() {
+      await Promise.allSettled(inFlight);
+    }
+  });
+}
+
+// src/protocols/acp-driver/seat-mcp.ts
+var relay = String.raw`
+  const http = require("node:http");
+  const socketPath = process.env.RPH_SEAT_SOCKET;
+  const authorization = "Bearer " + process.env.RPH_SEAT_TOKEN;
+  delete process.env.RPH_SEAT_TOKEN;
+  if (!socketPath || !require("node:path").isAbsolute(socketPath)) process.exit(1);
+  let session, version;
+  function subscribe() {
+    const headers = { authorization, host: "seat", accept: "text/event-stream",
+      "mcp-session-id": session, "mcp-protocol-version": version };
+    http.get({ socketPath, path: "/mcp", headers }, response => {
+      if (response.statusCode !== 200) return response.resume();
+      const lines = require("node:readline").createInterface({ input: response });
+      lines.on("line", line => {
+        if (line.startsWith("data: ")) process.stdout.write(line.slice(6) + "\n");
+      });
+      lines.on("error", () => process.exit(1));
+    }).on("error", () => process.exit(1));
+  }
+  function post(line) {
+    return new Promise((resolve, reject) => {
+      const headers = { authorization, host: "seat", "content-type": "application/json" };
+      if (session) {
+        headers["mcp-session-id"] = session;
+        headers["mcp-protocol-version"] = version;
+      }
+      const request = http.request({ socketPath, method: "POST", path: "/mcp", headers }, response => {
+        if (response.statusCode !== 200 && response.statusCode !== 202) return reject();
+        if (response.headers["mcp-session-id"]) {
+          session = response.headers["mcp-session-id"];
+          version = response.headers["mcp-protocol-version"];
+          subscribe();
+        }
+        let body = "";
+        response.setEncoding("utf8").on("data", data => body += data).on("error", reject).on("end", () => {
+          if (body) process.stdout.write(body + "\n");
+          resolve();
+        });
+      });
+      request.on("error", reject).end(line);
+    });
+  }
+  // Order the handshake, then let cancellations pass outstanding calls.
+  (async () => {
+    const lines = require("node:readline").createInterface({ input: process.stdin });
+    for await (const line of lines) {
+      if (!line.trim()) continue;
+      const method = JSON.parse(line).method;
+      if (!session || method === "notifications/initialized") await post(line);
+      else void post(line).catch(() => process.exit(1));
+    }
+    process.exit(0);
+  })().catch(() => process.exit(1));
+`;
+
+class SeatMcp {
+  jail;
+  #preferredSocket;
+  #seatId;
+  #socketDir;
+  #token = randomBytes4(32).toString("hex");
+  #handler;
+  #server;
+  #streams = new Set;
+  #closing;
+  constructor(runDir, jail, seatId, dispatcher) {
+    this.jail = jail;
+    this.#seatId = seatId;
+    this.#preferredSocket = join9(runDir, "acp-mcp-" + randomBytes4(10).toString("hex") + ".sock");
+    this.#handler = this.#mount(dispatcher);
+    this.#server = createServer4((req, res) => {
+      if (req.method !== "GET" || req.url !== "/mcp" || !req.headers.accept?.includes("text/event-stream"))
+        return this.#handler.node(req, res);
+      const headers = new Headers;
+      for (const [key, value] of Object.entries(req.headers))
+        if (typeof value === "string")
+          headers.set(key, value);
+      const handler = this.#handler;
+      if (!headers.has("mcp-session-id")) {
+        res.writeHead(400).end();
+        return;
+      }
+      const url = this.httpUrl ?? "http://seat/mcp";
+      handler(new Request(url, { headers })).then((reply) => {
+        if (handler !== this.#handler || res.destroyed) {
+          res.destroy();
+          return;
+        }
+        if (reply.status !== 405) {
+          res.writeHead(reply.status).end();
+          return;
+        }
+        this.#streams.add(res);
+        res.once("close", () => this.#streams.delete(res));
+        res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
+        res.flushHeaders();
+      }).catch(() => res.destroy());
+    });
+    Object.freeze(this);
+  }
+  #mount(dispatcher) {
+    const expected = Buffer.from("Bearer " + this.#token);
+    let claimed = false;
+    return createMcpHttpHandler(dispatcher, (request) => {
+      const value = Buffer.from(request.headers.get("authorization") ?? "");
+      if (value.length !== expected.length || !timingSafeEqual(value, expected))
+        return;
+      if (!request.headers.has("mcp-session-id")) {
+        if (claimed || request.method !== "POST")
+          return;
+        if (request.headers.get("mcp-protocol-version") !== STATELESS_PROTOCOL_VERSION)
+          claimed = true;
+      }
+      return this.#seatId;
+    });
+  }
+  rebind(dispatcher) {
+    if (this.#closing)
+      throw new Error("acp_closed");
+    this.#handler.close();
+    for (const stream of this.#streams)
+      stream.end();
+    this.#streams.clear();
+    this.#token = randomBytes4(32).toString("hex");
+    this.#handler = this.#mount(dispatcher);
+  }
+  toolsChanged() {
+    const changed = JSON.stringify({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
+    for (const stream of this.#streams) {
+      if (!stream.write(`event: message
+data: ` + changed + `
+
+`))
+        stream.end();
+    }
+  }
+  get httpUrl() {
+    const address = this.#server.address();
+    if (address && typeof address !== "string")
+      return "http://127.0.0.1:" + address.port + "/mcp";
+  }
+  get socket() {
+    return this.#socketDir ? join9(this.#socketDir, "s.sock") : this.#preferredSocket;
+  }
+  static async openHttp(jail, seatId, dispatcher) {
+    const seat = new SeatMcp(dirname5(jail), jail, seatId, dispatcher);
+    try {
+      seat.#server.listen(0, "127.0.0.1");
+      await once2(seat.#server, "listening");
+      return seat;
+    } catch (error) {
+      await seat.close();
+      throw error;
+    }
+  }
+  static async open(runDir, jail, seatId, dispatcher) {
+    const seat = new SeatMcp(runDir, jail, seatId, dispatcher);
+    await seat.useRelay();
+    return seat;
+  }
+  async useRelay() {
+    if (this.#closing)
+      throw new Error("acp_closed");
+    if (this.#server.listening && !this.httpUrl)
+      return;
+    try {
+      if (this.httpUrl)
+        await this.#stop();
+      const limit = process.platform === "darwin" ? 103 : 107;
+      if (Buffer.byteLength(this.socket) > limit) {
+        const prefix = join9(resolve8(tmpdir()), "rph-acp-");
+        if (Buffer.byteLength(join9(prefix + "XXXXXX", "s.sock")) > limit)
+          throw new Error("acp_socket_path_too_long");
+        this.#socketDir = await mkdtemp2(prefix);
+        await chmod3(this.#socketDir, 448);
+      }
+      if (this.#closing)
+        throw new Error("acp_closed");
+      this.#server.listen(this.socket);
+      await once2(this.#server, "listening");
+      await chmod3(this.socket, 384);
+    } catch (error) {
+      await this.close();
+      throw error;
+    }
+  }
+  static httpBinding(seat) {
+    const url = seat.httpUrl;
+    if (!url)
+      throw new Error("acp_http_inactive");
+    return { jail: seat.jail, url, server: {
+      type: "http",
+      name: "rph-seat",
+      url,
+      headers: [{ name: "Authorization", value: "Bearer " + seat.#token }]
+    } };
+  }
+  static binding(seat) {
+    return { jail: seat.jail, socket: seat.socket, server: {
+      name: "rph-seat",
+      command: process.execPath,
+      args: ["-e", relay],
+      env: [
+        { name: "RPH_SEAT_SOCKET", value: seat.socket },
+        { name: "RPH_SEAT_TOKEN", value: seat.#token }
+      ]
+    } };
+  }
+  #stop() {
+    const closed = new Promise((resolve) => this.#server.close(() => resolve()));
+    this.#server.closeAllConnections();
+    return closed;
+  }
+  close() {
+    return this.#closing ??= (async () => {
+      const listening = this.#server.listening;
+      const socket = listening && !this.httpUrl;
+      try {
+        this.#handler.close();
+        if (listening)
+          await this.#stop();
+      } finally {
+        if (this.#socketDir)
+          await rm4(this.#socketDir, { recursive: true, force: true });
+        else if (socket)
+          await rm4(this.socket, { force: true });
+      }
+    })();
+  }
+}
+
+// src/protocols/acp-client/process.ts
+import { spawn as spawn4 } from "node:child_process";
+import { chmod as chmod4, mkdtemp as mkdtemp3, rm as rm5 } from "node:fs/promises";
+import { join as join10 } from "node:path";
+
+// src/protocols/mcp-client/process-group.ts
+import { setTimeout as delay2 } from "node:timers/promises";
+function send(pid, signal) {
+  try {
+    process.kill(pid, signal);
+    return true;
+  } catch (error) {
+    const { code } = error;
+    if (code === "ESRCH")
+      return false;
+    if (process.platform === "darwin" && pid < -1 && code === "EPERM")
+      return;
+    throw error;
+  }
+}
+async function signalGroup(pid, signal) {
+  const sent = send(-pid, signal);
+  if (sent !== undefined)
+    return sent;
+  await delay2(10);
+  return send(-pid, signal) ?? send(pid, 0);
+}
+async function reapGroup(pid, grace = 2000) {
+  if (process.platform === "win32" || pid <= 1 || !Number.isSafeInteger(pid))
+    throw new Error("invalid_group");
+  if (!await signalGroup(pid, "SIGTERM"))
+    return;
+  const until = performance.now() + grace;
+  while (performance.now() < until) {
+    await delay2(Math.min(20, until - performance.now()));
+    if (!await signalGroup(pid, 0))
+      return;
+  }
+  if (!await signalGroup(pid, "SIGKILL"))
+    return;
+  for (let i = 0;i < 100; i++) {
+    if (!await signalGroup(pid, 0))
+      return;
+    await delay2(10);
+  }
+  throw new Error("protocol_group_survived");
+}
+
+// src/protocols/acp-client/process.ts
+class AcpJail {
+  #path;
+  constructor(path) {
+    this.#path = path;
+  }
+  static async open(root) {
+    const path = await mkdtemp3(join10(root, "acp-jail-"));
+    try {
+      await chmod4(path, 448);
+      return new AcpJail(path);
+    } catch (error) {
+      await rm5(path, { force: true, recursive: true });
+      throw error;
+    }
+  }
+  static path(jail) {
+    return jail.#path;
+  }
+  close() {
+    return rm5(this.#path, { force: true, recursive: true });
+  }
+}
+var watchdog = String.raw`
+  const [pid, grace] = process.argv.slice(-2).map(Number);
+  let paths = "";
+  process.stdin.setEncoding("utf8").on("data", data => paths += data).on("end", () => {
+    const fs = require("node:fs");
+    const signal = value => {
+      try { process.kill(-pid, value); } catch (error) { if (error.code !== "ESRCH") throw error; }
+    };
+    signal("SIGTERM");
+    setTimeout(() => {
+      signal("SIGKILL");
+      if (paths) {
+        const [jail, socket] = paths.trim().split("\n").map(path => JSON.parse(path));
+        if (socket) fs.rmSync(socket, { force: true });
+        // Only SeatMcp's short-path fallback owns the socket's parent.
+        if (socket && /\/rph-acp-[^/]{6}\/s\.sock$/.test(socket)) {
+          try { fs.rmdirSync(require("node:path").dirname(socket)); }
+          catch (error) { if (error.code !== "ENOENT") throw error; }
+        }
+        fs.rmSync(jail, { recursive: true, force: true });
+      }
+    }, grace);
+  });
+`;
+function openAcpProcess(config, handlers, grace, lost, jail) {
+  const { PATH, HOME, TMPDIR, LANG } = process.env;
+  const child = spawn4(config.command, config.args ?? [], {
+    cwd: jail ? AcpJail.path(jail) : config.cwd,
+    detached: true,
+    stdio: ["pipe", "pipe", "ignore"],
+    env: { PATH, HOME, TMPDIR, LANG, ...config.env }
+  });
+  const { pid } = child;
+  const exit = Promise.withResolvers();
+  let stopping;
+  const disconnected = () => {
+    if (!stopping)
+      lost(new Error("acp_transport_lost"));
+  };
+  child.stdin.on("error", disconnected);
+  child.stdout.on("error", disconnected);
+  child.stdout.on("data", handlers.onStdout);
+  child.stdout.once("end", () => {
+    const timer = setTimeout(disconnected, 25);
+    exit.promise.then(() => clearTimeout(timer));
+  });
+  child.once("error", (error) => {
+    exit.resolve();
+    lost(error);
+  });
+  child.once("exit", () => {
+    exit.resolve();
+    if (!stopping)
+      lost(new Error("acp_process_exited"));
+  });
+  const guard = pid && pid > 1 ? spawn4(process.execPath, ["-e", watchdog, String(pid), String(grace)], {
+    detached: true,
+    stdio: ["pipe", "ignore", "ignore"],
+    env: { PATH, TMPDIR }
+  }) : undefined;
+  const guarded = Promise.withResolvers();
+  if (guard) {
+    guard.once("error", () => {
+      guarded.resolve();
+      disconnected();
+    });
+    guard.once("exit", () => {
+      guarded.resolve();
+      disconnected();
+    });
+    guard.stdin.on("error", disconnected);
+    if (jail)
+      guard.stdin.write(JSON.stringify(AcpJail.path(jail)) + `
+`);
+  }
+  function reap() {
+    return stopping ??= (async () => {
+      try {
+        if (pid && pid > 1)
+          await reapGroup(pid, grace);
+        await exit.promise;
+      } finally {
+        child.stdin.destroy();
+        child.stdout.destroy();
+        if (guard) {
+          guard.kill("SIGKILL");
+          await guarded.promise;
+        }
+      }
+    })();
+  }
+  return {
+    pid,
+    trackSocket(socket) {
+      if (jail)
+        guard?.stdin.write(JSON.stringify(socket) + `
+`);
+    },
+    exited: exit.promise,
+    write: (data) => child.stdin.write(data),
+    closeStdin: reap,
+    close: reap,
+    reap
+  };
+}
+
+// src/protocols/acp-driver/driver.ts
+import { resolve as resolve9 } from "node:path";
+function missingSession(error) {
+  if (!(error instanceof McpError))
+    return false;
+  const data = object3(error.data) ? error.data : {};
+  return [error.message, data.code, data.type, data.reason].some((value) => typeof value === "string" && /^session[ _-]not[ _-]found(?:$|:)/i.test(value));
+}
+function faultCode(error) {
+  if (!(error instanceof Error))
+    return "execution_error";
+  if (error.message === "schema_invalid" || error.message === "policy_refusal" || error.message === "invalid_effort" || error.message === "auth_expired" || error.message === "quota_exceeded" || error.message === "process_exited" || error.message === "transport_lost" || error.message === "cancelled")
+    return error.message;
+  if (error instanceof McpError) {
+    const data = object3(error.data) ? error.data : {};
+    const reason = [error.message, data.code, data.type, data.status].join(" ");
+    if (error.code === -32000 || error.code === 401 || /\b(?:oauth|auth(?:entication)?)(?:\b|_)|unauthori[sz]ed|sign.in|token.expired|\b401\b/i.test(reason))
+      return "auth_expired";
+    if (error.code === 429 || /quota|rate.limit|resource.exhausted|\b429\b/i.test(reason))
+      return "quota_exceeded";
+  }
+  if (error.message === "acp_process_exited")
+    return "process_exited";
+  if (error.message === "acp_transport_lost")
+    return "transport_lost";
+  if (error.name === "AbortError" || error.message === "acp_revoked" || error.message === "acp_closed")
+    return "cancelled";
+  return "execution_error";
+}
+async function settled3(...work) {
+  const failed = (await Promise.allSettled(work)).find((item) => item.status === "rejected");
+  if (failed)
+    throw failed.reason;
+}
+
+class AcpSeatDriver {
+  #options;
+  #client;
+  #seat;
+  #jail;
+  #sessionId;
+  #attachment = "new";
+  #sessionInfo = {};
+  #model;
+  #effort;
+  #completed;
+  #interrupt;
+  #fault;
+  #closing;
+  constructor(options, seat, jail) {
+    this.#jail = jail;
+    this.#options = options;
+    this.#seat = seat;
+    const { config, gate, callbacks, reapGraceMs } = options;
+    this.#client = new AcpClient(config, gate, {
+      onUpdate: (event, replay) => {
+        this.#reported(event.update);
+        return callbacks?.onUpdate?.(event, replay);
+      },
+      requestPermission: async (request, signal) => callbacks?.requestPermission ? callbacks.requestPermission(request, signal) : cancelled(),
+      onEnd: (id, stop) => {
+        if (stop) {
+          this.#reported(stop);
+          this.#completed = Object.freeze({
+            provider: "acp/" + config.name,
+            model: this.#model,
+            effort: this.#effort,
+            timestamp: Date.now()
+          });
+        }
+        return callbacks?.onEnd?.(id, stop, this.#completed);
+      },
+      onClose: (error) => {
+        if (!this.#closing && error)
+          this.#fail(error);
+        callbacks?.onClose?.(error);
+      }
+    }, { seat, jail, reapGraceMs, drainMs: options.drainMs });
+  }
+  static async mountSeat(input) {
+    const options = { ...input, config: structuredClone(input.config) };
+    const { seatId, config, gate, dispatcher, signal, sessionId } = options;
+    const lifetime = gate.require(config);
+    signal?.throwIfAborted();
+    if (process.platform === "win32")
+      throw new Error("acp_posix_required");
+    if (!seatId || /[\/\\\0]/.test(seatId))
+      throw new Error("invalid_seat_id");
+    const runDir = resolve9(options.runDir);
+    const workspace = await AcpJail.open(runDir);
+    const jail = AcpJail.path(workspace);
+    let seat, driver;
+    try {
+      seat = options.transport === "uds" ? await SeatMcp.open(runDir, jail, seatId, dispatcher) : await SeatMcp.openHttp(jail, seatId, dispatcher);
+      lifetime.throwIfAborted();
+      signal?.throwIfAborted();
+      driver = new AcpSeatDriver(options, seat, workspace);
+      signal?.addEventListener("abort", driver.#abort, { once: true });
+      await driver.#attach(sessionId, options.forkFrom, options.recoverMissingSession);
+      lifetime.throwIfAborted();
+      signal?.throwIfAborted();
+      return driver;
+    } catch (error) {
+      if (driver) {
+        driver.#fail(error);
+        await driver.close();
+      } else {
+        try {
+          await seat?.close();
+        } finally {
+          await workspace.close();
+        }
+      }
+      throw error;
+    }
+  }
+  get sessionId() {
+    return this.#sessionId;
+  }
+  get attachment() {
+    return this.#attachment;
+  }
+  get sessionInfo() {
+    return structuredClone(this.#sessionInfo);
+  }
+  get agentCapabilities() {
+    return this.#client.agentCapabilities;
+  }
+  get closed() {
+    return !!this.#closing;
+  }
+  get pid() {
+    return this.#client.pid;
+  }
+  #request() {
+    return { cwd: this.#seat.jail, mcpServers: this.#options.config.mcpServers ?? [] };
+  }
+  #attached(kind, id, result) {
+    const resume = kind === "load" && this.#sessionId === id;
+    this.#sessionInfo = resume ? { ...this.#sessionInfo, ...result } : result;
+    if (!resume)
+      this.#model = this.#effort = undefined;
+    this.#sessionId = id;
+    this.#attachment = kind;
+    this.#reported(result);
+  }
+  async#attach(sessionId, forkFrom, recoverMissing = false) {
+    const { agentCapabilities } = await this.#client.initialize();
+    const capabilities = agentCapabilities.sessionCapabilities;
+    if (forkFrom && object3(capabilities) && capabilities.fork) {
+      try {
+        await this.forkSession(forkFrom);
+        return;
+      } catch (error) {
+        if (!(error instanceof McpError && error.code === -32601) && !(recoverMissing && missingSession(error)))
+          throw error;
+        this.#seat.rebind(this.#options.dispatcher);
+      }
+    } else if (!forkFrom && sessionId !== undefined) {
+      try {
+        const info = await this.#client.loadSession({ ...this.#request(), sessionId });
+        this.#attached("load", sessionId, info);
+        return;
+      } catch (error) {
+        if (!recoverMissing || !missingSession(error))
+          throw error;
+        this.#seat.rebind(this.#options.dispatcher);
+      }
+    }
+    const result = await this.#client.newSession(this.#request());
+    this.#attached("new", result.sessionId, result);
+  }
+  async reattach(dispatcher, sessionId, forkFrom) {
+    if (this.#interrupt || this.#closing)
+      throw new Error("acp_unavailable");
+    this.#options.dispatcher = dispatcher;
+    this.#seat.rebind(dispatcher);
+    await this.#attach(sessionId, forkFrom, true);
+  }
+  async forkSession(sessionId = this.#sessionId) {
+    const result = await this.#client.forkSession({ ...this.#request(), sessionId });
+    this.#attached("fork", result.sessionId, result);
+    return result;
+  }
+  async setModel(modelId) {
+    const result = await this.#client.setModel(this.#sessionId, modelId);
+    this.#model = modelId;
+    this.#reported(result);
+    return result;
+  }
+  async setConfigOption(configId, value) {
+    const result = await this.#client.setConfigOption(this.#sessionId, configId, value);
+    if (configId === "thought_level")
+      this.#effort = value;
+    this.#reported(result);
+    return result;
+  }
+  toolsChanged() {
+    this.#seat.toolsChanged();
+  }
+  cancel() {
+    return this.#client.cancel(this.#sessionId);
+  }
+  #reported(info) {
+    if (object3(info.models) && typeof info.models.currentModelId === "string")
+      this.#model = info.models.currentModelId;
+    if (Array.isArray(info.configOptions)) {
+      for (const option of info.configOptions) {
+        if (!object3(option) || typeof option.currentValue !== "string")
+          continue;
+        if (option.category === "model")
+          this.#model = option.currentValue;
+        if (option.category === "thought_level" || option.id === "effort")
+          this.#effort = option.currentValue;
+      }
+    }
+    for (const fields of [info, info._meta]) {
+      if (!object3(fields))
+        continue;
+      if (typeof fields.model === "string")
+        this.#model = fields.model;
+      if (typeof fields.effort === "string")
+        this.#effort = fields.effort;
+    }
+  }
+  async prompt(prompt, signal) {
+    if (this.#closing)
+      throw new Error("acp_closed");
+    if (this.#interrupt)
+      throw new Error("session_busy");
+    signal?.throwIfAborted();
+    const cancel = () => {
+      this.cancel().catch((error) => this.#fail(error));
+    };
+    const interrupted = Promise.withResolvers();
+    this.#interrupt = interrupted.reject;
+    this.#completed = undefined;
+    signal?.addEventListener("abort", cancel, { once: true });
+    try {
+      const stop = await Promise.race([
+        this.#client.prompt({ sessionId: this.#sessionId, prompt }),
+        interrupted.promise
+      ]);
+      await this.#fault;
+      return { ...stop, provenance: this.#completed };
+    } catch (error) {
+      this.#fail(error);
+      await this.#fault;
+      throw error;
+    } finally {
+      signal?.removeEventListener("abort", cancel);
+      this.#interrupt = undefined;
+    }
+  }
+  #abort = () => this.#fail(new DOMException("acp_cancelled", "AbortError"));
+  #fail(error) {
+    if (this.#fault)
+      return;
+    const code = faultCode(error);
+    const message = error instanceof McpError ? code + " (" + error.code + ")" : code;
+    const fault = Object.freeze({ seatId: this.#options.seatId, code, message, retryable: true, at: Date.now() });
+    this.#fault = Promise.resolve().then(() => this.#options.onFault(fault));
+    this.#interrupt?.(error);
+    this.#shutdown().catch(() => {});
+  }
+  #shutdown() {
+    if (this.#closing)
+      return this.#closing;
+    this.#options.signal?.removeEventListener("abort", this.#abort);
+    const cleanup = settled3(this.#seat.close(), this.#client.close()).finally(() => this.#jail.close());
+    return this.#closing = this.#fault ? settled3(cleanup, this.#fault) : cleanup;
+  }
+  close() {
+    if (this.#interrupt && !this.#fault)
+      this.#abort();
+    return this.#shutdown();
+  }
+  dispose() {
+    return this.close();
+  }
+}
+// src/protocols/acp-client/client.ts
+function createAgyAcpConfig(options = {}) {
+  const { isolatedDirs, processPerSession, extraArgs, cwd } = options;
+  return {
+    name: "agy",
+    transport: "acp",
+    command: options.binaryPath ?? "agy",
+    args: [
+      "acp",
+      "--stdio",
+      ...processPerSession !== false ? ["--process-per-session"] : [],
+      ...isolatedDirs ? [
+        "--app-data-dir",
+        "antigravity-cli",
+        "--gemini-dir",
+        isolatedDirs.geminiDir,
+        "--include-default-customizations=false",
+        "--disable-telemetry"
+      ] : [],
+      ...extraArgs ?? []
+    ],
+    env: { ...isolatedDirs ? { HOME: isolatedDirs.baseDir } : {}, ...options.env },
+    ...cwd ? { cwd } : {}
+  };
+}
+
+class AcpClient {
+  #callbacks;
+  #transport;
+  #seat;
+  #drainMs;
+  #jail;
+  #capabilities;
+  #process;
+  #peer;
+  #gate;
+  #config;
+  #turns = new Map;
+  #lifetime;
+  #starting;
+  #closing;
+  constructor(config, gate, callbacks = {}, options = {}) {
+    this.#config = structuredClone(config);
+    this.#gate = gate;
+    this.#callbacks = callbacks;
+    if (options.seat) {
+      this.#seat = options.seat;
+      if (this.#config.mcpServers?.some((server) => server.name === "rph-seat"))
+        throw new Error("acp_duplicate_server");
+    }
+    const { command, args, env, cwd, maxMessageBytes } = this.#config;
+    const grace = options.reapGraceMs ?? 2000;
+    if (!Number.isSafeInteger(grace) || grace < 0 || grace > 2 ** 31 - 1)
+      throw new Error("invalid_reap_grace");
+    this.#drainMs = options.drainMs ?? 2000;
+    if (!Number.isSafeInteger(this.#drainMs) || this.#drainMs < 0 || this.#drainMs > 2 ** 31 - 1)
+      throw new Error("invalid_acp_drain");
+    const owned = options.jail;
+    const jail = this.#jail = owned ? AcpJail.path(owned) : this.#seat && SeatMcp.binding(this.#seat).jail;
+    if (this.#seat && this.#seat.jail !== jail)
+      throw new Error("acp_invalid_jail");
+    this.#transport = process.platform === "win32" ? new StdioTransport({ command, args, env, cwd: jail ?? cwd, maxMessageBytes, closeTimeoutMs: grace, inheritEnv: false }) : new PipeTransport({ maxMessageBytes, closeTimeoutMs: grace, open: async (handlers) => {
+      this.#lifetime.throwIfAborted();
+      return this.#process = openAcpProcess(jail ? { ...this.#config, cwd: jail } : this.#config, handlers, grace, (error) => void this.close(error), owned);
+    } });
+    this.#peer = new AcpPeer((message) => this.#transport.send(message), this.#receive.bind(this));
+    this.#transport.onMessage((input) => {
+      this.#peer.receive(input).then((reply) => {
+        if (reply?.id === null)
+          throw new Error("acp_protocol_error");
+        if (reply)
+          return this.#transport.send({ ...reply, id: reply.id });
+      }).catch((error) => this.close(error));
+    });
+    this.#transport.onError((error) => void this.close(error));
+    this.#transport.onClose(() => void this.close(new Error("acp_process_exited")));
+  }
+  get agentCapabilities() {
+    return this.#capabilities && structuredClone(this.#capabilities);
+  }
+  get pid() {
+    return this.#transport instanceof StdioTransport ? this.#transport.pid : this.#process?.pid;
+  }
+  #revoke = () => {
+    this.close(new Error("acp_revoked"));
+  };
+  async initialize(params = { protocolVersion: 1, clientCapabilities: {} }) {
+    if (this.#closing)
+      throw new Error("acp_closed");
+    if (!this.#starting) {
+      this.#lifetime = this.#gate.require(this.#config);
+      this.#lifetime.addEventListener("abort", this.#revoke, { once: true });
+      this.#starting = this.#transport.start().then(() => this.#peer.request("initialize", params)).then(async (agent) => {
+        if (agent.protocolVersion !== 1 || !object3(agent.agentCapabilities))
+          invalid3();
+        this.#capabilities = structuredClone(agent.agentCapabilities);
+        const mcp = this.#capabilities.mcpCapabilities;
+        if (this.#seat && !(this.#seat.httpUrl && object3(mcp) && mcp.http === true)) {
+          await this.#seat.useRelay();
+          this.#process?.trackSocket(this.#seat.socket);
+        }
+        return agent;
+      }).catch(async (error) => {
+        await this.close(error);
+        throw error;
+      });
+    }
+    return this.#starting;
+  }
+  #session(input) {
+    this.#gate.require(this.#config);
+    const snapshot = structuredClone(input);
+    const cwd = this.#jail ?? this.#config.cwd ?? process.cwd();
+    if (snapshot.cwd !== cwd || !Array.isArray(snapshot.mcpServers) || configFingerprint(snapshot.mcpServers) !== configFingerprint(this.#config.mcpServers ?? []))
+      throw new Error("connection_disabled");
+    if (this.#seat)
+      snapshot.mcpServers.unshift(this.#seat.httpUrl ? SeatMcp.httpBinding(this.#seat).server : SeatMcp.binding(this.#seat).server);
+    return snapshot;
+  }
+  async newSession(input = { cwd: this.#jail ?? this.#config.cwd ?? process.cwd(), mcpServers: this.#config.mcpServers ?? [] }) {
+    await this.initialize();
+    const request = this.#session(input);
+    const result = await this.#peer.request("session/new", request);
+    if (typeof result.sessionId !== "string" || !result.sessionId)
+      invalid3();
+    return result;
+  }
+  async loadSession(input) {
+    return this.#turn(input.sessionId, () => this.#peer.request("session/load", this.#session(input)), true);
+  }
+  async forkSession(input) {
+    await this.initialize();
+    const result = await this.#peer.request("session/fork", this.#session(input));
+    if (typeof result.sessionId !== "string" || !result.sessionId || result.sessionId === input.sessionId)
+      invalid3();
+    return result;
+  }
+  async setModel(sessionId, modelId) {
+    await this.initialize();
+    return this.#peer.request("session/set_model", { sessionId, modelId });
+  }
+  async setConfigOption(sessionId, configId, value) {
+    await this.initialize();
+    return this.#peer.request("session/set_config_option", { sessionId, configId, value });
+  }
+  async prompt(input) {
+    const request = structuredClone(input);
+    return this.#turn(request.sessionId, async (turn) => {
+      await this.initialize();
+      if (turn.controller.signal.aborted)
+        return { stopReason: "cancelled" };
+      turn.sent = true;
+      const stop = await this.#peer.request("session/prompt", request).catch((error) => {
+        if (turn.controller.signal.aborted && error instanceof McpError && error.code === -32800)
+          return { stopReason: "cancelled" };
+        throw error;
+      });
+      if (turn.controller.signal.aborted)
+        return { ...stop, stopReason: "cancelled" };
+      if (!["end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"].includes(stop.stopReason))
+        invalid3();
+      return stop;
+    });
+  }
+  async#turn(sessionId, run, replay = false) {
+    if (this.#turns.has(sessionId))
+      throw new Error("session_busy");
+    const turn = {
+      sent: false,
+      replay,
+      controller: new AbortController,
+      permissions: new Set,
+      done: Promise.withResolvers(),
+      updates: Promise.resolve()
+    };
+    this.#turns.set(sessionId, turn);
+    let result;
+    try {
+      if (replay)
+        await this.initialize();
+      result = await run(turn);
+      return result;
+    } catch (error) {
+      if (this.#seat && !replay)
+        this.close(error instanceof Error ? error : new Error("acp_execution_error"));
+      throw error;
+    } finally {
+      turn.controller.abort();
+      await turn.updates;
+      await Promise.allSettled(turn.permissions);
+      try {
+        if (!replay)
+          await this.#callbacks.onEnd?.(sessionId, result);
+        if (turn.error)
+          throw turn.error;
+      } finally {
+        this.#turns.delete(sessionId);
+        turn.done.resolve();
+      }
+    }
+  }
+  async#receive(method, params, notification) {
+    const { sessionId, update, options, toolCall } = params;
+    if (typeof sessionId !== "string")
+      throw new McpError(-32601, "method_missing");
+    const turn = this.#turns.get(sessionId);
+    if (!turn || turn.controller.signal.aborted)
+      return cancelled();
+    if (notification && method === "session/update") {
+      if (!object3(update) || typeof update.sessionUpdate !== "string")
+        invalid3();
+      turn.updates = turn.updates.then(async () => {
+        if (!turn.error)
+          await this.#callbacks.onUpdate?.(params, turn.replay);
+      }).catch((error) => {
+        turn.error = error;
+        this.close(error);
+      });
+      return;
+    }
+    if (notification || method !== "session/request_permission")
+      throw new McpError(-32601, "method_missing");
+    if (!object3(toolCall) || typeof toolCall.toolCallId !== "string" || !Array.isArray(options) || !options.every((option) => object3(option) && typeof option.optionId === "string" && typeof option.kind === "string" && typeof option.name === "string") || new Set(options.map((o) => o.optionId)).size !== options.length)
+      invalid3();
+    const request = params;
+    await turn.updates;
+    const { signal } = turn.controller;
+    if (turn.replay || signal.aborted || turn.error || !this.#callbacks.requestPermission)
+      return cancelled();
+    const pending = this.#callbacks.requestPermission(request, signal);
+    turn.permissions.add(pending);
+    try {
+      const answer = await pending;
+      return signal.aborted ? cancelled() : decision(request, answer);
+    } finally {
+      turn.permissions.delete(pending);
+    }
+  }
+  async cancel(sessionId) {
+    const turn = this.#turns.get(sessionId);
+    if (!turn || turn.replay)
+      return;
+    return turn.cancelling ??= (async () => {
+      const send = turn.sent && !turn.controller.signal.aborted;
+      turn.controller.abort();
+      let timer;
+      try {
+        await Promise.race([
+          Promise.all([send && this.#peer.notify("session/cancel", { sessionId }), turn.done.promise]),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error("acp_cancel_timeout")), this.#drainMs);
+          })
+        ]);
+      } catch (error) {
+        await this.close(error instanceof Error ? error : new Error("acp_cancel_failed"));
+        throw error;
+      } finally {
+        clearTimeout(timer);
+      }
+    })();
+  }
+  close(error) {
+    if (this.#closing)
+      return this.#closing;
+    this.#closing = Promise.resolve().then(async () => {
+      await Promise.all([this.#process?.reap(), this.#transport.close()]);
+    });
+    this.#lifetime?.removeEventListener("abort", this.#revoke);
+    for (const turn of this.#turns.values())
+      turn.controller.abort();
+    this.#peer.close(error);
+    this.#callbacks.onClose?.(error);
+    return this.#closing;
+  }
+}
+
+// src/protocols/acp/isolation.ts
+import { randomUUID as randomUUID6 } from "node:crypto";
+import { constants as constants3 } from "node:fs";
+import { chmod as chmod5, lstat as lstat3, mkdir as mkdir7, open as open5, readlink, rename as rename5, rm as rm6, symlink, writeFile as writeFile4 } from "node:fs/promises";
+import { join as join11, resolve as resolve10 } from "node:path";
+var rules = compile(arr(str()));
+var deny = ["read_file(*)", "write_file(*)", "command(*)"];
+function code2(error) {
+  return error.code;
+}
+async function directory(path) {
+  try {
+    await mkdir7(path, { mode: 448 });
+  } catch (error) {
+    if (code2(error) !== "EEXIST")
+      throw error;
+  }
+  const stat = await lstat3(path);
+  if (!stat.isDirectory() || process.getuid && stat.uid !== process.getuid())
+    throw new Error("acp_invalid_directory");
+  if ((stat.mode & 511) !== 448)
+    await chmod5(path, 448);
+}
+async function alias(path, target) {
+  try {
+    await symlink(target, path, "dir");
+  } catch (error) {
+    if (code2(error) !== "EEXIST")
+      throw error;
+    if (await readlink(path) !== target)
+      throw new Error("acp_profile_conflict");
+  }
+}
+async function settings(dir) {
+  const path = join11(dir, "settings.json");
+  let current = {};
+  try {
+    const file = await open5(path, constants3.O_RDONLY | constants3.O_NOFOLLOW | constants3.O_NONBLOCK);
+    try {
+      const info = await file.stat();
+      if (!info.isFile() || info.nlink !== 1)
+        throw new Error("acp_invalid_settings");
+      try {
+        current = JSON.parse(await file.readFile("utf8"));
+      } catch {
+        throw new Error("acp_invalid_settings");
+      }
+    } finally {
+      await file.close();
+    }
+  } catch (error) {
+    if (code2(error) !== "ENOENT")
+      throw error;
+  }
+  if (!object3(current))
+    throw new Error("acp_invalid_settings");
+  const permissions = current.permissions === undefined ? {} : current.permissions;
+  if (!object3(permissions))
+    throw new Error("acp_invalid_settings");
+  const prior = permissions.deny === undefined ? [] : permissions.deny;
+  if (!rules.check(prior))
+    throw new Error("acp_invalid_settings");
+  if (deny.every((item) => prior.includes(item)))
+    return;
+  const next = { ...current, permissions: { ...permissions, deny: [...new Set([...prior, ...deny])] } };
+  const temp = path + "." + randomUUID6();
+  try {
+    await writeFile4(temp, JSON.stringify(next, null, 2) + `
+`, { flag: "wx", mode: 384 });
+    await rename5(temp, path);
+  } finally {
+    await rm6(temp, { force: true });
+  }
+}
+async function ensureAcpIsolatedDirs(rootDir, connectionId) {
+  if (!rootDir || !/^[a-zA-Z0-9_-][a-zA-Z0-9._-]*$/.test(connectionId))
+    throw new Error("acp_invalid_profile");
+  const root = resolve10(rootDir);
+  await mkdir7(root, { recursive: true, mode: 448 });
+  const profiles = join11(root, "acp");
+  const baseDir = join11(profiles, connectionId);
+  const appDataDir = join11(baseDir, "app-data"), geminiDir = join11(baseDir, "gemini");
+  for (const path of [profiles, baseDir, appDataDir, geminiDir])
+    await directory(path);
+  await alias(join11(baseDir, ".gemini"), "gemini");
+  await alias(join11(geminiDir, "antigravity-cli"), "../app-data");
+  await Promise.all([settings(geminiDir), settings(appDataDir)]);
+  return { baseDir, appDataDir, geminiDir };
+}
+
+// src/protocols/acp/discovery.ts
+var effort2 = compile(ModelThinkingLevelSchema);
+function options(info, category) {
+  if (!Array.isArray(info.configOptions))
+    return [];
+  const config = info.configOptions.filter(object3).find((item) => item.id === category || item.category === category);
+  if (!Array.isArray(config?.options))
+    return [];
+  return config.options.filter(object3).flatMap((option) => Array.isArray(option.options) ? option.options.filter(object3) : [option]);
+}
+function positive3(...values) {
+  return values.find((value) => typeof value === "number" && Number.isSafeInteger(value) && value > 0);
+}
+function acpModelCatalog(info, defaults) {
+  const models = new Map;
+  const variants = new Map;
+  const levels = [...new Set(options(info, "thought_level").map((item) => item.value).filter(effort2.check))];
+  for (const item of options(info, "model")) {
+    if (typeof item.value === "string" && item.value)
+      models.set(item.value, item);
+  }
+  const available = object3(info.models) && Array.isArray(info.models.availableModels) ? info.models.availableModels.filter(object3) : [];
+  for (const item of available) {
+    const id = item.modelId;
+    if (typeof id !== "string" || !id)
+      continue;
+    const base = id.slice(0, id.lastIndexOf("-"));
+    const level = id.slice(id.lastIndexOf("-") + 1);
+    if (!models.has(id) && models.has(base) && effort2.check(level)) {
+      const group = variants.get(base) ?? {};
+      group[level] = id;
+      variants.set(base, group);
+    } else
+      models.set(id, { ...item, ...models.get(id) });
+  }
+  const descriptors = [];
+  for (const [id, item] of models) {
+    const variantModelIds = variants.get(id) ?? {};
+    const variantLevels = MODEL_THINKING_LEVELS.filter((level) => variantModelIds[level]);
+    const supportedThinkingLevels = variantLevels.length ? variantLevels : levels.length ? [...levels] : ["off"];
+    const sample = available.find((model) => Object.values(variantModelIds).includes(String(model.modelId)));
+    descriptors.push({
+      id,
+      name: typeof item.name === "string" && item.name ? item.name : id,
+      provider: defaults.provider ?? defaults.connectionId,
+      api: "acp",
+      transport: "acp",
+      input: ["text"],
+      baseUrl: "",
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      supportedThinkingLevels,
+      variantModelIds,
+      supportsStructuredOutput: true,
+      reasoning: supportedThinkingLevels.some((level) => level !== "off"),
+      thinkingLevelMap: Object.fromEntries(MODEL_THINKING_LEVELS.map((level) => [level, supportedThinkingLevels.includes(level) ? level : null])),
+      contextWindow: positive3(item.contextWindow, sample?.contextWindow, defaults.contextWindow, 128000),
+      maxTokens: positive3(item.maxTokens, sample?.maxTokens, defaults.maxTokens, 4096)
+    });
+  }
+  return descriptors;
+}
+
+// src/protocols/acp/prompt.ts
+init_transcript();
+function actorPrompt(context, replay) {
+  const { messages } = normalizeContext(context);
+  const prompt = [];
+  const previous = replay ? -1 : messages.findLastIndex((message) => message.role === "assistant");
+  const system = getCurrentSystemPrompt(messages);
+  if (system && previous < 0)
+    prompt.push({ type: "text", text: system });
+  for (let i = previous + 1;i < messages.length; i++) {
+    const message = messages[i];
+    if (message.role === "system") {
+      if (previous >= 0) {
+        const update = getCurrentSystemPrompt([message]);
+        if (update)
+          prompt.push({ type: "text", text: update });
+      }
+    } else if (message.role === "user") {
+      if (typeof message.content === "string")
+        prompt.push({ type: "text", text: message.content });
+      else
+        for (const part of message.content)
+          prompt.push(part.type === "image" ? { type: "image", data: part.data, mimeType: part.mimeType } : { type: "text", text: part.text });
+    } else {
+      const content = message.content.flatMap((part) => part.type === "thinking" ? [] : part.type === "toolCall" ? [{ type: part.type, name: part.name, arguments: part.arguments }] : [part]);
+      if (content.length)
+        prompt.push({ type: "text", text: JSON.stringify({
+          role: message.role,
+          content,
+          ...message.role === "toolResult" && { toolName: message.toolName, isError: message.isError }
+        }) });
+    }
+  }
+  if (!prompt.length)
+    throw new Error("acp_missing_prompt");
+  return prompt;
+}
+
+class AcpSchemaError extends Error {
+  code = "schema_invalid";
+  constructor() {
+    super("schema_invalid");
+  }
+}
+function structuredTurn(schema) {
+  let validator;
+  try {
+    validator = compile(schema);
+  } catch {
+    throw new AcpSchemaError;
+  }
+  const { check } = validator;
+  let captured;
+  return {
+    submit(value) {
+      if (!check(value))
+        throw new AcpSchemaError;
+      captured = value;
+    },
+    output(text) {
+      if (captured !== undefined)
+        return captured;
+      let value;
+      try {
+        value = JSON.parse(text);
+      } catch {
+        return;
+      }
+      return check(value) ? value : undefined;
+    },
+    repair() {
+      return [{ type: "text", text: JSON.stringify({
+        code: "schema_invalid",
+        tool: "submit_structured_output",
+        inputSchema: schema
+      }) }];
+    }
+  };
+}
+
+// src/protocols/acp/semaphore.ts
+class AcpPromptSemaphore {
+  maxConcurrentAcpPrompts;
+  #pools = new Map;
+  constructor(maxConcurrentAcpPrompts = 2) {
+    this.maxConcurrentAcpPrompts = maxConcurrentAcpPrompts;
+    this.#validate(maxConcurrentAcpPrompts);
+  }
+  #validate(limit) {
+    if (!Number.isSafeInteger(limit) || limit < 1)
+      throw new RangeError("invalid_acp_concurrency");
+  }
+  async acquire(connectionId, signal, limit = this.maxConcurrentAcpPrompts) {
+    signal?.throwIfAborted();
+    this.#validate(limit);
+    const pool = this.#pools.get(connectionId) ?? { inUse: 0, limit, waiting: new Set };
+    pool.limit = limit;
+    this.#pools.set(connectionId, pool);
+    const waiter = {
+      ready: Promise.withResolvers(),
+      signal,
+      cancel: () => {
+        if (!pool.waiting.delete(waiter))
+          return;
+        waiter.ready.reject(signal?.reason);
+        this.#drain(connectionId, pool);
+      }
+    };
+    pool.waiting.add(waiter);
+    signal?.addEventListener("abort", waiter.cancel, { once: true });
+    this.#drain(connectionId, pool);
+    return waiter.ready.promise;
+  }
+  #drain(id, pool) {
+    for (const waiter of pool.waiting) {
+      if (pool.inUse >= pool.limit)
+        break;
+      pool.waiting.delete(waiter);
+      waiter.signal?.removeEventListener("abort", waiter.cancel);
+      pool.inUse++;
+      let released = false;
+      waiter.ready.resolve(() => {
+        if (released)
+          return;
+        released = true;
+        pool.inUse--;
+        this.#drain(id, pool);
+      });
+    }
+    if (!pool.inUse && !pool.waiting.size)
+      this.#pools.delete(id);
+  }
+}
+
+// src/protocols/acp/runtime.ts
+var AcpSessionDoc = defineDoc({
+  kind: "rph.acp.session",
+  scope: "conversation",
+  version: 1,
+  history: "rewindable",
+  fork: "asOf",
+  initial: () => ({}),
+  checkpointWhen: () => true
+});
+
+class AcpActorRuntime {
+  #options;
+  #semaphore;
+  #warm = new Map;
+  #running = new Map;
+  #closing;
+  constructor(options) {
+    this.#options = options;
+    this.#semaphore = options.semaphore ?? new AcpPromptSemaphore(options.maxConcurrentAcpPrompts);
+  }
+  streamTurn(input) {
+    const stream = createAssistantMessageEventStream();
+    const { conversationId: id, resolved } = input;
+    const message = acpMessage(resolved.modelId, resolved.provider);
+    const running = { stop: new AbortController, drained: Promise.withResolvers() };
+    const signal = input.signal ? AbortSignal.any([input.signal, running.stop.signal]) : running.stop.signal;
+    const events = input.onStreamEvent ?? this.#options.onStreamEvent;
+    const run = async () => {
+      if (this.#closing || this.#running.has(id))
+        throw new Error("acp_unavailable");
+      this.#running.set(id, running);
+      signal.throwIfAborted();
+      stream.push({ type: "start", partial: message });
+      const stop = await this.#run(input, signal, stream, message);
+      const reason = stop.stopReason === "max_tokens" || stop.stopReason === "max_turn_requests" ? "length" : "stop";
+      const result = {
+        ...message,
+        stopReason: reason,
+        rawStopReason: stop.stopReason,
+        ...stop.provenance.model && { responseModel: stop.provenance.model },
+        ...stop.provenance.effort && { providerThinkingLevel: stop.provenance.effort }
+      };
+      stream.push({ type: "done", reason, message: result });
+    };
+    run().catch((error) => {
+      const code = signal.aborted ? "cancelled" : faultCode(error);
+      const reason = code === "cancelled" ? "aborted" : "error";
+      stream.push({ type: "error", reason, error: { ...message, stopReason: reason, errorMessage: code } });
+      if (reason === "aborted")
+        this.#options.log?.info("acp.session.cancelled", { conversationId: id });
+      else {
+        const event = { kind: "error", conversationId: String(id), code, message: code, recoverable: true };
+        events?.(event);
+      }
+    }).finally(() => {
+      stream.end();
+      if (this.#running.get(id) === running)
+        this.#running.delete(id);
+      running.drained.resolve();
+    });
+    return stream;
+  }
+  async#fault(id, fault) {
+    if (this.#options.onFault)
+      return this.#options.onFault(fault);
+    const { harness } = this.#options;
+    const current = await harness.snapshot(MuxSeatsDocToken, "roster", BACKGROUND_CONTEXT);
+    if (current?.seats[fault.seatId]?.conversationId !== id)
+      return;
+    await harness.commit(async (tx) => {
+      const roster = await tx.doc(MuxSeatsDocToken, "roster", null);
+      if (roster.seats[fault.seatId]?.conversationId !== id)
+        return;
+      const code = fault.code === "schema_invalid" || fault.code === "policy_refusal" || fault.code === "invalid_effort" ? "execution_error" : fault.code;
+      await reportSeatFault(tx, { ...fault, code });
+    }, BACKGROUND_CONTEXT);
+  }
+  async#select(warm, modelId, effort) {
+    const { driver, connectionId } = warm;
+    const catalog = acpModelCatalog(driver.sessionInfo, { connectionId });
+    const model = catalog.find((item) => item.id === modelId || Object.values(item.variantModelIds).includes(modelId));
+    if (effort !== undefined && model && !model.supportedThinkingLevels.includes(effort))
+      throw new Error("invalid_effort");
+    const variant = effort && model?.variantModelIds[effort];
+    if (variant || model?.id !== modelId) {
+      await driver.setModel(variant ?? modelId);
+    } else {
+      try {
+        await driver.setConfigOption("model", model.id);
+      } catch (error) {
+        if (!(error instanceof McpError) || error.code === -32800 || faultCode(error) !== "execution_error")
+          throw error;
+        await driver.setModel(model.id);
+      }
+    }
+    if (effort !== undefined && (effort !== "off" || model?.reasoning))
+      await driver.setConfigOption("thought_level", effort);
+  }
+  #watch(id, provider, driver) {
+    const { harness, log } = this.#options;
+    return onConfigGenerationChange(id, (generation) => {
+      if (this.#running.has(id))
+        return;
+      harness.snapshot(ActorState, id, BACKGROUND_CONTEXT).then(async (actor) => {
+        if (actor?.configGeneration !== generation || this.#running.has(id) || this.#warm.get(id)?.driver !== driver)
+          return;
+        if (!actor.model || canonicalProvider(actor.model.provider) !== canonicalProvider(provider)) {
+          await this.closeConversation(id);
+          return;
+        }
+        await this.hotSwapConversation(id, actor.model.modelId, actor.thinkingLevel);
+      }).catch((error) => {
+        const code = faultCode(error);
+        if (log)
+          log.error("acp.selection_failed", { conversationId: id, code });
+        else
+          console.error("acp.selection_failed", code);
+      });
+    }, harness);
+  }
+  async#run(input, signal, stream, message) {
+    const { harness, registry, gate: gates, onApproval, onSettled, log } = this.#options;
+    const { conversationId: id, parentTaskId, resolved } = input;
+    const config = resolved.acp ?? (isAcpModel(resolved) ? { connectionId: canonicalProvider(resolved.provider) } : undefined);
+    const root = config?.rootDir ?? this.#options.rootDir;
+    if (!config || !root)
+      throw new Error("acp_config_missing");
+    const { connectionId, binaryPath, extraArgs } = config;
+    const gate = typeof gates === "function" ? gates(connectionId) : gates;
+    const [conversation, actor, agent, saved, parent, isolatedDirs] = await Promise.all([
+      harness.conversation(id, BACKGROUND_CONTEXT),
+      harness.snapshot(ActorState, id, BACKGROUND_CONTEXT),
+      harness.snapshot(AgentDoc, id, BACKGROUND_CONTEXT),
+      harness.snapshot(AcpSessionDoc, id, BACKGROUND_CONTEXT),
+      harness.getTask(parentTaskId, BACKGROUND_CONTEXT),
+      ensureAcpIsolatedDirs(root, connectionId)
+    ]);
+    signal.throwIfAborted();
+    if (!conversation || parent?.conversationId !== id || parent.abortRequested || parent.state.status !== "running")
+      throw new Error("acp_parent_inactive");
+    const seat = seatId(actor?.id || String(id));
+    const settings = createAgyAcpConfig({ isolatedDirs, binaryPath, extraArgs });
+    const approval = gate.require(settings);
+    const digest = configFingerprint(settings);
+    const effort = actor?.thinkingLevel ?? agent?.thinkingLevel ?? input.thinkingLevel;
+    if (effort !== undefined && resolved.efforts?.length && !resolved.efforts.includes(effort))
+      throw new Error("invalid_effort");
+    const schema = input.structuredOutputSchema ?? config.structuredOutputSchema;
+    const structured = schema !== undefined ? structuredTurn(schema) : undefined;
+    const turn = new AbortController;
+    let prompting = false;
+    const dispatcher = createRegistrySeatDispatcher({
+      canInvoke: () => prompting,
+      registry,
+      harness,
+      conversationId: id,
+      parentTaskId,
+      signal: AbortSignal.any([signal, turn.signal]),
+      structuredOutputSchema: schema,
+      onStructuredOutput: structured?.submit,
+      onToolsChanged: () => this.#warm.get(id)?.driver.toolsChanged()
+    });
+    const prior = saved?.acpConnectionId === connectionId ? saved.acpSessionId : undefined;
+    const forkFrom = prior && saved?.ownerConversationId !== id ? prior : undefined;
+    const sessionId = forkFrom ? undefined : prior;
+    let warm = this.#warm.get(id);
+    const startup = new AbortController;
+    const abortSetup = () => {
+      startup.abort();
+      if (warm)
+        warm.driver.close().catch(() => log?.error("acp.close_failed", { conversationId: id }));
+    };
+    let binding = { lost: new AbortController };
+    let release;
+    try {
+      signal.addEventListener("abort", abortSetup, { once: true });
+      if (warm && (warm.connectionId !== connectionId || warm.digest !== digest || warm.driver.closed)) {
+        warm.unsubscribe();
+        this.#warm.delete(id);
+        await warm.driver.close();
+        warm = undefined;
+      }
+      signal.throwIfAborted();
+      if (!warm) {
+        const driver = await AcpSeatDriver.mountSeat({
+          seatId: seat,
+          config: settings,
+          gate,
+          dispatcher,
+          runDir: isolatedDirs.baseDir,
+          signal: startup.signal,
+          sessionId,
+          forkFrom,
+          recoverMissingSession: true,
+          transport: this.#options.transport,
+          drainMs: this.#options.drainMs,
+          callbacks: {
+            onUpdate: (update, replay) => binding.bridge?.onUpdate(update, replay),
+            onEnd: (key, stop, info) => binding.bridge?.onEnd(key, stop, info),
+            requestPermission: async (request, abort) => binding.bridge?.requestPermission(request, abort) ?? cancelled()
+          },
+          onFault: (fault) => {
+            binding.fault = fault;
+            binding.lost.abort(new Error(fault.code));
+            const failed = this.#warm.get(id);
+            if (failed?.binding === binding)
+              failed.unsubscribe();
+            if (fault.code !== "cancelled")
+              return this.#fault(id, fault);
+          }
+        });
+        warm = { driver, connectionId, binding, digest, unsubscribe: this.#watch(id, resolved.provider, driver) };
+        this.#warm.set(id, warm);
+      } else {
+        binding = warm.binding;
+        delete binding.fault;
+        await warm.selection;
+        await warm.driver.reattach(dispatcher, sessionId, forkFrom);
+      }
+      const { driver } = warm;
+      signal.throwIfAborted();
+      log?.info("acp.session.ready", { connectionId, conversationId: id, attachment: driver.attachment });
+      let prompt = actorPrompt(input.context, driver.attachment === "new");
+      signal.removeEventListener("abort", abortSetup);
+      const waiting = AbortSignal.any([signal, approval, binding.lost.signal]);
+      for (let attempt = 0;; attempt++) {
+        release = await this.#semaphore.acquire(connectionId, waiting, config.maxConcurrentPrompts);
+        waiting.throwIfAborted();
+        signal.addEventListener("abort", abortSetup, { once: true });
+        await this.#select(warm, resolved.modelId, effort);
+        if (attempt === 0)
+          await harness.commit(async (tx) => {
+            const owner = await tx.task(parentTaskId);
+            waiting.throwIfAborted();
+            if (owner?.conversationId !== id || owner.state.status !== "running" || owner.abortRequested)
+              throw new Error("acp_parent_inactive");
+            const state = await tx.doc(AcpSessionDoc, id);
+            state.acpConnectionId = connectionId;
+            state.acpSessionId = driver.sessionId;
+            state.ownerConversationId = id;
+          }, BACKGROUND_CONTEXT);
+        signal.removeEventListener("abort", abortSetup);
+        waiting.throwIfAborted();
+        log?.info("acp.model.selected", {
+          connectionId,
+          conversationId: id,
+          modelId: resolved.modelId,
+          ...effort && { effort }
+        });
+        const start = message.content.length;
+        binding.bridge = new AcpPiBridge({
+          harness,
+          registry,
+          conversation,
+          sessionId: driver.sessionId,
+          agent: resolved.modelId,
+          stream,
+          message,
+          parentTaskId,
+          callIndex: (input.callIndex ?? 0) + attempt,
+          onSettled,
+          onApproval: onApproval ?? ((pending) => log?.info("acp.approval.pending", { conversationId: id, taskId: pending.taskId })),
+          onStreamEvent: input.onStreamEvent ?? this.#options.onStreamEvent
+        });
+        prompting = true;
+        const stop = await driver.prompt(prompt, signal);
+        prompting = false;
+        release();
+        release = undefined;
+        signal.throwIfAborted();
+        if (stop.stopReason === "cancelled")
+          throw new DOMException("acp_cancelled", "AbortError");
+        if (stop.stopReason === "refusal")
+          throw new Error("policy_refusal");
+        if (!structured)
+          return stop;
+        const text = message.content.slice(start).flatMap((part) => part.type === "text" ? [part.text] : []).join("");
+        const value = structured.output(text);
+        if (value !== undefined) {
+          input.onStructuredOutput?.(value);
+          message.content = message.content.filter((part) => part.type !== "text");
+          message.content.push({ type: "text", text: JSON.stringify(value) });
+          return stop;
+        }
+        if (attempt >= 1)
+          throw new AcpSchemaError;
+        prompt = structured.repair();
+      }
+    } catch (error) {
+      const code = faultCode(error);
+      if (!signal.aborted && !binding.fault && code !== "cancelled")
+        await this.#fault(id, { seatId: seat, code, message: code, at: Date.now(), retryable: true });
+      if (binding.fault && !signal.aborted)
+        throw new Error(binding.fault.code);
+      throw error;
+    } finally {
+      release?.();
+      prompting = false;
+      turn.abort();
+      await dispatcher.drain();
+      signal.removeEventListener("abort", abortSetup);
+      delete binding.bridge;
+      if (warm?.driver.closed) {
+        warm.unsubscribe();
+        this.#warm.delete(id);
+        await warm.driver.close();
+      }
+    }
+  }
+  async hotSwapConversation(id, modelId, effort) {
+    const warm = this.#warm.get(id);
+    if (!warm || warm.driver.closed || this.#running.has(id))
+      return false;
+    const selection = (warm.selection ?? Promise.resolve()).then(() => this.#select(warm, modelId, effort));
+    warm.selection = selection;
+    try {
+      await selection;
+      return true;
+    } finally {
+      if (warm.selection === selection)
+        delete warm.selection;
+    }
+  }
+  async cancelConversation(id) {
+    const running = this.#running.get(id);
+    if (!running)
+      return;
+    running.stop.abort();
+    await running.drained.promise;
+  }
+  async closeConversation(id) {
+    await this.cancelConversation(id);
+    const warm = this.#warm.get(id);
+    warm?.unsubscribe();
+    this.#warm.delete(id);
+    await warm?.driver.close();
+  }
+  close() {
+    return this.#closing ??= Promise.resolve().then(async () => {
+      const ids = new Set([...this.#running.keys(), ...this.#warm.keys()]);
+      const results = await Promise.allSettled([...ids].map((id) => this.closeConversation(id)));
+      const failed = results.find((result) => result.status === "rejected");
+      if (failed)
+        throw failed.reason;
+    });
+  }
+}
+// src/protocols/acp/headless.ts
+var pending = new Map;
+// src/telemetry/index.ts
+init_dist();
+
+// src/daemon/workers/actor-acp.ts
+var generations = new WeakMap;
+function createAcpGenerationExtension(models, seat) {
+  return defineExtension({ name: "rph.acp.generation", hooks: [hook(GenerationTask, {
+    beforeRequest(_, api, ctx) {
+      if (ctx.abortSignal)
+        generations.set(ctx.abortSignal, {
+          models,
+          conversationId: api.conversationId,
+          parentTaskId: api.taskId,
+          seat: seat?.(ctx.abortSignal)
+        });
+    }
+  })] });
+}
+function workerLog(sessionId) {
+  const write = (level) => (event, fields) => {
+    process.stderr.write(JSON.stringify({ level, event, sessionId, ...fields }) + `
+`);
+  };
+  return { info: write("info"), warn: write("warn"), error: write("error") };
+}
+function standalone(model) {
+  return {
+    ...resolveModelInfo(model),
+    api: "acp",
+    transport: "acp",
+    acp: model.acp ?? { connectionId: canonicalProvider(model.provider) }
+  };
+}
+function bindStandalone(models, streamAcp) {
+  const { stream, streamSimple } = models;
+  const dispatch = (model, context, options) => isAcpModel(model) ? streamAcp(standalone(model), model, context, options) : stream.call(models, model, context, options);
+  const simple = (model, context, options) => isAcpModel(model) ? streamAcp(standalone(model), model, context, options) : streamSimple.call(models, model, context, options);
+  models.stream = dispatch;
+  models.streamSimple = simple;
+  return () => {
+    if (models.stream === dispatch)
+      models.stream = stream;
+    if (models.streamSimple === simple)
+      models.streamSimple = streamSimple;
+  };
+}
+function createSessionAcpBridge(options) {
+  const { start, registry, harness, models, hostModels, eventStream, log = workerLog(start.id) } = options;
+  const approvals = new Map;
+  const active = new Map;
+  let closing;
+  function approve({ connectionId, rootDir = start.dataDir, binaryPath, extraArgs }) {
+    const source = JSON.stringify([rootDir, binaryPath ?? "agy", extraArgs ?? []]);
+    const current = approvals.get(connectionId);
+    if (current?.source === source)
+      return current;
+    current?.revoke();
+    const gate = new OwnerGate;
+    let grant;
+    const ready = ensureAcpIsolatedDirs(rootDir, connectionId).then((isolatedDirs) => {
+      if (closing || approvals.get(connectionId)?.gate !== gate)
+        throw new Error("acp_revoked");
+      const config = createAgyAcpConfig({ isolatedDirs, binaryPath, extraArgs });
+      grant = { name: config.name, digest: gate.enable(config) };
+    }).catch((error) => {
+      if (approvals.get(connectionId)?.gate === gate)
+        approvals.delete(connectionId);
+      throw error;
+    });
+    const approval = { source, gate, ready, revoke() {
+      if (grant)
+        gate.revoke(grant.name, grant.digest);
+    } };
+    approvals.set(connectionId, approval);
+    return approval;
+  }
+  const runtime = new AcpActorRuntime({
+    rootDir: start.dataDir,
+    registry,
+    harness,
+    log,
+    gate(connectionId) {
+      const approval = approvals.get(connectionId);
+      if (!approval || closing)
+        throw new Error("connection_disabled");
+      return approval.gate;
+    },
+    onFault: options.onFault,
+    onApproval: options.onApproval ?? ((pending) => log.info("acp.approval.pending", { conversationId: pending.conversationId ?? null, taskId: pending.taskId })),
+    onSettled: options.onSettled ?? ((pending) => log.info("acp.approval.settled", { conversationId: pending.conversationId ?? null, taskId: pending.taskId })),
+    onStreamEvent(event) {
+      const turn = active.get(Number(event.conversationId));
+      if (turn)
+        eventStream.emitActorEvent(event, "task:" + turn.parentTaskId);
+    }
+  });
+  const streamAcp = (resolved, model, context, request) => {
+    const out = createAssistantMessageEventStream();
+    const signal = request?.signal;
+    const generation = signal && generations.get(signal);
+    const run = async () => {
+      if (!generation || generation.models !== models)
+        throw new Error("acp_generation_missing");
+      const { conversationId, parentTaskId, seat } = generation;
+      if (closing || active.has(conversationId))
+        throw new Error("acp_unavailable");
+      const turn = { parentTaskId, cancelled: false, drained: Promise.withResolvers() };
+      active.set(conversationId, turn);
+      try {
+        const reasoning = request && "reasoning" in request ? request.reasoning : undefined;
+        const thinkingLevel = seat?.thinkingLevel ?? MODEL_THINKING_LEVELS.find((level) => level === reasoning);
+        if (request?.telemetry)
+          recordModelCallSpan(request.telemetry, {
+            sessionId: start.id,
+            seatId: seat?.id ?? String(conversationId),
+            provider: resolved.provider,
+            modelId: resolved.modelId,
+            effort: thinkingLevel ?? "off"
+          }, { pending: out.result(), signal }).catch(() => log.error("acp.span_failed", { conversationId }));
+        signal?.throwIfAborted();
+        const fault = providerCircuitBreaker.check(resolved.provider, credentialFingerprint());
+        if (fault)
+          throw new Error(fault.code);
+        const config = resolved.acp ?? { connectionId: canonicalProvider(resolved.provider) };
+        const approval = approve(config);
+        await approval.ready;
+        signal?.throwIfAborted();
+        if (closing || turn.cancelled || approvals.get(config.connectionId) !== approval)
+          throw new DOMException("acp_cancelled", "AbortError");
+        const inner = runtime.streamTurn({
+          conversationId,
+          parentTaskId,
+          signal,
+          thinkingLevel,
+          structuredOutputSchema: config.structuredOutputSchema,
+          resolved: {
+            ...resolved,
+            api: "acp",
+            transport: "acp",
+            acp: config,
+            efforts: resolved.efforts ?? acpThinkingLevels(model)
+          },
+          context: { ...context, messages: normalizeCrossProviderThinking(context.messages, resolved.provider) }
+        });
+        for await (const event of inner)
+          out.push(event);
+      } finally {
+        active.delete(conversationId);
+        turn.drained.resolve();
+      }
+    };
+    run().catch((error) => {
+      const aborted = signal?.aborted || closing || error instanceof Error && error.name === "AbortError";
+      const reason = aborted ? "aborted" : "error";
+      const code = aborted ? "cancelled" : error instanceof Error && ["acp_generation_missing", "acp_unavailable", "auth_expired", "quota_exceeded"].includes(error.message) ? error.message : "acp_setup_failed";
+      out.push({ type: "error", reason, error: {
+        ...acpMessage(resolved.modelId, resolved.provider),
+        stopReason: reason,
+        errorMessage: code
+      } });
+      if (!aborted) {
+        log.error("acp.request.failed", { code, conversationId: generation?.conversationId ?? null });
+        if (generation?.models === models)
+          eventStream.emitActorEvent({
+            kind: "error",
+            conversationId: String(generation.conversationId),
+            code,
+            message: code,
+            recoverable: true
+          }, "task:" + generation.parentTaskId);
+      }
+    }).finally(() => out.end());
+    return out;
+  };
+  const detach = hostModels ? hostModels.setAcpStreamHandler(streamAcp) : bindStandalone(models, streamAcp);
+  async function cancelConversations(ids) {
+    await Promise.all([...new Set(ids)].map(async (id) => {
+      const turn = active.get(id);
+      if (turn)
+        turn.cancelled = true;
+      await runtime.cancelConversation(id);
+      await turn?.drained.promise;
+    }));
+  }
+  return {
+    streamAcp,
+    cancelConversations,
+    async closeConversation(id) {
+      await cancelConversations([id]);
+      await runtime.closeConversation(id);
+    },
+    close() {
+      return closing ??= Promise.resolve().then(async () => {
+        try {
+          await runtime.close();
+        } finally {
+          await Promise.all([...active.values()].map((turn) => turn.drained.promise));
+          for (const approval of approvals.values())
+            approval.revoke();
+          approvals.clear();
+          detach();
+        }
+      });
+    }
   };
 }
 
@@ -199560,6 +203430,7 @@ function createSessionEventStream(harness, rootId, options) {
   const actorRing = [];
   const callIndices = new Map;
   const tools = new Map;
+  const acpTurns = new Map;
   const nested = new Map;
   const failures = new Map;
   let roster;
@@ -199666,10 +203537,33 @@ function createSessionEventStream(harness, rootId, options) {
     delete cursor.reasoningSince;
     activity({ kind: "reasoning_done", conversationId, callIndex: cursor.callIndex, durationMs }, callId);
   }
+  function acpTurn(source, parent) {
+    const current = acpTurns.get(source);
+    if (current && (!parent || !current.parent || current.parent === parent)) {
+      current.parent ??= parent;
+      return current;
+    }
+    if (current?.parent)
+      endTurn(source, current.parent);
+    const index = (parent ? calls.get(source + ":" + parent)?.cursor?.callIndex : undefined) ?? nextCall(source);
+    const turn = { parent, index, seen: new Set };
+    acpTurns.set(source, turn);
+    return turn;
+  }
+  function endTurn(source, parent) {
+    const turn = acpTurns.get(source);
+    if (!turn || turn.parent && turn.parent !== parent)
+      return;
+    for (const id of turn.seen)
+      tools.delete(source + ":" + id);
+    acpTurns.delete(source);
+  }
   function toolCall(conversationId, callIndex, call) {
     const key = conversationId + ":" + call.id;
-    if (tools.has(key))
+    const turn = acpTurns.get(conversationId);
+    if (tools.has(key) || turn?.seen.has(call.id))
       return;
+    turn?.seen.add(call.id);
     tools.set(key, { callIndex, toolName: call.name, start: performance.now() });
     activity({
       kind: "tool_call",
@@ -199677,12 +203571,16 @@ function createSessionEventStream(harness, rootId, options) {
       callIndex,
       toolCallId: call.id,
       toolName: call.name,
-      argsPreviewJson: JSON.stringify(call.arguments)
+      argsPreviewJson: "argsPreviewJson" in call ? call.argsPreviewJson : JSON.stringify(call.arguments)
     }, call.id);
   }
   function toolResult(conversationId, toolCallId, toolName, isError, summaryText, durationMs) {
     const key = conversationId + ":" + toolCallId;
     const call = tools.get(key);
+    const turn = acpTurns.get(conversationId);
+    if (!call && turn?.seen.has(toolCallId))
+      return;
+    turn?.seen.add(toolCallId);
     tools.delete(key);
     activity({
       kind: "tool_result",
@@ -199696,10 +203594,32 @@ function createSessionEventStream(harness, rootId, options) {
     }, toolCallId);
   }
   function failure(conversationId, taskId, code, message, recoverable) {
-    if (failures.get(conversationId) === taskId)
+    if (failures.get(conversationId) === taskCall(taskId))
       return;
-    failures.set(conversationId, taskId);
+    failures.set(conversationId, taskCall(taskId));
     activity({ kind: "error", conversationId, code, message, recoverable }, taskCall(taskId));
+  }
+  function emitActorEvent(input, callId) {
+    if (closed)
+      return;
+    const event = input;
+    const source = event.conversationId;
+    if (event.kind === "error") {
+      const parent = callId ?? "acp";
+      if (callId)
+        failures.set(source, parent);
+      activity(event, parent);
+    } else if (event.kind === "tool_call" || event.kind === "tool_result") {
+      const turn = acpTurn(source, callId);
+      if (event.kind === "tool_call")
+        toolCall(source, turn.index, {
+          id: event.toolCallId,
+          name: event.toolName,
+          argsPreviewJson: event.argsPreviewJson
+        });
+      else
+        toolResult(source, event.toolCallId, event.toolName, event.isError, event.summaryText, event.durationMs);
+    }
   }
   function transition(sourceId, callId, state) {
     const key = sourceId + ":" + callId;
@@ -199734,8 +203654,12 @@ function createSessionEventStream(harness, rootId, options) {
       cursor.output = blocks[0]?.text;
       cursor.dropped = dropped;
     }
-    if (dropped === undefined)
-      cursor.callIndex ??= nextCall(sourceId);
+    if (dropped === undefined) {
+      const turn = acpTurns.get(sourceId);
+      if (turn && !turn.parent)
+        turn.parent = callId;
+      cursor.callIndex ??= turn?.parent === callId ? turn.index : nextCall(sourceId);
+    }
     if (call)
       call.cursor = cursor;
     else
@@ -199907,12 +203831,15 @@ function createSessionEventStream(harness, rootId, options) {
         const conversationId = String(task.conversationId);
         nested.set(task.id, { conversationId, toolCallId: input.call.id });
         const parent = tools.get(conversationId + ":" + input.parentCallId);
-        toolCall(conversationId, parent?.callIndex ?? callIndices.get(conversationId) ?? nextCall(conversationId), input.call);
+        const index = input.parentCallId === "acp:" + input.parent ? acpTurn(conversationId, taskCall(input.parent)).index : parent?.callIndex ?? callIndices.get(conversationId) ?? nextCall(conversationId);
+        toolCall(conversationId, index, input.call);
       }
     }
     for (const change of changes) {
       if (change.type === "entry") {
         const entry = change.value;
+        if (entry.kind === "rph.acp.event" || entry.kind === "rph.acp.tool_call" || entry.kind === "rph.acp.tool_result")
+          continue;
         const message = entry.model?.[0];
         if (AssistantEntry.is(entry) && message?.role === "assistant") {
           const source = String(entry.conversationId);
@@ -199927,6 +203854,7 @@ function createSessionEventStream(harness, rootId, options) {
           }
           if (message.stopReason === "error")
             failure(source, entry.byTaskId ?? entry.id, "model_error", message.errorMessage ?? message.stopReason, true);
+          endTurn(source, callId);
           const key = source + ":" + callId;
           const call = calls.get(key);
           if (call && entry.byTaskId !== undefined)
@@ -200004,6 +203932,8 @@ function createSessionEventStream(harness, rootId, options) {
       const source = String(task.conversationId);
       if (state.status === "terminal") {
         nested.delete(task.id);
+        if (task.kind === GenerationTask.definition.name)
+          endTurn(source, callId);
         done(source, callId, calls.get(source + ":" + callId)?.cursor);
         const result = state.outcome;
         const call = input && tools.get(source + ":" + callId);
@@ -200030,6 +203960,7 @@ function createSessionEventStream(harness, rootId, options) {
     sourceSeq.clear();
     callIndices.clear();
     tools.clear();
+    acpTurns.clear();
     nested.clear();
     failures.clear();
     actorRing.length = ring.length = 0;
@@ -200055,7 +203986,7 @@ function createSessionEventStream(harness, rootId, options) {
     close();
     throw error;
   });
-  return { headEventSeq, emit, readEvents, readActorEvents, close, ready };
+  return { headEventSeq, emit, emitActorEvent, readEvents, readActorEvents, close, ready };
 }
 
 // src/daemon/workers/session-controls.ts
@@ -200098,19 +204029,50 @@ async function hostTools(host, ctx) {
   }
 }
 function createSessionControls(deps) {
-  const { harness, root, actors, sessionId } = deps;
+  const { harness, root, actors, sessionId, acp } = deps;
   observeFailedRuns(harness);
   guardProviderAuth(deps.models, harness, deps.mux);
+  async function stop(ctx, operation) {
+    if (!acp)
+      return operation(ctx);
+    const request = createContextKey("rph.acp.stop");
+    let drain;
+    const observer = harness.observeCommits({
+      advance({ changes }, context) {
+        if (!context.value(request))
+          return;
+        const ids = new Set;
+        for (const change of changes) {
+          if (change.type === "task" && change.value.abortRequested && change.value.kind === GenerationTask.definition.name)
+            ids.add(change.value.conversationId);
+        }
+        if (ids.size) {
+          drain = Promise.resolve().then(() => acp.cancelConversations(ids)).catch((error) => ({ error }));
+        }
+      },
+      end() {
+        observer.detach();
+      }
+    });
+    try {
+      return await operation(withContextValue(request, true, ctx));
+    } finally {
+      observer.detach();
+      const failure = await drain;
+      if (failure)
+        throw failure.error;
+    }
+  }
   return {
     abortEpoch(input, ctx) {
       if (input.sessionId !== undefined && input.sessionId !== sessionId)
         throw new Error("session_mismatch");
-      return abortRunEpoch(harness, input, ctx);
+      return stop(ctx, (context) => abortRunEpoch(harness, input, context));
     },
     cutoffActors(input, ctx) {
       if (input.sessionId !== undefined && input.sessionId !== sessionId)
         throw new Error("session_mismatch");
-      return cutoffActors(harness, input, ctx);
+      return stop(ctx, (context) => cutoffActors(harness, input, context));
     },
     editQueuedSubmission(input, ctx) {
       return harness.commit(async (tx) => {
@@ -200222,11 +204184,6 @@ function createSessionControls(deps) {
 }
 // src/daemon/workers/session-helpers.ts
 init_dist();
-
-// src/telemetry/index.ts
-init_dist();
-
-// src/daemon/workers/session-helpers.ts
 function resolveModel(models, ref) {
   return ref ? models.getModel(ref.provider, ref.modelId) : undefined;
 }
@@ -200246,10 +204203,13 @@ async function readyModel(session, id, ctx, host) {
   if (!agent?.model)
     return;
   const ref = canonicalModel(agent.model);
-  let model = resolveModel(models, ref);
-  if (!model && await host?.hydrate(ref, ctx, session.mux.id))
-    model = resolveModel(models, ref);
   const level = agent.thinkingLevel;
+  let model = resolveModel(models, ref);
+  const levels = model && acpThinkingLevels(model);
+  if ((!model || level !== undefined && levels?.length && !levels.includes(level)) && await host?.hydrate(ref, ctx, session.mux.id))
+    model = resolveModel(models, ref);
+  if (model && isAcpModel(model))
+    return model;
   if (model && level !== undefined && clampThinkingLevel(model, level) !== level)
     return harness.commit((tx) => configureSeat(models, tx, id), ctx);
   return model;
@@ -200258,7 +204218,9 @@ async function warmSessionModels(session, rootId, initialAgent, actors, ctx, hos
   let rootModel = await readyModel(session, rootId, ctx, host);
   if (!rootModel && initialAgent.model) {
     const { model, thinkingLevel } = initialAgent;
-    await session.harness.commit((tx) => configureSeat(session.models, tx, rootId, { model, thinkingLevel }), ctx);
+    const target = resolveModel(session.models, model);
+    const models = target && isAcpModel(target) ? undefined : session.models;
+    await session.harness.commit((tx) => configureSeat(models, tx, rootId, { model, thinkingLevel }), ctx);
     rootModel = await readyModel(session, rootId, ctx, host);
   }
   await Promise.all((actors ?? []).filter((actor) => actor.id !== "lead").map(async (actor) => {
@@ -200420,10 +204382,12 @@ function createActorRuntimeExtension(sessionId, models) {
         const state = await api.snapshot(ActorState, api.conversationId, ctx);
         seats.set(ctx.abortSignal, {
           id: seatId(state?.id || String(api.conversationId)),
+          thinkingLevel: state?.thinkingLevel,
           options: actorStreamOptions(state?.sampling, state?.limits)
         });
       }
     }),
+    ...createAcpGenerationExtension(models, (signal) => seats.get(signal)).hooks ?? [],
     hook(ToolTask, {
       beforeTool(_, api, ctx) {
         if (ctx.telemetry !== NOOP_TELEMETRY_CONTEXT)
@@ -201106,8 +205070,8 @@ async function openSessionWorker(start, ctx, extensions = {}) {
   const layers = {
     ...hostRoots,
     shipped: hostRoots.shipped ?? shipped,
-    global: hostRoots.global ?? join9(start.dataDir, "guidance"),
-    session: hostRoots.session ?? (start.dbPath ? join9(dirname5(start.dbPath), "guidance") : undefined)
+    global: hostRoots.global ?? join12(start.dataDir, "guidance"),
+    session: hostRoots.session ?? (start.dbPath ? join12(dirname6(start.dbPath), "guidance") : undefined)
   };
   const bridgeCtx = {
     dataDir: start.dataDir,
@@ -201239,6 +205203,7 @@ async function openSessionWorker(start, ctx, extensions = {}) {
   let detachActorProv;
   let provenanceTracker;
   let eventStream;
+  let acp;
   let resumed = false;
   try {
     let refreshSettings = function() {
@@ -201310,7 +205275,9 @@ async function openSessionWorker(start, ctx, extensions = {}) {
     const submitInput = workerInput(session, images, hostModelBridge);
     eventStream = createSessionEventStream(harness, root.id);
     await eventStream.ready;
+    acp = createSessionAcpBridge({ start, registry: core.registry, harness, models, hostModels: hostModelBridge, eventStream });
     const controls = createSessionControls({
+      acp,
       harness,
       root,
       models,
@@ -201381,6 +205348,7 @@ async function openSessionWorker(start, ctx, extensions = {}) {
       readyGuidance,
       resume,
       async close(context) {
+        await acp?.close().catch(() => console.error("acp.close_failed"));
         eventStream?.close();
         detachRootPreview?.();
         detachActorProv?.();
@@ -201396,6 +205364,7 @@ async function openSessionWorker(start, ctx, extensions = {}) {
       }
     };
   } catch (error) {
+    await acp?.close().catch(() => console.error("acp.close_failed"));
     eventStream?.close();
     detachRootPreview?.();
     detachActorProv?.();
@@ -201411,7 +205380,7 @@ async function openSessionWorker(start, ctx, extensions = {}) {
 }
 
 // src/daemon/workers/prebuilt-worker-entry.ts
-function send(msg) {
+function send2(msg) {
   if (!process.connected)
     return;
   try {
@@ -201444,7 +205413,7 @@ async function runPrebuiltWorker() {
     const idle = active === 0;
     if (lastIdle !== idle) {
       lastIdle = idle;
-      send({ kind: "idle", idle });
+      send2({ kind: "idle", idle });
     }
   }
   async function closeSession(channelId, error) {
@@ -201467,7 +205436,7 @@ async function runPrebuiltWorker() {
       await entry.closeRuntime?.();
     } catch {}
     entry.endLink();
-    send({ kind: "closed", channelId, ...error ? { error } : {} });
+    send2({ kind: "closed", channelId, ...error ? { error } : {} });
     reportIdle();
   }
   function handleOpen(channelId, start) {
@@ -201477,7 +205446,7 @@ async function runPrebuiltWorker() {
     reportIdle();
     const sessionController = new AbortController;
     const sessionCtx = withAbortSignal(AbortSignal.any([rootController.signal, sessionController.signal]), BACKGROUND_CONTEXT);
-    const mux = createMuxLink((bytes) => send({ kind: "frame", channelId, bytes }), () => {
+    const mux = createMuxLink((bytes) => send2({ kind: "frame", channelId, bytes }), () => {
       closeSession(channelId);
     });
     const host = createHost({

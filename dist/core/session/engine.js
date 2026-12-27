@@ -3,6 +3,7 @@ import { createContextExtension } from "../../context/index.js";
 import { createGuidanceResolver, renderTemplate } from "../../guidance/index.js";
 import { createRetryExtension, createRphModels } from "../../models/index.js";
 import { activeToolSection } from "../../prompts/zones/tools.js";
+import { AcpApprovalExtension } from "../../protocols/acp-client/bridge.js";
 import { ActorState, createActorRegistry } from "../actors/registry.js";
 import { createDelegationManager, DelegationTask } from "../delegation/manager.js";
 import { SeatTurnTask } from "../../multiplex/adapter/turns.js";
@@ -53,11 +54,12 @@ export function createCoreSessionExtensions(deps = {}) {
                 return parts.length > 0 ? parts.join("\n\n") : undefined;
             }, { tag: false }),
         ] });
-    for (const extension of [context, retry, core, ...deps.extensions ?? []])
+    const builtins = [context, retry, core, AcpApprovalExtension];
+    for (const extension of [...builtins, ...deps.extensions ?? []])
         registry.install(extension);
     const options = { models, registry, settings: () => ({
             ...deps.settings, compaction: models.calibration.policy(deps.settings?.compaction),
-            ...(deps.settings?.extensions ? { extensions: [context, retry, core, ...deps.settings.extensions] } : {}),
+            ...(deps.settings?.extensions ? { extensions: [...builtins, ...deps.settings.extensions] } : {}),
         }) };
     async function bind(harness, root, ctx, storage) {
         current = harness;

@@ -133,6 +133,14 @@ export interface HostModelCost {
     readonly cacheRead: number;
     readonly cacheWrite: number;
 }
+export interface HostModelAcpConfig {
+    readonly connectionId: string;
+    readonly binaryPath?: string;
+    readonly rootDir?: string;
+    readonly maxConcurrentPrompts?: number;
+    readonly extraArgs?: readonly string[];
+    readonly structuredOutputSchema?: JsonSchema;
+}
 export interface HostModelInfo {
     readonly provider: string;
     readonly modelId: string;
@@ -140,6 +148,7 @@ export interface HostModelInfo {
     readonly name?: string;
     readonly connectionName?: string;
     readonly api?: string;
+    readonly transport?: "acp" | "pi" | (string & {});
     readonly contextWindow?: number;
     readonly maxTokens?: number;
     readonly supportsImages?: boolean;
@@ -175,6 +184,7 @@ export interface HostModelResolved extends HostModelInfo {
     readonly baseUrl?: string;
     readonly apiKey?: string;
     readonly headers?: Record<string, string | null>;
+    readonly acp?: HostModelAcpConfig;
     readonly fallback?: {
         readonly provider: string;
         readonly modelId: string;

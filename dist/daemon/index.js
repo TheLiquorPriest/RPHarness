@@ -51,7 +51,7 @@ export async function createRphDaemon(options) {
                 resolve: source.resolve.bind(source),
                 listProviders: source.listProviders?.bind(source),
                 defaultModel: source.defaultModel?.bind(source),
-                listModels: async (ask, callCtx) => (await source.listModels(ask, callCtx)).map(({ auth, baseUrl, headers, apiKey, env, authKind, fallback, ...info }) => info),
+                listModels: async (ask, callCtx) => (await source.listModels(ask, callCtx)).map(({ auth, baseUrl, headers, apiKey, env, authKind, fallback, acp, ...info }) => info),
             } };
     const ownsPg = !options.pg;
     const pg = options.pg ?? await ensurePostgresConnection({

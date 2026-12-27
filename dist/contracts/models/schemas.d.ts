@@ -1,5 +1,5 @@
 import { type Schema } from "@earendil-works/pi-schema";
-import type { ActorLimits, ActorSampling, ActorToolsSpec, Effort, HoldScopeKind, HostActorHeldEvent, HostGuidanceOverlayFile, HostGuidanceOverlayResult, HostModelAuth, HostModelCost, HostModelDefault, HostModelInfo, HostModelResolved, HostToolCall, HostToolContentBlock, HostToolResult, HostToolSpec } from "../host-types.ts";
+import type { ActorLimits, ActorSampling, ActorToolsSpec, Effort, HoldScopeKind, HostActorHeldEvent, HostGuidanceOverlayFile, HostGuidanceOverlayResult, HostModelAcpConfig, HostModelAuth, HostModelCost, HostModelDefault, HostModelInfo, HostModelResolved, HostToolCall, HostToolContentBlock, HostToolResult, HostToolSpec } from "../host-types.ts";
 import type { AbortEpochInput, AbortEpochResult, ActiveHoldsSummary, ActorSummary, AnswerApprovalInput, AnswerQuestionInput, CutoffActorsInput, CutoffActorsResult, ReadActorEventsInput, ReadActorEventsResult, RphActorStreamEvent, CurateWindowDirectInput, CurateWindowDirectResult, EditQueuedSubmissionInput, EditQueuedSubmissionResult, HoldsDoc, HotSwapModelInput, HotSwapModelResult, HumanGateResolveOutcome, JoinStandingActorsInput, JoinStandingActorsResult, MuxArtifactLockState, MuxPartReadiness, PendingApprovalView, PendingQuestionView, ReadDocumentSliceInput, ReadDocumentSliceResult, ReadEventsInput, ReadEventsResult, ScopedHoldInput, ScopedHoldRecord, ScopedHoldResult, SessionStreamEvent, SubmissionDeliveryPhase, WaitGraphDoc, WaitGraphEdgeRecord, WakeActorNowInput, WakeActorNowResult, WakeStandingActorsInput, WakeStandingActorsResult, WithdrawQueuedSubmissionInput, WithdrawQueuedSubmissionResult } from "./types.ts";
 export declare function chordRecords<T>(schema: Schema<T>): Schema<T>;
 export declare const ConfigStateSchema: {
@@ -10,6 +10,7 @@ export declare const ConfigStateSchema: {
 export declare const HostModelCostSchema: Schema<HostModelCost>;
 export declare const HostModelAuthSchema: Schema<HostModelAuth>;
 export declare const EffortSchema: Schema<Effort>;
+export declare const HostModelAcpConfigSchema: Schema<HostModelAcpConfig>;
 export declare const HostModelInfoSchema: Schema<HostModelInfo>;
 export declare const HostModelResolvedSchema: Schema<HostModelResolved>;
 export declare const HostModelDefaultSchema: Schema<HostModelDefault>;

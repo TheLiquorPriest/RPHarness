@@ -5,10 +5,11 @@ export declare function resolveModelInfo(model: Model<Api>): {
     modelId: string;
     name: string;
     api: Api;
+    transport?: "acp" | undefined;
     contextWindow: number;
     maxTokens: number;
     reasoning: boolean;
-    efforts: ("high" | "low" | "max" | "medium" | "minimal" | "off" | "xhigh")[];
+    efforts: readonly ("high" | "low" | "max" | "medium" | "minimal" | "off" | "xhigh")[];
     defaultEffort: "high" | "low" | "max" | "medium" | "minimal" | "off" | "xhigh";
     supportsImages: boolean;
     supportsAudio: boolean;

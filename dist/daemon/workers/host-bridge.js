@@ -1,4 +1,4 @@
-// CONTRACT §8.2. Worker-side Chord V8 IPC bridge for host tools, live credentials/model
+// CONTRACT §§8.2, 11.1–11.2. Worker-side Chord V8 IPC bridge for host tools, live credentials/model
 // endpoints and revisioned guidance. Supports multi-session multiplexing over one shared Harness
 // and reads native Pi-Durable ApprovalSignal verdicts before invoking confirm-lane host tools.
 import { randomUUID } from "node:crypto";
@@ -12,7 +12,7 @@ import { defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { HostGuidanceContract, HostModelsContract, HostToolsContract, } from "rp-harness/contracts";
 import { ActorState } from "../../core/index.js";
 import { OPENAI_COMPATIBLE_PROVIDER } from "../../models/index.js";
-import { canonicalModel, canonicalProvider } from "../../models/provider.js";
+import { acpThinkingLevels, canonicalModel, canonicalProvider, isAcpModel } from "../../models/provider.js";
 import { ApprovalSignal } from "./supervisor.js";
 async function fetchOverlay(host, ask, ctx) {
     // A call on a Chord hold waits through loading but rejects as soon as the
@@ -322,6 +322,7 @@ export function bindHostModels(models, startOrBridge, getHost) {
     };
     const requests = new WeakMap();
     const attempts = new WeakMap();
+    let streamAcp;
     const origStream = models.stream.bind(models);
     const origSimple = models.streamSimple.bind(models);
     const hydrated = new Map();
@@ -331,29 +332,34 @@ export function bindHostModels(models, startOrBridge, getHost) {
             return false;
         const rawTarget = canonicalProvider(info.targetProvider || info.provider);
         const saved = hydrated.get(`${keyProvider}\0${info.modelId}`);
-        const known = saved?.targetProvider === rawTarget ? saved.model : origGetModel(rawTarget, info.modelId);
-        const provider = models.getProvider(rawTarget);
+        const acp = isAcpModel(info);
+        const reuse = saved?.targetProvider === rawTarget &&
+            !(isAcpModel(saved.model) && info.transport !== undefined && !acp);
+        const known = reuse ? saved.model : origGetModel(rawTarget, info.modelId);
+        const provider = acp ? undefined : models.getProvider(rawTarget);
         // A provider with a single wire protocol can route an unlisted model.
         // Only the exact catalog entry may supply capabilities, limits or price.
         const protocols = !known || (info.api && info.api !== known.api)
             ? new Set(provider?.getModels().map(m => m.api)) : undefined;
-        const api = info.api ?? known?.api ?? (rawTarget === OPENAI_COMPATIBLE_PROVIDER
+        const api = acp ? "acp" : info.api ?? known?.api ?? (rawTarget === OPENAI_COMPATIBLE_PROVIDER
             ? "openai-completions" : protocols?.size === 1 ? protocols.values().next().value : undefined);
         if (!api)
             return false;
         const targetProvider = api === "openai-completions" && protocols && !protocols.has(api)
             ? OPENAI_COMPATIBLE_PROVIDER : rawTarget;
         const base = known?.api === api ? known : hostModel(info, keyProvider, api, provider?.baseUrl ?? "");
-        const levels = info.efforts;
+        const levels = info.efforts ?? acpThinkingLevels(base);
         const synthesized = {
             ...base,
             id: info.modelId,
             provider: keyProvider,
             name: info.name ?? (info.connectionName ? `${info.connectionName} · ${info.modelId}` : info.modelId),
             api,
+            ...(api === "acp" && { transport: "acp", ...(levels && { supportedThinkingLevels: [...levels] }) }),
             contextWindow: info.contextWindow ?? base.contextWindow,
             maxTokens: info.maxTokens ?? base.maxTokens,
-            reasoning: info.reasoning ?? levels?.some(level => level !== "off") ?? base.reasoning,
+            reasoning: api === "acp" && levels?.length ? levels.some(level => level !== "off") :
+                info.reasoning ?? levels?.some(level => level !== "off") ?? base.reasoning,
             ...(levels?.length && { thinkingLevelMap: Object.fromEntries(MODEL_THINKING_LEVELS.map(level => [level, levels.includes(level) ? base.thinkingLevelMap?.[level] ?? level : null])) }),
             input: info.supportsImages === true ? ["text", "image"] : info.supportsImages === false ? ["text"] : base.input,
             cost: info.cost ? { ...base.cost, ...info.cost } : base.cost,
@@ -381,11 +387,15 @@ export function bindHostModels(models, startOrBridge, getHost) {
         return origGetModel(provider, id);
     };
     models.getAuth = async (input, options) => {
+        if (typeof input !== "string" && isAcpModel(input))
+            return undefined;
         if (typeof input !== "string" && requests.has(input))
             return requests.get(input);
         const provider = typeof input === "string" ? input : input.provider;
         const id = typeof input === "string" ? "" : input.id;
         const resolved = await resolveHostModel(bridge, provider, id, options?.signal);
+        if (resolved && isAcpModel(resolved))
+            return undefined;
         if (resolved)
             return requestAuth(models, resolved, resolved.targetProvider ?? resolved.provider);
         return typeof input === "string" ? getAuth(input, options) : getAuth(input, options);
@@ -396,20 +406,32 @@ export function bindHostModels(models, startOrBridge, getHost) {
             void (async () => {
                 try {
                     const resolved = await resolveHostModel(bridge, model.provider, model.id, options?.signal);
-                    if (resolved)
-                        register(resolved, model.provider);
+                    const registered = resolved && register(resolved, model.provider);
                     const entry = hydrated.get(`${canonicalProvider(model.provider)}\0${model.id}`);
-                    if (entry && !resolved)
+                    if (entry && !registered)
                         throw new Error("host_model_unavailable");
                     const targetProvider = entry?.targetProvider ?? canonicalProvider(resolved?.targetProvider ?? model.provider);
-                    const effectiveModel = { ...model, ...entry?.model, provider: targetProvider };
+                    // A live resolution can change transport under the same model ID.
+                    // Do not carry the previous descriptor's ACP marker to a Pi request.
+                    const effectiveModel = { ...(entry?.model ?? model), estimate: model.estimate, provider: targetProvider };
                     if (resolved && options?.signal)
                         attempts.set(options.signal, {
                             provider: model.provider, modelId: model.id, fallback: resolved.fallback && canonicalModel(resolved.fallback),
                         });
-                    if (resolved)
-                        requests.set(effectiveModel, await requestAuth(models, resolved, targetProvider));
-                    const inner = invoke(effectiveModel, context, options);
+                    let inner;
+                    if ((resolved && isAcpModel(resolved)) || isAcpModel(effectiveModel)) {
+                        // A public catalog entry alone never authorizes a local process.
+                        if (!resolved)
+                            throw new Error("host_model_unavailable");
+                        if (!streamAcp)
+                            throw new Error("acp_unavailable");
+                        inner = streamAcp(resolved, effectiveModel, context, options);
+                    }
+                    else {
+                        if (resolved)
+                            requests.set(effectiveModel, await requestAuth(models, resolved, targetProvider));
+                        inner = invoke(effectiveModel, context, options);
+                    }
                     for await (const event of inner)
                         out.push(event);
                     out.end();
@@ -425,6 +447,13 @@ export function bindHostModels(models, startOrBridge, getHost) {
     models.stream = wrap(origStream);
     models.streamSimple = wrap(origSimple);
     return { register, registerAll, hydrate, getDeviceId: deviceId,
+        setAcpStreamHandler(handler) {
+            if (streamAcp)
+                throw new Error("acp_already_bound");
+            streamAcp = handler;
+            return () => { if (streamAcp === handler)
+                streamAcp = undefined; };
+        },
         signIns: (provider, options) => models.signIns(provider, { ...options, getDeviceId: deviceId }),
         attempt: signal => signal && attempts.get(signal) };
 }

@@ -3,7 +3,7 @@ import { AgentDoc, LiveDoc, ProviderDoc } from "@earendil-works/pi-durable";
 import { buildContextInventory } from "../context/window/zoom.js";
 import { actorExecution, computeExecutionRev } from "../core/actors/holds.js";
 import { Actors, ActorState, configureSeat } from "../core/actors/state.js";
-import { canonicalModel } from "./provider.js";
+import { acpThinkingLevels, canonicalModel, isAcpModel } from "./provider.js";
 const configListeners = new Map();
 // Conversation numbers are local to a session. A session-aware change wakes
 // that session and public listeners. A bare, unscoped notification broadcasts.
@@ -86,7 +86,10 @@ export async function executeHotSwapModel({ harness, models, actors, hostModels,
         target = models.getModel(model.provider, model.modelId);
     if (!target)
         return failed("expired");
-    if (thinkingLevel !== undefined && !getSupportedThinkingLevels(target).includes(thinkingLevel))
+    const acp = isAcpModel(target);
+    const levels = acpThinkingLevels(target) ?? getSupportedThinkingLevels(target);
+    const requested = thinkingLevel ?? (acp ? state.thinkingLevel ?? (await harness.snapshot(AgentDoc, id, ctx))?.thinkingLevel : undefined);
+    if (requested !== undefined && !levels.includes(requested))
         return failed("invalid_effort", target.contextWindow);
     const sizing = await measure(conversation, target, ctx);
     const result = { ok: true, ...sizing, prefixCacheResetRequired: true };
@@ -113,8 +116,11 @@ export async function executeHotSwapModel({ harness, models, actors, hostModels,
         configGeneration = current.configGeneration;
         if (expectedExecutionRev !== undefined && expectedExecutionRev !== current.executionRev)
             return failed("target_changed");
+        const agent = await tx.doc(AgentDoc, id);
+        const nextEffort = thinkingLevel ?? agent.thinkingLevel ?? actor.thinkingLevel;
+        if (acp && nextEffort !== undefined && !levels.includes(nextEffort))
+            return failed("invalid_effort", sizing.targetContextWindow);
         if (input.persistDefault === false) {
-            const agent = await tx.doc(AgentDoc, id);
             if (actor.restoreDefault?.generation === configGeneration) {
                 actor.restoreDefault.generation++;
             }
@@ -134,7 +140,9 @@ export async function executeHotSwapModel({ harness, models, actors, hostModels,
             delete actor.sampling;
         else if (sampling !== undefined)
             actor.sampling = sampling;
-        await configureSeat(models, tx, id, { model, thinkingLevel }, true, true);
+        // An omitted choice keeps the exact stored level. configureSeat normally
+        // clamps through Pi, which cannot infer an external peer's selectors.
+        await configureSeat(acp || thinkingLevel === undefined ? undefined : models, tx, id, { model, ...(nextEffort !== undefined && { thinkingLevel: nextEffort }) }, true, true);
         // A fresh provider session prevents reuse of an incompatible cached prefix.
         (await tx.doc(ProviderDoc, id)).sessionId = ProviderDoc.definition.initial().sessionId;
         return { ...result, status: current.running ? "pending_next_call" : "applied", configGeneration: actor.configGeneration };

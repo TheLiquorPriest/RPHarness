@@ -37,8 +37,17 @@ export const HostModelAuthSchema = union([
 const model = { provider: name, modelId: name };
 export const EffortSchema = oneOf(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 const effort = EffortSchema;
+export const HostModelAcpConfigSchema = obj({
+    connectionId: name,
+    binaryPath: opt(str()),
+    rootDir: opt(str()),
+    maxConcurrentPrompts: opt(positive),
+    extraArgs: opt(arr(str())),
+    structuredOutputSchema: opt(jsonObject),
+});
 const info = {
     ...model, targetProvider: opt(str()), name: opt(str()), connectionName: opt(str()), api: opt(str()),
+    transport: opt(str()),
     contextWindow: opt(num()), maxTokens: opt(num()), supportsImages: opt(bool()), supportsAudio: opt(bool()),
     supportsVideo: opt(bool()), reasoning: opt(bool()), cost: opt(HostModelCostSchema), thinkingLevel: opt(str()),
     efforts: opt(arr(effort)), defaultEffort: opt(effort),
@@ -47,6 +56,7 @@ export const HostModelInfoSchema = obj(info);
 export const HostModelResolvedSchema = obj({
     ...info, auth: opt(HostModelAuthSchema), authKind: opt(oneOf(["oauth", "api_key", "none", "env"])),
     env: opt(map(str())), baseUrl: opt(str()), apiKey: opt(str()), headers: opt(map(union([str(), nul()]))),
+    acp: opt(HostModelAcpConfigSchema),
     fallback: opt(obj(model)),
 });
 export const HostModelDefaultSchema = obj({ ...model, thinkingLevel: opt(str()) });

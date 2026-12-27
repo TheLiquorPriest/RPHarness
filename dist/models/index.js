@@ -8,7 +8,7 @@ import { recordModelCallSpan } from "../telemetry/spans/index.js";
 import { createCredentialStore, resolveModelAuth, signIns } from "./credentials/store.js";
 import { createCalibration } from "./estimate/calibration.js";
 import { createMultimodal } from "./multimodal/index.js";
-export { MODEL_FIELD_EXHAUSTIVENESS } from "./provider.js";
+export { MODEL_FIELD_EXHAUSTIVENESS, isAcpModel, acpThinkingLevels } from "./provider.js";
 export { resolveModelInfo } from "./multimodal/index.js";
 export * from "./credentials/store.js";
 export * from "./estimate/calibration.js";

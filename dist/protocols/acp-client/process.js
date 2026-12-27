@@ -2,7 +2,28 @@
 // StdioTransport stops its kill timer on pipe close, even if a grandchild
 // survives. Track the POSIX group independently and watch for parent EOF.
 import { spawn } from "node:child_process";
+import { chmod, mkdtemp, rm } from "node:fs/promises";
+import { join } from "node:path";
 import { reapGroup } from "../mcp-client/process-group.js";
+// Only directories created here may be handed to the crash watchdog for
+// recursive cleanup. A caller-supplied cwd is never owned by the process.
+export class AcpJail {
+    #path;
+    constructor(path) { this.#path = path; }
+    static async open(root) {
+        const path = await mkdtemp(join(root, "acp-jail-"));
+        try {
+            await chmod(path, 0o700);
+            return new AcpJail(path);
+        }
+        catch (error) {
+            await rm(path, { force: true, recursive: true });
+            throw error;
+        }
+    }
+    static path(jail) { return jail.#path; }
+    close() { return rm(this.#path, { force: true, recursive: true }); }
+}
 // This companion has a separate session and a single parent-held pipe. Even
 // SIGKILL of the host delivers EOF. No ACP traffic or credentials reach it.
 const watchdog = String.raw `
@@ -17,10 +38,10 @@ const watchdog = String.raw `
     setTimeout(() => {
       signal("SIGKILL");
       if (paths) {
-        const { socket, jail } = JSON.parse(paths);
-        fs.rmSync(socket, { force: true });
+        const [jail, socket] = paths.trim().split("\n").map(path => JSON.parse(path));
+        if (socket) fs.rmSync(socket, { force: true });
         // Only SeatMcp's short-path fallback owns the socket's parent.
-        if (/\/rph-acp-[^/]{6}\/s\.sock$/.test(socket)) {
+        if (socket && /\/rph-acp-[^/]{6}\/s\.sock$/.test(socket)) {
           try { fs.rmdirSync(require("node:path").dirname(socket)); }
           catch (error) { if (error.code !== "ENOENT") throw error; }
         }
@@ -29,10 +50,10 @@ const watchdog = String.raw `
     }, grace);
   });
 `;
-export function openAcpProcess(config, handlers, grace, lost, paths) {
+export function openAcpProcess(config, handlers, grace, lost, jail) {
     const { PATH, HOME, TMPDIR, LANG } = process.env;
     const child = spawn(config.command, config.args ?? [], {
-        cwd: paths?.jail ?? config.cwd, detached: true, stdio: ["pipe", "pipe", "ignore"],
+        cwd: jail ? AcpJail.path(jail) : config.cwd, detached: true, stdio: ["pipe", "pipe", "ignore"],
         env: { PATH, HOME, TMPDIR, LANG, ...config.env },
     });
     const { pid } = child;
@@ -62,8 +83,8 @@ export function openAcpProcess(config, handlers, grace, lost, paths) {
         guard.once("error", () => { guarded.resolve(); disconnected(); });
         guard.once("exit", () => { guarded.resolve(); disconnected(); });
         guard.stdin.on("error", disconnected);
-        if (paths)
-            guard.stdin.write(JSON.stringify(paths));
+        if (jail)
+            guard.stdin.write(JSON.stringify(AcpJail.path(jail)) + "\n");
     }
     function reap() {
         return stopping ??= (async () => {
@@ -82,7 +103,8 @@ export function openAcpProcess(config, handlers, grace, lost, paths) {
             }
         })();
     }
-    return { pid, exited: exit.promise, write: data => child.stdin.write(data),
+    return { pid, trackSocket(socket) { if (jail)
+            guard?.stdin.write(JSON.stringify(socket) + "\n"); }, exited: exit.promise, write: data => child.stdin.write(data),
         closeStdin: reap, close: reap, reap };
 }
 //# sourceMappingURL=process.js.map

@@ -1,5 +1,6 @@
 import { type Host } from "@earendil-works/chord";
 import { type Context } from "@earendil-works/chord/context";
+import { type Api, type AssistantMessageEventStream, type Model, type StreamOptions } from "@earendil-works/pi-ai";
 import { type Extension } from "@earendil-works/pi-durable";
 import { type HostGuidanceOverlayFile, type HostModelInfo, type HostModelResolved, type HostToolSpec } from "rp-harness/contracts";
 import type { GuidanceOverlaySource } from "../../guidance/index.ts";
@@ -19,6 +20,7 @@ export interface HostGuidanceOverlayBridge extends GuidanceOverlaySource {
 export declare function createHostGuidanceOverlay(bridge: HostBridgeContext): HostGuidanceOverlayBridge;
 export declare function createHostToolsExtension(startOrBridge: Start | HostBridgeContext, specs: readonly HostToolSpec[], getHost?: () => Host | undefined, extensionName?: string): Extension;
 export declare function getDeviceId(dataDir: string): string;
+export type AcpStreamHandler = (resolved: HostModelResolved, model: Model<Api>, context: Parameters<RphModels["stream"]>[1], options?: StreamOptions) => AssistantMessageEventStream;
 export interface HostModelBridge {
     register(info: HostModelInfo, keyProvider?: string): boolean;
     registerAll(list: readonly HostModelInfo[]): void;
@@ -27,6 +29,7 @@ export interface HostModelBridge {
         modelId: string;
     } | null, ctx?: Context, sessionId?: string): Promise<boolean>;
     attempt(signal?: AbortSignal): HostAttempt | undefined;
+    setAcpStreamHandler(handler: AcpStreamHandler): () => void;
     getDeviceId(): string;
     signIns(provider: string, options: Omit<SignInOptions, "getDeviceId">): Promise<void>;
 }

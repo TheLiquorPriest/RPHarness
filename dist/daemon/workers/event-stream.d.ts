@@ -15,6 +15,7 @@ export declare function createSessionEventStream(harness: Harness, rootId: Conve
 }): {
     headEventSeq: Cell<number>;
     emit: ({ at, ...event }: EventInput, actor?: ActorInput) => SessionStreamEvent;
+    emitActorEvent: (input: Omit<RphActorStreamEvent, "eventSeq"> | ActorInput, callId?: string) => void;
     readEvents: (input: ReadEventsInput) => ReadEventsResult;
     readActorEvents: ({ afterEventSeq, conversationId, limit }: ReadActorEventsInput) => ReadActorEventsResult;
     close: () => void;

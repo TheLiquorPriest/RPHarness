@@ -67,6 +67,8 @@ export class AcpPeer {
         try {
             void this.#send({ jsonrpc: "2.0", id, method, params }).catch(call.reject);
             const result = await call.promise;
+            if (result === null && (method === "session/set_model" || method === "session/load"))
+                return {};
             if (!object(result))
                 invalid();
             return result;

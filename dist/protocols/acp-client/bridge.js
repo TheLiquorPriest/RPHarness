@@ -40,9 +40,9 @@ const PermissionTask = defineTask({
     },
 });
 export const AcpApprovalExtension = { name: "rph.acp", tasks: [PermissionTask] };
-function partial(agent) {
+export function acpMessage(agent, provider = "acp") {
     return {
-        role: "assistant", api: "acp", provider: "acp", model: agent, responseId: randomUUID(),
+        role: "assistant", api: "acp", provider, model: agent, responseId: randomUUID(),
         timestamp: Date.now(), stopReason: "stop",
         content: [],
         usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
@@ -54,39 +54,96 @@ function partial(agent) {
 export class AcpPiBridge {
     #options;
     #message;
+    #calls = new Map();
+    #block;
     #last = 0;
     constructor(options) {
         this.#options = options;
+        this.#message = options.message;
         if (!options.registry.snapshot().task(PermissionTask.definition.name))
             options.registry.install(AcpApprovalExtension);
     }
+    #emit(event) {
+        this.#options.onStreamEvent?.({ conversationId: String(this.#options.conversation.id), ...event });
+    }
+    #endBlock() {
+        const partial = this.#message;
+        if (!partial || !this.#block)
+            return;
+        const { index: contentIndex, started } = this.#block;
+        const block = partial.content[contentIndex];
+        this.#block = undefined;
+        if (block.type === "thinking") {
+            this.#emit({ kind: "reasoning_done", callIndex: this.#options.callIndex ?? 0,
+                durationMs: Math.max(0, performance.now() - started) });
+            this.#options.stream?.push({ type: "thinking_end", contentIndex, partial, content: block.thinking });
+        }
+        else
+            this.#options.stream?.push({ type: "text_end", contentIndex, partial, content: block.text });
+    }
+    #chunk(thinking, delta) {
+        const { stream, callIndex = 0 } = this.#options;
+        const partial = this.#message ??= acpMessage(this.#options.agent);
+        const type = thinking ? "thinking" : "text";
+        if (this.#block && partial.content[this.#block.index].type !== type)
+            this.#endBlock();
+        if (!this.#block) {
+            this.#block = { index: partial.content.length, started: performance.now() };
+            partial.content.push(thinking ? { type: "thinking", thinking: "" } : { type: "text", text: "" });
+            stream?.push({ type: thinking ? "thinking_start" : "text_start", contentIndex: this.#block.index, partial });
+        }
+        const contentIndex = this.#block.index;
+        const block = partial.content[contentIndex];
+        if (block.type === "thinking")
+            block.thinking += delta;
+        else
+            block.text += delta;
+        this.#emit({ kind: thinking ? "reasoning_delta" : "output_delta", callIndex, textDelta: delta });
+        stream?.push({ type: thinking ? "thinking_delta" : "text_delta", contentIndex, partial, delta });
+    }
+    #tool(update) {
+        const { toolCallId, rawInput, title, rawOutput, content, status } = update;
+        if (typeof toolCallId !== "string")
+            return;
+        const callIndex = this.#options.callIndex ?? 0;
+        let call = this.#calls.get(toolCallId);
+        if (!call) {
+            const toolName = typeof update.name === "string" ? update.name : typeof title === "string" ? title : toolCallId;
+            call = { name: toolName, started: performance.now(), complete: false };
+            this.#calls.set(toolCallId, call);
+            this.#emit({ kind: "tool_call", callIndex, toolCallId, toolName, argsPreviewJson: JSON.stringify(rawInput ?? {}) });
+        }
+        if (call.complete || (status !== "completed" && status !== "failed" && status !== "cancelled"))
+            return;
+        call.complete = true;
+        const text = Array.isArray(content) ? content.flatMap(item => object(item) && object(item.content) && typeof item.content.text === "string" ? [item.content.text] : []).join("\n") : "";
+        this.#emit({ kind: "tool_result", callIndex, toolCallId, toolName: call.name, isError: status !== "completed",
+            durationMs: Math.max(0, performance.now() - call.started), summaryText: typeof rawOutput === "string"
+                ? rawOutput : rawOutput !== undefined ? JSON.stringify(rawOutput) : text || JSON.stringify(content ?? status) });
+    }
     async onUpdate(event, replay = false) {
-        if (event.sessionId !== this.#options.sessionId)
-            throw new Error("acp_wrong_session");
         if (replay)
             return;
+        if (event.sessionId !== this.#options.sessionId)
+            throw new Error("acp_wrong_session");
         const { sessionUpdate, content } = event.update;
         if ((sessionUpdate === "agent_message_chunk" || sessionUpdate === "agent_thought_chunk") &&
             object(content) && content.type === "text" && typeof content.text === "string") {
-            const message = this.#message ??= partial(this.#options.agent);
-            const last = message.content.at(-1);
-            if (sessionUpdate === "agent_message_chunk") {
-                if (last?.type === "text")
-                    last.text += content.text;
-                else
-                    message.content.push({ type: "text", text: content.text });
-            }
-            else {
-                if (last?.type === "thinking")
-                    last.thinking += content.text;
-                else
-                    message.content.push({ type: "thinking", thinking: content.text });
-            }
-            if (performance.now() - this.#last >= (this.#options.progressMs ?? 100) || !this.#last)
+            this.#chunk(sessionUpdate === "agent_thought_chunk", content.text);
+            if (!this.#options.stream && (performance.now() - this.#last >= (this.#options.progressMs ?? 100) || !this.#last))
                 await this.#publish();
             return;
         }
-        await this.#publish(event);
+        if (sessionUpdate === "tool_call" || sessionUpdate === "tool_call_update") {
+            this.#endBlock();
+            this.#tool(event.update);
+        }
+        else if (sessionUpdate === "error") {
+            this.#endBlock();
+            this.#emit({ kind: "error", code: "acp_execution_error", message: "acp_execution_error", recoverable: true });
+        }
+        if (!this.#options.stream)
+            await this.#publish(event);
     }
     async #publish(event) {
         const { conversation } = this.#options;
@@ -107,8 +164,12 @@ export class AcpPiBridge {
     async onEnd(sessionId, stop, provenance) {
         if (sessionId !== this.#options.sessionId)
             throw new Error("acp_wrong_session");
+        this.#endBlock();
+        this.#calls.clear();
+        if (!stop && !this.#options.stream)
+            this.#emit({ kind: "error", code: "acp_execution_error", message: "acp_execution_error", recoverable: true });
         const message = this.#message;
-        if (!message)
+        if (!message || this.#options.stream)
             return;
         const { conversation } = this.#options;
         message.stopReason = !stop ? "error" : stop.stopReason === "cancelled" ? "aborted" :
@@ -137,7 +198,7 @@ export class AcpPiBridge {
         const { conversation, harness, sessionId, onApproval, onSettled } = this.#options;
         if (signal.aborted || sessionId !== request.sessionId)
             return cancelled();
-        if (this.#message)
+        if (this.#message && !this.#options.stream)
             await this.#publish();
         if (signal.aborted)
             return cancelled();
@@ -149,7 +210,8 @@ export class AcpPiBridge {
             if (!actorId)
                 throw new Error("actor_missing");
             const revision = ++(await tx.doc(ResolvedGates)).revision;
-            const taskId = await tx.createTask(PermissionTask, { key, digest, callId, revision }, { ownership: { kind: "conversation" }, abandonOnRestart: true });
+            const taskId = await tx.createTask(PermissionTask, { key, digest, callId, revision }, { ownership: this.#options.parentTaskId ? { kind: "task", taskId: this.#options.parentTaskId }
+                    : { kind: "conversation" }, abandonOnRestart: true });
             const gate = {
                 id: key, kind: "tool_approval", actorId, taskId, callId, revision, createdAt: Date.now(),
                 key, digest, tool: callId, args: copyJson(request), conversationId: conversation.id,

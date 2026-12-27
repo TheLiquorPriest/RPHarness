@@ -4,13 +4,14 @@
 import { contentText } from "@earendil-works/pi-ai";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
 import { compile } from "@earendil-works/pi-schema";
+import { acpThinkingLevels, isAcpModel } from "../provider.js";
 export function resolveModelInfo(model) {
     const { provider, id: modelId, name, api, contextWindow, maxTokens, reasoning } = model;
     const { input, output, cacheRead, cacheWrite } = model.cost;
-    const efforts = getSupportedThinkingLevels(model);
+    const efforts = acpThinkingLevels(model) ?? getSupportedThinkingLevels(model);
     const modalities = model.input;
     return {
-        provider, modelId, name, api, contextWindow, maxTokens, reasoning, efforts, defaultEffort: efforts[0],
+        provider, modelId, name, api, ...(isAcpModel(model) && { transport: "acp" }), contextWindow, maxTokens, reasoning, efforts, defaultEffort: efforts[0],
         supportsImages: modalities.includes("image"), supportsAudio: modalities.includes("audio"),
         supportsVideo: modalities.includes("video"), cost: { input, output, cacheRead, cacheWrite },
     };

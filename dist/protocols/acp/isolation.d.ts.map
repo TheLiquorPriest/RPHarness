@@ -1,0 +1,1 @@
+{"version":3,"file":"isolation.d.ts","sourceRoot":"","sources":["../../../src/protocols/acp/isolation.ts"],"names":[],"mappings":"AASA,MAAM,WAAW,eAAe;IAC9B,OAAO,EAAE,MAAM,CAAC;IAChB,UAAU,EAAE,MAAM,CAAC;IACnB,SAAS,EAAE,MAAM,CAAC;CACnB;AAmDD,wBAAsB,qBAAqB,CAAC,OAAO,EAAE,MAAM,EAAE,YAAY,EAAE,MAAM,GAAG,OAAO,CAAC,eAAe,CAAC,CAc3G;AAED,wBAAgB,mBAAmB,CAAC,IAAI,EAAE,eAAe;;;;;EAGxD"}

@@ -1,0 +1,1 @@
+{"version":3,"file":"semaphore.d.ts","sourceRoot":"","sources":["../../../src/protocols/acp/semaphore.ts"],"names":[],"mappings":"AAEA,KAAK,OAAO,GAAG,MAAM,IAAI,CAAC;AAI1B,qBAAa,kBAAkB;;IAGjB,QAAQ,CAAC,uBAAuB;IAA5C,YAAqB,uBAAuB,SAAI,EAE/C;IAMK,OAAO,CAAC,YAAY,EAAE,MAAM,EAAE,MAAM,CAAC,EAAE,WAAW,EAAE,KAAK,SAA+B,GAAG,OAAO,CAAC,OAAO,CAAC,CAkBhH;CAkBF"}

@@ -1,6 +1,6 @@
 import { type Host } from "@earendil-works/chord";
 import { type Context } from "@earendil-works/chord/context";
-import { type Conversation, type Harness } from "@earendil-works/pi-durable";
+import { type Conversation, type ConversationId, type Harness } from "@earendil-works/pi-durable";
 import { type AbortEpochInput, type CutoffActorsInput, type AnswerApprovalInput, type AnswerQuestionInput, type EditQueuedSubmissionInput, type EditQueuedSubmissionResult, type HotSwapModelInput, type ScopedHoldInput, type WakeActorNowInput, type WakeActorNowResult, type WithdrawQueuedSubmissionInput, type WithdrawQueuedSubmissionResult } from "rp-harness/contracts";
 import { type ActorRegistry } from "../../core/actors/registry.ts";
 import type { RphModels } from "../../models/index.ts";
@@ -15,6 +15,10 @@ type Dependencies = {
     sessionId: string;
     getHost?: () => Host | undefined;
     mux?: Pick<Multiplex, "fault">;
+    acp?: {
+        cancelConversations(ids: Iterable<ConversationId>): Promise<void>;
+        closeConversation?(id: ConversationId): Promise<void>;
+    };
 };
 export declare function createSessionControls(deps: Dependencies): {
     abortEpoch(input: AbortEpochInput, ctx: Context): Promise<import("rp-harness/contracts").AbortEpochResult>;

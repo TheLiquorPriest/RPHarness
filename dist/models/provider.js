@@ -50,4 +50,13 @@ export function normalizeModelProviders(value) {
     }
     return changed;
 }
+export function isAcpModel(model) {
+    return model.api === "acp" || model.transport === "acp";
+}
+// Prefer the exact thought_level values returned by discovery. A host that
+// serialized the catalog can instead supply the corresponding Pi level map.
+export function acpThinkingLevels(model) {
+    if (isAcpModel(model))
+        return model.supportedThinkingLevels ?? model.efforts;
+}
 //# sourceMappingURL=provider.js.map

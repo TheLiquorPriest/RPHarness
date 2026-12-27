@@ -2,6 +2,16 @@
 
 All notable changes to `rp-harness` are documented here, newest first.
 
+## 2.1.1.17.00 "Oatbarton" (alpha), 27 Dec 2026
+
+### Added
+
+- **Pure-ESM `rp-harness/acp` Subpackage Export:** Published `./acp` (`./dist/protocols/acp/index.{js,d.ts}`) exporting `AcpActorRuntime`, `AcpSessionDoc`, `AcpSeatDriver`, `AcpPiBridge`, `AcpApprovalExtension`, `SeatMcp`, `createRegistrySeatDispatcher`, `AcpClient`, `createAgyAcpConfig`, `AcpPeer`, `OwnerGate`, `configFingerprint`, `discoverAcpModels`, `acpModelCatalog`, `AcpPromptSemaphore`, `AcpSchemaError`, `ensureAcpIsolatedDirs`, `buildAcpIsolatedEnv`, and headless CLI lifecycle helpers (`startAcpHeadlessLogin`, `completeAcpHeadlessLogin`, `cancelAcpHeadlessLogin`, `readAcpAuthStatus`, `readAcpQuotaUsage`) with zero raw TypeScript source exports.
+- **Native `pi-durable` Session-Worker ACP Execution:** Routed `transport: "acp"` models directly through `createSessionAcpBridge`, `createAcpGenerationExtension`, and `AcpActorRuntime` inside the session worker so `ensureActor`, `submit`, `wakeActors`, `hotSwapModel`, `cancelConversation`, and `close` commit natively to `Conversation`, `LiveDoc`, and `ApprovalSignal` while emitting unclipped real-time `RphActorStreamEvent` deltas (`reasoning_delta`, `reasoning_done`, `tool_call`, `tool_result`, `output_delta`, `error`).
+- **Live ACP Model & Effort Discovery (`discoverAcpModels`):** Parsed peer `models.availableModels` and `configOptions` (`model` + `thought_level` `low | medium | high | xhigh`) with per-actor `session/set_model` / `session/set_config_option` dispatch, warm `--process-per-session` `session/load` / `session/fork` / `session/cancel` lifecycle management, and strict preservation of saved seat thinking levels (`configureSeat` skips Pi clamping for ACP models).
+- **Unified Pi-Registry Loopback `SeatMcp` & Schema Validation:** Bound RPH room, window, artifact, delegation, `tool_search`, and host tools (`deferred: true` preserved) over `@earendil-works/pi-mcp` on authenticated `127.0.0.1` loopback with per-turn `structuredOutputSchema` validation via `@earendil-works/pi-schema`.
+- **Per-Connection `0700` Isolation, Headless Login & Concurrency Semaphore:** Isolated per-connection ACP state under `0700` `<rootDir>/acp/<connectionId>/` (`--app-data-dir`, `--gemini-dir`, `--include-default-customizations=false`, `--disable-telemetry`, and local `settings.json` denying built-in host shell/filesystem tools), added headless `agy login --no-browser` / `--status` and on-demand `agy usage` helpers, enforced `AcpPromptSemaphore` (`maxConcurrentAcpPrompts`, default `2`), and stripped private `HostModelAcpConfig` (`acp`) from public `listModels` projections.
+
 ## 2.1.1.16.00 "Long Cleeve" (alpha), 25 Dec 2026
 
 ### Added

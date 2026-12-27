@@ -1,15 +1,25 @@
 // CONTRACT-SPEC §§2.2, 6.3. Pi Durable owns the conversation and Pi MCP
 // the wire. Only the host knows the seat's grants and fault transaction.
-import { chmod, mkdtemp, rm } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
+import { AcpJail } from "../acp-client/process.js";
 import { McpError } from "@earendil-works/pi-mcp";
 import { AcpClient } from "../acp-client/client.js";
 import { cancelled } from "../acp-client/protocol.js";
 import { object } from "../rpc.js";
 import { SeatMcp } from "./seat-mcp.js";
-function faultCode(error) {
+function missingSession(error) {
+    if (!(error instanceof McpError))
+        return false;
+    const data = object(error.data) ? error.data : {};
+    return [error.message, data.code, data.type, data.reason].some(value => typeof value === "string" && /^session[ _-]not[ _-]found(?:$|:)/i.test(value));
+}
+export function faultCode(error) {
     if (!(error instanceof Error))
         return "execution_error";
+    if (error.message === "schema_invalid" || error.message === "policy_refusal" || error.message === "invalid_effort" ||
+        error.message === "auth_expired" || error.message === "quota_exceeded" || error.message === "process_exited" ||
+        error.message === "transport_lost" || error.message === "cancelled")
+        return error.message;
     if (error instanceof McpError) {
         const data = object(error.data) ? error.data : {};
         const reason = [error.message, data.code, data.type, data.status].join(" ");
@@ -36,14 +46,18 @@ export class AcpSeatDriver {
     #options;
     #client;
     #seat;
+    #jail;
     #sessionId;
+    #attachment = "new";
+    #sessionInfo = {};
     #model;
     #effort;
     #completed;
     #interrupt;
     #fault;
     #closing;
-    constructor(options, seat) {
+    constructor(options, seat, jail) {
+        this.#jail = jail;
         this.#options = options;
         this.#seat = seat;
         const { config, gate, callbacks, reapGraceMs } = options;
@@ -66,7 +80,7 @@ export class AcpSeatDriver {
                     this.#fail(error);
                 callbacks?.onClose?.(error);
             },
-        }, { seat, reapGraceMs });
+        }, { seat, jail, reapGraceMs, drainMs: options.drainMs });
     }
     static async mountSeat(input) {
         const options = { ...input, config: structuredClone(input.config) };
@@ -78,25 +92,17 @@ export class AcpSeatDriver {
         if (!seatId || /[\/\\\0]/.test(seatId))
             throw new Error("invalid_seat_id");
         const runDir = resolve(options.runDir);
-        const jail = await mkdtemp(join(runDir, "acp-jail-" + seatId + "-"));
+        const workspace = await AcpJail.open(runDir);
+        const jail = AcpJail.path(workspace);
         let seat, driver;
         try {
-            await chmod(jail, 0o700);
-            seat = await SeatMcp.open(runDir, jail, seatId, dispatcher);
+            seat = options.transport === "uds" ? await SeatMcp.open(runDir, jail, seatId, dispatcher)
+                : await SeatMcp.openHttp(jail, seatId, dispatcher);
             lifetime.throwIfAborted();
             signal?.throwIfAborted();
-            driver = new AcpSeatDriver(options, seat);
+            driver = new AcpSeatDriver(options, seat, workspace);
             signal?.addEventListener("abort", driver.#abort, { once: true });
-            const request = { cwd: jail, mcpServers: config.mcpServers ?? [] };
-            if (sessionId !== undefined) {
-                driver.#sessionId = sessionId;
-                driver.#reported(await driver.#client.loadSession({ ...request, sessionId }));
-            }
-            else {
-                const result = await driver.#client.newSession(request);
-                driver.#sessionId = result.sessionId;
-                driver.#reported(result);
-            }
+            await driver.#attach(sessionId, options.forkFrom, options.recoverMissingSession);
             lifetime.throwIfAborted();
             signal?.throwIfAborted();
             return driver;
@@ -107,14 +113,89 @@ export class AcpSeatDriver {
                 await driver.close();
             }
             else {
-                await seat?.close();
-                await rm(jail, { force: true, recursive: true });
+                try {
+                    await seat?.close();
+                }
+                finally {
+                    await workspace.close();
+                }
             }
             throw error;
         }
     }
     get sessionId() { return this.#sessionId; }
+    get attachment() { return this.#attachment; }
+    get sessionInfo() { return structuredClone(this.#sessionInfo); }
+    get agentCapabilities() { return this.#client.agentCapabilities; }
+    get closed() { return !!this.#closing; }
     get pid() { return this.#client.pid; }
+    #request() { return { cwd: this.#seat.jail, mcpServers: this.#options.config.mcpServers ?? [] }; }
+    #attached(kind, id, result) {
+        const resume = kind === "load" && this.#sessionId === id;
+        this.#sessionInfo = resume ? { ...this.#sessionInfo, ...result } : result;
+        if (!resume)
+            this.#model = this.#effort = undefined;
+        this.#sessionId = id;
+        this.#attachment = kind;
+        this.#reported(result);
+    }
+    async #attach(sessionId, forkFrom, recoverMissing = false) {
+        const { agentCapabilities } = await this.#client.initialize();
+        const capabilities = agentCapabilities.sessionCapabilities;
+        if (forkFrom && object(capabilities) && capabilities.fork) {
+            try {
+                await this.forkSession(forkFrom);
+                return;
+            }
+            catch (error) {
+                if (!(error instanceof McpError && error.code === -32601) &&
+                    !(recoverMissing && missingSession(error)))
+                    throw error;
+                this.#seat.rebind(this.#options.dispatcher);
+            }
+        }
+        else if (!forkFrom && sessionId !== undefined) {
+            try {
+                const info = await this.#client.loadSession({ ...this.#request(), sessionId });
+                this.#attached("load", sessionId, info);
+                return;
+            }
+            catch (error) {
+                if (!recoverMissing || !missingSession(error))
+                    throw error;
+                this.#seat.rebind(this.#options.dispatcher);
+            }
+        }
+        const result = await this.#client.newSession(this.#request());
+        this.#attached("new", result.sessionId, result);
+    }
+    async reattach(dispatcher, sessionId, forkFrom) {
+        if (this.#interrupt || this.#closing)
+            throw new Error("acp_unavailable");
+        this.#options.dispatcher = dispatcher;
+        this.#seat.rebind(dispatcher);
+        await this.#attach(sessionId, forkFrom, true);
+    }
+    async forkSession(sessionId = this.#sessionId) {
+        const result = await this.#client.forkSession({ ...this.#request(), sessionId });
+        this.#attached("fork", result.sessionId, result);
+        return result;
+    }
+    async setModel(modelId) {
+        const result = await this.#client.setModel(this.#sessionId, modelId);
+        this.#model = modelId;
+        this.#reported(result);
+        return result;
+    }
+    async setConfigOption(configId, value) {
+        const result = await this.#client.setConfigOption(this.#sessionId, configId, value);
+        if (configId === "thought_level")
+            this.#effort = value;
+        this.#reported(result);
+        return result;
+    }
+    toolsChanged() { this.#seat.toolsChanged(); }
+    cancel() { return this.#client.cancel(this.#sessionId); }
     // ACP's session models, config_option_update and per-turn metadata are
     // authoritative. Leave unreported values absent rather than guessing.
     #reported(info) {
@@ -144,23 +225,18 @@ export class AcpSeatDriver {
             throw new Error("acp_closed");
         if (this.#interrupt)
             throw new Error("session_busy");
-        if (signal?.aborted) {
-            this.#abort();
-            await this.#fault;
-            signal.throwIfAborted();
-        }
+        signal?.throwIfAborted();
+        const cancel = () => { void this.cancel().catch(error => this.#fail(error)); };
         const interrupted = Promise.withResolvers();
         this.#interrupt = interrupted.reject;
         this.#completed = undefined;
-        signal?.addEventListener("abort", this.#abort, { once: true });
+        signal?.addEventListener("abort", cancel, { once: true });
         try {
             const stop = await Promise.race([
                 this.#client.prompt({ sessionId: this.#sessionId, prompt }), interrupted.promise,
             ]);
-            if (stop.stopReason === "cancelled")
-                this.#abort();
             await this.#fault;
-            return { stopReason: stop.stopReason, provenance: this.#completed };
+            return { ...stop, provenance: this.#completed };
         }
         catch (error) {
             this.#fail(error);
@@ -168,7 +244,7 @@ export class AcpSeatDriver {
             throw error;
         }
         finally {
-            signal?.removeEventListener("abort", this.#abort);
+            signal?.removeEventListener("abort", cancel);
             this.#interrupt = undefined;
         }
     }
@@ -189,7 +265,7 @@ export class AcpSeatDriver {
             return this.#closing;
         this.#options.signal?.removeEventListener("abort", this.#abort);
         const cleanup = settled(this.#seat.close(), this.#client.close())
-            .finally(() => rm(this.#seat.jail, { recursive: true, force: true }));
+            .finally(() => this.#jail.close());
         return this.#closing = this.#fault ? settled(cleanup, this.#fault) : cleanup;
     }
     close() {

@@ -2,19 +2,28 @@
 // POSIX descendants past their leader's exit. ACP agents own their login.
 import { McpError, PipeTransport, StdioTransport } from "@earendil-works/pi-mcp";
 import { SeatMcp } from "../acp-driver/seat-mcp.js";
-import { openAcpProcess } from "./process.js";
+import { AcpJail, openAcpProcess } from "./process.js";
 import { configFingerprint } from "../mcp-client/gate.js";
 import { invalid, object } from "../rpc.js";
 import { AcpPeer, cancelled, decision, } from "./protocol.js";
 export * from "../acp-driver/index.js";
 export function createAgyAcpConfig(options = {}) {
+    const { isolatedDirs, processPerSession, extraArgs, cwd } = options;
     return { name: "agy", transport: "acp", command: options.binaryPath ?? "agy",
-        args: ["acp", ...(options.extraArgs ?? [])], ...(options.cwd ? { cwd: options.cwd } : {}) };
+        args: ["acp", "--stdio", ...(processPerSession !== false ? ["--process-per-session"] : []),
+            // agy requires --app-data-dir to name a subdirectory relative to --gemini-dir.
+            ...(isolatedDirs ? ["--app-data-dir", "antigravity-cli", "--gemini-dir", isolatedDirs.geminiDir,
+                "--include-default-customizations=false", "--disable-telemetry"] : []), ...(extraArgs ?? [])],
+        env: { ...(isolatedDirs ? { HOME: isolatedDirs.baseDir } : {}), ...options.env },
+        ...(cwd ? { cwd } : {}) };
 }
 export class AcpClient {
     #callbacks;
     #transport;
     #seat;
+    #drainMs;
+    #jail;
+    #capabilities;
     #process;
     #peer;
     #gate;
@@ -28,20 +37,26 @@ export class AcpClient {
         this.#gate = gate;
         this.#callbacks = callbacks;
         if (options.seat) {
-            this.#seat = SeatMcp.binding(options.seat);
-            if (this.#config.mcpServers?.some(server => server.name === this.#seat.server.name))
+            this.#seat = options.seat;
+            if (this.#config.mcpServers?.some(server => server.name === "rph-seat"))
                 throw new Error("acp_duplicate_server");
         }
         const { command, args, env, cwd, maxMessageBytes } = this.#config;
         const grace = options.reapGraceMs ?? 2_000;
         if (!Number.isSafeInteger(grace) || grace < 0 || grace > 2 ** 31 - 1)
             throw new Error("invalid_reap_grace");
+        this.#drainMs = options.drainMs ?? 2_000;
+        if (!Number.isSafeInteger(this.#drainMs) || this.#drainMs < 0 || this.#drainMs > 2 ** 31 - 1)
+            throw new Error("invalid_acp_drain");
+        const owned = options.jail;
+        const jail = this.#jail = owned ? AcpJail.path(owned) : this.#seat && SeatMcp.binding(this.#seat).jail;
+        if (this.#seat && this.#seat.jail !== jail)
+            throw new Error("acp_invalid_jail");
         this.#transport = process.platform === "win32"
-            ? new StdioTransport({ command, args, env, cwd, maxMessageBytes, closeTimeoutMs: grace, inheritEnv: false })
+            ? new StdioTransport({ command, args, env, cwd: jail ?? cwd, maxMessageBytes, closeTimeoutMs: grace, inheritEnv: false })
             : new PipeTransport({ maxMessageBytes, closeTimeoutMs: grace, open: async (handlers) => {
                     this.#lifetime.throwIfAborted();
-                    const seat = this.#seat;
-                    return this.#process = openAcpProcess(this.#config, handlers, grace, error => void this.close(error), seat && { jail: seat.jail, socket: seat.socket });
+                    return this.#process = openAcpProcess(jail ? { ...this.#config, cwd: jail } : this.#config, handlers, grace, error => void this.close(error), owned);
                 } });
         this.#peer = new AcpPeer(message => this.#transport.send(message), this.#receive.bind(this));
         this.#transport.onMessage(input => {
@@ -55,6 +70,7 @@ export class AcpClient {
         this.#transport.onError(error => void this.close(error));
         this.#transport.onClose(() => void this.close(new Error("acp_process_exited")));
     }
+    get agentCapabilities() { return this.#capabilities && structuredClone(this.#capabilities); }
     get pid() { return this.#transport instanceof StdioTransport ? this.#transport.pid : this.#process?.pid; }
     #revoke = () => { void this.close(new Error("acp_revoked")); };
     async initialize(params = { protocolVersion: 1, clientCapabilities: {} }) {
@@ -64,9 +80,15 @@ export class AcpClient {
             this.#lifetime = this.#gate.require(this.#config);
             this.#lifetime.addEventListener("abort", this.#revoke, { once: true });
             this.#starting = this.#transport.start().then(() => this.#peer.request("initialize", params))
-                .then(agent => {
+                .then(async (agent) => {
                 if (agent.protocolVersion !== 1 || !object(agent.agentCapabilities))
                     invalid();
+                this.#capabilities = structuredClone(agent.agentCapabilities);
+                const mcp = this.#capabilities.mcpCapabilities;
+                if (this.#seat && !(this.#seat.httpUrl && object(mcp) && mcp.http === true)) {
+                    await this.#seat.useRelay();
+                    this.#process?.trackSocket(this.#seat.socket);
+                }
                 return agent;
             }).catch(async (error) => { await this.close(error); throw error; });
         }
@@ -75,27 +97,42 @@ export class AcpClient {
     #session(input) {
         this.#gate.require(this.#config);
         const snapshot = structuredClone(input);
-        const cwd = this.#seat?.jail ?? this.#config.cwd ?? process.cwd();
+        const cwd = this.#jail ?? this.#config.cwd ?? process.cwd();
         if (snapshot.cwd !== cwd || !Array.isArray(snapshot.mcpServers) ||
             configFingerprint(snapshot.mcpServers) !== configFingerprint(this.#config.mcpServers ?? []))
             throw new Error("connection_disabled");
         // Only the driver's locally minted endpoint can supplement the exact
         // owner-approved list. Neither session request can supply or replace it.
         if (this.#seat)
-            snapshot.mcpServers.unshift(this.#seat.server);
+            snapshot.mcpServers.unshift(this.#seat.httpUrl
+                ? SeatMcp.httpBinding(this.#seat).server : SeatMcp.binding(this.#seat).server);
         return snapshot;
     }
-    async newSession(input = { cwd: this.#config.cwd ?? process.cwd(), mcpServers: this.#config.mcpServers ?? [] }) {
-        const request = this.#session(input);
+    async newSession(input = { cwd: this.#jail ?? this.#config.cwd ?? process.cwd(), mcpServers: this.#config.mcpServers ?? [] }) {
         await this.initialize();
+        const request = this.#session(input);
         const result = await this.#peer.request("session/new", request);
         if (typeof result.sessionId !== "string" || !result.sessionId)
             invalid();
         return result;
     }
     async loadSession(input) {
-        const request = this.#session(input);
-        return this.#turn(request.sessionId, () => this.#peer.request("session/load", request), true);
+        return this.#turn(input.sessionId, () => this.#peer.request("session/load", this.#session(input)), true);
+    }
+    async forkSession(input) {
+        await this.initialize();
+        const result = await this.#peer.request("session/fork", this.#session(input));
+        if (typeof result.sessionId !== "string" || !result.sessionId || result.sessionId === input.sessionId)
+            invalid();
+        return result;
+    }
+    async setModel(sessionId, modelId) {
+        await this.initialize();
+        return this.#peer.request("session/set_model", { sessionId, modelId });
+    }
+    async setConfigOption(sessionId, configId, value) {
+        await this.initialize();
+        return this.#peer.request("session/set_config_option", { sessionId, configId, value });
     }
     async prompt(input) {
         const request = structuredClone(input);
@@ -104,7 +141,13 @@ export class AcpClient {
             if (turn.controller.signal.aborted)
                 return { stopReason: "cancelled" };
             turn.sent = true;
-            const stop = await this.#peer.request("session/prompt", request);
+            const stop = await this.#peer.request("session/prompt", request).catch(error => {
+                if (turn.controller.signal.aborted && error instanceof McpError && error.code === -32800)
+                    return { stopReason: "cancelled" };
+                throw error;
+            });
+            if (turn.controller.signal.aborted)
+                return { ...stop, stopReason: "cancelled" };
             if (!["end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"].includes(stop.stopReason))
                 invalid();
             return stop;
@@ -113,7 +156,8 @@ export class AcpClient {
     async #turn(sessionId, run, replay = false) {
         if (this.#turns.has(sessionId))
             throw new Error("session_busy");
-        const turn = { sent: false, replay, controller: new AbortController(), updates: Promise.resolve() };
+        const turn = { sent: false, replay, controller: new AbortController(), permissions: new Set(),
+            done: Promise.withResolvers(), updates: Promise.resolve() };
         this.#turns.set(sessionId, turn);
         let result;
         try {
@@ -124,13 +168,14 @@ export class AcpClient {
         }
         catch (error) {
             // Wake seat barriers even if an earlier host update is still draining.
-            if (this.#seat)
+            if (this.#seat && !replay)
                 void this.close(error instanceof Error ? error : new Error("acp_execution_error"));
             throw error;
         }
         finally {
             turn.controller.abort();
             await turn.updates;
+            await Promise.allSettled(turn.permissions);
             try {
                 if (!replay)
                     await this.#callbacks.onEnd?.(sessionId, result);
@@ -139,6 +184,7 @@ export class AcpClient {
             }
             finally {
                 this.#turns.delete(sessionId);
+                turn.done.resolve();
             }
         }
     }
@@ -168,18 +214,42 @@ export class AcpClient {
         const request = params;
         await turn.updates;
         const { signal } = turn.controller;
-        if (signal.aborted || turn.error || !this.#callbacks.requestPermission)
+        if (turn.replay || signal.aborted || turn.error || !this.#callbacks.requestPermission)
             return cancelled();
-        const answer = await this.#callbacks.requestPermission(request, signal);
-        return signal.aborted ? cancelled() : decision(request, answer);
+        const pending = this.#callbacks.requestPermission(request, signal);
+        turn.permissions.add(pending);
+        try {
+            const answer = await pending;
+            return signal.aborted ? cancelled() : decision(request, answer);
+        }
+        finally {
+            turn.permissions.delete(pending);
+        }
     }
     async cancel(sessionId) {
         const turn = this.#turns.get(sessionId);
-        if (!turn || turn.controller.signal.aborted)
+        if (!turn || turn.replay)
             return;
-        turn.controller.abort();
-        if (turn.sent)
-            await this.#peer.notify("session/cancel", { sessionId });
+        return turn.cancelling ??= (async () => {
+            const send = turn.sent && !turn.controller.signal.aborted;
+            turn.controller.abort();
+            let timer;
+            try {
+                await Promise.race([
+                    Promise.all([send && this.#peer.notify("session/cancel", { sessionId }), turn.done.promise]),
+                    new Promise((_, reject) => {
+                        timer = setTimeout(() => reject(new Error("acp_cancel_timeout")), this.#drainMs);
+                    }),
+                ]);
+            }
+            catch (error) {
+                await this.close(error instanceof Error ? error : new Error("acp_cancel_failed"));
+                throw error;
+            }
+            finally {
+                clearTimeout(timer);
+            }
+        })();
     }
     close(error) {
         if (this.#closing)

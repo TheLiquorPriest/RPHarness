@@ -100,7 +100,7 @@ export async function serve(services, listen) {
     const auth = services.authenticator ?? ((request) => request.provenance.kind === "local" ? { kind: "owner" } : undefined);
     async function listModels(ask, callCtx) {
         const models = await services.hostModels?.listModels?.(ask, callCtx) ?? [];
-        return models.map(({ auth, apiKey, authKind, env, baseUrl, headers, fallback, ...info }) => info);
+        return models.map(({ auth, apiKey, authKind, env, baseUrl, headers, fallback, acp, ...info }) => info);
     }
     // Storage mints IDs in the worker. Never insert behind its live session
     // line, including when it starts while an idle curation waits on the lock.

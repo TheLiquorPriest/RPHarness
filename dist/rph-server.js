@@ -39051,12 +39051,21 @@ var HostModelAuthSchema = union([
 var model = { provider: name2, modelId: name2 };
 var EffortSchema = oneOf(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 var effort = EffortSchema;
+var HostModelAcpConfigSchema = obj({
+  connectionId: name2,
+  binaryPath: opt(str()),
+  rootDir: opt(str()),
+  maxConcurrentPrompts: opt(positive2),
+  extraArgs: opt(arr(str())),
+  structuredOutputSchema: opt(jsonObject)
+});
 var info = {
   ...model,
   targetProvider: opt(str()),
   name: opt(str()),
   connectionName: opt(str()),
   api: opt(str()),
+  transport: opt(str()),
   contextWindow: opt(num()),
   maxTokens: opt(num()),
   supportsImages: opt(bool()),
@@ -39077,6 +39086,7 @@ var HostModelResolvedSchema = obj({
   baseUrl: opt(str()),
   apiKey: opt(str()),
   headers: opt(map(union([str(), nul()]))),
+  acp: opt(HostModelAcpConfigSchema),
   fallback: opt(obj(model))
 });
 var HostModelDefaultSchema = obj({ ...model, thinkingLevel: opt(str()) });
@@ -40118,6 +40128,21 @@ function materializeDocumentValue(definition, record, version, value) {
     return value;
   return copyJson(definition.migrate(value, version));
 }
+// ../../node_modules/@earendil-works/pi-durable/dist/entries.js
+function defineEntry(kind) {
+  if (typeof kind !== "string" || kind.length === 0)
+    throw new TypeError("Entry kind must be a non-empty string");
+  return {
+    kind,
+    is: (entry) => entry !== undefined && entry.kind === kind
+  };
+}
+var UserEntry = defineEntry("pi.user");
+var AssistantEntry = defineEntry("pi.assistant");
+var SystemEntry = defineEntry("pi.system");
+var ToolResultEntry = defineEntry("pi.tool-result");
+var ResetEntry = defineEntry("pi.reset");
+var CompactionEntry = defineEntry("pi.compaction");
 // ../../node_modules/@earendil-works/pi-durable/dist/errors.js
 class ReadAfterWrite extends Error {
   constructor(operation) {
@@ -56592,6 +56617,12 @@ data: ` + JSON.stringify(reply) + `
       remove(key);
   } });
 }
+// src/protocols/acp-driver/registry.ts
+var CallEntry = defineEntry("rph.acp.tool_call");
+var ResultEntry = defineEntry("rph.acp.tool_result");
+var modelCaller = Symbol("acp.modelCaller");
+var admissions = new WeakMap;
+
 // src/protocols/acp-driver/seat-mcp.ts
 var relay = String.raw`
   const http = require("node:http");
@@ -56600,6 +56631,18 @@ var relay = String.raw`
   delete process.env.RPH_SEAT_TOKEN;
   if (!socketPath || !require("node:path").isAbsolute(socketPath)) process.exit(1);
   let session, version;
+  function subscribe() {
+    const headers = { authorization, host: "seat", accept: "text/event-stream",
+      "mcp-session-id": session, "mcp-protocol-version": version };
+    http.get({ socketPath, path: "/mcp", headers }, response => {
+      if (response.statusCode !== 200) return response.resume();
+      const lines = require("node:readline").createInterface({ input: response });
+      lines.on("line", line => {
+        if (line.startsWith("data: ")) process.stdout.write(line.slice(6) + "\n");
+      });
+      lines.on("error", () => process.exit(1));
+    }).on("error", () => process.exit(1));
+  }
   function post(line) {
     return new Promise((resolve, reject) => {
       const headers = { authorization, host: "seat", "content-type": "application/json" };
@@ -56612,6 +56655,7 @@ var relay = String.raw`
         if (response.headers["mcp-session-id"]) {
           session = response.headers["mcp-session-id"];
           version = response.headers["mcp-protocol-version"];
+          subscribe();
         }
         let body = "";
         response.setEncoding("utf8").on("data", data => body += data).on("error", reject).on("end", () => {
@@ -56648,10 +56692,10 @@ var watchdog = String.raw`
     setTimeout(() => {
       signal("SIGKILL");
       if (paths) {
-        const { socket, jail } = JSON.parse(paths);
-        fs.rmSync(socket, { force: true });
+        const [jail, socket] = paths.trim().split("\n").map(path => JSON.parse(path));
+        if (socket) fs.rmSync(socket, { force: true });
         // Only SeatMcp's short-path fallback owns the socket's parent.
-        if (/\/rph-acp-[^/]{6}\/s\.sock$/.test(socket)) {
+        if (socket && /\/rph-acp-[^/]{6}\/s\.sock$/.test(socket)) {
           try { fs.rmdirSync(require("node:path").dirname(socket)); }
           catch (error) { if (error.code !== "ENOENT") throw error; }
         }
@@ -57518,7 +57562,7 @@ async function serve(services, listen) {
   const auth = services.authenticator ?? ((request) => request.provenance.kind === "local" ? { kind: "owner" } : undefined);
   async function listModels(ask, callCtx) {
     const models = await services.hostModels?.listModels?.(ask, callCtx) ?? [];
-    return models.map(({ auth, apiKey, authKind, env, baseUrl, headers, fallback, ...info }) => info);
+    return models.map(({ auth, apiKey, authKind, env, baseUrl, headers, fallback, acp, ...info }) => info);
   }
   const curations = new Map;
   async function curate(input, callCtx) {
@@ -59724,7 +59768,7 @@ async function createRphDaemon(options) {
       resolve: source.resolve.bind(source),
       listProviders: source.listProviders?.bind(source),
       defaultModel: source.defaultModel?.bind(source),
-      listModels: async (ask, callCtx) => (await source.listModels(ask, callCtx)).map(({ auth, baseUrl, headers, apiKey, env, authKind, fallback, ...info }) => info)
+      listModels: async (ask, callCtx) => (await source.listModels(ask, callCtx)).map(({ auth, baseUrl, headers, apiKey, env, authKind, fallback, acp, ...info }) => info)
     } };
   const ownsPg = !options.pg;
   const pg = options.pg ?? await ensurePostgresConnection({

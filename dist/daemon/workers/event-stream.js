@@ -1,4 +1,4 @@
-// CONTRACT §8.8. Pi Durable publishes committed records, the task graph and
+// CONTRACT §§8.8, 11.1. Pi Durable publishes committed records, the task graph and
 // deferred LiveDoc progress. Chord carries the watermark. Neither retains a
 // session's ordered cross-source delta history for a reconnecting reader.
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -37,6 +37,7 @@ export function createSessionEventStream(harness, rootId, options) {
     const actorRing = [];
     const callIndices = new Map();
     const tools = new Map();
+    const acpTurns = new Map();
     const nested = new Map();
     const failures = new Map();
     let roster;
@@ -147,27 +148,80 @@ export function createSessionEventStream(harness, rootId, options) {
         delete cursor.reasoningSince;
         activity({ kind: "reasoning_done", conversationId, callIndex: cursor.callIndex, durationMs }, callId);
     }
+    // A peer update or nested task can precede the first LiveDoc flush. Keep
+    // one index and remember completed IDs only for the owning generation.
+    function acpTurn(source, parent) {
+        const current = acpTurns.get(source);
+        if (current && (!parent || !current.parent || current.parent === parent)) {
+            current.parent ??= parent;
+            return current;
+        }
+        if (current?.parent)
+            endTurn(source, current.parent);
+        const index = (parent ? calls.get(source + ":" + parent)?.cursor?.callIndex : undefined) ?? nextCall(source);
+        const turn = { parent, index, seen: new Set() };
+        acpTurns.set(source, turn);
+        return turn;
+    }
+    function endTurn(source, parent) {
+        const turn = acpTurns.get(source);
+        if (!turn || (turn.parent && turn.parent !== parent))
+            return;
+        for (const id of turn.seen)
+            tools.delete(source + ":" + id);
+        acpTurns.delete(source);
+    }
     function toolCall(conversationId, callIndex, call) {
         const key = conversationId + ":" + call.id;
-        if (tools.has(key))
+        const turn = acpTurns.get(conversationId);
+        if (tools.has(key) || turn?.seen.has(call.id))
             return;
+        turn?.seen.add(call.id);
         tools.set(key, { callIndex, toolName: call.name, start: performance.now() });
         activity({ kind: "tool_call", conversationId, callIndex, toolCallId: call.id,
-            toolName: call.name, argsPreviewJson: JSON.stringify(call.arguments) }, call.id);
+            toolName: call.name, argsPreviewJson: "argsPreviewJson" in call ? call.argsPreviewJson : JSON.stringify(call.arguments) }, call.id);
     }
     function toolResult(conversationId, toolCallId, toolName, isError, summaryText, durationMs) {
         const key = conversationId + ":" + toolCallId;
         const call = tools.get(key);
+        const turn = acpTurns.get(conversationId);
+        if (!call && turn?.seen.has(toolCallId))
+            return;
+        turn?.seen.add(toolCallId);
         tools.delete(key);
         activity({ kind: "tool_result", conversationId, toolCallId, toolName, isError, summaryText,
             callIndex: call?.callIndex ?? callIndices.get(conversationId) ?? nextCall(conversationId),
             durationMs: durationMs ?? (call ? Math.max(0, performance.now() - call.start) : 0) }, toolCallId);
     }
     function failure(conversationId, taskId, code, message, recoverable) {
-        if (failures.get(conversationId) === taskId)
+        if (failures.get(conversationId) === taskCall(taskId))
             return;
-        failures.set(conversationId, taskId);
+        failures.set(conversationId, taskCall(taskId));
         activity({ kind: "error", conversationId, code, message, recoverable }, taskCall(taskId));
+    }
+    function emitActorEvent(input, callId) {
+        if (closed)
+            return;
+        // The ACP callback's Omit loses the union's individual payload types.
+        const event = input;
+        const source = event.conversationId;
+        if (event.kind === "error") {
+            const parent = callId ?? "acp";
+            if (callId)
+                failures.set(source, parent);
+            activity(event, parent);
+        }
+        else if (event.kind === "tool_call" || event.kind === "tool_result") {
+            const turn = acpTurn(source, callId);
+            if (event.kind === "tool_call")
+                toolCall(source, turn.index, {
+                    id: event.toolCallId, name: event.toolName, argsPreviewJson: event.argsPreviewJson,
+                });
+            else
+                toolResult(source, event.toolCallId, event.toolName, event.isError, event.summaryText, event.durationMs);
+        }
+        // LiveDoc and the terminal AssistantEntry own text and reasoning.
+        // MuxMessageDoc owns room delivery, including the actual sender.
     }
     function transition(sourceId, callId, state) {
         const key = sourceId + ":" + callId;
@@ -206,8 +260,12 @@ export function createSessionEventStream(harness, rootId, options) {
             cursor.output = blocks[0]?.text;
             cursor.dropped = dropped;
         }
-        if (dropped === undefined)
-            cursor.callIndex ??= nextCall(sourceId);
+        if (dropped === undefined) {
+            const turn = acpTurns.get(sourceId);
+            if (turn && !turn.parent)
+                turn.parent = callId;
+            cursor.callIndex ??= turn?.parent === callId ? turn.index : nextCall(sourceId);
+        }
         if (call)
             call.cursor = cursor;
         else
@@ -384,12 +442,18 @@ export function createSessionEventStream(harness, rootId, options) {
                 const conversationId = String(task.conversationId);
                 nested.set(task.id, { conversationId, toolCallId: input.call.id });
                 const parent = tools.get(conversationId + ":" + input.parentCallId);
-                toolCall(conversationId, parent?.callIndex ?? callIndices.get(conversationId) ?? nextCall(conversationId), input.call);
+                const index = input.parentCallId === "acp:" + input.parent
+                    ? acpTurn(conversationId, taskCall(input.parent)).index
+                    : parent?.callIndex ?? callIndices.get(conversationId) ?? nextCall(conversationId);
+                toolCall(conversationId, index, input.call);
             }
         }
         for (const change of changes) {
             if (change.type === "entry") {
                 const entry = change.value;
+                // ACP audit records are not model messages or stream cursors.
+                if (entry.kind === "rph.acp.event" || entry.kind === "rph.acp.tool_call" || entry.kind === "rph.acp.tool_result")
+                    continue;
                 const message = entry.model?.[0];
                 if (AssistantEntry.is(entry) && message?.role === "assistant") {
                     const source = String(entry.conversationId);
@@ -404,6 +468,7 @@ export function createSessionEventStream(harness, rootId, options) {
                     }
                     if (message.stopReason === "error")
                         failure(source, entry.byTaskId ?? entry.id, "model_error", message.errorMessage ?? message.stopReason, true);
+                    endTurn(source, callId);
                     const key = source + ":" + callId;
                     const call = calls.get(key);
                     if (call && entry.byTaskId !== undefined)
@@ -474,6 +539,8 @@ export function createSessionEventStream(harness, rootId, options) {
             const source = String(task.conversationId);
             if (state.status === "terminal") {
                 nested.delete(task.id);
+                if (task.kind === GenerationTask.definition.name)
+                    endTurn(source, callId);
                 done(source, callId, calls.get(source + ":" + callId)?.cursor);
                 const result = state.outcome;
                 const call = input && tools.get(source + ":" + callId);
@@ -500,6 +567,7 @@ export function createSessionEventStream(harness, rootId, options) {
         sourceSeq.clear();
         callIndices.clear();
         tools.clear();
+        acpTurns.clear();
         nested.clear();
         failures.clear();
         actorRing.length = ring.length = 0;
@@ -525,6 +593,6 @@ export function createSessionEventStream(harness, rootId, options) {
         close();
         throw error;
     });
-    return { headEventSeq, emit, readEvents, readActorEvents, close, ready };
+    return { headEventSeq, emit, emitActorEvent, readEvents, readActorEvents, close, ready };
 }
 //# sourceMappingURL=event-stream.js.map

@@ -41,6 +41,10 @@
       "types": "./dist/protocols/mcp/index.d.ts",
       "default": "./dist/protocols/mcp/index.js"
     },
+    "./acp": {
+      "types": "./dist/protocols/acp/index.d.ts",
+      "default": "./dist/protocols/acp/index.js"
+    },
     "./sdk": {
       "types": "./dist/client/index.d.ts",
       "default": "./dist/client/index.js"

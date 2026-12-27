@@ -10,10 +10,11 @@ import { resolveEffectiveActorId } from "../../core/actors/registry.js";
 import { configureSeat } from "../../core/actors/state.js";
 import { mapping } from "../../guidance/index.js";
 import { clampThinkingLevel, createRetryExtension } from "../../models/index.js";
-import { canonicalModel } from "../../models/provider.js";
+import { acpThinkingLevels, canonicalModel, isAcpModel } from "../../models/provider.js";
 import { canonicalizeActorId, canonicalRoom, seatId } from "../../multiplex/adapter/ids.js";
 import { thinkingAtDispatch } from "../../prompts/zones/requests.js";
 import { recordCodemodeRunSpan, recordToolCallSpan, RPH_SPAN_NAMES } from "../../telemetry/index.js";
+import { createAcpGenerationExtension } from "./actor-acp.js";
 function resolveModel(models, ref) {
     return ref ? models.getModel(ref.provider, ref.modelId) : undefined;
 }
@@ -33,10 +34,16 @@ export async function readyModel(session, id, ctx, host) {
     if (!agent?.model)
         return;
     const ref = canonicalModel(agent.model);
-    let model = resolveModel(models, ref);
-    if (!model && await host?.hydrate(ref, ctx, session.mux.id))
-        model = resolveModel(models, ref);
     const level = agent.thinkingLevel;
+    let model = resolveModel(models, ref);
+    const levels = model && acpThinkingLevels(model);
+    // A stale public catalog must not rewrite the saved selection or prevent
+    // opening the session. Refresh once and let ACP validate at dispatch.
+    if ((!model || (level !== undefined && levels?.length && !levels.includes(level))) &&
+        await host?.hydrate(ref, ctx, session.mux.id))
+        model = resolveModel(models, ref);
+    if (model && isAcpModel(model))
+        return model;
     if (model && level !== undefined && clampThinkingLevel(model, level) !== level)
         return harness.commit(tx => configureSeat(models, tx, id), ctx);
     return model;
@@ -47,7 +54,9 @@ export async function warmSessionModels(session, rootId, initialAgent, actors, c
     let rootModel = await readyModel(session, rootId, ctx, host);
     if (!rootModel && initialAgent.model) {
         const { model, thinkingLevel } = initialAgent;
-        await session.harness.commit(tx => configureSeat(session.models, tx, rootId, { model, thinkingLevel }), ctx);
+        const target = resolveModel(session.models, model);
+        const models = target && isAcpModel(target) ? undefined : session.models;
+        await session.harness.commit(tx => configureSeat(models, tx, rootId, { model, thinkingLevel }), ctx);
         rootModel = await readyModel(session, rootId, ctx, host);
     }
     await Promise.all((actors ?? []).filter(actor => actor.id !== "lead").map(async (actor) => {
@@ -203,9 +212,12 @@ export function createActorRuntimeExtension(sessionId, models) {
                         return;
                     const state = await api.snapshot(ActorState, api.conversationId, ctx);
                     seats.set(ctx.abortSignal, { id: seatId(state?.id || String(api.conversationId)),
-                        options: actorStreamOptions(state?.sampling, state?.limits) });
+                        thinkingLevel: state?.thinkingLevel, options: actorStreamOptions(state?.sampling, state?.limits) });
                 },
             }),
+            // Saved seats may select just the core extension names. Bind ACP under
+            // the same required name and reuse the snapshot from the preceding hook.
+            ...createAcpGenerationExtension(models, signal => seats.get(signal)).hooks ?? [],
             hook(ToolTask, {
                 beforeTool(_, api, ctx) { if (ctx.telemetry !== NOOP_TELEMETRY_CONTEXT)
                     starts.set(api, performance.now()); },

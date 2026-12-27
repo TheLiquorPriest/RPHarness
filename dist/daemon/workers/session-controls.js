@@ -1,8 +1,8 @@
-// CONTRACT §§8.4–8.7. Use Pi Durable's indexed request lookup, inbox and
+// CONTRACT §§8.4–8.7, 10.5, 11.3. Use Pi Durable's indexed request lookup, inbox and
 // admission transaction. No queue decision survives a trip off the session line.
 import { isChordError } from "@earendil-works/chord";
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { InboxDoc, LiveDoc } from "@earendil-works/pi-durable";
+import { BACKGROUND_CONTEXT, createContextKey, withContextValue } from "@earendil-works/chord/context";
+import { GenerationTask, InboxDoc, LiveDoc } from "@earendil-works/pi-durable";
 import { HostToolsContract } from "rp-harness/contracts";
 import { Admission, applyScopedHold, isActorHeldInTx, observeFailedRuns, releaseSubmissionEpoch } from "../../core/actors/holds.js";
 import { cutoffActors } from "../../core/actors/cancellation.js";
@@ -54,19 +54,54 @@ async function hostTools(host, ctx) {
     }
 }
 export function createSessionControls(deps) {
-    const { harness, root, actors, sessionId } = deps;
+    const { harness, root, actors, sessionId, acp } = deps;
     observeFailedRuns(harness);
     guardProviderAuth(deps.models, harness, deps.mux);
+    // Use the generation marks from this exact stop transaction. Looking up
+    // actors or epoch inputs separately can cancel a successor on the same
+    // seat, miss a task-owned child, or stop a run on a rejected request.
+    async function stop(ctx, operation) {
+        if (!acp)
+            return operation(ctx);
+        const request = createContextKey("rph.acp.stop");
+        let drain;
+        const observer = harness.observeCommits({
+            advance({ changes }, context) {
+                if (!context.value(request))
+                    return;
+                const ids = new Set();
+                for (const change of changes) {
+                    if (change.type === "task" && change.value.abortRequested && change.value.kind === GenerationTask.definition.name)
+                        ids.add(change.value.conversationId);
+                }
+                // Pi observers must return before an abort can call back into the
+                // session. Join the transport drain alongside Pi's own task drain.
+                if (ids.size) {
+                    drain = Promise.resolve().then(() => acp.cancelConversations(ids)).catch(error => ({ error }));
+                }
+            },
+            end() { observer.detach(); },
+        });
+        try {
+            return await operation(withContextValue(request, true, ctx));
+        }
+        finally {
+            observer.detach();
+            const failure = await drain;
+            if (failure)
+                throw failure.error;
+        }
+    }
     return {
         abortEpoch(input, ctx) {
             if (input.sessionId !== undefined && input.sessionId !== sessionId)
                 throw new Error("session_mismatch");
-            return abortRunEpoch(harness, input, ctx);
+            return stop(ctx, context => abortRunEpoch(harness, input, context));
         },
         cutoffActors(input, ctx) {
             if (input.sessionId !== undefined && input.sessionId !== sessionId)
                 throw new Error("session_mismatch");
-            return cutoffActors(harness, input, ctx);
+            return stop(ctx, context => cutoffActors(harness, input, context));
         },
         editQueuedSubmission(input, ctx) {
             return harness.commit(async (tx) => {

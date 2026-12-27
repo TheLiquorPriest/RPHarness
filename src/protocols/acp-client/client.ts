@@ -38,7 +38,8 @@ export function createAgyAcpConfig(options: AgyAcpOptions = {}): AcpConfig {
   const { isolatedDirs, processPerSession, extraArgs, cwd } = options;
   return { name: "agy", transport: "acp", command: options.binaryPath ?? "agy",
     args: ["acp", "--stdio", ...(processPerSession !== false ? ["--process-per-session"] : []),
-      ...(isolatedDirs ? ["--app-data-dir", isolatedDirs.appDataDir, "--gemini-dir", isolatedDirs.geminiDir,
+      // agy requires --app-data-dir to name a subdirectory relative to --gemini-dir.
+      ...(isolatedDirs ? ["--app-data-dir", "antigravity-cli", "--gemini-dir", isolatedDirs.geminiDir,
         "--include-default-customizations=false", "--disable-telemetry"] : []), ...(extraArgs ?? [])],
     env: { ...(isolatedDirs ? { HOME: isolatedDirs.baseDir } : {}), ...options.env },
     ...(cwd ? { cwd } : {}) };
